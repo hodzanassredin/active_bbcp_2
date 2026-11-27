@@ -119,6 +119,27 @@ MODULE Actor_devTls;
 		ActorNetTls.Counts(net, links, readers); RETURN readers
 	END Readers;
 
+	PROCEDURE Free (port: INTEGER): BOOLEAN;
+		VAR l: CommStreams.Listener; res: INTEGER; d: ARRAY 16 OF CHAR;
+	BEGIN
+		Strings.IntToString(port, d);
+		CommStreams.NewListener("CommTCP", "127.0.0.1:" + d, l, res);
+		IF res = CommStreams.done THEN l.Close; RETURN TRUE END;
+		RETURN FALSE
+	END Free;
+
+	PROCEDURE FreePair (): INTEGER;
+	(* Пост: port и port + 1 свободны сейчас. Порт по часам, а не постоянный:
+	   прогоны в соседних копиях (amd64 и i386 одновременно) делят сеть. *)
+		VAR port, tries: INTEGER;
+	BEGIN
+		port := 30000 + SHORT(Services.Ticks() MOD 20000) DIV 2 * 2; tries := 0;
+		WHILE ~(Free(port) & Free(port + 1)) & (tries < 100) DO
+			port := 30000 + (port - 30000 + 2 + 2 * tries) MOD 20000; INC(tries)
+		END;
+		RETURN port
+	END FreePair;
+
 	PROCEDURE TestReconnectReaders*;
 	(* Узел A восемь (reconnects) раз рвёт исходящую связь к B (уход B из списка A
 	   и возврат) и шлёт кадр заново: у B каждый раз новый читатель, а
@@ -127,7 +148,7 @@ MODULE Actor_devTls;
 			m: ARRAY 2 OF ActorNetTls.Member; adrA, adrB: ARRAY 64 OF CHAR;
 			frame: ARRAY 5 OF BYTE; t: LONGINT; d: ARRAY 16 OF CHAR;
 	BEGIN
-		port := 30000 + SHORT(Services.Ticks() MOD 20000);
+		port := FreePair();
 		Strings.IntToString(port, d); adrA := "127.0.0.1:" + d;
 		Strings.IntToString(port + 1, d); adrB := "127.0.0.1:" + d;
 		ActorNetTls.New(adrA, ta, res); UnitAssert.EqualInt(CommStreams.done, res, "сеть A");
