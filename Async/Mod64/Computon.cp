@@ -149,7 +149,11 @@ MODULE AsyncComputon;
 				rd.ReadByte(b); buf^[i] := S.VAL(SHORTCHAR, b)
 			END
 		ELSE len := 0
-		END
+		END;
+		(* Close стирает временный файл; без него /tmp/odc* жил до
+		   финализатора, а у процесса исполнителя, который завершается без
+		   сборки, — навсегда. *)
+		f.Close
 	END Serialize;
 
 	PROCEDURE Deserialize* (VAR b: ARRAY OF SHORTCHAR; len: INTEGER): Computon;
@@ -166,6 +170,9 @@ MODULE AsyncComputon;
 		f.Flush();
 		rd.ConnectTo(f);
 		rd.ReadStore(st);
+		(* Компутон читается целиком в Internalize: файл после ReadStore не
+		   нужен, Close стирает его из /tmp (см. Serialize). *)
+		f.Close;
 		IF (st # NIL) & (st IS Computon) THEN RETURN st(Computon) END;
 		RETURN NIL
 	END Deserialize;

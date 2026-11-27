@@ -26,6 +26,14 @@ if [ "$LIST" -eq 1 ]; then
 fi
 [ -x "$INTERP" ] || { echo "test: нет $INTERP — соберите tools/build64.sh" >&2; exit 2; }
 
+# Уборка: прогон не должен добавить в /tmp временных файлов BlackBox
+# (odc + 9 цифр). Считается только прирост: файлы других процессов стенда
+# могут жить там давно.
+tmp_count() {
+	find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' 2>/dev/null | wc -l
+}
+tmp_before=$(tmp_count)
+
 ok=0; bad=0; skipped=0; total=0; summary=""
 while IFS='|' read -r mod marks tmo deps opts; do
 	case "$mod" in ''|\#*) continue;; esac
@@ -43,6 +51,13 @@ while IFS='|' read -r mod marks tmo deps opts; do
   BAD  $mod"
 	fi
 done < "$manifest"
+
+left=$(tmp_count)
+if [ "$left" -gt "$tmp_before" ]; then
+	echo "test: прогон оставил $((left - tmp_before)) временных файлов в /tmp (было $tmp_before, стало $left)" >&2
+	bad=$((bad + 1)); summary="$summary
+  BAD  /tmp: +$((left - tmp_before)) odc"
+fi
 
 echo "== test: всего $total, прошло $ok, провалов $bad, пропущено $skipped"
 [ -n "$summary" ] && printf '%s\n' "$summary"

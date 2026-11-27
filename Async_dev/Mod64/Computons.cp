@@ -299,8 +299,42 @@ MODULE Async_devComputons;
 		len := f.Length(); NEW(b, len);
 		rd := f.NewReader(NIL);
 		FOR i := 0 TO len - 1 DO rd.ReadByte(by); b[i] := S.VAL(SHORTCHAR, by) END;
+		f.Close;
 		UnitAssert.True(AsyncComputon.Deserialize(b^, len) = NIL, "not a computon gives NIL")
 	END TestDeserializeNotComputon;
+
+	PROCEDURE TempFiles (): INTEGER;
+	(* Сколько временных файлов BlackBox (odc + 9 цифр) сейчас в /tmp. *)
+		VAR loc: Files.Locator; fi: Files.FileInfo; n, i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		n := 0; loc := Files.dir.This("/tmp");
+		fi := Files.dir.FileList(loc);
+		WHILE fi # NIL DO
+			ok := (LEN(fi.name$) = 12) & (fi.name[0] = "o") & (fi.name[1] = "d") & (fi.name[2] = "c");
+			i := 3;
+			WHILE ok & (i < 12) DO ok := (fi.name[i] >= "0") & (fi.name[i] <= "9"); INC(i) END;
+			IF ok THEN INC(n) END;
+			fi := fi.next
+		END;
+		RETURN n
+	END TempFiles;
+
+	PROCEDURE TestSerializeNoTempFiles*;
+	(** Serialize и Deserialize не оставляют временных файлов в /tmp: их
+		стирает Close, а не финализатор (процесс исполнителя завершается без
+		сборки, и файлы оставались навсегда). *)
+		VAR q: Square; c: AsyncComputon.Computon; b: POINTER TO ARRAY OF SHORTCHAR;
+			before, i, len: INTEGER;
+	BEGIN
+		before := TempFiles();
+		FOR i := 1 TO 20 DO
+			NEW(q); q.x := i; q.y := -1;
+			AsyncComputon.Serialize(q, b, len);
+			c := AsyncComputon.Deserialize(b^, len)
+		END;
+		UnitAssert.True(c # NIL, "round trip");
+		UnitAssert.EqualInt(before, TempFiles(), "temporary files in /tmp")
+	END TestSerializeNoTempFiles;
 
 	(* --- поздний ответ после тайм-аута ------------------------------------ *)
 

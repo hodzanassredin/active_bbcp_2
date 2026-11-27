@@ -206,11 +206,6 @@ tmp_count() {
 	find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' 2>/dev/null | wc -l
 }
 tmp_before=$(tmp_count)
-# Async_devComputons оставляет файлы odc+9 цифр и на amd64 (tools/test.sh
-# /tmp не проверяет; 83 файла за прогон в обоих мирах, 27.11.2026) — по
-# видимости, процессы-компутоны; причина не разобрана. Его прирост
-# считается отдельно и в провал не идёт.
-TMP_LEAK_KNOWN="Async_devComputons"
 
 ok=0; bad=0; skipped=0; total=0
 while IFS='|' read -r mod marks tmo; do
@@ -224,20 +219,11 @@ while IFS='|' read -r mod marks tmo; do
 	fi
 	total=$((total + 1))
 	echo "test32: $mod (marks='${marks:-}', ${tmo}s)"
-	t0=$(tmp_count)
 	if run_one "$mod" "$marks" "$tmo"; then
 		ok=$((ok + 1)); echo "PASS32 $mod"
 	else
 		bad=$((bad + 1)); echo "FAIL32 $mod"
 	fi
-	case " $TMP_LEAK_KNOWN " in
-		*" $mod "*)
-			d=$(( $(tmp_count) - t0 ))
-			if [ "$d" -gt 0 ]; then
-				echo "test32: $mod оставил $d временных файлов (известно, так же на amd64)"
-				tmp_before=$((tmp_before + d))
-			fi;;
-	esac
 done <<EOF
 $MANIFEST
 EOF
