@@ -8,11 +8,12 @@ MODULE Async_devBench;
 	годятся для tools/prof.sh; тесты TestSlow… зовут их и проверяют
 	только итог обмена, а не время. Главный стек крутит Tasks.Step. *)
 
-	IMPORT Kernel, Tasks, AsyncSelect, AsyncChan, UnitAssert, System_devClock, Console, Strings;
+	IMPORT SYSTEM, Kernel, Tasks, AsyncSelect, AsyncChan, UnitAssert, System_devClock, Console, Strings;
 
 	CONST
 		million = 1000000;
 		spawnN = 100000;
+		spawnN32 = 10000;	(* i386: 100 тыс. стеков по 64 КБ не помещаются в 4 ГБ адресов *)
 		stack = 64 * 1024;
 
 	TYPE
@@ -241,11 +242,16 @@ MODULE Async_devBench;
 		Run(name, n, t0)
 	END SpawnN;
 
+	PROCEDURE SpawnCount (): INTEGER;
+	BEGIN
+		IF SIZE(SYSTEM.ADDRESS) = 4 THEN RETURN spawnN32 ELSE RETURN spawnN END
+	END SpawnCount;
+
 	PROCEDURE Spawn*;
 	(** Первый прогон берёт стеки у ядра, второй — из пула. *)
 	BEGIN
-		SpawnN(spawnN, "spawn");
-		SpawnN(spawnN, "spawn-warm")
+		SpawnN(SpawnCount(), "spawn");
+		SpawnN(SpawnCount(), "spawn-warm")
 	END Spawn;
 
 	PROCEDURE SpawnNoGc*;
@@ -253,7 +259,7 @@ MODULE Async_devBench;
 		Spawn. Отдельная команда, запускается в свежем процессе. *)
 	BEGIN
 		Kernel.blockCollect := TRUE;
-		SpawnN(spawnN, "spawn-nogc");
+		SpawnN(SpawnCount(), "spawn-nogc");
 		Kernel.blockCollect := FALSE
 	END SpawnNoGc;
 
@@ -337,7 +343,7 @@ MODULE Async_devBench;
 
 	PROCEDURE TestSlowSpawn*;
 	BEGIN
-		Spawn; UnitAssert.EqualInt(spawnN, sum, "every task ran")
+		Spawn; UnitAssert.EqualInt(SpawnCount(), sum, "every task ran")
 	END TestSlowSpawn;
 
 	PROCEDURE TestSlowSleepers*;

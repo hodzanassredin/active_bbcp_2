@@ -7,8 +7,11 @@
 # Не гоняются на i386 (причина):
 #   Check_devMain — проверки самого amd64 (ELF64, PE64, CheckMath64, формат
 #     REAL x64);
-#   Actor_devBench, Async_devBench, Cas_devBench, Kv_devBench — замеры amd64;
-#   AsyncMpi — нужна C-библиотека MPI (tools/test-mpi.sh, необязательный);
+#   AsyncMpi — нужна C-библиотека MPI (libmpi и mpirun; 32-битной сборки
+#     библиотеки на стенде нет, tools/test-mpi.sh — только amd64).
+# Замеры Cas_devBench, Kv_devBench, Actor_devBench, Async_devBench идут как
+# тесты (проверяется итог, не время); Spawn на i386 — 10 тыс. задач, а не
+# 100 тыс.: 100 тыс. стеков по 64 КБ не помещаются в адресное пространство.
 # Async_devStacks — не тест Unit, а замер: этап «stacks» гоняет
 # Async_devStacks.Depth и LoadSmall и ждёт строк DEPTH и BENCH без трапа
 # (нужен libtest32.so: c_minflt).
@@ -65,7 +68,8 @@ Async_devProtocol Async_devCtxSleep Async_devCtxChan Async_devIO Async_devChanne
 Async_devEvents
 Actor_devMain Actor_devRouter Actor_devEvent Actor_devPersist Actor_devNet Actor_devGrain
 Actor_devBounded Actor_devTls Raft_devSim Raft_devNode Raft_devMembership Raft_devGrain
-Raft_devGrainJournal Raft_devJournal Raft_devPersist'
+Raft_devGrainJournal Raft_devJournal Raft_devPersist
+Cas_devBench Kv_devBench Actor_devBench'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {
@@ -94,10 +98,10 @@ DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEv
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
 System_devUnloadCode System_devUnload
-Async_devStacks"
+Async_devStacks Async_devBench"
 for m in Obx_devEvents Obx_devCluster Async_devWorkers Async_devComputons \
 		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
-		System_devUnload; do
+		System_devUnload Async_devBench; do
 	MANIFEST="$MANIFEST
 $(tests_line "$m" | cut -d'|' -f1-3)"
 done
