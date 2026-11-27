@@ -9,10 +9,9 @@
 #     REAL x64);
 #   Actor_devBench, Async_devBench, Cas_devBench, Kv_devBench — замеры amd64;
 #   AsyncMpi — нужна C-библиотека MPI (tools/test-mpi.sh, необязательный);
-#   System_devGcMany — SYSTEM.VAL(LONGINT, адрес): на i386 адрес 4 байта, не
-#     компилируется;
-#   Async_devStacks — c_minflt/c_perf есть только в System_dev/Mod64/CRaw.cp, не
-#     компилируется;
+# Async_devStacks — не тест Unit, а замер: этап «stacks» гоняет
+# Async_devStacks.Depth и LoadSmall и ждёт строк DEPTH и BENCH без трапа
+# (нужен libtest32.so: c_minflt).
 # RobustParallel — tools/test-robust.sh --world 32; кластер —
 # tools/test-cluster.sh --world 32; TLS с openssl — tools/test-crypto-tls.sh
 # --world 32.
@@ -57,7 +56,7 @@ Kv_devTasks|proc|300'
 # Модули, общие с tools/test.sh: пометки, таймаут и зависимости для
 # компиляции берутся из tools/tests.txt (столбцы 2–4), чтобы списки двух
 # миров не расходились. Порядок — как здесь.
-SHARED='System_devInt64 System_devMain Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
+SHARED='System_devInt64 System_devMain System_devGcMany Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
 Crypto_devCiphers Crypto_devGcm Crypto_devBigNumbers Crypto_devDH Crypto_devRSA
 Crypto_devX25519 Crypto_devX509 Crypto_devPKCS1 Crypto_devTLS13 Crypto_devPRF
 Crypto_devEC Crypto_devECDSA Crypto_devChaCha20 Crypto_devEd25519 Crypto_devPSS
@@ -94,7 +93,8 @@ done
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
-System_devUnloadCode System_devUnload"
+System_devUnloadCode System_devUnload
+Async_devStacks"
 for m in Obx_devEvents Obx_devCluster Async_devWorkers Async_devComputons \
 		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
 		System_devUnload; do
@@ -227,6 +227,35 @@ while IFS='|' read -r mod marks tmo; do
 done <<EOF
 $MANIFEST
 EOF
+
+# Замер стеков задач (не Unit): строки DEPTH (5 операций) и BENCH (2
+# прогона) без трапа.
+run_stacks() {
+	out="${TMPDIR:-/tmp}/stacks32-$$.out"
+	printf 'Async_devStacks.Depth\nAsync_devStacks.LoadSmall\n' \
+		| (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+			timeout -k 5 300 ./blackbox-console) >"$out" 2>&1
+	rc=$?
+	grep -E '^(DEPTH|BENCH) ' "$out" || true
+	d=$(grep -c '^DEPTH ' "$out"); b=$(grep -c '^BENCH ' "$out")
+	if [ $rc -eq 0 ] && [ "$d" -eq 5 ] && [ "$b" -eq 2 ] && ! grep -q TRAP "$out"; then
+		rm -f "$out"; return 0
+	fi
+	echo "test32: Async_devStacks — код $rc, DEPTH $d, BENCH $b" >&2; tail -15 "$out" >&2
+	rm -f "$out"; return 1
+}
+case " ${only:-Async_devStacks} " in
+	*" Async_devStacks "*)
+		echo "test32: Async_devStacks (Depth, LoadSmall)"
+		if [ "$have_lib" -eq 0 ]; then
+			echo "SKIP Async_devStacks: нет libtest32.so"; skipped=$((skipped + 1))
+		else
+			total=$((total + 1))
+			if run_stacks; then ok=$((ok + 1)); echo "PASS32 Async_devStacks"
+			else bad=$((bad + 1)); echo "FAIL32 Async_devStacks"
+			fi
+		fi;;
+esac
 
 # Проверка уборки: прогон не должен добавить имён odc + 9 цифр.
 left=$(find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' 2>/dev/null | wc -l)

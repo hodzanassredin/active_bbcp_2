@@ -22,5 +22,8 @@ MODULE System_devCRaw ["libtest32.so"];
 	PROCEDURE [ccall] c_stack_size* ["t64_co_stack_size"] (): LONGINT;
 	PROCEDURE [ccall] c_release* ["t64_co_release"] (): INTEGER;
 	PROCEDURE [ccall] c_now* ["test64_ns"] (): LONGINT;
+	(* long в C на i386 — 32 бита: INTEGER, а не LONGINT, как в Mod64 *)
+	PROCEDURE [ccall] c_minflt* ["test64_minflt"] (): INTEGER;
+	PROCEDURE [ccall] c_perf* ["test64_perf"] (phase, on: INTEGER);
 
 END System_devCRaw.
