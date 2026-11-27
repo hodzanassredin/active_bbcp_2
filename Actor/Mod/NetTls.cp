@@ -359,6 +359,21 @@ MODULE ActorNetTls;
 		net.configured := TRUE
 	END Configure;
 
+	PROCEDURE (net: Net) ConfigurePem* (IN root, cert, key: ARRAY OF SHORTCHAR; OUT res: INTEGER), NEW;
+	(** Как Configure, но корень, сертификат и ключ — текст PEM, а не файлы. *)
+	BEGIN
+		ASSERT(net # NIL, 20);
+		res := 0;
+		net.ctx := CryptoTLS.NewContext();
+		IF ~net.ctx.AddTrustedPem(root) THEN res := badRoot; RETURN END;
+		IF ~net.ctx.LoadCertificatePem(cert) THEN res := badCertificate; RETURN END;
+		IF ~net.ctx.LoadEcPrivateKeyPem(key) THEN res := badKey; RETURN END;
+		IF ~net.ctx.LoadClientCertificatePem(cert) THEN res := badCertificate; RETURN END;
+		IF ~net.ctx.LoadClientEcPrivateKeyPem(key) THEN res := badKey; RETURN END;
+		net.ctx.RequireClientCertificate(TRUE);
+		net.configured := TRUE
+	END ConfigurePem;
+
 	PROCEDURE (net: Net) ConfigureNoClient* (IN rootFile, certFile, keyFile: ARRAY OF CHAR;
 		OUT res: INTEGER), NEW;
 	(** Как Configure, но без клиентского сертификата: нужно для
@@ -518,6 +533,19 @@ MODULE ActorNetTls;
 
 	(* --- читатель и приём ------------------------------------------------------- *)
 
+	PROCEDURE Unlink (r: Reader);
+	(* Закрытый читатель уходит из net.readers: иначе каждое
+	   переподключение узла оставляло бы в списке запись навсегда. *)
+		VAR p, q: Reader;
+	BEGIN
+		q := NIL; p := r.net.readers;
+		WHILE (p # NIL) & (p # r) DO q := p; p := p.next END;
+		IF p # NIL THEN
+			IF q = NIL THEN r.net.readers := p.next ELSE q.next := p.next END;
+			p.next := NIL
+		END
+	END Unlink;
+
 	PROCEDURE (r: Reader) Run;
 		VAR b: Bytes; len: INTEGER; from: Name; ok: BOOLEAN;
 	BEGIN
@@ -546,6 +574,7 @@ MODULE ActorNetTls;
 		END;
 		r.closed := TRUE;
 		IF r.tls # NIL THEN r.tls.SafeClose; r.tls := NIL END;
+		Unlink(r);
 		IF ~r.net.closed & (r.net.node # NIL) & r.allowed THEN
 			ActorNet.Lost(r.net.node, r.name)
 		END
@@ -668,6 +697,16 @@ MODULE ActorNetTls;
 		readers := 0; r := net.readers;
 		WHILE r # NIL DO IF ~r.closed THEN INC(readers) END; r := r.next END
 	END Counts;
+
+	PROCEDURE Listed* (net: Net): INTEGER;
+	(** Диагностика: сколько записей в списке принятых соединений, включая
+		закрытые, которые ещё не убраны. *)
+		VAR r: Reader; n: INTEGER;
+	BEGIN
+		n := 0; r := net.readers;
+		WHILE r # NIL DO INC(n); r := r.next END;
+		RETURN n
+	END Listed;
 
 	PROCEDURE Stats* (net: Net; OUT sent, read, refused, forged, rejected, revoked: LONGINT);
 	(** Счётчики кадров и отказов. *)

@@ -1,12 +1,16 @@
 MODULE Actor_devTls;
 (** Тесты списка допущенных узлов ActorNetTls.
 
-	Рукопожатия здесь не проверяются: проверяется сам список. Отзывом
-	считается уход узла, который был в прежнем списке; запись того же
-	списка счётчик не двигает, а вернувшийся узел снова допущен (иначе
-	закрытая когда-то связь не открылась бы никогда). *)
+	Отзывом считается уход узла, который был в прежнем списке; запись
+	того же списка счётчик не двигает, а вернувшийся узел снова допущен
+	(иначе закрытая когда-то связь не открылась бы никогда).
+	TestReconnectReaders — настоящие рукопожатия на localhost с
+	сертификатами Actor_devTlsData. *)
 
-	IMPORT ActorNetTls, CommStreams, UnitAssert;
+	IMPORT Services, AsyncIO, ActorNet, ActorNetTls, Actor_devTlsData, CommStreams, Strings, UnitAssert;
+
+	CONST
+		reconnects = 8;
 
 	PROCEDURE Set (OUT m: ActorNetTls.Member; IN name: ARRAY OF CHAR; b: BYTE);
 		VAR i: INTEGER;
@@ -77,5 +81,88 @@ MODULE Actor_devTls;
 		net.SetMembers(m, 0);
 		UnitAssert.EqualInt(1, Revoked(net), "пустой список повторно не отзывает")
 	END TestEmpty;
+
+	(* --- переподключения ------------------------------------------------------ *)
+
+	PROCEDURE HexFp (IN hex: ARRAY OF CHAR; OUT fp: ActorNetTls.Fingerprint);
+		VAR i: INTEGER;
+
+		PROCEDURE Digit (c: CHAR): INTEGER;
+		BEGIN
+			IF (c >= "0") & (c <= "9") THEN RETURN ORD(c) - ORD("0")
+			ELSE RETURN ORD(c) - ORD("a") + 10
+			END
+		END Digit;
+
+	BEGIN
+		FOR i := 0 TO LEN(fp) - 1 DO
+			fp[i] := SHORT(SHORT(Digit(hex[2 * i]) * 16 + Digit(hex[2 * i + 1])))
+		END
+	END HexFp;
+
+	PROCEDURE Pump (ms: LONGINT);
+		VAR t: LONGINT;
+	BEGIN
+		t := Services.Ticks();
+		WHILE Services.Ticks() - t <= ms DO Services.actionHook.Step; AsyncIO.Poll(0) END
+	END Pump;
+
+	PROCEDURE Links (net: ActorNetTls.Net): INTEGER;
+		VAR links, readers: INTEGER;
+	BEGIN
+		ActorNetTls.Counts(net, links, readers); RETURN links
+	END Links;
+
+	PROCEDURE Readers (net: ActorNetTls.Net): INTEGER;
+		VAR links, readers: INTEGER;
+	BEGIN
+		ActorNetTls.Counts(net, links, readers); RETURN readers
+	END Readers;
+
+	PROCEDURE TestReconnectReaders*;
+	(* Узел A восемь (reconnects) раз рвёт исходящую связь к B (уход B из списка A
+	   и возврат) и шлёт кадр заново: у B каждый раз новый читатель, а
+	   закрытые уходят из списка — список не растёт с числом переподключений. *)
+		VAR ta, tb: ActorNetTls.Net; na, nb: ActorNet.Node; res, i, port: INTEGER;
+			m: ARRAY 2 OF ActorNetTls.Member; adrA, adrB: ARRAY 64 OF CHAR;
+			frame: ARRAY 5 OF BYTE; t: LONGINT; d: ARRAY 16 OF CHAR;
+	BEGIN
+		port := 30000 + SHORT(Services.Ticks() MOD 20000);
+		Strings.IntToString(port, d); adrA := "127.0.0.1:" + d;
+		Strings.IntToString(port + 1, d); adrB := "127.0.0.1:" + d;
+		ActorNetTls.New(adrA, ta, res); UnitAssert.EqualInt(CommStreams.done, res, "сеть A");
+		ActorNetTls.New(adrB, tb, res); UnitAssert.EqualInt(CommStreams.done, res, "сеть B");
+		ta.ConfigurePem(Actor_devTlsData.RootPem, Actor_devTlsData.ACertPem, Actor_devTlsData.AKeyPem, res);
+		UnitAssert.EqualInt(0, res, "настройка A");
+		tb.ConfigurePem(Actor_devTlsData.RootPem, Actor_devTlsData.BCertPem, Actor_devTlsData.BKeyPem, res);
+		UnitAssert.EqualInt(0, res, "настройка B");
+		m[0].name := "A"; HexFp(Actor_devTlsData.AFp, m[0].fp);
+		m[1].name := "B"; HexFp(Actor_devTlsData.BFp, m[1].fp);
+		ta.SetMembers(m, 2); tb.SetMembers(m, 2);
+		na := ActorNet.New("A", ta, 1); ActorNetTls.Attach(ta, na);
+		nb := ActorNet.New("B", tb, 2); ActorNetTls.Attach(tb, nb);
+		ActorNetTls.Peer(ta, "B", adrB); ActorNetTls.Peer(tb, "A", adrA);
+		(* кадр с полем «от кого» = A: читатель B его примет, узел B отвергнет *)
+		frame[0] := 0; frame[1] := 1; frame[2] := 0; frame[3] := 65; frame[4] := 0;
+		i := 0;
+		WHILE i < reconnects DO
+			ta.Send("A", "B", frame, LEN(frame));
+			t := Services.Ticks();
+			WHILE (tb.readFrames <= i) & (Services.Ticks() - t < 5000) DO Pump(1) END;
+			UnitAssert.EqualInt(i + 1, SHORT(tb.readFrames), "кадр дошёл после переподключения");
+			IF tb.readFrames <= i THEN i := reconnects	(* дальше смысла нет *)
+			ELSE
+				ta.SetMembers(m, 1);	(* B ушёл из списка A: связь закрыта *)
+				t := Services.Ticks();
+				WHILE ((Links(ta) > 0) OR (Readers(tb) > 0)) & (Services.Ticks() - t < 5000) DO Pump(1) END;
+				UnitAssert.EqualInt(0, Readers(tb), "читатель B закрыт");
+				ta.SetMembers(m, 2);	(* B вернулся *)
+				INC(i)
+			END
+		END;
+		Pump(50);
+		UnitAssert.True(ActorNetTls.Listed(tb) <= 1, "список читателей B не растёт");
+		ActorNetTls.Close(ta); ActorNetTls.Close(tb); Pump(50)
+	END TestReconnectReaders;
 
 END Actor_devTls.
