@@ -13,8 +13,6 @@
 #     компилируется;
 #   Async_devStacks — c_minflt/c_perf есть только в System_dev/Mod64/CRaw.cp, не
 #     компилируется;
-#   System_devUnload — TestUnloadCode на i386 получает -1 вместо 1009 (код
-#     компутона после перекомпиляции не подхватывается); не разобрано.
 # RobustParallel — tools/test-robust.sh --world 32; кластер —
 # tools/test-cluster.sh --world 32; TLS с openssl — tools/test-crypto-tls.sh
 # --world 32.
@@ -95,9 +93,11 @@ done
 # манифеста — из tools/tests.txt.
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
 Async_devWorkers Async_devComputons
-System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap"
+System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
+System_devUnloadCode System_devUnload"
 for m in Obx_devEvents Obx_devCluster Async_devWorkers Async_devComputons \
-		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap; do
+		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
+		System_devUnload; do
 	MANIFEST="$MANIFEST
 $(tests_line "$m" | cut -d'|' -f1-3)"
 done

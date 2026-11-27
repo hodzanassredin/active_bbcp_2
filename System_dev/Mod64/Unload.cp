@@ -7,7 +7,7 @@ MODULE System_devUnload;
 	проверяется отказ: занятый (исполняемый) модуль не выгружается. *)
 
 	IMPORT Kernel, Tasks, Services, AsyncComputon, AsyncIO,
-		DevCompiler64, TextModels, UnitAssert, System_devUnloadCode;
+		DevCompiler, TextModels, UnitAssert, System_devUnloadCode;
 
 	CONST
 		tagV1 = 301; tagV2 = 302;
@@ -104,7 +104,7 @@ MODULE System_devUnload;
 		m := TextModels.dir.New();
 		w := m.NewWriter(NIL);
 		WriteSource(w, v2);
-		DevCompiler64.CompileText(m, 0, error);
+		DevCompiler.CompileText(m, 0, error);
 		ok := ~error
 	END Recompile;
 
