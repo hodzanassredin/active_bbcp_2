@@ -4,9 +4,12 @@ MODULE Crypto_devEC;
 	Открытый ключ из закрытого сверяется с вектором NIST CAVP (P-256) и с
 	независимо посчитанными значениями; общий секрет ECDH совпадает у двух
 	сторон. Точки вне кривой, с координатами за модулем и неверным префиксом
-	отвергаются. *)
+	отвергаются.
 
-	IMPORT CryptoEC, CryptoUtils, UnitAssert;
+	Bench — замер, не тест: время одного ScalarMulBase на P-256 и P-384
+	(строки BENCH, docs/measurements.md). *)
+
+	IMPORT Services, Console, Strings, CryptoEC, CryptoUtils, UnitAssert;
 
 	PROCEDURE StrLen (IN s: ARRAY OF SHORTCHAR): INTEGER;
 		VAR i: INTEGER;
@@ -243,5 +246,30 @@ MODULE Crypto_devEC;
 		(* Пустая точка: PointFromBytes не принимает нулевую длину. *)
 		UnitAssert.True(~CryptoEC.PointFromBytes(c, empty, 0, x, y), "Wycheproof rejects empty point")
 	END TestWycheproof;
+
+	(* --- замер ---------------------------------------------------------- *)
+
+	PROCEDURE BenchCurve (c: CryptoEC.Curve; IN name: ARRAY OF CHAR; bytes, n: INTEGER);
+		VAR d, qx, qy: CryptoEC.BigInt; buf: ARRAY 64 OF SHORTCHAR; ok: BOOLEAN;
+			i, len: INTEGER; t0, t1: LONGINT; s: ARRAY 32 OF CHAR;
+	BEGIN
+		len := HexTo("7D7DC5F71EB29DDAF80D6214632EEAE03D9058AF1FB6D22ED80BADB62BC1A5347D7DC5F71EB29DDAF80D6214632EEAE0", buf);
+		ok := CryptoEC.OrderFromBytes(c, buf, 0, bytes, d); ASSERT(ok, 60);
+		CryptoEC.ScalarMulBase(c, d, qx, qy, ok);	(* прогрев *)
+		t0 := Services.Ticks();
+		FOR i := 1 TO n DO CryptoEC.ScalarMulBase(c, d, qx, qy, ok) END;
+		t1 := Services.Ticks();
+		Console.WriteStr("BENCH ec "); Console.WriteStr(name);
+		Strings.IntToString(n, s); Console.WriteStr(" n="); Console.WriteStr(s);
+		Strings.IntToString(t1 - t0, s); Console.WriteStr(" ms="); Console.WriteStr(s);
+		Strings.IntToString((t1 - t0) * 1000 DIV n, s); Console.WriteStr(" us/op="); Console.WriteStr(s);
+		Console.WriteLn
+	END BenchCurve;
+
+	PROCEDURE Bench*;
+	BEGIN
+		BenchCurve(CryptoEC.P256(), "p256", 32, 500);
+		BenchCurve(CryptoEC.P384(), "p384", 48, 200)
+	END Bench;
 
 END Crypto_devEC.
