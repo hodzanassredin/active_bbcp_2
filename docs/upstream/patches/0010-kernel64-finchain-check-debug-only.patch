@@ -1,0 +1,51 @@
+From c026117912c294e0bb8d99e4b957a6008994d35c Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:42:14 +0300
+Subject: [PATCH 10/19] =?UTF-8?q?Kernel=20(amd64):=20=D0=BF=D1=80=D0=BE?=
+ =?UTF-8?q?=D0=B2=D0=B5=D1=80=D0=BA=D0=B0=20=D1=86=D0=B5=D0=BF=D0=BE=D1=87?=
+ =?UTF-8?q?=D0=BA=D0=B8=20=D1=84=D0=B8=D0=BD=D0=B0=D0=BB=D0=B8=D0=B7=D0=B0?=
+ =?UTF-8?q?=D1=82=D0=BE=D1=80=D0=BE=D0=B2=20=D0=B2=20NewBlock=20=D0=B8=20I?=
+ =?UTF-8?q?nsert=20=E2=80=94=20=D1=82=D0=BE=D0=BB=D1=8C=D0=BA=D0=BE=20?=
+ =?UTF-8?q?=D0=BF=D1=80=D0=B8=20debug=20(=D1=83=D0=BB=D1=83=D1=87=D1=88?=
+ =?UTF-8?q?=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+FinChainHit — отладочный инвариант 64-битного порта: проходит оба списка
+финализаторов целиком и проверяет, что блок не накрыл их узел. Он вызывался
+безусловно из NewBlock (каждое выделение) и Insert (каждый свободный блок
+при Sweep), то есть цена NEW росла линейно с числом объектов с
+финализаторами (файлы, окна, соединения).
+
+Теперь обе проверки стоят под IF debug, как остальная отладка кучи.
+Поведение при debug = TRUE прежнее.
+---
+ System/Mod64/Kernel.cp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index e528dbd0..f7ca9e2f 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -2023,7 +2023,7 @@ MODULE Kernel;
+ 		VAR i: INTEGER;
+ 	BEGIN
+ 		ASSERT(size > 0, 30);
+-		ASSERT(FinChainHit(S.VAL(LONGINT, blk), S.VAL(LONGINT, blk) + size) = NIL, 32);	(* free-блок накрыл живой FList-узел *)
++		IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, blk), S.VAL(LONGINT, blk) + size) = NIL, 32) END;	(* free-блок накрыл живой FList-узел *)
+ 		blk.size := size - 8; blk.tag := S.VAL(Type, S.ADR(blk.size));	(* 64-бит: stored = total - 8 (было -4) *)
+ 		i := MIN(N - 1, (blk.size DIV 16));
+ 		blk.next := free[i]; free[i] := blk
+@@ -2280,7 +2280,7 @@ MODULE Kernel;
+ 			a := b.size + 8 - tsize;	(* free size field = total - 8 *)
+ 			ASSERT((a = 0) OR (a >= 32), 22);	(* a = 16: sliver, Next его не увидит (см. GetOldFreeBlock) *)
+ 			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
+-			ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21);	(* NewBlock накрыл живой FList-узел *)
++			IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21) END;	(* NewBlock накрыл живой FList-узел *)
+ 			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
+ 			INC(allocated, tsize)
+ 		END;
+-- 
+2.43.0
+

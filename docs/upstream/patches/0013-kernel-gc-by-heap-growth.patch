@@ -1,0 +1,186 @@
+From 6d323365b357e991564df99884087547d3f07c1a Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:47:27 +0300
+Subject: [PATCH 13/19] =?UTF-8?q?Kernel:=20=D1=81=D0=B1=D0=BE=D1=80=D0=BA?=
+ =?UTF-8?q?=D0=B0=20=D0=BC=D1=83=D1=81=D0=BE=D1=80=D0=B0=20=D0=BF=D0=BE=20?=
+ =?UTF-8?q?=D1=80=D0=BE=D1=81=D1=82=D1=83=20=D0=BA=D1=83=D1=87=D0=B8,=20?=
+ =?UTF-8?q?=D0=B0=20=D0=BD=D0=B5=20=D0=BF=D1=80=D0=B8=20=D0=BA=D0=B0=D0=B6?=
+ =?UTF-8?q?=D0=B4=D0=BE=D0=B9=20=D0=BD=D0=B5=D1=85=D0=B2=D0=B0=D1=82=D0=BA?=
+ =?UTF-8?q?=D0=B5=20=D1=81=D0=B2=D0=BE=D0=B1=D0=BE=D0=B4=D0=BD=D0=BE=D0=B3?=
+ =?UTF-8?q?=D0=BE=20=D0=B1=D0=BB=D0=BE=D0=BA=D0=B0=20(=D1=83=D0=BB=D1=83?=
+ =?UTF-8?q?=D1=87=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+NewBlock запускал FastCollect (и, если не помогло, Collect) всякий раз,
+когда в списках не находилось свободного блока, и только потом просил у
+системы новый кластер. Пока программа строит большую живую структуру,
+каждая такая сборка обходит всю кучу и почти ничего не освобождает:
+время построения растёт квадратично.
+
+Правило теперь как в сборщиках с целью по росту: Sweep запоминает
+gcGoal = выжившее + MAX(выжившее * gcPercent / 100, gcMinGrowth), и NewBlock
+собирает мусор при нехватке блока, только если allocated >= gcGoal; иначе
+сразу растит кучу. Если вырастить не удалось, сборка всё равно делается
+(один раз). gcPercent = 100, gcMinGrowth = 4 МБ: между сборками куча
+вырастает не больше чем вдвое (но не меньше чем на 4 МБ). Первая нехватка
+блока после старта собирает, как раньше (gcGoal = 0). Обе версии ядра.
+
+Цена: пиковый размер кучи больше — до двух объёмов живых данных плюс 4 МБ.
+Явные Kernel.Collect и периодическая сборка в Loop работают как прежде.
+
+Замер (связный список живых объектов по 48 байт, amd64, поверх двух
+предыдущих правок): цикл NEW на 1 млн объектов 5,3 с -> 0,15 с, на 3 млн
+52 с -> 0,58 с.
+---
+ System/Mod/Kernel.cp   | 24 ++++++++++++++++++++----
+ System/Mod64/Kernel.cp | 24 ++++++++++++++++++++----
+ 2 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/System/Mod/Kernel.cp b/System/Mod/Kernel.cp
+index 44ff6aa5..5479984c 100644
+--- a/System/Mod/Kernel.cp
++++ b/System/Mod/Kernel.cp
+@@ -36,6 +36,12 @@ MODULE Kernel;
+ 
+ 	CONST
+ 		strictStackSweep = TRUE;
++		(* GC trigger: when no free block fits, NewBlock collects only if at least
++		   gcPercent percent of the bytes that survived the last collection, but
++		   not less than gcMinGrowth bytes, have been allocated since; otherwise
++		   it grows the heap. *)
++		gcPercent = 100;
++		gcMinGrowth = 4 * 1024 * 1024;
+ 
+ 		nameLen* = 256;
+ 
+@@ -326,6 +332,7 @@ MODULE Kernel;
+ 		candidates: ARRAY 1024 OF INTEGER;
+ 		nofcand: INTEGER;
+ 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
++		gcGoal: LONGINT;	(* invariant: after Sweep = survived + MAX(survived * gcPercent DIV 100, gcMinGrowth) *)
+ 		ttotal: INTEGER;	(* current total size of BlackBox heap *)	(* committed heap size *)
+ 		(* total is used only in monocluster mode; it stands for the committed heap size; in monocluster mode, all of heap is in root. The committed size of root is root.size. So, total is not needed? *)
+ 		used: LONGINT;	(* bytes allocated on system heap *)
+@@ -1909,7 +1916,8 @@ MODULE Kernel;
+ 			b := free[i]; fblk := sentinel;
+ 			WHILE b # sentinel DO t := b; b := t.next; t.next := fblk; fblk := t END;
+ 			free[i] := fblk
+-		UNTIL i = 0
++		UNTIL i = 0;
++		gcGoal := allocated + MAX(allocated * gcPercent DIV 100, gcMinGrowth)
+ 	END Sweep;
+ 
+ 	PROCEDURE Collect*;
+@@ -2087,17 +2095,21 @@ MODULE Kernel;
+ 	END MakeFreeMulticluster;
+ 
+ 	PROCEDURE NewBlock (size: INTEGER): Block;
+-		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; 
++		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; collected: BOOLEAN;
+ 	BEGIN
+ 		ASSERT(size >= 0, 20);
+ 		IF size > MAX(INTEGER) - 19 THEN RETURN NIL END;
+ 		tsize := (size + 19) DIV 16 * 16;	(* tsize is at least 4 bytes greater than size, and always a quotient of 16. 19 = 16 - 1 + 4 *)
+ 		GetOldFreeBlock(tsize, b);	(* 1) search for free block *)
+-		IF (b = NIL) & ~dontCollect THEN
++		(* 2) collect only if enough has been allocated since the last collection
++		   (gcGoal); otherwise grow the heap. If the heap cannot grow - collect. *)
++		collected := FALSE;
++		IF (b = NIL) & ~dontCollect & (allocated >= gcGoal) THEN
+ 			FastCollect; GetOldFreeBlock(tsize, b);	(* 2) collect *)
+ 			IF b = NIL THEN
+ 				Collect; GetOldFreeBlock(tsize, b);	(* 2a) fully collect *)
+-			END
++			END;
++			collected := TRUE
+ 		END;
+ 		IF b = NIL THEN 
+ 			IF monoClusterMem THEN
+@@ -2106,6 +2118,10 @@ MODULE Kernel;
+ 				MakeFreeMulticluster(tsize, b)
+ 			END
+ 		END;
++		IF (b = NIL) & ~dontCollect & ~collected THEN
++			FastCollect; GetOldFreeBlock(tsize, b);
++			IF b = NIL THEN Collect; GetOldFreeBlock(tsize, b) END
++		END;
+ 		IF b # NIL THEN (* b # NIL *)
+ 			a := b.size + 4 - tsize;
+ 			IF a > 0 THEN Insert(S.VAL(FreeBlock, S.VAL(INTEGER, b) + tsize), a) END;
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index f3223a1c..86bc77b1 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -36,6 +36,12 @@ MODULE Kernel;
+ 
+ 	CONST
+ 		strictStackSweep = TRUE;
++		(* Правило запуска сборки: при нехватке свободного блока NewBlock собирает
++		   мусор, только если с прошлой сборки выделено не меньше gcPercent
++		   процентов выжившего в ней, но не меньше gcMinGrowth байт; иначе
++		   растит кучу. *)
++		gcPercent = 100;
++		gcMinGrowth = 4 * 1024 * 1024;
+ 		maxStackScan = 64 * 1024 * 1024;	(* 64-бит: предел сканирования стека в MarkLocals *)
+ 
+ 		nameLen* = 256;
+@@ -352,6 +358,7 @@ MODULE Kernel;
+ 		candidates: ARRAY 1024 OF LONGINT;
+ 		nofcand: INTEGER;
+ 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
++		gcGoal: LONGINT;	(* Инвариант: после Sweep = выжившее + MAX(выжившее * gcPercent DIV 100, gcMinGrowth) *)
+ 		clusterIndex: ARRAY clusterIndexMax OF Cluster;	(* отсортирован по адресу *)
+ 		nofClusterIndex: INTEGER;
+ 		clusterIndexFull: BOOLEAN;	(* индекс переполнен: InHeap идёт по root *)
+@@ -2197,7 +2204,8 @@ MODULE Kernel;
+ 			WHILE b # sentinel DO t := b; b := t.next; t.next := fblk; fblk := t END;
+ 			free[i] := fblk;
+ 			IF fblk # sentinel THEN INCL(nonEmpty[i DIV 16], i MOD 16) END
+-		UNTIL i = 0
++		UNTIL i = 0;
++		gcGoal := allocated + MAX(allocated * gcPercent DIV 100, gcMinGrowth)
+ 	END Sweep;
+ 
+ 	PROCEDURE Collect*;
+@@ -2403,18 +2411,22 @@ MODULE Kernel;
+ 	END MakeFreeMulticluster;
+ 
+ 	PROCEDURE NewBlock (size: INTEGER): Block;
+-		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; 
++		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; collected: BOOLEAN;
+ 	BEGIN
+ 		ASSERT(size >= 0, 20);
+ 		IF size > MAX(INTEGER) - 55 THEN RETURN NIL END; (* rounded block plus cluster header must fit INTEGER *)
+ 		tsize := (size + 23) DIV 16 * 16;	(* 64-бит: тег 8 байт + запас; минимум для Erase от b+8 *)
+ 		IF tsize < 32 THEN tsize := 32 END;	(* FreeDesc = 24 байта, но шаг обязан быть кратен 16 *)
+ 		GetOldFreeBlock(tsize, b);	(* 1) search for free block *)
+-		IF (b = NIL) & ~dontCollect THEN
++		(* 2) Сборка — только когда с прошлой сборки выделено достаточно (gcGoal);
++		   иначе куча растёт без сборки. Не удалось вырастить — собираем. *)
++		collected := FALSE;
++		IF (b = NIL) & ~dontCollect & (allocated >= gcGoal) THEN
+ 			FastCollect; GetOldFreeBlock(tsize, b);	(* 2) collect *)
+ 			IF b = NIL THEN
+ 				Collect; GetOldFreeBlock(tsize, b);	(* 2a) fully collect *)
+-			END
++			END;
++			collected := TRUE
+ 		END;
+ 		IF b = NIL THEN 
+ 			IF monoClusterMem THEN
+@@ -2423,6 +2435,10 @@ MODULE Kernel;
+ 				MakeFreeMulticluster(tsize, b)
+ 			END
+ 		END;
++		IF (b = NIL) & ~dontCollect & ~collected THEN
++			FastCollect; GetOldFreeBlock(tsize, b);
++			IF b = NIL THEN Collect; GetOldFreeBlock(tsize, b) END
++		END;
+ 		IF b # NIL THEN (* b # NIL *)
+ 			a := b.size + 8 - tsize;	(* free size field = total - 8 *)
+ 			ASSERT((a = 0) OR (a >= 32), 22);	(* a = 16: sliver, Next его не увидит (см. GetOldFreeBlock) *)
+-- 
+2.43.0
+

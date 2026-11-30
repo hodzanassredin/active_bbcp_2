@@ -1,0 +1,166 @@
+From e7190a8c5831d00f924eb428c5cfe56131ccc9fd Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:47:40 +0300
+Subject: [PATCH 14/19] =?UTF-8?q?Loop,=20Kernel:=20=D0=BF=D0=B5=D1=80?=
+ =?UTF-8?q?=D0=B8=D0=BE=D0=B4=D0=B8=D1=87=D0=B5=D1=81=D0=BA=D0=B0=D1=8F=20?=
+ =?UTF-8?q?=D1=81=D0=B1=D0=BE=D1=80=D0=BA=D0=B0=20=D0=BC=D1=83=D1=81=D0=BE?=
+ =?UTF-8?q?=D1=80=D0=B0=20=D0=BF=D1=80=D0=BE=D0=BF=D1=83=D1=81=D0=BA=D0=B0?=
+ =?UTF-8?q?=D0=B5=D1=82=D1=81=D1=8F,=20=D0=B5=D1=81=D0=BB=D0=B8=20=D0=BD?=
+ =?UTF-8?q?=D0=B5=20=D0=B1=D1=8B=D0=BB=D0=BE=20=D0=B2=D1=8B=D0=B4=D0=B5?=
+ =?UTF-8?q?=D0=BB=D0=B5=D0=BD=D0=B8=D0=B9=20(=D1=83=D0=BB=D1=83=D1=87?=
+ =?UTF-8?q?=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Главный цикл (Loop) каждые gcCycle событий зовёт Kernel.Collect. Простаивающее
+приложение с большой живой кучей (открытые документы, загруженные данные)
+тратит на эти сборки процессор впустую: с прошлой сборки ничего не выделено,
+освобождать нечего.
+
+Ядро получило Kernel.AllocCount — монотонный счётчик успешных выделений
+(обе версии). Loop запоминает его значение при сборке и пропускает
+очередную периодическую сборку, если счётчик не изменился; условие
+Kernel.WouldFinalize по-прежнему запускает сборку всегда.
+
+Замечание. Объект, ставший недостижимым без единого нового выделения,
+будет собран (и его FINALIZE вызван) только после следующего выделения;
+на практике любое событие интерфейса что-нибудь выделяет.
+---
+ System/Mod/Kernel.cp   | 12 ++++++++++--
+ System/Mod/Loop.cp     | 10 +++++++++-
+ System/Mod64/Kernel.cp | 12 ++++++++++--
+ 3 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/System/Mod/Kernel.cp b/System/Mod/Kernel.cp
+index 5479984c..5dbf2307 100644
+--- a/System/Mod/Kernel.cp
++++ b/System/Mod/Kernel.cp
+@@ -332,6 +332,7 @@ MODULE Kernel;
+ 		candidates: ARRAY 1024 OF INTEGER;
+ 		nofcand: INTEGER;
+ 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
++		allocCount: LONGINT;	(* monotonic count of successful NewBlock calls (for Loop) *)
+ 		gcGoal: LONGINT;	(* invariant: after Sweep = survived + MAX(survived * gcPercent DIV 100, gcMinGrowth) *)
+ 		ttotal: INTEGER;	(* current total size of BlackBox heap *)	(* committed heap size *)
+ 		(* total is used only in monocluster mode; it stands for the committed heap size; in monocluster mode, all of heap is in root. The committed size of root is root.size. So, total is not needed? *)
+@@ -2126,7 +2127,7 @@ MODULE Kernel;
+ 			a := b.size + 4 - tsize;
+ 			IF a > 0 THEN Insert(S.VAL(FreeBlock, S.VAL(INTEGER, b) + tsize), a) END;
+ 			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
+-			INC(allocated, tsize)
++			INC(allocated, tsize); INC(allocCount)
+ 		END;
+ 		RETURN S.VAL(Block, b)
+ 	END NewBlock;
+@@ -2138,6 +2139,13 @@ MODULE Kernel;
+ 		RETURN allocated
+ 	END Allocated;
+ 
++	PROCEDURE AllocCount* (): LONGINT;
++	(** Monotonic count of successful allocations. Loop compares it with the value
++		at the last collection: no allocations - nothing new to collect. *)
++	BEGIN
++		RETURN allocCount
++	END AllocCount;
++
+ 	PROCEDURE Used* (): LONGINT;
+ 	BEGIN
+ 		RETURN used
+@@ -2391,7 +2399,7 @@ MODULE Kernel;
+ 	BEGIN
+ 		
+ 		(* monoClusterMem := FALSE; *)
+-		allocated := 0; (*total := 0;*) used := 0;
++		allocated := 0; (*total := 0;*) used := 0; allocCount := 0;
+ 		sentinelBlock.size := MAX(INTEGER);
+ 		sentinel := S.ADR(sentinelBlock); 
+ 		i := N;
+diff --git a/System/Mod/Loop.cp b/System/Mod/Loop.cp
+index 781892ae..a7604b7a 100644
+--- a/System/Mod/Loop.cp
++++ b/System/Mod/Loop.cp
+@@ -21,6 +21,7 @@ MODULE Loop;
+ 	
+ 	VAR
+ 		gc: INTEGER;	(* how many events must be executed before next GC *)
++		lastAlloc: LONGINT;	(* Kernel.AllocCount at the last periodic collection *)
+ 		Validate, Iterate: PROCEDURE;
+ 		Guard: ExitGuard;
+ 		quantum*: LONGINT; (** minimal indivisible interval between Services.Action invocations *)
+@@ -46,7 +47,12 @@ MODULE Loop;
+ 			IF Validate # NIL THEN Validate END;
+ 			exit := Guard();
+ 			IF (gc <= 0) OR Kernel.WouldFinalize() & ~exit THEN
+-				Kernel.Collect; gc := gcCycle;
++				(* a periodic collection is useful only if something has been allocated
++				   since the last one; a full Collect of a large live heap is expensive *)
++				IF Kernel.WouldFinalize() OR (Kernel.AllocCount() # lastAlloc) THEN
++					Kernel.Collect; lastAlloc := Kernel.AllocCount()
++				END;
++				gc := gcCycle
+ 			END;
+ 			now := Kernel.Time();
+ 			IF now >= itstime THEN 
+@@ -66,11 +72,13 @@ MODULE Loop;
+ 		Guard := exitGuard;
+ 		Kernel.InstallCleaner(Collect);
+ 		Validate := viewsValidator;
++		lastAlloc := Kernel.AllocCount();	(* InstallCleaner above has already allocated a node *)
+ 		Kernel.Start(Loop);
+ 		Kernel.RemoveCleaner(Collect)
+ 	END Start;
+ 
+ BEGIN
+ 	gc := gcCycle;
++	lastAlloc := -1;	(* the first periodic collection is always done *)
+ 	quantum := 10
+ END Loop.
+\ No newline at end of file
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index 86bc77b1..94922d37 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -358,6 +358,7 @@ MODULE Kernel;
+ 		candidates: ARRAY 1024 OF LONGINT;
+ 		nofcand: INTEGER;
+ 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
++		allocCount: LONGINT;	(* монотонный счётчик успешных NewBlock (для Loop) *)
+ 		gcGoal: LONGINT;	(* Инвариант: после Sweep = выжившее + MAX(выжившее * gcPercent DIV 100, gcMinGrowth) *)
+ 		clusterIndex: ARRAY clusterIndexMax OF Cluster;	(* отсортирован по адресу *)
+ 		nofClusterIndex: INTEGER;
+@@ -2445,7 +2446,7 @@ MODULE Kernel;
+ 			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
+ 			IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21) END;	(* NewBlock накрыл живой FList-узел *)
+ 			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
+-			INC(allocated, tsize)
++			INC(allocated, tsize); INC(allocCount)
+ 		END;
+ 		RETURN S.VAL(Block, b)
+ 	END NewBlock;
+@@ -2457,6 +2458,13 @@ MODULE Kernel;
+ 		RETURN allocated
+ 	END Allocated;
+ 
++	PROCEDURE AllocCount* (): LONGINT;
++	(** Монотонный счётчик успешных выделений. Loop сравнивает его со снимком
++		на прошлой сборке: нет выделений — нет и новой работы для сборщика. *)
++	BEGIN
++		RETURN allocCount
++	END AllocCount;
++
+ 	PROCEDURE Used* (): LONGINT;
+ 	BEGIN
+ 		RETURN used
+@@ -2717,7 +2725,7 @@ MODULE Kernel;
+ 	BEGIN
+ 		
+ 		(* monoClusterMem := FALSE; *)
+-		allocated := 0; (*total := 0;*) used := 0;
++		allocated := 0; (*total := 0;*) used := 0; allocCount := 0;
+ 		nofClusterIndex := 0; clusterIndexFull := FALSE;
+ 		sentinelBlock.size := MAX(INTEGER);
+ 		sentinel := S.ADR(sentinelBlock); 
+-- 
+2.43.0
+

@@ -1,0 +1,218 @@
+From 1251df425fa306b600968176dc371ca7509d6fa9 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:40:22 +0300
+Subject: [PATCH 05/19] =?UTF-8?q?LinFiles:=20=D1=83=D0=BD=D0=B8=D0=BA?=
+ =?UTF-8?q?=D0=B0=D0=BB=D1=8C=D0=BD=D1=8B=D0=B5=20=D0=B8=D0=BC=D0=B5=D0=BD?=
+ =?UTF-8?q?=D0=B0=20=D0=B2=D1=80=D0=B5=D0=BC=D0=B5=D0=BD=D0=BD=D1=8B=D1=85?=
+ =?UTF-8?q?=20=D1=84=D0=B0=D0=B9=D0=BB=D0=BE=D0=B2=20=D0=B1=D0=B5=D0=B7=20?=
+ =?UTF-8?q?=D0=BF=D1=80=D0=B5=D0=B4=D0=B5=D0=BB=D0=B0=20=D0=BF=D0=BE=D0=BF?=
+ =?UTF-8?q?=D1=8B=D1=82=D0=BE=D0=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. Имя временного файла — «odc» + 5 цифр от Libc.clock(), подбор
+ограничен 200 попытками. clock() — процессорное время процесса, у только что
+запущенных процессов оно почти одинаково, поэтому все они начинают перебор с
+одних и тех же номеров. Если 200 имён подряд заняты, CreateFile выходит с
+ошибкой, которую никто не проверяет, а f.name остаётся равным последнему
+перебранному имени; следующее обращение открывает уже существующий файл
+с этим именем.
+
+Как проявляется. Процесс молча берёт чужой временный файл: пишет в него и
+удаляет при закрытии. Два одновременно работающих компилятора портят друг
+другу текст (конвертер .cp получает пустой текст, в журнале «MODULE
+expected»); то же после накопления в /tmp файлов аварийно завершённых
+процессов. Пример — DemoFixTempFile.
+
+Правка. Имя — «odc» + 9 цифр; стартовый номер складывается из clock(),
+time() и счётчика процесса; подбор идёт до успеха. Append получает
+max = 255: значение 8 обрезало бы девятизначное имя. Скрытые имена в Delete
+строятся так же. Lin/Mod и Lin/Mod64.
+
+Не исправлено: проверка «файл существует» и fopen("w+") остаются двумя
+шагами (нет O_EXCL), поэтому гонка двух процессов на одном имени возможна,
+но теперь для неё нужно совпадение девяти цифр.
+---
+ Lin/Mod/Files.cp   | 45 +++++++++++++++++++++++++++++++++------------
+ Lin/Mod64/Files.cp | 40 ++++++++++++++++++++++++++++------------
+ 2 files changed, 61 insertions(+), 24 deletions(-)
+
+diff --git a/Lin/Mod/Files.cp b/Lin/Mod/Files.cp
+index 8065a217..32a2f2af 100644
+--- a/Lin/Mod/Files.cp
++++ b/Lin/Mod/Files.cp
+@@ -15,7 +15,11 @@ MODULE LinFiles;
+ 		Libc := LinLibc, HostEnv := LinEnv, LibW := LinLibW;
+ 
+ 	CONST
+-		tempName = "odcxxxxx";
++		(* Имя временного файла: "odc" + 9 цифр. Прежние 5 цифр давали
++		   всего 100000 имён, а подбор ограничивался 200 попытками от
++		   Libc.clock(); блок имён, оставшихся после аварийно завершённых
++		   процессов, запирал создание временного файла. *)
++		tempName = "odcxxxxxxxxx";
+ 		pre = "Lin";
+ 
+ 		pathLen* = 260;
+@@ -132,6 +136,7 @@ MODULE LinFiles;
+ 		startupLen, customLen: INTEGER;
+ 		isCustomDir, isUseDir: BOOLEAN;
+ 		res: INTEGER;
++		tempSeq: LONGINT;	(* счётчик временных имён процесса *)
+ 	
+ 	(* debugging functions*)
+ 	
+@@ -463,24 +468,38 @@ MODULE LinFiles;
+ 	END OpenFile;
+ 	
+ 	PROCEDURE GetTempFileName (IN path: FullName; OUT name: FullName; num: INTEGER);
+-		VAR i: INTEGER; str: ARRAY 16 OF CHAR;
++		VAR i: INTEGER; str: ARRAY 20 OF CHAR;
+ 	BEGIN
+-		str := tempName; i := 7;
++		str := tempName; i := 11;
+ 		WHILE i > 2 DO
+ 			str[i] := CHR(num MOD 10 + ORD("0")); DEC(i); num := num DIV 10
+ 		END;
+-		Append(path, str, "", 8, name)
++		Append(path, str, "", 255, name)
+ 	END GetTempFileName;
+-	
++
++	PROCEDURE TempSeed (): INTEGER;
++	(* Стартовый номер имени: процессорное время, время суток и счётчик
++	   процесса. Счётчик гарантирует разные имена в одном процессе,
++	   часы — разные у одновременных процессов. Предела попыток больше
++	   нет: при редком совпадении номер просто увеличивается. *)
++		VAR t: LONGINT;
++	BEGIN
++		t := Libc.clock();
++		t := t * 1000 + Libc.time(NIL) + tempSeq;
++		RETURN SHORT(t MOD 1000000000)
++	END TempSeed;
++
+ 	PROCEDURE CreateFile (f: File; VAR res: INTEGER);
+-		VAR num, n: INTEGER;
++		VAR num: INTEGER;
+ 	BEGIN
+ 		IF f.name = "" THEN
+-			num := Libc.clock(); n := 200;
++			num := TempSeed();
+ 			REPEAT
+-				GetTempFileName(f.loc.path, f.name, num); INC(num); DEC(n);
++				GetTempFileName(f.loc.path, f.name, num); INC(num);
++				IF num >= 1000000000 THEN num := 0 END;
++				INC(tempSeq);
+ 				OpenFile(create, f.name, f.ref, res)
+-			UNTIL (res # fileExistsErr) OR (n = 0)
++			UNTIL res # fileExistsErr
+ 		ELSE
+ 			OpenFile(f.state, f.name, f.ref, res)
+ 		END
+@@ -504,12 +523,14 @@ MODULE LinFiles;
+ 			Stat(f.name, buf, res);
+ 			ModeToAttr(buf.st_mode, attr, isDir);
+ 			IF (res = ok) & ~(Files.readOnly IN attr) THEN
+-				num := Libc.clock(); n := 200;
++				num := TempSeed();
+ 				REPEAT
+-					GetTempFileName(path, new, num); INC(num); DEC(n);
++					GetTempFileName(path, new, num); INC(num);
++					IF num >= 1000000000 THEN num := 0 END;
++					INC(tempSeq);
+ 					Utf.StringToUtf8(new, nn, ok1);
+ 					MoveFile(fn, nn, res);
+-				UNTIL (res # fileExistsErr) OR (n = 0);
++				UNTIL (res # fileExistsErr) & (res # alreadyExistsErr) & (res # paramErr);
+ 				IF res = ok THEN
+ 					f.state := hidden; f.name := new$
+ 				END
+diff --git a/Lin/Mod64/Files.cp b/Lin/Mod64/Files.cp
+index 43197901..785a17a5 100644
+--- a/Lin/Mod64/Files.cp
++++ b/Lin/Mod64/Files.cp
+@@ -15,7 +15,8 @@ MODULE LinFiles;
+ 		Libc := LinLibc, HostEnv := LinEnv, LibW := LinLibW;
+ 
+ 	CONST
+-		tempName = "odcxxxxx";
++		(* Имя временного файла: "odc" + 9 цифр (см. Lin/Mod/Files.cp). *)
++		tempName = "odcxxxxxxxxx";
+ 		pre = "Lin";
+ 
+ 		pathLen* = 260;
+@@ -132,6 +133,7 @@ MODULE LinFiles;
+ 		startupLen, customLen: INTEGER;
+ 		isCustomDir, isUseDir: BOOLEAN;
+ 		res: INTEGER;
++		tempSeq: LONGINT;	(* счётчик временных имён процесса *)
+ 	
+ 	(* debugging functions*)
+ 	
+@@ -465,24 +467,36 @@ MODULE LinFiles;
+ 	END OpenFile;
+ 	
+ 	PROCEDURE GetTempFileName (IN path: FullName; OUT name: FullName; num: INTEGER);
+-		VAR i: INTEGER; str: ARRAY 16 OF CHAR;
++		VAR i: INTEGER; str: ARRAY 20 OF CHAR;
+ 	BEGIN
+-		str := tempName; i := 7;
++		str := tempName; i := 11;
+ 		WHILE i > 2 DO
+ 			str[i] := CHR(num MOD 10 + ORD("0")); DEC(i); num := num DIV 10
+ 		END;
+-		Append(path, str, "", 8, name)
++		Append(path, str, "", 255, name)
+ 	END GetTempFileName;
+-	
++
++	PROCEDURE TempSeed (): INTEGER;
++	(* Стартовый номер: процессорное время, время суток и счётчик
++	   процесса; предела попыток нет (см. Lin/Mod/Files.cp). *)
++		VAR t: LONGINT;
++	BEGIN
++		t := Libc.clock();
++		t := t * 1000 + Libc.time(NIL) + tempSeq;
++		RETURN SHORT(t MOD 1000000000)
++	END TempSeed;
++
+ 	PROCEDURE CreateFile (f: File; VAR res: INTEGER);
+-		VAR num, n: INTEGER;
++		VAR num: INTEGER;
+ 	BEGIN
+ 		IF f.name = "" THEN
+-			num := SHORT(Libc.clock()); n := 200;
++			num := TempSeed();
+ 			REPEAT
+-				GetTempFileName(f.loc.path, f.name, num); INC(num); DEC(n);
++				GetTempFileName(f.loc.path, f.name, num); INC(num);
++				IF num >= 1000000000 THEN num := 0 END;
++				INC(tempSeq);
+ 				OpenFile(create, f.name, f.ref, res)
+-			UNTIL (res # fileExistsErr) OR (n = 0)
++			UNTIL res # fileExistsErr
+ 		ELSE
+ 			OpenFile(f.state, f.name, f.ref, res)
+ 		END
+@@ -506,12 +520,14 @@ MODULE LinFiles;
+ 			Stat(f.name, buf, res);
+ 			ModeToAttr(buf.st_mode, attr, isDir);
+ 			IF (res = ok) & ~(Files.readOnly IN attr) THEN
+-				num := SHORT(Libc.clock()); n := 200;
++				num := TempSeed();
+ 				REPEAT
+-					GetTempFileName(path, new, num); INC(num); DEC(n);
++					GetTempFileName(path, new, num); INC(num);
++					IF num >= 1000000000 THEN num := 0 END;
++					INC(tempSeq);
+ 					Utf.StringToUtf8(new, nn, ok1);
+ 					MoveFile(fn, nn, res);
+-				UNTIL (res # fileExistsErr) OR (n = 0);
++				UNTIL (res # fileExistsErr) & (res # alreadyExistsErr) & (res # paramErr);
+ 				IF res = ok THEN
+ 					f.state := hidden; f.name := new$
+ 				END
+-- 
+2.43.0
+

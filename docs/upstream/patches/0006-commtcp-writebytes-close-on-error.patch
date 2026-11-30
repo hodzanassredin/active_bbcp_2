@@ -1,0 +1,110 @@
+From 0851061d446efb4e3e44f3e4a9c44006c2235091 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:41:04 +0300
+Subject: [PATCH 06/19] =?UTF-8?q?CommTCP=20(Lin,=20Fbsd,=20Nbsd,=20Obsd):?=
+ =?UTF-8?q?=20WriteBytes=20=D0=B7=D0=B0=D0=BA=D1=80=D1=8B=D0=B2=D0=B0?=
+ =?UTF-8?q?=D0=B5=D1=82=20=D1=81=D0=BE=D0=BA=D0=B5=D1=82=20=D0=BD=D0=B0=20?=
+ =?UTF-8?q?=D0=BE=D1=88=D0=B8=D0=B1=D0=BA=D0=B5=20send?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. ReadBytes на ошибке recv закрывает сокет, а WriteBytes на ошибке
+send (EPIPE, ECONNRESET и прочих, кроме EAGAIN и ENOTCONN) только возвращает
+written = 0. IsConnected при этом судит по приёмной стороне: если в приёмном
+буфере есть непрочитанные байты (FIONREAD > 0), соединение считается живым.
+
+Как проявляется. Другая сторона прислала данные и закрыла соединение, мы их
+не прочитали и пишем: каждый send даёт EPIPE, written = 0, IsConnected = TRUE.
+Обычный цикл «пока соединено и не всё отправлено — пиши» (как в
+CommObxStreamsClient) крутится вечно и занимает процессор. Пример —
+DemoFixTcpWrite: на исходном коде после 200 записей поток всё ещё
+«соединён», после правки закрыт на второй записи.
+
+Правка. На ошибке send, кроме EAGAIN, ENOTCONN и EINTR, WriteBytes закрывает
+сокет, как ReadBytes. Linux проверен прогоном; три варианта BSD изменены
+так же, но не компилировались и не запускались (нет цели). CommTCP__Win
+имеет тот же код и не тронут.
+---
+ Comm/Mod/TCP__Fbsd.cp | 7 ++++++-
+ Comm/Mod/TCP__Lin.cp  | 8 +++++++-
+ Comm/Mod/TCP__Nbsd.cp | 7 ++++++-
+ Comm/Mod/TCP__Obsd.cp | 7 ++++++-
+ 4 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/Comm/Mod/TCP__Fbsd.cp b/Comm/Mod/TCP__Fbsd.cp
+index 9cc69781..d45f03c0 100644
+--- a/Comm/Mod/TCP__Fbsd.cp
++++ b/Comm/Mod/TCP__Fbsd.cp
+@@ -384,7 +384,12 @@ MODULE CommTCP__Fbsd;
+ 		written := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
+ 		IF written = SOCKET_ERROR THEN
+ 			res := Errno();
+-			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) THEN Error("send()", res) END;
++			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
++				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
++				   ReadBytes (см. CommTCP__Lin). Иначе IsConnected верит непрочитанным
++				   байтам, и цикл записи крутится на EPIPE вечно. *)
++				Error("send()", res); s.Close
++			END;
+ 			written := 0
+ 		END
+ 	END WriteBytes;
+diff --git a/Comm/Mod/TCP__Lin.cp b/Comm/Mod/TCP__Lin.cp
+index 607fab7b..1ffd185f 100644
+--- a/Comm/Mod/TCP__Lin.cp
++++ b/Comm/Mod/TCP__Lin.cp
+@@ -385,7 +385,13 @@ MODULE CommTCP__Lin;
+ 		written := SHORT(long);
+ 		IF written = SOCKET_ERROR THEN
+ 			res := Errno();
+-			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) THEN Error("send()", res) END;
++			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
++				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
++				   ReadBytes. Иначе IsConnected верит непрочитанным байтам в
++				   приёмном буфере (FIONREAD > 0), и цикл записи вызывающего
++				   крутится на EPIPE вечно. *)
++				Error("send()", res); s.Close
++			END;
+ 			written := 0
+ 		END
+ 	END WriteBytes;
+diff --git a/Comm/Mod/TCP__Nbsd.cp b/Comm/Mod/TCP__Nbsd.cp
+index 20d67794..db7cf680 100644
+--- a/Comm/Mod/TCP__Nbsd.cp
++++ b/Comm/Mod/TCP__Nbsd.cp
+@@ -387,7 +387,12 @@ MODULE CommTCP__Nbsd;
+ 		written := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
+ 		IF written = SOCKET_ERROR THEN
+ 			res := Errno();
+-			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) THEN Error("send()", res) END;
++			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
++				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
++				   ReadBytes (см. CommTCP__Lin). Иначе IsConnected верит непрочитанным
++				   байтам, и цикл записи крутится на EPIPE вечно. *)
++				Error("send()", res); s.Close
++			END;
+ 			written := 0
+ 		END
+ 	END WriteBytes;
+diff --git a/Comm/Mod/TCP__Obsd.cp b/Comm/Mod/TCP__Obsd.cp
+index c2a3b7ff..6aec5464 100644
+--- a/Comm/Mod/TCP__Obsd.cp
++++ b/Comm/Mod/TCP__Obsd.cp
+@@ -387,7 +387,12 @@ MODULE CommTCP__Obsd;
+ 		written := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
+ 		IF written = SOCKET_ERROR THEN
+ 			res := Errno();
+-			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) THEN Error("send()", res) END;
++			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
++				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
++				   ReadBytes (см. CommTCP__Lin). Иначе IsConnected верит непрочитанным
++				   байтам, и цикл записи крутится на EPIPE вечно. *)
++				Error("send()", res); s.Close
++			END;
+ 			written := 0
+ 		END
+ 	END WriteBytes;
+-- 
+2.43.0
+
