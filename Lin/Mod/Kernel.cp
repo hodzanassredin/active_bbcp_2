@@ -302,7 +302,11 @@ MODULE LinKernel;
 		VAR res: INTEGER; context: Libc.sigjmp_buf; oldContext: POINTER TO Libc.sigjmp_buf;
 	BEGIN
 		oldContext := currentTryContext;
-		res := Libc.sigsetjmp(context, Libc.TRUE);
+		(* The signal mask is not saved: trap handlers are installed with SA_NODEFER
+		   and an empty sa_mask, so a trap does not change the mask and siglongjmp
+		   returns with the same one. Saving it costs an rt_sigprocmask system call
+		   per Try. *)
+		res := Libc.sigsetjmp(context, Libc.FALSE);
 		currentTryContext := S.ADR(context);
 		IF res = 0 THEN (* first time around *)
 			h(a, b, c);
