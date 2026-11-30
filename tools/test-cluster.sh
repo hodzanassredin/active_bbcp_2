@@ -251,8 +251,16 @@ if [ "${INNER:-0}" = 1 ]; then
 		if [ "$TLS" = 1 ] && [ "${CLUSTER_NO_CAPTURE:-0}" != 1 ]; then
 			# Прослушка: прозрачный прокси перед E. TLS кончается на узлах,
 			# поэтому в захвате должен быть только шифртекст.
-			alloc_role P 3
-			python3 "$BB/tools/tls-proxy.py" "$(addr_of P)" "$(addr_of E)" "$dir/capture.bin" &
+			# В --veth «машин» две: прокси стоит на машине Q и запускается в
+			# её сетевом пространстве, иначе ему не на чем слушать.
+			if [ "$VETH" = 1 ]; then
+				alloc_role P 2
+				nsenter -F -t "${HOLDERS[2]}" -n python3 "$BB/tools/tls-proxy.py" \
+					"$(addr_of P)" "$(addr_of E)" "$dir/capture.bin" &
+			else
+				alloc_role P 3
+				python3 "$BB/tools/tls-proxy.py" "$(addr_of P)" "$(addr_of E)" "$dir/capture.bin" &
+			fi
 			PIDS[P]=$!
 			sleep 0.2
 			proxyargs="--PROXY=E,$(addr_of P)"
