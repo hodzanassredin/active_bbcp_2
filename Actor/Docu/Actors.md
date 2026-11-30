@@ -883,7 +883,8 @@ whose nodes are in the Raft membership service (the `Raft` guide, "Membership se
 answer is passed to `ActorGrain.ApplyMembers`. That call adds a new member, revives a member that has
 returned, and marks a member that is absent from the list dead; a key stored in the list is kept in
 the member record (`Key`). Placement is computed from the live members on every send, so a change of
-the list changes the owners without a separate rebalancing step. A member whose lease is not renewed
+the list changes the owners at once; what happens to the activations left at the former owner is
+told below ("Moving on a join"). A member whose lease is not renewed
 becomes dead for the others exactly as a node lost through `Terminated` does; the keys then move to
 the remaining members.
 
@@ -914,6 +915,21 @@ the driver gives it, on a live node a `Services` action.
 `byNodeLoss` makes the member dead, and its keys are placed among the live ones
 (`TestMoveOnNodeLoss`); a returning member announces `Rejoin`. A letter on its way to the lost node is
 lost; the client repeats it with the same operation number.
+
+**Moving on a join.** Account 42 is up on node A. Node B joins the cluster, and by weight the key
+now belongs to B. Letters to the account go to the host of B at once, and it brings the activation
+up from the journal. The activation on A receives no more letters, yet it lives: without
+passivation until the process ends, and if its own timer wakes it, it also writes to the stream in
+turn with the new one. Therefore the host of A, on learning of a new or returning member (`Member`,
+`Rejoin`, `ApplyMembers`), walks its activations and asks those whose key the node no longer owns to
+leave: the activation saves a snapshot and stops, and the counter `migrations` grows
+(`TestJoinMovesKeys`). A letter that reaches the host of A while the activation is leaving does not
+bring the key up on A again: the host holds it and after `Terminated` passes it to the owner's host
+(`TestLetterDuringMigration`). A sender that does not know B yet sends its letter to the host of A,
+and the key comes up on A; such an activation leaves with the next tick `ActorGrain.Tick`
+(`TestStaleSenderActivationLeaves`). In between the key has two activations, and they write in
+turn, as in the network split of the next paragraph. A member that leaves needs no walk: its keys go
+to the others, and every node keeps its own activations.
 
 **One activation without consensus.** If the network splits, each node may consider itself the owner
 and bring up its own activation of a key. Before writing, an activation of a virtual actor compares
@@ -2071,6 +2087,8 @@ DEFINITION ActorGrain;
 		mutNoApply = 0;
 		mutKeepAlive = 1;
 		mutNoRejoin = 2;
+		mutLinearFind = 3;
+		mutNoMigrate = 4;
 
 	TYPE
 		Actor = POINTER TO ABSTRACT RECORD (ActorPersist.Actor)
@@ -2082,7 +2100,9 @@ DEFINITION ActorGrain;
 			node-: ActorNet.Node;
 			journal-: ActorJournal.Journal;
 			idle: INTEGER;
-			activations-, passivations-: LONGINT
+			activations-, passivations-: LONGINT;
+			migrations-: LONGINT;
+			active-: INTEGER
 		END;
 
 		MemberInfo = RECORD
@@ -2117,7 +2137,8 @@ END ActorGrain.
 there are events, then a stop) and hands the rest to `ActorPersist`.
 
 **TYPE Cluster** — the node's cluster: `idle` is the number of idle ticks before passivation (0 — no
-passivation); counters of activations and passivations.
+passivation); counters of activations and passivations; `migrations` — how many activations left
+because another member came to own the key; `active` — the number of activations on the node now.
 
 **PROCEDURE New (n: ActorNet.Node; j: ActorJournal.Journal): Cluster** — Pre: `n # NIL` — 20;
 `j # NIL` — 21; no root actor named after the node — 22. Post: the host is created, the node itself
@@ -2137,9 +2158,11 @@ the member from the last `ApplyMembers`; `NIL` if there is no such member. The k
 **PROCEDURE MemberName (cl: Cluster; i: INTEGER; OUT name: ActorCore.Name)** — Post: the name of
 member `i` (0 is the node itself); empty outside the list.
 **PROCEDURE Member (cl: Cluster; IN cap: ARRAY OF CHAR)** — Pre: the capability parses — 20; fewer
-than `maxMembers` members — 21. Post: the member is alive, its host is watched.
+than `maxMembers` members — 21. Post: the member is alive, its host is watched; the activations of
+the keys it now owns are asked to leave.
 **PROCEDURE Rejoin (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists — 20. Post: the
-member is alive and watched again.
+member is alive and watched again; the activations of the keys that returned to it are asked to
+leave.
 **PROCEDURE Leave (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists and is not the
 node itself — 20. Post: the member is considered dead (a decision from outside).
 **PROCEDURE Alive (cl: Cluster; IN name: ARRAY OF CHAR): BOOLEAN** — Post: the member is alive in
@@ -2153,7 +2176,12 @@ letter that is not an `ActorNet.Msg` traps with `notNetMsg`; `Watch` has no effe
 **PROCEDURE Owner (cl: Cluster; IN kind, key: ARRAY OF CHAR; OUT node: ARRAY OF CHAR)** — Post: the
 owner node among the live members, in `cl`'s view.
 **PROCEDURE Tick (cl: Cluster)** — Post: activations of the node without letters for `idle` ticks in
-a row are passivated.
+a row are passivated; activations brought up away from the owner of the key are asked to leave.
+
+`mutations` — for tests only: `mutNoApply` — `ApplyMembers` does not change the list; `mutKeepAlive`
+— every record of the list counts as alive; `mutNoRejoin` — a returning member does not come alive;
+`mutLinearFind` — the activation is found by walking the list; `mutNoMigrate` — the activation of a
+key that changed its owner stays at the former one.
 
 ### 15.15. ActorRouter
 

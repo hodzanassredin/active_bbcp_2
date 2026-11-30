@@ -12,6 +12,13 @@ MODULE ActorGrain;
 	"вид.ключ": на другом узле поднимается то же состояние. После idle
 	тиков без писем хозяин пассивирует его: снимок и остановка.
 
+	Переезд при вступлении. Новый или вернувшийся член меняет владельцев
+	части ключей. Хозяин прежнего владельца просит такие воплощения уйти
+	(снимок и остановка), а письма, пришедшие ему тем временем, передаёт
+	хозяину нового владельца: ключ поднимается там из журнала. Воплощение,
+	поднятое письмом отправителя с устаревшим составом, уходит со
+	следующим тиком.
+
 	Член, чей хозяин пропал (Terminated с byNodeLoss), считается мёртвым,
 	его ключи размещаются среди живых; возврат — Rejoin. Согласования
 	нет: при разделении сети возможны два воплощения. Воплощение —
@@ -31,6 +38,7 @@ MODULE ActorGrain;
 		mutKeepAlive* = 1;	(** все записи списка считаются живыми *)
 		mutNoRejoin* = 2;	(** вернувшийся член не оживает *)
 		mutLinearFind* = 3;	(** поиск воплощения перебором списка, не хеш-таблицей *)
+		mutNoMigrate* = 4;	(** воплощение ключа, сменившего владельца, остаётся у прежнего *)
 		(* начальное число корзин таблицы воплощений; растёт вдвое *)
 		hashMin = 256;
 
@@ -65,6 +73,8 @@ MODULE ActorGrain;
 			journal-: ActorJournal.Journal;
 			idle*: INTEGER;	(** тиков простоя до пассивации; 0 — не пассивировать *)
 			activations-, passivations-: LONGINT;
+			migrations-: LONGINT;	(** воплощений, ушедших из-за смены владельца *)
+			active-: INTEGER;	(** воплощений на узле сейчас *)
 			m: ARRAY maxMembers OF Mem; n: INTEGER;
 			kinds: Kind;
 			host: ActorCore.Ref
@@ -80,6 +90,7 @@ MODULE ActorGrain;
 
 		Act = POINTER TO RECORD
 			ref: ActorCore.Ref; age: INTEGER;
+			kind, key: Name;
 			asked: BOOLEAN;	(* попросили пассивироваться: письма — в held до Terminated *)
 			held, last: Held;
 			next: Act;	(* список всех воплощений *)
@@ -89,7 +100,8 @@ MODULE ActorGrain;
 		Host = POINTER TO RECORD (ActorCore.Actor)
 			cl: Cluster; acts: Act;
 			table: POINTER TO ARRAY OF Act;	(* имя -> воплощение, растёт вдвое *)
-			nActs: INTEGER
+			nActs: INTEGER;
+			foreign: INTEGER	(* воплощений, поднятых не у владельца, с прошлого обхода *)
 		END;
 
 		GRef = POINTER TO RECORD (ActorCore.Ref) cl: Cluster; kind, key: Name END;
@@ -201,8 +213,9 @@ MODULE ActorGrain;
 			r := ActorCore.Spawn(c, ActorCore.NewProps(NewGrain), name);
 			newCl := NIL; newKind := NIL;
 			IF r = NIL THEN RETURN END;
-			c.Watch(r); INC(h.cl.activations);
-			NEW(x); x.ref := r; x.next := h.acts; h.acts := x;
+			c.Watch(r); INC(h.cl.activations); INC(h.cl.active);
+			NEW(x); x.ref := r; x.kind := e.kind$; x.key := e.key$; x.next := h.acts; h.acts := x;
+			IF OwnerIndex(h.cl, e.kind, e.key) # 0 THEN INC(h.foreign) END;	(* отправитель знает прежний состав *)
 			b := Bucket(h, full); x.hnext := h.table[b]; h.table[b] := x; INC(h.nActs);
 			IF h.nActs > 2 * LEN(h.table^) THEN Grow(h) END
 		END;
@@ -214,6 +227,23 @@ MODULE ActorGrain;
 			x.age := 0; x.ref.Post(e.m, sender)
 		END
 	END Deliver;
+
+	PROCEDURE (h: Host) Rebalance, NEW;
+	(* Воплощения ключей, которыми узел больше не владеет, уходят: снимок и
+		остановка. Письма, пришедшие до их конца, Ended отдаст хозяину нового
+		владельца, и ключ поднимется там из журнала. *)
+		VAR x: Act;
+	BEGIN
+		h.foreign := 0;
+		IF mutNoMigrate IN mutations THEN RETURN END;
+		x := h.acts;
+		WHILE x # NIL DO
+			IF ~x.asked & (OwnerIndex(h.cl, x.kind, x.key) # 0) THEN
+				x.asked := TRUE; INC(h.cl.migrations); x.ref.Post(passivate, NIL)
+			END;
+			x := x.next
+		END
+	END Rebalance;
 
 	PROCEDURE (h: Host) Ended (c: ActorCore.Context; t: ActorCore.Terminated), NEW;
 		VAR x, p, y, py: Act; i, b: INTEGER; hd: Held;
@@ -229,8 +259,15 @@ MODULE ActorGrain;
 				IF py = NIL THEN h.table[b] := y.hnext ELSE py.hnext := y.hnext END;
 				DEC(h.nActs)
 			END;
+			DEC(h.cl.active);
 			hd := x.held;	(* письма, ждавшие конца пассивации, — новому воплощению по порядку *)
-			WHILE hd # NIL DO h.Deliver(c, hd.e, hd.sender); hd := hd.next END
+			WHILE hd # NIL DO
+				i := OwnerIndex(h.cl, hd.e.kind, hd.e.key);
+				IF (i = 0) OR (mutNoMigrate IN mutations) THEN h.Deliver(c, hd.e, hd.sender)
+				ELSE h.cl.m[i].host.Post(hd.e, hd.sender)	(* ключ переехал: письмо — хозяину владельца *)
+				END;
+				hd := hd.next
+			END
 		ELSIF t.reason = ActorCore.byNodeLoss THEN
 			FOR i := 0 TO h.cl.n - 1 DO
 				IF h.cl.m[i].host = t.who THEN h.cl.m[i].alive := FALSE END
@@ -243,8 +280,11 @@ MODULE ActorGrain;
 	BEGIN
 		WITH m: Envelope DO h.Deliver(c, m, c.Sender())
 		| m: ActorCore.Terminated DO h.Ended(c, m)
-		| m: WatchHost DO c.Watch(h.cl.m[m.i].host)
+		| m: WatchHost DO
+			c.Watch(h.cl.m[m.i].host);
+			h.Rebalance	(* член вступил или вернулся: часть ключей теперь его *)
 		| m: TickMsg DO
+			IF h.foreign > 0 THEN h.Rebalance END;
 			IF h.cl.idle > 0 THEN
 				x := h.acts;
 				WHILE x # NIL DO
@@ -262,7 +302,7 @@ MODULE ActorGrain;
 	PROCEDURE NewHost (): ActorCore.Actor;
 		VAR h: Host;
 	BEGIN
-		NEW(h); h.cl := newCl; NEW(h.table, hashMin); h.nActs := 0; RETURN h
+		NEW(h); h.cl := newCl; NEW(h.table, hashMin); h.nActs := 0; h.foreign := 0; RETURN h
 	END NewHost;
 
 	(* --- адрес ключа --------------------------------------------------------- *)
@@ -333,7 +373,8 @@ MODULE ActorGrain;
 	PROCEDURE Member* (cl: Cluster; IN cap: ARRAY OF CHAR);
 	(** Член по пропуску его хозяина (HostCap того узла). Пред: пропуск
 		разобран — 20; мест меньше maxMembers — 21. Пост: член живой; хозяин
-		cl наблюдает его хозяина. *)
+		cl наблюдает его хозяина и просит уйти воплощения ключей, которыми
+		теперь владеет новый член. *)
 		VAR r: ActorCore.Ref; w: WatchHost;
 	BEGIN
 		r := ActorNet.Import(cl.node, cap); ASSERT(r # NIL, 20); ASSERT(cl.n < maxMembers, 21);
@@ -351,7 +392,8 @@ MODULE ActorGrain;
 	END Alive;
 
 	PROCEDURE Rejoin* (cl: Cluster; IN name: ARRAY OF CHAR);
-	(** Член name вернулся: снова живой, его хозяин снова наблюдается.
+	(** Член name вернулся: снова живой, его хозяин снова наблюдается;
+		воплощения ключей, которые вернулись к нему, уходят с этого узла.
 		Пред: член есть — 20. *)
 		VAR i: INTEGER; w: WatchHost;
 	BEGIN
