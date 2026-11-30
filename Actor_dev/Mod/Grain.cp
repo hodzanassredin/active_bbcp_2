@@ -5,7 +5,7 @@ MODULE Actor_devGrain;
 	зерна. Узлы A, B, C на сети в памяти, ящики обслуживает ActorSim,
 	журнал общий. *)
 
-	IMPORT Kernel, Services, Tasks, Strings, Stores, Log := StdLog,
+	IMPORT Kernel, Services, Tasks, Strings, Stores, Console, Dialog, Log := StdLog,
 		ActorCore, ActorRun, ActorJournal, ActorPersist, ActorNet, ActorNetMem, ActorSim, ActorGrain,
 		ActorHash, UnitAssert;
 
@@ -56,6 +56,7 @@ MODULE Actor_devGrain;
 		ownerBest, ownerGot: Name;
 		joinBefore, joinAfter, joinMoved: INTEGER;
 		staleForeign: INTEGER;
+		stressN, stressRounds: INTEGER; stressGc: BOOLEAN;
 
 	(* --- обвязка ----------------------------------------------------------- *)
 
@@ -850,6 +851,107 @@ MODULE Actor_devGrain;
 		ELSE Log.String("bench hung"); Log.Ln
 		END
 	END Bench;
+
+	(* --- стресс: много активных воплощений на одном узле ----------------------------- *)
+
+	PROCEDURE SP (IN key: ARRAY OF CHAR; x: LONGINT);
+		VAR d: ARRAY 32 OF CHAR;
+	BEGIN
+		Strings.IntToString(x, d); Console.WriteStr(" " + key + "=" + d)
+	END SP;
+
+	PROCEDURE SHead (IN phase: ARRAY OF CHAR);
+	BEGIN
+		Console.WriteStr("STRESS mode=grain"); SP("n", stressN); Console.WriteStr(" phase=" + phase)
+	END SHead;
+
+	PROCEDURE StressGc;
+		VAR r: INTEGER; t, fast: LONGINT;
+	BEGIN
+		FOR r := 1 TO stressRounds DO
+			t := Kernel.Time(); Kernel.FastCollect; fast := Kernel.Time() - t;
+			t := Kernel.Time(); Kernel.Collect;
+			SHead("gc"); SP("fastUs", fast * 1000); SP("fullUs", (Kernel.Time() - t) * 1000); Console.WriteLn
+		END
+	END StressGc;
+
+	PROCEDURE StressBody;
+	(* stressN воплощений вида "acct" подняты письмом Dry (журнал пуст, записи нет)
+		и остаются активными; затем письма без записи и письма с записью события. *)
+		CONST quiet = 20000; writes = 5000;
+		VAR i, r, j, was: INTEGER; k: Name; t, heap0: LONGINT; op: LONGINT;
+	BEGIN
+		Cluster(1, FALSE); Settle;
+		IF stressGc THEN Kernel.Collect END;
+		heap0 := Kernel.Allocated();
+		t := Kernel.Time();
+		FOR i := 0 TO stressN - 1 DO
+			BenchKey("z", i, k); ActorCore.Tell(ActorGrain.Ref(cl[0], "acct", k), dry);
+			IF i MOD 1000 = 999 THEN Settle END
+		END;
+		Settle; t := Kernel.Time() - t;
+		SHead("create"); SP("created", cl[0].active); SP("ms", t); SP("nsPerActor", t * 1000000 DIV stressN);
+		Console.WriteLn;
+		IF stressGc THEN Kernel.Collect END;
+		SHead("mem"); SP("heapBytes", Kernel.Allocated() - heap0);
+		SP("bytesPerActor", (Kernel.Allocated() - heap0) DIV stressN);
+		SP("usedMb", Kernel.Used() DIV 1048576); Console.WriteLn;
+		IF stressGc THEN StressGc END;
+		FOR r := 1 TO stressRounds DO
+			t := Kernel.Time();
+			FOR j := 0 TO quiet - 1 DO
+				i := SHORT(LONG(j) * 7919 MOD stressN);
+				BenchKey("z", i, k); ActorCore.Tell(ActorGrain.Ref(cl[0], "acct", k), dry);
+				IF j MOD 1000 = 999 THEN Settle END
+			END;
+			Settle; t := Kernel.Time() - t;
+			SHead("quiet"); SP("letters", quiet); SP("ms", t); SP("nsPerLetter", t * 1000000 DIV quiet);
+			SP("lettersPerSec", LONG(quiet) * 1000 DIV MAX(t, 1)); Console.WriteLn
+		END;
+		op := 0;
+		FOR r := 1 TO stressRounds DO
+			was := replies; t := Kernel.Time();
+			FOR j := 0 TO writes - 1 DO
+				i := SHORT(LONG(j) * 7919 MOD stressN); INC(op);
+				BenchKey("z", i, k); Ask(ActorGrain.Ref(cl[0], "acct", k), op, 1);
+				IF j MOD 1000 = 999 THEN Settle END
+			END;
+			Settle; t := Kernel.Time() - t;
+			SHead("write"); SP("letters", writes); SP("replies", replies - was); SP("ms", t);
+			SP("nsPerLetter", t * 1000000 DIV writes); SP("lettersPerSec", LONG(writes) * 1000 DIV MAX(t, 1));
+			Console.WriteLn
+		END;
+		FOR r := 1 TO stressRounds DO
+			t := Kernel.Time(); ActorGrain.Tick(cl[0]); Settle; t := Kernel.Time() - t;
+			SHead("tick"); SP("ms", t); SP("active", cl[0].active); Console.WriteLn
+		END;
+		IF stressGc THEN StressGc END;
+		SHead("done"); SP("ok", 1); SP("active", cl[0].active); SP("activations", cl[0].activations);
+		Console.WriteLn
+	END StressBody;
+
+	PROCEDURE Stress*;
+	(** Ступень стресс-теста tools/stress-actors.sh: N активных воплощений на
+		одном узле, журнал в памяти, исполнитель ActorSim. Параметры командной
+		строки: --N=<число> (1000), --ROUNDS=<повторов> (3), --GC=0 — без сборки
+		мусора. Строки STRESS mode=grain: create (подъём), mem (байт на
+		воплощение), gc (паузы сборки), quiet (письма без записи), write (письма
+		с записью события), tick (обход простоя хозяином), done. *)
+		VAR s: ARRAY 32 OF CHAR; res: INTEGER;
+	BEGIN
+		Setup;
+		stressN := 1000; stressRounds := 3; stressGc := TRUE;
+		Dialog.GetPar("N", s, res);
+		IF res = 0 THEN Strings.StringToInt(s, stressN, res) END;
+		Dialog.GetPar("ROUNDS", s, res);
+		IF res = 0 THEN Strings.StringToInt(s, stressRounds, res) END;
+		Dialog.GetPar("GC", s, res);
+		IF (res = 0) & (s = "0") THEN stressGc := FALSE; Kernel.blockCollect := TRUE END;
+		ASSERT(stressN > 0, 20);
+		IF Drive(StressBody, 7200000) THEN Kernel.Quit(0) END;
+		SHead("fail"); SP("active", cl[0].active); SP("usedMb", Kernel.Used() DIV 1048576); Console.WriteLn;
+		Kernel.Quit(3)
+	END Stress;
 
 	PROCEDURE Long*;
 	(** Долгий прогон: 2000 зёрен. *)

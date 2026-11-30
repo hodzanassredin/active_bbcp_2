@@ -298,6 +298,8 @@ tools/iso.sh tools/test-cluster.sh --tls --only secure
 tools/iso.sh tools/test-ants.sh                     # ObxAnts: 100 000 муравьёв в 100 стадах, пять узлов
 tools/iso.sh tools/test-ants.sh --million           # миллион муравьёв; --tls, --runs N, --ants N --herds M
 tools/iso.sh tools/test-ants-gui.sh [муравьёв стад] # команды окна ObxAntsView на gtk4-broadwayd
+tools/iso.sh tools/stress-actors.sh --quick         # стресс-тест акторов: малая лестница за секунды
+tools/iso.sh tools/stress-actors.sh --mode plain    # полная лестница режима; без --mode — все режимы
 ```
 
 Нужна собранная установка: `tools/build64.sh --no-help`. Сценарий компилирует
