@@ -248,8 +248,23 @@ the model the driver's counter (`RaftGrainMembership.time`).
 
 Liveness is a lease. A member is alive while `leaseUntil > now`; each participant renews its lease
 every few ticks. A node that stops renewing becomes dead for the others after the lease, and its keys
-are placed among the living. A snapshot carries the records, the active flags and the leases; a
+are placed among the living. A snapshot carries the records, the leases and the join counter; a
 restarted service node restores them.
+
+The list does not grow. The `Leave` command deletes the record of the leaving member. The record of
+a member that stopped renewing its lease is deleted by the command `Purge(now, grace)`: every record
+with `leaseUntil <= now - grace`. Both are log commands, so the list shrinks identically on every
+replica. `Purge` is sent by the bridge `RaftGrainMembership`: after each applied list the live member
+with the lowest number checks whether some record's lease ended `purgeAfter` ago (`Config.purgeAfter`,
+the lease length by default; a negative value turns the cleanup off). One member sends it, not all;
+if that member is lost, the next list names another. The list holds at most `maxMembers` (32) records
+at a time, while the number of joins and leaves over the life of the service is not limited.
+
+A record carries an incarnation number `inc`: the value of the service's join counter at the moment
+the record was created. Renewal and a repeated `Join` of a live record keep the number. A member whose
+record was deleted gets `notFound` on renewal, joins again and receives a new number, greater than
+all earlier ones: the number shows that this is another joining of the same node. The counter is part
+of the snapshot.
 
 `RaftMembership.Client` is the actor-side agent. It sends `Propose` and `Query` to the node it believes
 is the leader, follows the leader hint, repeats on a timeout and lowers the answer into a `Result` in
@@ -258,7 +273,8 @@ repeated command idempotent.
 
 `RaftGrainMembership` is the bridge to `ActorGrain`. It joins with the host's capability, renews the
 lease, reads the list and calls `ActorGrain.ApplyMembers`; that call adds new members, revives the
-returning ones and marks those absent from the list dead. Placement of keys is computed from the live
+returning ones and marks those absent from the list dead; when no slot is free, a new member takes the
+slot of a dead member that is no longer in the list. Placement of keys is computed from the live
 members on every send, so it changes with the list. The key is stored and handed to `ActorGrain`;
 signature and certificate checks are not done.
 
@@ -268,14 +284,24 @@ letter), and `ConfStatus` reports the effective voters and learners. A new node 
 catches up and becomes a voter after the leader sees its `match` reach `commit`.
 
 `Raft_devMembership` checks the machine directly, the client against three service nodes (join, list,
-`kill -9` of the leader, renew, leave), the driver's configuration commands, four state-machine mutations and three mutations of the driver's configuration path.
+`kill -9` of the leader, renew, leave, purge), the driver's configuration commands, seven state-machine
+mutations and three mutations of the driver's configuration path. Five times `maxMembers` joins and
+leaves in a row pass without a refusal (`TestChurn`; the mutation `mutKeepLeft` keeps the records and
+the list overflows); four fillings of the list with members that stopped renewing pass because the
+cleanup frees the slots, and not before the `grace` term (`TestPurge`, mutation `mutNoPurge`); a
+returning member receives a new incarnation number, and the number does not repeat after a snapshot
+(`TestRejoinIncarnation`, mutation `mutSameInc`).
 `Raft_devGrain` runs two grains whose members come from the service: a key moves on leave and on node
 loss, and twelve seeds cover a partition of the service minority, a lost owner and a leaving owner; each
 operation is applied once. A participant whose lease expired is not alive for the others and does not
 keep its keys: the deposit goes to a live owner (`TestExpiredLease`), and the bridge mutation
 `mutAllAlive` — every entry of the list is taken as alive — makes the deposit wait for the dead owner
 (`TestMutAllAlive`); the service mutation `mutNoExpire`, which ignores the lease, leaves the dead
-owner alive (`TestMutNoExpire`). The process scenario `tools/test-cluster.sh --only membership` starts five
+owner alive (`TestMutNoExpire`). A participant cut off from the service for longer than the lease and
+the cleanup term disappears from the list, and after the heal it joins again with a new incarnation and
+holds keys again (`TestPurgeRejoin`; the bridge mutation `mutNoPurge` keeps the record, the service
+mutation `mutSameInc` keeps the old number). Three times `maxMembers` members pass through one
+`ActorGrain` node (`TestApplyChurn`, mutation `mutNoReuse`). The process scenario `tools/test-cluster.sh --only membership` starts five
 service processes, brings two of them into the voters, starts a fourth participant, removes and kills a member, kills the
 service leader and checks that deposits are applied once; when the key of the driver's own node remains
 the driver's after the leave, the driver takes a key owned by another participant and rebuilds the
@@ -461,11 +487,12 @@ fields `id`, `n`, `term`, `vote`, `role`, `leader`, `last`, `commit`, `applied`,
 `sessionExpiry`, `compactEvery`, `seed`, `actor`), `Status`, `SetPeer`, `AddServer`, `RemoveServer`,
 `ConfStatus`, messages `Tick`, `Conf`, `Propose`, `Query`, `Reply` (`ok`, `notLeader`, `lost`), `Caps`.
 `RaftMembership`: `NewMachine`, `Machine` (`Apply`, `Snapshot`, `Restore`, `Query`), `JoinCmd`,
-`LeaveCmd`, `RenewCmd`, `ListQuery`, `DecodeList`, `Member`, `Members`, `New(net, caps, n, id)` →
+`LeaveCmd`, `RenewCmd`, `PurgeCmd`, `ListQuery`, `DecodeList`, `Member` (with the incarnation number
+`inc`), `Members`, `New(net, caps, n, id)` →
 `Client` (`Submit`, `Tick`, `SetPeer`, `Close`, `Stats`, `Trace`), mutations `mutNoLeave`,
-`mutNoExpire`, `mutNoJoin`, `mutNoRenew`.
-`RaftGrainMembership`: `NewConfig`, `Start`, `Tick`, `Leave`, `Status`, `Errors`, `time`, mutations
-`mutIgnoreList`, `mutAllAlive`, `mutNoJoin`, `mutNoRenew`.
+`mutNoExpire`, `mutNoJoin`, `mutNoRenew`, `mutNoPurge`, `mutKeepLeft`, `mutSameInc`.
+`RaftGrainMembership`: `NewConfig`, `Config.purgeAfter`, `Start`, `Tick`, `Leave`, `Status`, `Purges`,
+`Errors`, `time`, mutations `mutIgnoreList`, `mutAllAlive`, `mutNoJoin`, `mutNoRenew`, `mutNoPurge`.
 `RaftJournal`: `NewMachine`, `New(net, caps, n, id)` → `Client` (`tickMs`, `timeoutMs`, `giveUpMs`,
 `timeoutTicks`, `giveUpTicks`, `SubmitLast`, `Close`), `Tick(c)`, mutations `mutNoWait`,
 `mutNoExpected`, and `RaftNode.mutLocalQuery` answers a query from a follower without `ReadIndex`.

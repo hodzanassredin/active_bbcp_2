@@ -31,6 +31,7 @@ MODULE ActorGrain;
 		mutKeepAlive* = 1;	(** все записи списка считаются живыми *)
 		mutNoRejoin* = 2;	(** вернувшийся член не оживает *)
 		mutLinearFind* = 3;	(** поиск воплощения перебором списка, не хеш-таблицей *)
+		mutNoReuse* = 4;	(** место мёртвого члена не отдаётся новому *)
 		(* начальное число корзин таблицы воплощений; растёт вдвое *)
 		hashMin = 256;
 
@@ -330,16 +331,23 @@ MODULE ActorGrain;
 		ActorNet.Export(cl.node, cl.host, cap)
 	END HostCap;
 
+	PROCEDURE SetSlot (cl: Cluster; j: INTEGER; r: ActorCore.Ref);
+	(* место j занимает член с хозяином r; хозяин cl наблюдает его *)
+		VAR w: WatchHost;
+	BEGIN
+		cl.m[j].name := r.node$; cl.m[j].host := r; cl.m[j].alive := TRUE; cl.m[j].id := -1; cl.m[j].key := NIL;
+		NEW(w); w.i := j;
+		cl.host.Post(w, NIL)
+	END SetSlot;
+
 	PROCEDURE Member* (cl: Cluster; IN cap: ARRAY OF CHAR);
 	(** Член по пропуску его хозяина (HostCap того узла). Пред: пропуск
 		разобран — 20; мест меньше maxMembers — 21. Пост: член живой; хозяин
 		cl наблюдает его хозяина. *)
-		VAR r: ActorCore.Ref; w: WatchHost;
+		VAR r: ActorCore.Ref;
 	BEGIN
 		r := ActorNet.Import(cl.node, cap); ASSERT(r # NIL, 20); ASSERT(cl.n < maxMembers, 21);
-		cl.m[cl.n].name := r.node$; cl.m[cl.n].host := r; cl.m[cl.n].alive := TRUE; cl.m[cl.n].id := -1;
-		NEW(w); w.i := cl.n; INC(cl.n);
-		cl.host.Post(w, NIL)
+		INC(cl.n); SetSlot(cl, cl.n - 1, r)
 	END Member;
 
 	PROCEDURE Alive* (cl: Cluster; IN name: ARRAY OF CHAR): BOOLEAN;
@@ -375,17 +383,24 @@ MODULE ActorGrain;
 
 	PROCEDURE ApplyMembers* (cl: Cluster; IN list: ARRAY OF MemberInfo; n: INTEGER);
 	(** Состав из службы: привести список членов cl к list[0 .. n-1].
-		Пост: новый член добавлен (Member), вернувшийся снова живой
-		(Rejoin), пропавший из списка — мёртвый (Leave); ключи и номера
-		записаны в записи членов. Сами ключи не проверяются: это этап 5.
-		Размещение ключей считается по живым членам при каждом обращении,
-		поэтому меняется вместе с составом. *)
+		Пост: новый член добавлен, вернувшийся снова живой (Rejoin),
+		пропавший из списка — мёртвый (Leave); ключи и номера записаны в
+		записи членов. Сами ключи не проверяются: это этап 5. Размещение
+		ключей считается по живым членам при каждом обращении, поэтому
+		меняется вместе с составом. Когда свободных мест нет, новый член
+		занимает место мёртвого, которого нет в списке: число членов за
+		жизнь узла не ограничено, одновременно их не больше maxMembers.
+		Новый член, которому места не нашлось, пропускается до следующего
+		списка. *)
 		VAR i, j: INTEGER; r: ActorCore.Ref; seen: ARRAY maxMembers OF BOOLEAN; found: BOOLEAN;
+			add: ARRAY maxMembers OF ActorCore.Ref;
 	BEGIN
 		IF mutNoApply IN mutations THEN RETURN END;
-		FOR i := 0 TO maxMembers - 1 DO seen[i] := FALSE END;
+		FOR i := 0 TO maxMembers - 1 DO seen[i] := FALSE; add[i] := NIL END;
+		IF n > LEN(list) THEN n := LEN(list) END;
+		IF n > maxMembers THEN n := maxMembers END;
 		FOR i := 0 TO n - 1 DO
-			IF (i < LEN(list)) & (list[i].cap # "") THEN
+			IF list[i].cap # "" THEN
 				r := ActorNet.Import(cl.node, list[i].cap);
 				IF r # NIL THEN
 					found := FALSE;
@@ -402,17 +417,28 @@ MODULE ActorGrain;
 							IF ~cl.m[j].alive & ~(mutNoRejoin IN mutations) THEN Rejoin(cl, cl.m[j].name) END
 						END
 					END;
-					IF ~found & (list[i].alive OR (mutKeepAlive IN mutations)) & (cl.n < maxMembers) THEN
-						j := cl.n;
-						Member(cl, list[i].cap);	(* добавляет запись j и наблюдает хозяина *)
-						cl.m[j].id := list[i].id; cl.m[j].key := list[i].key;
-						seen[j] := TRUE
-					END
+					IF ~found & (list[i].alive OR (mutKeepAlive IN mutations)) THEN add[i] := r END
 				END
 			END
 		END;
 		FOR j := 1 TO cl.n - 1 DO
 			IF ~seen[j] & cl.m[j].alive THEN Leave(cl, cl.m[j].name) END
+		END;
+		(* новые члены — после того как известны все оставшиеся: свободное
+		   место или место мёртвого, которого в списке нет *)
+		FOR i := 0 TO n - 1 DO
+			IF add[i] # NIL THEN
+				IF cl.n < maxMembers THEN j := cl.n; INC(cl.n)
+				ELSE
+					j := 1;
+					WHILE (j < cl.n) & (seen[j] OR cl.m[j].alive OR (mutNoReuse IN mutations)) DO INC(j) END
+				END;
+				IF j < cl.n THEN
+					SetSlot(cl, j, add[i]);
+					cl.m[j].id := list[i].id; cl.m[j].key := list[i].key;
+					seen[j] := TRUE
+				END
+			END
 		END
 	END ApplyMembers;
 

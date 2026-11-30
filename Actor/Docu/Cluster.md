@@ -142,15 +142,19 @@ The cluster of the example is fixed: five processes. A new node is added like th
    stays on the former five, and the new node works only as the owner of keys.
 
 Removing a node is the reverse order. The member of the membership service calls
-`RaftGrainMembership.Leave`; the record stays in the list with `alive = FALSE`, and the keys move to
+`RaftGrainMembership.Leave`; the record is deleted from the list, and the keys move to
 the live members. Then `RaftNode.RemoveServer` on both Raft clusters removes the voter. The storage
 of the removed node is deleted when it is no longer needed: a node that returns with the same number
 and the same storage joins the service again; for the Raft clusters it needs `AddServer` once more.
 
-The lease is the second way out. A node that stopped renewing its lease is dead for the others but
-stays in the list; its keys move. When it returns and renews the lease, the list marks it alive
-again, and the keys may return. An explicit `Leave` differs in that the node no longer joins and
-does not renew the lease itself.
+The lease is the second way out. A node that stopped renewing its lease is dead for the others; its
+keys move. The record stays in the list for another `purgeAfter` (the lease length by default): a node
+that returns within that time renews the lease, and the list marks it alive again. Later the cleanup
+command deletes the record; a node that returns after it gets `notFound` on renewal, joins again and
+receives a new incarnation number. In both cases the keys may return to it. An explicit `Leave`
+differs in that the node no longer joins and does not renew the lease itself. The list holds at most
+`maxMembers` (32) records at a time; the number of joins and leaves over the life of the service is
+not limited.
 
 `RaftGrainMembership.NewConfig` sets the lease parameters: `lease` is a term in milliseconds,
 `renewEvery` and `refreshEvery` are in ticks. In the example the lease is 4000 ms, renewal and list
@@ -198,8 +202,9 @@ repeated step after passivation, and a balance that follows the outcomes on ever
 - The client does not know about a change of leader in advance: `RaftJournal` and `RaftMembership`
   move to the named leader and repeat the request themselves, but this is visible as a delay, not as
   an immediate refusal.
-- The membership service does not delete the records of removed and crashed participants; the list
-  grows up to `maxMembers`.
+- The membership holds at most 32 participants at a time (`RaftMembership.maxMembers`,
+  `ActorGrain.maxMembers`); the records of members that left or stopped renewing the lease are
+  deleted, so the number of joins and leaves over the life of the service is not limited.
 - `ActorGrain` does not coordinate placement itself: on a network split two copies of a key are
   possible. Only the copy that sees a majority of the journal writes; the second receives `conflict`
   or no answer. This is a property of `RaftJournal`, not of `ActorGrain`.

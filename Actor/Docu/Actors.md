@@ -2129,7 +2129,8 @@ is the only member.
 `list[i].cap` parses with `ActorNet.Import`; not checked. Post: the members of `cl` are the entries of
 `list[0 .. n-1]` with `alive = TRUE`; a new entry is added, a returning one is alive again, an absent
 one is marked dead; `id` and `key` are kept in the member record. Placement is computed from the live
-members on the next send.
+members on the next send. When all `maxMembers` slots are taken, a new entry takes the slot of a dead
+member that is not in the list; a new entry that finds no slot is skipped until the next list.
 **PROCEDURE Key (cl: Cluster; IN name: ARRAY OF CHAR): ActorJournal.Bytes** — Post: the open key of
 the member from the last `ApplyMembers`; `NIL` if there is no such member. The key is not checked.
 **PROCEDURE Members (cl: Cluster): INTEGER** — Post: the number of members including the node itself.
