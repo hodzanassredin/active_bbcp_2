@@ -1691,8 +1691,10 @@ MODULE Kernel;
 		BEGIN
 			(* 64-бит: защита от битого FP — читаем только валидную память и
 			   требуем строгого роста FP (стек растёт вниз, caller выше);
-			   иначе битый фрейм уводил walker в мусор/цикл (cycle guard) *)
-			IF (fr.fp MOD 8 # 0) OR ~IsReadable(fr.fp, fr.fp + 2 * SIZE(S.ADDRESS)) THEN
+			   иначе битый фрейм уводил walker в мусор/цикл (cycle guard).
+			   Выравнивание — 4, а не 8: область локальных переменных кратна 4,
+			   и FP кадра бывает ≡ 4 (mod 8). *)
+			IF (fr.fp MOD 4 # 0) OR ~IsReadable(fr.fp, fr.fp + 2 * SIZE(S.ADDRESS)) THEN
 				fr.eos := TRUE; RETURN
 			END;
 			ar := S.VAL(AdrRef, fr.fp + SIZE(S.ADDRESS)); fr.pc := ar.a; DEC(fr.pc);
