@@ -1784,6 +1784,7 @@ DEFINITION AsyncComputon;
 	PROCEDURE Deserialize (VAR b: ARRAY OF SHORTCHAR; len: INTEGER): Computon;
 	PROCEDURE SetTransport (IN name: ARRAY OF CHAR): BOOLEAN;
 	PROCEDURE SetTransportObject (t: Transport);
+	PROCEDURE Launch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER);
 	PROCEDURE AltPull (rank, tag: INTEGER): AsyncSelect.Signal;
 	PROCEDURE Push (c: Computon; rank, tag: INTEGER);
 	PROCEDURE PullTimeout (rank, tag: INTEGER; ms: LONGINT): Computon;
@@ -1853,6 +1854,18 @@ code of the last error.
 
 **PROCEDURE SetHook (h: Hook)**, **LogMsg (IN msg)**, **Wait**
 Install the error handler, write a line to the console; `Wait` does nothing.
+
+**PROCEDURE Launch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER)**
+Starts the program `exe` as a separate process with the same `fork` and `execv` that start the
+executors. `args` holds the arguments, one per line (separator `0AX`), at most 31; `cmd` is the text
+the process reads from stdin, followed by end of file; `log` is the file to which stdout and stderr
+are appended (`""` — as in the parent). The directory and the environment are those of the parent.
+The process does not belong to the executor pool: `Stop` leaves it alone.
+Pre: `exe # ""` — trap 20; `exe`, `args`, `cmd` and `log` convert to UTF-8 and fit into 512, 4096,
+60000 and 512 bytes — trap 21.
+Post: `pid > 0` — the process number; `pid <= 0` — not started. The process is not waited for:
+`SIGCHLD` is ignored in BlackBox; its owner ends it with `LinNative.kill`. The example `ObxAntsView`
+starts cluster nodes this way — `blackbox-console` processes with a command on stdin.
 
 ### 14.8. AsyncMpi
 

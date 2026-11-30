@@ -295,6 +295,9 @@ tools/iso.sh tools/test-cluster.sh --bench-ops 2000
 tools/iso.sh tools/test-cluster.sh --veth           # две «машины»: два netns с veth
 tools/iso.sh tools/test-cluster.sh --tls            # то же на TLS 1.3
 tools/iso.sh tools/test-cluster.sh --tls --only secure
+tools/iso.sh tools/test-ants.sh                     # ObxAnts: 100 000 муравьёв в 100 стадах, пять узлов
+tools/iso.sh tools/test-ants.sh --million           # миллион муравьёв; --tls, --runs N, --ants N --herds M
+tools/iso.sh tools/test-ants-gui.sh [муравьёв стад] # команды окна ObxAntsView на gtk4-broadwayd
 ```
 
 Нужна собранная установка: `tools/build64.sh --no-help`. Сценарий компилирует

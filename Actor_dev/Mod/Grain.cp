@@ -13,6 +13,7 @@ MODULE Actor_devGrain;
 		maxOps = 64;
 		nodes = 3;
 		benchN = 2000; benchEv = 20;
+		joinKeys = 20;
 
 	TYPE
 		Msg = ActorCore.Msg;
@@ -53,6 +54,8 @@ MODULE Actor_devGrain;
 		acked: ARRAY 32 OF BOOLEAN;
 		traceSteps, traceDelivered: LONGINT; traceBal: INTEGER;
 		ownerBest, ownerGot: Name;
+		joinBefore, joinAfter, joinMoved: INTEGER;
+		staleForeign: INTEGER;
 
 	(* --- обвязка ----------------------------------------------------------- *)
 
@@ -419,6 +422,138 @@ MODULE Actor_devGrain;
 		UnitAssert.EqualInt(2, c.activations, "activated again after passivation");
 		ActorNet.Down(n)
 	END TestLetterDuringPassivation;
+
+	(* --- переезд при вступлении ----------------------------------------------------- *)
+
+	PROCEDURE NumKey (i: INTEGER; OUT k: Name);
+		VAR d: ARRAY 16 OF CHAR;
+	BEGIN
+		Strings.IntToString(i, d); k := "j" + d$
+	END NumKey;
+
+	PROCEDURE JoinBody;
+	(* Узел A один держит joinKeys ключей; затем вступает B. *)
+		VAR i: INTEGER; k, o: Name; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		Cluster(2, FALSE); Settle;
+		FOR i := 1 TO joinKeys DO
+			NumKey(i, k); Ask(ActorGrain.Ref(cl[0], "acct", k), 1, i)
+		END;
+		Settle;
+		joinBefore := cl[0].active;
+		ActorGrain.HostCap(cl[1], cap); ActorGrain.Member(cl[0], cap);
+		ActorGrain.HostCap(cl[0], cap); ActorGrain.Member(cl[1], cap);
+		Settle;
+		joinMoved := 0;
+		FOR i := 1 TO joinKeys DO
+			NumKey(i, k); ActorGrain.Owner(cl[0], "acct", k, o);
+			IF o = nd[1].name THEN INC(joinMoved) END
+		END;
+		joinAfter := cl[0].active;
+		FOR i := 1 TO joinKeys DO
+			NumKey(i, k); Ask(ActorGrain.Ref(cl[0], "acct", k), 2, 100)
+		END;
+		Settle
+	END JoinBody;
+
+	PROCEDURE TestJoinMovesKeys*;
+	(* Вступил член: воплощения ключей, которыми он теперь владеет, уходят с
+		прежнего владельца (снимок и остановка) и поднимаются у нового с тем
+		же состоянием; остальные ключи остаются на месте. *)
+		VAR s: Sum; i, bad: INTEGER; k: Name;
+	BEGIN
+		UnitAssert.True(Drive(JoinBody, 10000), "run");
+		UnitAssert.EqualInt(joinKeys, joinBefore, "all keys active on A before the join");
+		UnitAssert.True((joinMoved > 0) & (joinMoved < joinKeys), "the join moves a part of the keys");
+		UnitAssert.EqualInt(joinKeys - joinMoved, joinAfter, "old owner released the moved keys");
+		UnitAssert.EqualInt(joinMoved, SHORT(cl[0].migrations), "migrations counted");
+		UnitAssert.EqualInt(joinKeys, SHORT(cl[0].activations), "nothing activated on A again");
+		UnitAssert.EqualInt(joinMoved, SHORT(cl[1].activations), "moved keys activated on B");
+		UnitAssert.EqualInt(joinMoved, restores, "moved keys restored from the snapshot");
+		UnitAssert.EqualInt(2 * joinKeys, replies, "every letter answered");
+		bad := 0;
+		FOR i := 1 TO joinKeys DO
+			NumKey(i, k); Journal(k, s);
+			IF (s.n # 2) OR (s.total # i + 100) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "state kept across the move, no event lost or doubled")
+	END TestJoinMovesKeys;
+
+	PROCEDURE StaleBody;
+	(* A, B, C: клиент узла C не знает B и шлёт ключу key хозяину A; A знает
+		B, и по его списку ключом владеет B. *)
+		VAR i: INTEGER; k, oa, oc: Name; cap: ARRAY 256 OF CHAR; s: Send; c2: ActorCore.Ref;
+	BEGIN
+		Cluster(3, FALSE); Settle;
+		ActorGrain.HostCap(cl[0], cap); ActorGrain.Member(cl[2], cap); ActorGrain.Member(cl[1], cap);
+		ActorGrain.HostCap(cl[1], cap); ActorGrain.Member(cl[0], cap);
+		Settle;
+		i := 0;
+		REPEAT
+			INC(i); NumKey(i, k);
+			ActorGrain.Owner(cl[0], "acct", k, oa); ActorGrain.Owner(cl[2], "acct", k, oc)
+		UNTIL (oa = nd[1].name) & (oc = nd[0].name);
+		key := k;
+		c2 := ActorCore.Spawn(ActorCore.dir.Lookup(ActorCore.node, nd[2].name)(ActorCore.Context),
+			ActorCore.NewProps(NewClient), "c");
+		NEW(s); s.to := ActorGrain.Ref(cl[2], "acct", key); s.m := NewDeposit(1, 5); ActorCore.Tell(c2, s);
+		Settle;
+		staleForeign := cl[0].active;
+		ActorGrain.Tick(cl[0]); Settle;
+		Ask(ActorGrain.Ref(cl[0], "acct", key), 2, 100); Settle
+	END StaleBody;
+
+	PROCEDURE TestStaleSenderActivationLeaves*;
+	(* Отправитель с устаревшим составом шлёт письмо прежнему владельцу, и
+		ключ поднимается там. Следующий тик убирает такое воплощение, а письмо
+		по верному составу поднимает ключ у владельца с тем же состоянием. *)
+		VAR s: Sum;
+	BEGIN
+		UnitAssert.True(Drive(StaleBody, 10000), "run");
+		UnitAssert.EqualInt(1, staleForeign, "stale sender activates the key on A");
+		UnitAssert.EqualInt(0, cl[0].active, "the tick removes the misplaced activation");
+		UnitAssert.EqualInt(1, SHORT(cl[0].migrations), "departure counted");
+		UnitAssert.EqualInt(1, SHORT(cl[1].activations), "the owner B has the key now");
+		UnitAssert.EqualInt(105, lastBalance, "owner continues from the journal");
+		Journal(key, s);
+		UnitAssert.EqualInt(2, s.n, "two events")
+	END TestStaleSenderActivationLeaves;
+
+	PROCEDURE TestLetterDuringMigration*;
+	(* Пул исполнителей: хозяин A узнаёт о возврате B и сразу следом получает
+		конверт ключу, который теперь у B, пока воплощение ещё не ушло. Письмо
+		не поднимает ключ на A заново: хозяин держит его и после конца
+		воплощения отдаёт хозяину B. *)
+		VAR s: Sum; r: ActorCore.Ref; a, b: ActorNet.Node; ca, cb: ActorGrain.Cluster;
+			cap: ARRAY 256 OF CHAR; i: INTEGER; k, o: Name; t: LONGINT;
+	BEGIN
+		ActorRun.Start(1); net := ActorNetMem.NewAuto(); j := ActorJournal.NewMem();
+		a := ActorNet.New("Am", net, 7); ActorNetMem.Add(net, a);
+		b := ActorNet.New("Bm", net, 8); ActorNetMem.Add(net, b);
+		ca := ActorGrain.New(a, j); ActorGrain.Register(ca, "acct", NewAccount);
+		cb := ActorGrain.New(b, j); ActorGrain.Register(cb, "acct", NewAccount);
+		ActorGrain.HostCap(cb, cap); ActorGrain.Member(ca, cap);
+		ActorGrain.HostCap(ca, cap); ActorGrain.Member(cb, cap);
+		i := 0;
+		REPEAT INC(i); NumKey(i, k); ActorGrain.Owner(ca, "acct", k, o) UNTIL o = "Bm";
+		key := k; r := ActorGrain.Ref(ca, "acct", key);
+		ActorGrain.Leave(ca, "Bm");	(* B на время ушёл: ключ поднимается на A *)
+		ActorCore.Tell(r, NewDeposit(1, 5));
+		Journal(key, s); t := Services.Ticks();
+		WHILE (s.n < 1) & (Services.Ticks() - t < 2000) DO Services.actionHook.Step; Journal(key, s) END;
+		(* в ящике хозяина A подряд: возврат B, конверт ключу, возврат B *)
+		ActorGrain.Rejoin(ca, "Bm"); ActorGrain.Leave(ca, "Bm");
+		ActorCore.Tell(r, NewDeposit(2, 100));
+		ActorGrain.Rejoin(ca, "Bm");
+		t := Services.Ticks();
+		WHILE (s.n < 2) & (Services.Ticks() - t < 2000) DO Services.actionHook.Step; Journal(key, s) END;
+		UnitAssert.EqualInt(2, s.n, "second deposit executed");
+		UnitAssert.EqualInt(105, s.total, "sum");
+		UnitAssert.EqualInt(1, SHORT(ca.migrations), "the activation left A");
+		UnitAssert.EqualInt(1, SHORT(ca.activations), "held letter did not activate the key on A again");
+		UnitAssert.EqualInt(1, SHORT(cb.activations), "held letter went to the new owner B");
+		ActorNet.Down(a); ActorNet.Down(b)
+	END TestLetterDuringMigration;
 
 	(* --- прогоны от зерна --------------------------------------------------------- *)
 
