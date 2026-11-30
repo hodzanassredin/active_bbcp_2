@@ -756,6 +756,23 @@ repeat of the same number with the same outcome without executing it again.
 `TestRetryAfterLostReply` loses the reply, repeats the command and checks that the journal holds
 one event.
 
+**Reliable delivery — `ActorReliable`.** The transport does not repeat a lost frame; a link that
+needs "delivered, once and in order" gets a pair of actors. `NewReceiver(node, name, target)` on
+the target's node gives an actor whose capability is handed to senders; `NewSender(node, name, to,
+owner, window, retryTicks, maxRetries, tickMs)` on the sending node numbers the letters, keeps the
+unacknowledged ones in a window and sends them again every `retryTicks` ticks. The receiver hands
+the target only the letter with the expected number, drops a duplicate and a gap, and acknowledges
+every frame with "everything up to this number received". Memory is bounded: a letter beyond the
+window (up to 256) and a letter not acknowledged within `maxRetries` repeats come back to the owner
+as `Undelivered`; the receiver remembers at most 64 senders. Delivery survives a broken connection
+and a restart of either side: `Actor_devReliable` pushes 400 letters through a network with 20 %
+loss, duplicates, delay and reordering on twenty seeds, and the `reliable` scenario of
+`tools/test-cluster.sh` kills the receiver with a hundred letters in the window and then the
+sender. Limits: both sides keep their memory in RAM — a receiver started anew begins at the edge of
+the sender's window, so a letter delivered but not acknowledged before its crash arrives once more;
+letters not acknowledged when the sender crashes are lost. Why the repeat is not built into the
+transport — ADR 0041.
+
 **Watching and node loss.** `c.Watch(r)` of a remote address sends a request to the owner node; the
 owner watches the actor itself and on stop sends an "ended" frame. If a node is gone (the transport
 reported `ActorNet.Lost`: in memory `ActorNetMem.Crash`, on TCP a broken connection), every watcher
@@ -799,6 +816,11 @@ the descriptor is ready, and a queued frame wakes the writer with `Tasks.Unpark`
 several ECDSA operations, so opening a connection takes about 0.1 s on the test machine while a
 frame in an established connection costs about 0.45 ms; the figures and their conditions are in
 `docs/measurements.md`.
+
+After a failed handshake a new one to the same node starts no sooner than 500 ms later. A frame sent
+to the node during this pause is dropped, but not silently: 20 ms later the node receives the loss
+of this peer (`ActorNet.Lost`), and the watchers of its addresses receive `Terminated` with
+`byNodeLoss`. The frames of one burst give one loss.
 
 **Issuing certificates.** `tools/cluster-certs.sh` creates the root and the node certificates with
 `openssl` (ECDSA P-256, SAN) in the run directory. `tools/test-cluster.sh --tls` runs every scenario
@@ -907,7 +929,10 @@ another node. A repeated command is guarded, as in the saga, by an operation num
 
 **Passivation.** The host counts idle ticks of each activation: `ActorGrain.Tick(cl)`; after `idle`
 ticks without letters the activation saves a snapshot and stops. The next letter brings it up from
-the snapshot (`TestPassivateAndReactivate`). A letter that reaches the host after the passivation
+the snapshot (`TestPassivateAndReactivate`). A snapshot is taken whenever an activation leaves — on
+idleness and when its key moves — so an activation must be able to read it back:
+`Externalize`/`Internalize` for the state, and `Restore`. An activation without `Restore` comes up
+from its own snapshot empty: the events before the snapshot are no longer read. A letter that reaches the host after the passivation
 request but before the activation ends is not handed to the leaving activation: the host holds it
 and after `Terminated` passes it to the new one in order (`TestLetterDuringPassivation`). Letters that
 reach an activation between a journal-conflict trap and its stop are not foreseen by the host: they
@@ -918,6 +943,13 @@ the driver gives it, on a live node a `Services` action.
 `byNodeLoss` makes the member dead, and its keys are placed among the live ones
 (`TestMoveOnNodeLoss`); a returning member announces `Rejoin`. A letter on its way to the lost node is
 lost; the client repeats it with the same operation number.
+
+The membership service learns of a crash later than the node does: it counts the crashed member
+alive until its lease expires. So a member whose connection the node lost by itself is not revived
+by the service's list. `ApplyMembers` sends its host a probe and revives the member when the host
+answers; until then the keys stay with the live owners and letters to them do not go to the dead
+node (`TestListDoesNotReviveLostMember`, ADR 0043). A member that died by the list (left, lease
+expired) is revived by the list as before.
 
 **Moving on a join.** Account 42 is up on node A. Node B joins the cluster, and by weight the key
 now belongs to B. Letters to the account go to the host of B at once, and it brings the activation
@@ -1012,7 +1044,8 @@ while a scan of the list cost 1.1–1.5 ms at 100000 (`docs/measurements.md`, se
   while its name and certificate fingerprint are in the roster; the owner applies the roster, and the
   transport does not query the membership service itself. There is no CRL, OCSP or certificate
   rotation: removal from the roster is the only revocation. Both transports are Linux only. Delivery
-  is at most once. `ActorGrain` itself does not
+  is at most once; repeating until acknowledged is done by a separate pair of actors,
+  `ActorReliable`, with its memory in RAM (section 10). `ActorGrain` itself does not
   coordinate: on a network split two activations of a key are possible, and without a consensus
   journal both can write. With `RaftJournal` the second cannot write and catches up before reading
   (section 11, the `Raft` guide). Liveness of a node is known only by the break of its TCP
@@ -1078,6 +1111,7 @@ subsystem and where they are described.
 | Actors in different processes over TCP | present | section 10, `tools/test-cluster.sh` |
 | Protected channel of nodes: TLS, mutual authentication, check of member keys | present | section 10, `ActorNetTls`; `tools/test-cluster.sh --tls` |
 | Exactly once delivery | absent | delivery is at most once; the journal of a persistent actor removes repeated operations by their numbers (section 8) |
+| Reliable delivery between nodes (repeat until acknowledged, no duplicates, in order) | present | `ActorReliable`, section 10; memory in RAM, across a receiver crash the guarantee is at least once |
 | Durable event stream and replay for a returning subscriber | absent | the stream is a mailbox fan-out, not a journal |
 
 ## 15. Interface
@@ -2092,6 +2126,10 @@ DEFINITION ActorGrain;
 		mutNoRejoin = 2;
 		mutLinearFind = 3;
 		mutNoMigrate = 4;
+		mutNoReuse = 5;
+		mutTrustList = 6;
+		mutKeepWanted = 7;
+		mutAnyAck = 8;
 
 	TYPE
 		Actor = POINTER TO ABSTRACT RECORD (ActorPersist.Actor)
@@ -2152,8 +2190,10 @@ is the only member.
 **PROCEDURE ApplyMembers (cl: Cluster; IN list: ARRAY OF MemberInfo; n: INTEGER)** — Pre: each
 `list[i].cap` parses with `ActorNet.Import`; not checked. Post: the members of `cl` are the entries of
 `list[0 .. n-1]` with `alive = TRUE`; a new entry is added, a returning one is alive again, an absent
-one is marked dead; `id` and `key` are kept in the member record. Placement is computed from the live
-members on the next send.
+one is marked dead; a member whose connection the node lost by itself (`byNodeLoss`) comes alive not
+at once but when its host answers a probe — a probe is sent with every list; `id` and `key` are kept in the member record. Placement is computed from the live
+members on the next send. When all `maxMembers` slots are taken, a new entry takes the slot of a dead
+member that is not in the list; a new entry that finds no slot is skipped until the next list.
 **PROCEDURE Key (cl: Cluster; IN name: ARRAY OF CHAR): ActorJournal.Bytes** — Post: the open key of
 the member from the last `ApplyMembers`; `NIL` if there is no such member. The key is not checked.
 **PROCEDURE Members (cl: Cluster): INTEGER** — Post: the number of members including the node itself.
@@ -2164,8 +2204,8 @@ member `i` (0 is the node itself); empty outside the list.
 than `maxMembers` members — 21. Post: the member is alive, its host is watched; the activations of
 the keys it now owns are asked to leave.
 **PROCEDURE Rejoin (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists — 20. Post: the
-member is alive and watched again; the activations of the keys that returned to it are asked to
-leave.
+member is alive and watched again, the loss of its connection is forgotten (no probe); the
+activations of the keys that returned to it are asked to leave.
 **PROCEDURE Leave (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists and is not the
 node itself — 20. Post: the member is considered dead (a decision from outside).
 **PROCEDURE Alive (cl: Cluster; IN name: ARRAY OF CHAR): BOOLEAN** — Post: the member is alive in
@@ -2184,7 +2224,10 @@ a row are passivated; activations brought up away from the owner of the key are 
 `mutations` — for tests only: `mutNoApply` — `ApplyMembers` does not change the list; `mutKeepAlive`
 — every record of the list counts as alive; `mutNoRejoin` — a returning member does not come alive;
 `mutLinearFind` — the activation is found by walking the list; `mutNoMigrate` — the activation of a
-key that changed its owner stays at the former one.
+key that changed its owner stays at the former one; `mutNoReuse` — the slot of a dead member is not
+given to a new one; `mutTrustList` — the service's list revives a member whose connection the node
+lost by itself; `mutKeepWanted` — a list without the member does not cancel the wait for the probe
+reply; `mutAnyAck` — a probe reply is accepted without comparing the loss number.
 
 ### 15.15. ActorRouter
 
@@ -2301,3 +2344,92 @@ with the sender of the letter to the stream. A stopped stream makes `m` a dead l
 
 **PROCEDURE Default (): ActorCore.Ref** — Post: the stream set as the receiver of dead letters;
 `NIL` — none.
+
+### 15.18. ActorReliable
+
+```
+DEFINITION ActorReliable;
+
+	IMPORT ActorCore, ActorNet;
+
+	CONST
+		maxWindow = 256; maxLinks = 64;
+		full = 1; lost = 2;
+		mutNoDedup = 0; mutNoRetry = 1; mutNoOrder = 2; mutNoEpoch = 3; mutNoBase = 4;
+
+	TYPE
+		Undelivered = POINTER TO RECORD (ActorCore.Msg)
+			m: ActorNet.Msg;
+			reason: INTEGER
+		END;
+
+		Sender = POINTER TO LIMITED RECORD
+			ref-: ActorCore.Ref;
+			window-, retryTicks-, maxRetries-: INTEGER;
+			epoch-: LONGINT;
+			accepted-, acked-, resent-, undelivered-: LONGINT;
+			pending-: INTEGER
+		END;
+
+		Receiver = POINTER TO LIMITED RECORD
+			ref-: ActorCore.Ref;
+			delivered-, duplicates-, gaps-, stale-, refused-: LONGINT;
+			links-: INTEGER
+		END;
+
+	VAR
+		mutations: SET;
+
+	PROCEDURE NewSender (node: ActorNet.Node; IN name: ARRAY OF CHAR; to, owner: ActorCore.Ref;
+		window, retryTicks, maxRetries, tickMs: INTEGER): Sender;
+	PROCEDURE Send (s: Sender; m: ActorNet.Msg; from: ActorCore.Ref);
+	PROCEDURE Tick (s: Sender);
+	PROCEDURE StopSender (s: Sender);
+	PROCEDURE NewReceiver (node: ActorNet.Node; IN name: ARRAY OF CHAR; target: ActorCore.Ref): Receiver;
+	PROCEDURE StopReceiver (r: Receiver);
+
+END ActorReliable.
+```
+
+Reliable delivery between nodes on top of `ActorNet` (section 10). The `mut…` constants and the
+variable `mutations` are faults for tests; in normal work `mutations = {}`.
+
+**TYPE Undelivered** — a letter to the sender's owner: `m` was not delivered; `reason` is `full`
+(the window is full) or `lost` (no acknowledgement within `maxRetries` repeats).
+
+**TYPE Sender** — the sender of a link. `ref` is the address of its actor; `epoch` is its
+incarnation; `accepted`, `acked`, `resent`, `undelivered` count letters taken into the window,
+acknowledged, repeated and returned to the owner; `pending` is the number of letters in the window.
+Only the sender's actor changes the counters.
+
+**TYPE Receiver** — the receiver: all links to one target. `ref` is the address of its actor, whose
+capability is given to senders; `delivered`, `duplicates`, `gaps`, `stale`, `refused` count letters
+handed to the target, duplicates, gaps, frames of an earlier incarnation and frames beyond
+`maxLinks`; `links` is the number of senders remembered.
+
+**PROCEDURE NewSender (node; IN name; to, owner; window, retryTicks, maxRetries, tickMs): Sender** —
+Pre: `node # NIL`, `to # NIL` — trap 20; `0 < window <= maxWindow` — trap 21; `retryTicks > 0`,
+`maxRetries >= 0`, `tickMs >= 0` — trap 22; no actor `<node>/$out.<name>` — trap 24 (`Spawn`).
+Post: the root actor `<node>/$out.<name>` runs and sends to the receiver `to`; `owner` gets what
+could not be delivered (`NIL` — nobody); `tickMs > 0` — the sender ticks by itself, `0` — the owner
+sends ticks (`Tick`). The incarnation is new: greater than the earlier ones of this process and,
+if the node's incarnation grows from run to run, greater than those of earlier runs.
+
+**PROCEDURE Send (s: Sender; m: ActorNet.Msg; from: ActorCore.Ref)** — Pre: `s # NIL` — trap 20;
+`m # NIL` — trap 21. Post: letter `m` on behalf of `from` (may be `NIL`) is handed to the sender:
+it reaches the target once and in the order of the `Send` calls, or comes back to the owner as
+`Undelivered`. Does not wait.
+
+**PROCEDURE Tick (s: Sender)** — Pre: `s # NIL` — trap 20. Post: the sender gets a tick: a letter
+that has waited `retryTicks` ticks for its acknowledgement is sent again, and after `maxRetries`
+repeats it is returned to the owner.
+
+**PROCEDURE StopSender (s: Sender)** — Pre: `s # NIL` — trap 20. Post: the sender's actor is
+stopped; the letters in the window are dropped without return.
+
+**PROCEDURE NewReceiver (node; IN name; target): Receiver** — Pre: `node # NIL`, `target # NIL` —
+trap 20; no actor `<node>/$in.<name>` — trap 24. Post: the root actor `<node>/$in.<name>` runs; it
+hands the letters of its links to `target` with the sender named in `Send`.
+
+**PROCEDURE StopReceiver (r: Receiver)** — Pre: `r # NIL` — trap 20. Post: the receiver's actor is
+stopped; its memory of links is lost.

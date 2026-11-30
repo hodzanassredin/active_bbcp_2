@@ -57,6 +57,10 @@ MODULE Actor_devGrain;
 		joinBefore, joinAfter, joinMoved: INTEGER;
 		staleForeign: INTEGER;
 		stressN, stressRounds: INTEGER; stressGc: BOOLEAN;
+		lostDead, lostBack: BOOLEAN; lostReplies, lostBalance, lostActs: INTEGER; lostMigr: LONGINT;
+		lateList: ARRAY 3 OF ActorGrain.MemberInfo;
+		lateHeld, lateAlive, lateBack, lateNow: BOOLEAN; lateMigr: LONGINT; lateReplies: INTEGER;
+		lateCase: INTEGER;
 
 	(* --- обвязка ----------------------------------------------------------- *)
 
@@ -519,6 +523,211 @@ MODULE Actor_devGrain;
 		Journal(key, s);
 		UnitAssert.EqualInt(2, s.n, "two events")
 	END TestStaleSenderActivationLeaves;
+
+	PROCEDURE LostListBody;
+	(* A, B, C; ключ владельца B, после B — владельца A. B падает: A видит
+		потерю связи сам, ключ поднимается на A. Служба ещё числит B живым
+		(аренда не истекла) и присылает прежний список. Затем B поднимается,
+		и тот же список приходит снова. *)
+		VAR r: ActorCore.Ref; i, q: INTEGER; k: Name; cap: ARRAY 256 OF CHAR;
+			list: ARRAY 3 OF ActorGrain.MemberInfo; wa, wc: LONGINT;
+	BEGIN
+		Cluster(3, TRUE); Settle;
+		i := 0;
+		REPEAT
+			INC(i); NumKey(i, k);
+			wa := ActorHash.Weight(nd[0].name, "acct", k); wc := ActorHash.Weight(nd[2].name, "acct", k)
+		UNTIL OwnerIs(k, 1) & (wa > wc);
+		key := k; r := ActorGrain.Ref(cl[0], "acct", key);
+		FOR i := 0 TO 2 DO
+			ActorGrain.HostCap(cl[i], cap); list[i].cap := cap$; list[i].id := i; list[i].key := NIL; list[i].alive := TRUE
+		END;
+		Ask(r, 1, 100); Settle;
+		ActorNetMem.Crash(net, nd[1].name); Settle;
+		Ask(r, 2, 5); Settle;	(* ключ поднят на A *)
+		ActorGrain.ApplyMembers(cl[0], list, 3); Settle;	(* служба: B жив *)
+		lostDead := ~ActorGrain.Alive(cl[0], nd[1].name); lostMigr := cl[0].migrations;
+		Ask(r, 3, 7); Settle;
+		lostReplies := replies; lostBalance := lastBalance; lostActs := SHORT(cl[0].activations);
+		ActorNet.Up(nd[1]);	(* B вернулся: новый хозяин *)
+		cl[1] := ActorGrain.New(nd[1], j); ActorGrain.Register(cl[1], "acct", NewAccount);
+		FOR q := 0 TO 2 DO
+			IF q # 1 THEN ActorGrain.HostCap(cl[q], cap); ActorGrain.Member(cl[1], cap) END
+		END;
+		Settle;
+		ActorGrain.ApplyMembers(cl[0], list, 3); Settle;	(* тот же список: теперь B отвечает на пробу *)
+		lostBack := ActorGrain.Alive(cl[0], nd[1].name);
+		Ask(r, 4, 1); Settle
+	END LostListBody;
+
+	PROCEDURE TestListDoesNotReviveLostMember*;
+	(* Член, потерю связи с которым узел видел сам, по списку службы не
+		оживает, пока его хозяин не ответит: ключ остаётся у живого владельца,
+		письмо ему не пропадает. После возврата члена тот же список оживляет
+		его, и ключ переезжает обратно с прежним состоянием. *)
+		VAR s: Sum;
+	BEGIN
+		UnitAssert.True(Drive(LostListBody, 10000), "run");
+		UnitAssert.True(lostDead, "список службы оживил члена, связь с которым потеряна");
+		UnitAssert.EqualInt(0, SHORT(lostMigr), "воплощение ушло с живого владельца к мёртвому");
+		UnitAssert.EqualInt(3, lostReplies, "письмо ключу пропало: ушло мёртвому узлу");
+		UnitAssert.EqualInt(112, lostBalance, "остаток после третьего вклада");
+		UnitAssert.EqualInt(1, lostActs, "ключ поднят на A один раз");
+		UnitAssert.True(lostBack, "вернувшийся член не ожил по списку после ответа на пробу");
+		UnitAssert.EqualInt(1, SHORT(cl[0].migrations), "ключ не вернулся к ожившему владельцу");
+		UnitAssert.EqualInt(1, SHORT(cl[1].activations), "ключ не поднят на вернувшемся B");
+		UnitAssert.EqualInt(4, replies, "письмо после возврата не дошло");
+		UnitAssert.EqualInt(113, lastBalance, "состояние после переезда обратно");
+		Journal(key, s); UnitAssert.EqualInt(4, s.n, "событий в потоке не четыре")
+	END TestListDoesNotReviveLostMember;
+
+	PROCEDURE TestMutTrustList*;
+	(* Порча: список оживляет потерянного члена сразу — письмо уходит мёртвому узлу. *)
+	BEGIN
+		ActorGrain.mutations := {ActorGrain.mutTrustList};
+		UnitAssert.True(Drive(LostListBody, 10000), "run");
+		ActorGrain.mutations := {};
+		UnitAssert.True(~lostDead & (lostMigr = 1) & (lostReplies = 2), "порча mutTrustList не поймана")
+	END TestMutTrustList;
+
+	(* --- запоздалый ответ на пробу ---------------------------------------------- *)
+
+	PROCEDURE LateSetup;
+	(* A, B, C; ключ key — владельца B, после B — владельца A. B упал (A видел
+		потерю связи), ключ поднят на A. lateList — список службы: все живы. *)
+		VAR i: INTEGER; k: Name; cap: ARRAY 256 OF CHAR; wa, wc: LONGINT;
+	BEGIN
+		Cluster(3, TRUE); Settle;
+		i := 0;
+		REPEAT
+			INC(i); NumKey(i, k);
+			wa := ActorHash.Weight(nd[0].name, "acct", k); wc := ActorHash.Weight(nd[2].name, "acct", k)
+		UNTIL OwnerIs(k, 1) & (wa > wc);
+		key := k;
+		FOR i := 0 TO 2 DO
+			ActorGrain.HostCap(cl[i], cap); lateList[i].cap := cap$; lateList[i].id := i;
+			lateList[i].key := NIL; lateList[i].alive := TRUE
+		END;
+		ActorNetMem.Crash(net, nd[1].name); Settle;
+		Ask(ActorGrain.Ref(cl[0], "acct", key), 1, 100); Settle
+	END LateSetup;
+
+	PROCEDURE RaiseB;
+	(* B поднимается заново: новый хозяин, знает A и C. *)
+		VAR q: INTEGER; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		ActorNet.Up(nd[1]);
+		cl[1] := ActorGrain.New(nd[1], j); ActorGrain.Register(cl[1], "acct", NewAccount);
+		FOR q := 0 TO 2 DO
+			IF q # 1 THEN ActorGrain.HostCap(cl[q], cap); ActorGrain.Member(cl[1], cap) END
+		END;
+		Settle
+	END RaiseB;
+
+	PROCEDURE ProbeHeld (): BOOLEAN;
+	(* Список «все живы» пришёл A: проба ушла B, B ответил, ответ ещё в пути.
+		Пост: TRUE — в пути есть кадр (ответ на пробу). *)
+		VAR k, i: INTEGER;
+	BEGIN
+		ActorGrain.ApplyMembers(cl[0], lateList, 3);
+		IF ActorSim.Drain(100000) THEN END;
+		k := ActorNetMem.Pending(net);	(* просьба наблюдать и проба *)
+		FOR i := 1 TO k DO
+			IF ActorNetMem.Pump(net) THEN END;
+			IF ActorSim.Drain(100000) THEN END
+		END;
+		RETURN ActorNetMem.Pending(net) > 0
+	END ProbeHeld;
+
+	PROCEDURE LateBody;
+	(* Пока ответ на пробу в пути, происходит одно из (lateCase):
+		0 — приходит список службы без B (вышел, аренда истекла, убран);
+		1 — B объявлен мёртвым снаружи (Leave);
+		2 — B падает снова (ответ остался от прежнего воплощения).
+		Запоздалый ответ не должен оживить B. Затем B поднимается, и список
+		«все живы» оживляет его обычным путём. *)
+		VAR r: ActorCore.Ref; two: ARRAY 2 OF ActorGrain.MemberInfo;
+	BEGIN
+		LateSetup; RaiseB;
+		r := ActorGrain.Ref(cl[0], "acct", key);
+		lateHeld := ProbeHeld();
+		IF lateCase = 0 THEN
+			two[0] := lateList[0]; two[1] := lateList[2];
+			ActorGrain.ApplyMembers(cl[0], two, 2)
+		ELSIF lateCase = 1 THEN ActorGrain.Leave(cl[0], nd[1].name)
+		ELSE ActorNetMem.Crash(net, nd[1].name)
+		END;
+		Settle;	(* ответ на пробу дошёл *)
+		lateAlive := ActorGrain.Alive(cl[0], nd[1].name); lateMigr := cl[0].migrations;
+		Ask(r, 2, 5); Settle; lateReplies := replies;
+		IF lateCase = 2 THEN RaiseB END;
+		ActorGrain.ApplyMembers(cl[0], lateList, 3); Settle;
+		lateBack := ActorGrain.Alive(cl[0], nd[1].name)
+	END LateBody;
+
+	PROCEDURE LateCheck (which: INTEGER; IN what: ARRAY OF CHAR);
+	BEGIN
+		lateCase := which;
+		UnitAssert.True(Drive(LateBody, 10000), "run");
+		UnitAssert.True(lateHeld, what + ": ответ на пробу не был в пути");
+		UnitAssert.True(~lateAlive, what + ": запоздалый ответ на пробу оживил члена");
+		UnitAssert.EqualInt(0, SHORT(lateMigr), what + ": ключ ушёл к члену, которого нет");
+		UnitAssert.EqualInt(2, lateReplies, what + ": письмо ключу пропало");
+		UnitAssert.EqualInt(105, lastBalance, what + ": остаток");
+		UnitAssert.True(lateBack, what + ": вернувшийся член не ожил по новому списку")
+	END LateCheck;
+
+	PROCEDURE TestLateAckAfterListDrop*;
+	(* Проба ушла, следующий список службы члена уже не содержит: запоздалый
+		ответ его не оживляет. *)
+	BEGIN LateCheck(0, "список без члена") END TestLateAckAfterListDrop;
+
+	PROCEDURE TestLateAckAfterLeave*;
+	(* То же при Leave снаружи. *)
+	BEGIN LateCheck(1, "Leave") END TestLateAckAfterLeave;
+
+	PROCEDURE TestLateAckAfterSecondLoss*;
+	(* Узел ответил на пробу и упал снова: ответ прежнего воплощения не
+		оживляет члена; новое воплощение оживает по своей пробе. *)
+	BEGIN LateCheck(2, "повторная потеря") END TestLateAckAfterSecondLoss;
+
+	PROCEDURE TestMutKeepWanted*;
+	BEGIN
+		ActorGrain.mutations := {ActorGrain.mutKeepWanted}; lateCase := 0;
+		UnitAssert.True(Drive(LateBody, 10000), "run");
+		ActorGrain.mutations := {};
+		UnitAssert.True(lateHeld & lateAlive, "порча mutKeepWanted не поймана")
+	END TestMutKeepWanted;
+
+	PROCEDURE TestMutAnyAck*;
+	BEGIN
+		ActorGrain.mutations := {ActorGrain.mutAnyAck}; lateCase := 2;
+		UnitAssert.True(Drive(LateBody, 10000), "run");
+		ActorGrain.mutations := {};
+		UnitAssert.True(lateHeld & lateAlive, "порча mutAnyAck не поймана")
+	END TestMutAnyAck;
+
+	PROCEDURE RejoinBody;
+	(* B упал и объявлен вернувшимся снаружи (Rejoin): потеря связи забыта.
+		Затем B выходит по списку и возвращается по списку — сразу, без пробы. *)
+		VAR two: ARRAY 2 OF ActorGrain.MemberInfo;
+	BEGIN
+		LateSetup; RaiseB;
+		ActorGrain.Rejoin(cl[0], nd[1].name); Settle;
+		two[0] := lateList[0]; two[1] := lateList[2];
+		ActorGrain.ApplyMembers(cl[0], two, 2); Settle;
+		lateAlive := ActorGrain.Alive(cl[0], nd[1].name);
+		ActorGrain.ApplyMembers(cl[0], lateList, 3);
+		lateNow := ActorGrain.Alive(cl[0], nd[1].name);	(* до обмена письмами *)
+		Settle
+	END RejoinBody;
+
+	PROCEDURE TestRejoinForgetsLoss*;
+	BEGIN
+		UnitAssert.True(Drive(RejoinBody, 10000), "run");
+		UnitAssert.True(~lateAlive, "член, пропавший из списка, жив");
+		UnitAssert.True(lateNow, "после Rejoin член оживает по списку не сразу: потеря связи не забыта")
+	END TestRejoinForgetsLoss;
 
 	PROCEDURE TestLetterDuringMigration*;
 	(* Пул исполнителей: хозяин A узнаёт о возврате B и сразу следом получает

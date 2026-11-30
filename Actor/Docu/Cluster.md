@@ -58,8 +58,21 @@ current step.
 A repeated `Begin` is not the only source of repeats. The coordinator measures the time since the
 last `Cmd`; when `retryMs` passes without a `Done`, it sends the current step again. The scenario
 also loses the first `Reply` of step 0 (`SetDropStep`), so every transfer answers that step from the
-account's list of operation numbers. A repeat is safe only while the account remembers the number:
-the list holds `maxOps` entries, and an account that forgot it would move money twice.
+account's list of operation numbers.
+
+The account's memory of the numbers does not grow with the stream. An account keeps a window of
+`maxOps` (128) consecutive numbers that starts at the lower bound `low`; the number `op` lives in the
+slot `op MOD maxOps`. The client maintains the bound: it equals `3 * (the first unfinished transfer)`,
+and every `Move` carries it. A transfer is finished when its outcome is written to the journal of the
+coordinator, so every step it needed has already been executed, and a command with a number below the
+bound is always a repeat. The account does not execute it: while the slot of the number is not taken
+by a newer number it answers with the recorded result, after that with the refusal `stale`. The
+refusal `stale` is not the outcome of a step, and the client sends no `Done` for it. The bound is
+part of the event `Moved` and of the snapshot, so it survives the loss of a node and passivation. The
+client does not start a transfer whose numbers do not fit the window, so at most
+`window = maxOps DIV 3` (42) transfers are in flight at once; the length of the stream is not
+limited. There is one condition: finished transfers define the bound, so the transfer numbers come
+from one series — the clients of different nodes drive the same numbers, not each its own.
 
 A credit is refused when the balance of the destination would exceed `limit`; a debit when the
 balance of the source would fall below zero. A refused credit moves the saga to `refunding`, and a
@@ -121,7 +134,13 @@ The scenario `obxcluster` in steps:
    same storage.
 6. Waits for the result of every process and checks the sum, the absence of repeated events, the
    count of refusals, positive retry and loss counts, and that every repeated step after passivation
-   returns the recorded result and every balance follows the outcomes.
+   returns the recorded result or the refusal `stale` (in a stream of 24 transfers always the result)
+   and every balance follows the outcomes.
+
+`--obx-ops` sets the length of the stream:
+`tools/iso.sh tools/test-cluster.sh --only obxcluster --obx-ops 600` runs 600 transfers — 1800
+operation numbers, fourteen account windows — with the same split and kills; the lifetime limit of
+the processes grows with the number of transfers.
 
 ## 4. Adding and removing a node
 
@@ -142,15 +161,19 @@ The cluster of the example is fixed: five processes. A new node is added like th
    stays on the former five, and the new node works only as the owner of keys.
 
 Removing a node is the reverse order. The member of the membership service calls
-`RaftGrainMembership.Leave`; the record stays in the list with `alive = FALSE`, and the keys move to
+`RaftGrainMembership.Leave`; the record is deleted from the list, and the keys move to
 the live members. Then `RaftNode.RemoveServer` on both Raft clusters removes the voter. The storage
 of the removed node is deleted when it is no longer needed: a node that returns with the same number
 and the same storage joins the service again; for the Raft clusters it needs `AddServer` once more.
 
-The lease is the second way out. A node that stopped renewing its lease is dead for the others but
-stays in the list; its keys move. When it returns and renews the lease, the list marks it alive
-again, and the keys may return. An explicit `Leave` differs in that the node no longer joins and
-does not renew the lease itself.
+The lease is the second way out. A node that stopped renewing its lease is dead for the others; its
+keys move. The record stays in the list for another `purgeAfter` (the lease length by default): a node
+that returns within that time renews the lease, and the list marks it alive again. Later the cleanup
+command deletes the record; a node that returns after it gets `notFound` on renewal, joins again and
+receives a new incarnation number. In both cases the keys may return to it. An explicit `Leave`
+differs in that the node no longer joins and does not renew the lease itself. The list holds at most
+`maxMembers` (32) records at a time; the number of joins and leaves over the life of the service is
+not limited.
 
 `RaftGrainMembership.NewConfig` sets the lease parameters: `lease` is a term in milliseconds,
 `renewEvery` and `refreshEvery` are in ticks. In the example the lease is 4000 ms, renewal and list
@@ -169,9 +192,15 @@ cut off from the majority does not answer at all instead of returning stale stat
 is committed by a majority and applied on the leader. The loss of the leader after the answer does
 not cancel the entry: a majority holds it.
 
-**A repeat does not move money a second time.** The operation number in an account is part of the
-state: the account keeps the list of applied numbers and answers a repeat with the recorded result.
-This holds after a restart as well: the list is restored from the journal together with the balance.
+**A repeat does not move money a second time, however long the stream.** The operation number in an
+account is part of the state: the account keeps a window of 128 numbers and its lower bound. A repeat
+of a number it remembers is answered with the recorded result; a number below the bound that it has
+forgotten is refused (`stale`); only a new number inside the window is executed. The bound never
+decreases and rises only past finished transfers, so a forgotten number can never be needed. This
+holds after a restart as well: the window and the bound are restored from the journal together with
+the balance. The test `Obx_devCluster.TestLongStream` runs 2000 transfers (6000 numbers, 47 windows)
+with the answer of every debit lost, passivation and the loss of a node, and then repeats the first
+step of every transfer.
 
 **The sum is conserved.** A debit and a credit are two entries of one transfer; a refund cancels the
 debit when the credit was refused. An unfinished transfer is either not started or returns to its
@@ -192,23 +221,32 @@ repeated step after passivation, and a balance that follows the outcomes on ever
   nodes come from the membership service (`RaftGrainMembership.SetTransport`): leaving and lease
   expiry remove the certificate fingerprint and cut the node's links (scenario `lease`). There are
   no revocation lists (CRL/OCSP).
-- Delivery is at most once. The transport does not repeat a lost frame; the application does: the
-  client sends `Tick`, the coordinator sends the step again, the account recognises the operation
-  number. An application that makes no repeats simply loses a letter when a frame is lost.
+- The transport delivers at most once and does not repeat a lost frame — as in Erlang, Akka and
+  proto-actor (ADR 0041). In the example the application repeats: the client sends `Tick`, the
+  coordinator sends the step again, the account recognises the operation number. A link that needs
+  repeating until acknowledged without code of its own gets a pair of `ActorReliable` actors (the
+  [Actors.md](Actors.md) guide, section 10): numbers, repeats, dropping of duplicates, a bounded
+  window and a bounded number of repeats, and what could not be delivered returns to the owner.
+  Its memory is in RAM: it does not give "exactly once" across a receiver crash; that takes an
+  operation number in the target's journal, as the account has. The example does not use it.
 - The client does not know about a change of leader in advance: `RaftJournal` and `RaftMembership`
   move to the named leader and repeat the request themselves, but this is visible as a delay, not as
   an immediate refusal.
-- The membership service does not delete the records of removed and crashed participants; the list
-  grows up to `maxMembers`.
+- The membership holds at most 32 participants at a time (`RaftMembership.maxMembers`,
+  `ActorGrain.maxMembers`); the records of members that left or stopped renewing the lease are
+  deleted, so the number of joins and leaves over the life of the service is not limited.
 - `ActorGrain` does not coordinate placement itself: on a network split two copies of a key are
   possible. Only the copy that sees a majority of the journal writes; the second receives `conflict`
   or no answer. This is a property of `RaftJournal`, not of `ActorGrain`.
 - The start counter and the storage of the nodes are files of the run directory. A shared directory
   on two machines must be truly shared (or synchronised): otherwise a restart takes an old
   incarnation number and old capabilities.
-- An account remembers at most 128 operation numbers (`maxOps`). For the example's 24 transfers this
-  has room to spare; a long stream needs a snapshot that prunes the list or another memory of the
-  numbers.
+- The transfer numbers come from one series. The window of an account (128 numbers) is moved by the
+  lower bound — the first unfinished transfer as the client counts it; two independent series of
+  numbers on the same accounts would break the bound: one client would declare decided the numbers
+  another has not started yet. At most 42 transfers are in flight at once (`window`); a client
+  remembers the state of at most 4096 transfers (`maxTransfers`) — a limit of the example, not of the
+  account.
 
 ## 7. Two machines
 
@@ -245,7 +283,10 @@ The steps:
 The module `ObxCluster` is the application of the example. Its exports:
 
 - `accounts = 8`, `initial = 1000`, `limit = 1300` — accounts, initial balance and balance limit.
-- `maxTransfers = 64` — the limit on the number of transfers of a client.
+- `maxTransfers = 4096` — the limit on the number of transfers of a client.
+- `maxOps = 128`, `window = 42` — the window of operation numbers of an account and the number of
+  transfers in flight at once. `fresh`, `seen`, `stale`, `early` — the place of a number relative
+  to the window (`Account.Place(op, low)`).
 - `begun = 0`, `withdrawn = 1`, `done = 2`, `refunding = 3`, `refunded = 4`, `failed = 5` — the
   states of the coordinator.
 - `Plan(id, from, to, sum)` — the source account, the destination account and the sum of transfer
@@ -261,6 +302,11 @@ The module `ObxCluster` is the application of the example. Its exports:
 - `Active()`, `ActiveState()` — the current transfer of a sequential client and its state.
 - `Final(state)` — the state is final (`done`, `refunded`, `failed`).
 - `Do()` — a short run in one process: two nodes, a shared journal in memory, the loss of a node.
+- `Run(n, idle, verbose)` — the same run with `n` transfers; `idle > 0` passivates accounts and
+  coordinators. Pre: `0 < n <= maxTransfers` — 20, `idle >= 0` — 21. Post: `lastReport` is the
+  result (`NIL` — the run did not fit its time), `lastActivations` is the number of activations on
+  the client's node.
+- `mutations`, `mutNoWindow` — a mutation for tests: the account ignores the lower bound.
 
 The letters and events of the example (`Move`, `Begin`, `Cmd`, `Done`, `Step`, `Moved`) are in the
 source on the page [Obx/Docu/Cluster.md](../../Obx/Docu/Cluster.md); the scenarios and checks are

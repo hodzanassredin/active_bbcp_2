@@ -14,6 +14,10 @@ MODULE Actor_devCluster;
 	- raft — кластер RaftNode из N процессов плюс клиент; выборы, запись,
 	  kill -9 лидера, перевыборы, перезапуск узла с тем же хранилищем,
 	  согласие журналов;
+	- reliable — надёжная доставка ActorReliable между двумя процессами:
+	  kill -9 получателя при полном окне отправителя, его перезапуск,
+	  затем kill -9 и перезапуск отправителя; адресат видит каждое письмо
+	  один раз и по порядку;
 	- saga — сага ObxActor7 в трёх процессах: счета A и B, координатор C;
 	  kill -9 координатора посреди перевода, перезапуск, повтор шага из
 	  журнала;
@@ -33,7 +37,7 @@ MODULE Actor_devCluster;
 		CommStreams,
 		ActorCore, ActorRun, ActorNet, ActorNetTcp, ActorNetTls, ActorJournal, ActorFileJournal,
 		CryptoTLS,
-		ActorPersist, ActorGrain, ObxCluster,
+		ActorPersist, ActorGrain, ActorReliable, ObxCluster,
 		CasStore, KvLin, KvStore, KvDb,
 		Core := RaftCore, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
 		RaftMembership, RaftGrainMembership;
@@ -73,6 +77,7 @@ MODULE Actor_devCluster;
 		SecureEcho = POINTER TO RECORD (ActorCore.Actor) file: Name END;
 		Watcher = POINTER TO RECORD (ActorCore.Actor) END;
 		Sink = POINTER TO RECORD (ActorCore.Actor) END;
+		Tally = POINTER TO RECORD (ActorCore.Actor) END;	(* адресат сценария reliable *)
 
 		(* --- raft -------------------------------------------------------------- *)
 		Counter = POINTER TO RECORD (RaftSm.StateMachine) n: INTEGER END;
@@ -113,6 +118,9 @@ MODULE Actor_devCluster;
 		idx, n, tickMs: INTEGER;
 		serveMs: LONGINT;	(* предел жизни процесса-службы в прогоне *)
 		stop, finished: BOOLEAN;
+		(* reliable: что видел адресат этого процесса и связь отправителя *)
+		relGot, relFirst, relLast, relBad: INTEGER;
+		relRcv: ActorReliable.Receiver; relSnd: ActorReliable.Sender;
 		adrs: ARRAY maxRoles OF Addr; nadr: INTEGER;
 		t0: LONGINT;
 		pong, watchReason: INTEGER;
@@ -827,6 +835,106 @@ MODULE Actor_devCluster;
 		NetClose(t)
 	END RunReconnectClient;
 
+	(* --- надёжная доставка: получатель S и отправитель C ------------------------ *)
+
+	PROCEDURE (a: Tally) Receive (c: ActorCore.Context; m: ActorCore.Msg);
+	(* Письма связи должны идти подряд: любое другое число — дубль, пропуск
+	   или перестановка. *)
+	BEGIN
+		WITH m: Ping DO
+			IF relGot = 0 THEN relFirst := m.n
+			ELSIF m.n # relLast + 1 THEN INC(relBad)
+			END;
+			relLast := m.n; INC(relGot)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewTally (): ActorCore.Actor;
+		VAR a: Tally;
+	BEGIN NEW(a); RETURN a END NewTally;
+
+	PROCEDURE AddField (VAR s: ARRAY OF CHAR; IN key: ARRAY OF CHAR; x: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		IntToText(x, d); s := s + key + "=" + d + " "
+	END AddField;
+
+	PROCEDURE ReliableServerStat;
+	(* Состояние адресата — в файл S.got при каждой перемене. *)
+		VAR s, last: ARRAY 256 OF CHAR;
+	BEGIN
+		last := "";
+		WHILE ~stop DO
+			s := "";
+			AddField(s, "got", relGot); AddField(s, "first", relFirst); AddField(s, "last", relLast);
+			AddField(s, "bad", relBad); AddField(s, "dups", relRcv.duplicates); AddField(s, "gaps", relRcv.gaps);
+			AddField(s, "stale", relRcv.stale); AddField(s, "links", relRcv.links);
+			IF s # last THEN PutText("S.got", s); last := s$ END;
+			Tasks.Sleep(20)
+		END
+	END ReliableServerStat;
+
+	PROCEDURE RunReliableServer;
+		VAR t: Net; nd: ActorNet.Node; cap: ARRAY 256 OF CHAR; tally: ActorCore.Ref; d: Driver;
+	BEGIN
+		relGot := 0; relFirst := -1; relLast := -1; relBad := 0;
+		OpenNode("S", t, nd); PeerAll(t, "S");
+		tally := ActorCore.Spawn(NIL, ActorCore.NewProps(NewTally), "tally");
+		relRcv := ActorReliable.NewReceiver(nd, "r", tally);
+		ActorNet.Export(nd, relRcv.ref, cap);
+		PutText("S.cap", cap);
+		NEW(d); d.body := ReliableServerStat; Tasks.Start(d);
+		PutText("S.ready", "1");
+		Serve;
+		NetClose(t)
+	END RunReliableServer;
+
+	PROCEDURE ReliableClientStat;
+		VAR s: ARRAY 256 OF CHAR;
+	BEGIN
+		s := "";
+		AddField(s, "accepted", relSnd.accepted); AddField(s, "acked", relSnd.acked);
+		AddField(s, "resent", relSnd.resent); AddField(s, "undelivered", relSnd.undelivered);
+		AddField(s, "pending", relSnd.pending); AddField(s, "epoch", relSnd.epoch);
+		PutText("C.stat", s)
+	END ReliableClientStat;
+
+	PROCEDURE ReliableBody;
+	(* Пачка k — письма с номерами FROM + (k - 1) * BATCH ...; пачку шлём,
+	   когда сценарий положил файл batch<k>. *)
+		VAR cap: ARRAY 256 OF CHAR; d: ARRAY 16 OF CHAR; remote: ActorCore.Ref; p: Ping;
+			from, batch, k, i: INTEGER; at: LONGINT;
+	BEGIN
+		WHILE ~Exists("S.cap") & ~stop DO Tasks.Sleep(10) END;
+		GetText("S.cap", cap);
+		remote := ActorNet.Import(ndQ, cap);
+		from := GetInt("FROM", 0); batch := GetInt("BATCH", 100);
+		relSnd := ActorReliable.NewSender(ndQ, "s", remote, NIL, GetInt("WINDOW", 128), 4, MAX(INTEGER), 25);
+		k := 1; at := 0;
+		WHILE ~stop DO
+			IntToText(k, d);
+			IF Exists("batch" + d) THEN
+				FOR i := 0 TO batch - 1 DO
+					NEW(p); p.n := from + (k - 1) * batch + i; p.tag := "";
+					ActorReliable.Send(relSnd, p, NIL)
+				END;
+				INC(k)
+			END;
+			IF Services.Ticks() - at >= 50 THEN ReliableClientStat; at := Services.Ticks() END;
+			Tasks.Sleep(10)
+		END
+	END ReliableBody;
+
+	PROCEDURE RunReliableClient;
+		VAR t: Net; d: Driver;
+	BEGIN
+		OpenNode("C", t, ndQ); PeerAll(t, "C");
+		NEW(d); d.body := ReliableBody; Tasks.Start(d);
+		Serve;
+		NetClose(t)
+	END RunReliableClient;
+
 	(* --- защищённый канал: приёмник и отправители ------------------------------ *)
 
 	PROCEDURE TlsText (net: Net; OUT text: ARRAY OF CHAR);
@@ -1504,6 +1612,33 @@ MODULE Actor_devCluster;
 		END
 	END Handle;
 
+	(* Снимок: воплощение уходит с узла (простой, смена владельца) и
+	   поднимается из снимка; без Restore остаток и номера операций пропали бы. *)
+	PROCEDURE (a: GrainAcct) Externalize- (VAR wr: Stores.Writer);
+		VAR i: INTEGER;
+	BEGIN
+		wr.WriteVersion(0); wr.WriteInt(a.balance); wr.WriteInt(a.n);
+		FOR i := 0 TO LEN(a.ops) - 1 DO wr.WriteLong(a.ops[i]) END
+	END Externalize;
+
+	PROCEDURE (a: GrainAcct) Internalize- (VAR rd: Stores.Reader);
+		VAR v, i: INTEGER;
+	BEGIN
+		rd.ReadVersion(0, 0, v); IF rd.cancelled THEN RETURN END;
+		rd.ReadInt(a.balance); rd.ReadInt(a.n);
+		FOR i := 0 TO LEN(a.ops) - 1 DO rd.ReadLong(a.ops[i]) END
+	END Internalize;
+
+	PROCEDURE (a: GrainAcct) Restore (s: Stores.Store);
+		VAR i: INTEGER;
+	BEGIN
+		WITH s: GrainAcct DO
+			a.balance := s.balance; a.n := s.n;
+			FOR i := 0 TO LEN(a.ops) - 1 DO a.ops[i] := s.ops[i] END
+		ELSE
+		END
+	END Restore;
+
 	PROCEDURE (a: GrainAcct) Persisted (c: ActorCore.Context; e: ActorPersist.Event);
 		VAR r: GrainBalance;
 	BEGIN
@@ -1736,6 +1871,10 @@ MODULE Actor_devCluster;
 		IF joined THEN s := s + " joined=1" ELSE s := s + " joined=0" END;
 		IntToText(RaftGrainMembership.Errors(memCfg), x); s := s + " errors=" + x;
 		IntToText(lists, x); s := s + " lists=" + x;
+		(* движение воплощений: поднято, ушло из-за смены владельца, сейчас на узле *)
+		IntToText(memCl.activations, x); s := s + " acts=" + x;
+		IntToText(memCl.migrations, x); s := s + " migr=" + x;
+		IntToText(memCl.active, x); s := s + " active=" + x;
 		PutText(role + ".status", s)
 	END WriteGrainStatus;
 
@@ -1957,11 +2096,15 @@ MODULE Actor_devCluster;
 
 	PROCEDURE MemDeposit (gr: ActorCore.Ref; op, sum: INTEGER; ms: LONGINT): BOOLEAN;
 	(* Вклад в текущий ключ: ответ — баланс этого ключа, не меньше суммы вкладов. *)
-		VAR bal: INTEGER;
+		VAR bal: INTEGER; s: ARRAY 96 OF CHAR; x: ARRAY 16 OF CHAR;
 	BEGIN
 		IF ~GrainDeposit(gr, op, sum, bal, ms) THEN RETURN FALSE END;
 		INC(memExpect, sum);
-		IF bal # memExpect THEN PutText("driver.fail", "balance"); RETURN FALSE END;
+		IF bal # memExpect THEN	(* причина отдельным файлом: driver.fail перепишет вызывающий *)
+			IntToText(op, x); s := "op=" + x; IntToText(bal, x); s := s + " bal=" + x;
+			IntToText(memExpect, x); s := s + " expect=" + x;
+			PutText("driver.balance", s); PutText("driver.fail", "balance"); RETURN FALSE
+		END;
 		INC(memBalance, sum);
 		RETURN TRUE
 	END MemDeposit;
@@ -2258,6 +2401,7 @@ MODULE Actor_devCluster;
 			t := t + " coordRetries="; IntToText(m.coordRetries, d); t := t + d;
 			t := t + " verified="; IntToText(m.verified, d); t := t + d;
 			t := t + " verifyBad="; IntToText(m.verifyBad, d); t := t + d;
+			t := t + " stale="; IntToText(m.stale, d); t := t + d;
 			t := t + " losses="; IntToText(m.losses, d); t := t + d;
 			IF m.conserved THEN t := t + " conserved=1" ELSE t := t + " conserved=0" END;
 			IF m.good THEN t := t + " good=1" ELSE t := t + " good=0" END;
@@ -2392,6 +2536,7 @@ MODULE Actor_devCluster;
 		GetPar("DIR", dir); GetPar("ROLE", role); GetPar("SCENARIO", scenario);
 		GetPar("CERTDIR", certDir); secure := GetInt("TLS", 0) # 0;
 		serveMs := 120000; IF secure THEN serveMs := 600000 END;
+		serveMs := GetInt("SERVE", SHORT(serveMs));	(* длинный поток obxcluster живёт дольше *)
 		idx := GetInt("IDX", 0); n := GetInt("N", 0); tickMs := GetInt("TICK", 20);
 		leaseMode := scenario = "lease";
 		burst := GetInt("BURST", 300);
@@ -2416,6 +2561,8 @@ MODULE Actor_devCluster;
 			IF role = "E" THEN RunEcho ELSIF role = "Q" THEN RunAsker END
 		ELSIF scenario = "reconnect" THEN
 			IF role = "S" THEN RunReconnectServer ELSE RunReconnectClient END
+		ELSIF scenario = "reliable" THEN
+			IF role = "S" THEN RunReliableServer ELSE RunReliableClient END
 		ELSIF scenario = "secure" THEN
 			IF (role = "E") OR (role = "E2") THEN RunSecureVictim ELSE RunSecureSender END
 		ELSIF scenario = "raft" THEN

@@ -18,6 +18,12 @@ MODULE RaftGrainMembership;
 	отвергаются. Отпечаток сверяет транспорт, поэтому ключ вступления
 	обязан быть отпечатком сертификата узла — его так и выдаёт владелец.
 
+	Уборка: запись участника, чья аренда истекла purgeAfter назад, удаляет
+	из службы команда Purge. Её шлёт живой участник с наименьшим номером в
+	применённом списке — один, а не все сразу; если он сам пропадёт,
+	следующий список назначит другого. Вернувшийся участник получает на
+	продление notFound и вступает заново, с новым воплощением.
+
 	Часы: tickMs > 0 — свои (Services), tickMs = 0 — тики шлёт владелец
 	(RaftGrainMembership.Tick), так идут детерминированные прогоны. *)
 
@@ -25,12 +31,13 @@ MODULE RaftGrainMembership;
 		Core := RaftCore;
 
 	CONST
-		joinTag = 1; renewTag = 2; listTag = 3; leaveTag = 4;	(* метки запросов (Result.kind) *)
+		joinTag = 1; renewTag = 2; listTag = 3; leaveTag = 4; purgeTag = 5;	(* метки запросов (Result.kind) *)
 		(** переключатели мутаций — только для тестов *)
 		mutIgnoreList* = 0;	(** ответ List не применяется *)
 		mutAllAlive* = 1;	(** все записи списка считаются живыми *)
 		mutNoJoin* = 2;	(** вступление не начинается *)
 		mutNoRenew* = 3;	(** аренда не продлевается *)
+		mutNoPurge* = 4;	(** команда уборки не шлётся *)
 
 	TYPE
 		Bytes = Core.Bytes;
@@ -44,7 +51,9 @@ MODULE RaftGrainMembership;
 			now, lists, applied, members, errors: INTEGER;
 			last: RaftMembership.Members;	(* последний применённый список *)
 			joined, left: BOOLEAN;
-			joinPending, renewPending, listPending: BOOLEAN;
+			leaving: BOOLEAN;	(* Leave отправлен: запись удалена или вот-вот будет, заново не вступать *)
+			joinPending, renewPending, listPending, purgePending: BOOLEAN;
+			purges: INTEGER;
 			clock: Clock
 		END;
 
@@ -59,6 +68,7 @@ MODULE RaftGrainMembership;
 			lease*: INTEGER;	(** длина аренды в тиках *)
 			renewEvery*, refreshEvery*: INTEGER;	(** тиков между Renew и List *)
 			tickMs*: INTEGER;	(** > 0 — свои часы; 0 — тики шлёт владелец *)
+			purgeAfter*: INTEGER;	(** запись убирается через столько после конца аренды; < 0 — не убирать *)
 			tls-: ActorNetTls.Net;	(** канал узла: состав ведёт список допущенных; NIL — не TLS *)
 			actor-: Node
 		END;
@@ -115,11 +125,31 @@ MODULE RaftGrainMembership;
 		a.listPending := TRUE
 	END SendList;
 
+	PROCEDURE MaybePurge (a: Node; list: RaftMembership.Members);
+	(* Уборку шлёт живой участник с наименьшим номером, и только когда в
+	   списке есть запись, чья аренда истекла purgeAfter назад. *)
+		VAR i, low: INTEGER; due: BOOLEAN; body: Bytes;
+	BEGIN
+		IF (a.cfg.purgeAfter < 0) OR a.purgePending OR a.left OR (mutNoPurge IN mutations) THEN RETURN END;
+		low := MAX(INTEGER); due := FALSE;
+		FOR i := 0 TO list.n - 1 DO
+			IF list.m[i].alive THEN
+				IF list.m[i].id < low THEN low := list.m[i].id END
+			ELSIF list.m[i].leaseUntil <= time - a.cfg.purgeAfter THEN due := TRUE
+			END
+		END;
+		IF due & (low = a.cfg.id) THEN
+			body := RaftMembership.PurgeCmd(time, a.cfg.purgeAfter);
+			RaftMembership.Submit(a.cfg.ms, TRUE, purgeTag, body, a.cfg.ref);
+			a.purgePending := TRUE
+		END
+	END MaybePurge;
+
 	PROCEDURE (a: Node) OnTick (c: ActorCore.Context), NEW;
 	BEGIN
 		INC(a.now);
 		IF a.cfg.ms.tickMs = 0 THEN RaftMembership.Tick(a.cfg.ms) END;
-		IF ~a.left & ~a.joined & ~a.joinPending & ~(mutNoJoin IN mutations) THEN SendJoin(a)
+		IF ~a.left & ~a.leaving & ~a.joined & ~a.joinPending & ~(mutNoJoin IN mutations) THEN SendJoin(a)
 		ELSIF a.joined & ~a.left THEN
 			IF (a.cfg.renewEvery > 0) & (a.now MOD a.cfg.renewEvery = 0) & ~a.renewPending & ~(mutNoRenew IN mutations) THEN SendRenew(a) END;
 			IF (a.cfg.refreshEvery > 0) & (a.now MOD a.cfg.refreshEvery = 0) & ~a.listPending THEN SendList(a) END
@@ -213,12 +243,16 @@ MODULE RaftGrainMembership;
 			a.renewPending := FALSE;
 			IF r.res # RaftMembership.ok THEN a.joined := FALSE END
 		ELSIF r.kind = leaveTag THEN
+			a.leaving := FALSE;
 			IF r.res = RaftMembership.ok THEN a.left := TRUE; a.joined := FALSE END
+		ELSIF r.kind = purgeTag THEN
+			a.purgePending := FALSE;
+			IF r.res = RaftMembership.ok THEN INC(a.purges) END
 		ELSIF r.kind = listTag THEN
 			a.listPending := FALSE;
 			IF (r.res = RaftMembership.ok) & (r.data # NIL) & ~(mutIgnoreList IN mutations) THEN
 				res := RaftMembership.DecodeList(r.data, list);
-				IF res = RaftMembership.ok THEN a.Apply(list) END
+				IF res = RaftMembership.ok THEN a.Apply(list); MaybePurge(a, list) END
 			END
 		END
 	END OnResult;
@@ -252,7 +286,8 @@ MODULE RaftGrainMembership;
 		IN key: ARRAY OF BYTE; keyLen, lease, renewEvery, refreshEvery, tickMs: INTEGER): Config;
 	(** Пред: id >= 0 — 20; cl, ms # NIL — 21; 0 <= keyLen <= LEN(key) — 22;
 		lease > 0, renewEvery > 0, refreshEvery > 0 — 23. Пост: устройство
-		участника; ключ копируется. *)
+		участника; ключ копируется; purgeAfter = lease — запись убирается
+		через две аренды молчания. *)
 		VAR cfg: Config; i: INTEGER;
 	BEGIN
 		ASSERT(id >= 0, 20); ASSERT((cl # NIL) & (ms # NIL), 21);
@@ -261,6 +296,7 @@ MODULE RaftGrainMembership;
 		NEW(cfg); cfg.id := id; cfg.cl := cl; cfg.ms := ms;
 		NEW(cfg.key, MAX(keyLen, 1)); FOR i := 0 TO keyLen - 1 DO cfg.key[i] := key[i] END; cfg.keyLen := keyLen;
 		cfg.lease := lease; cfg.renewEvery := renewEvery; cfg.refreshEvery := refreshEvery; cfg.tickMs := tickMs;
+		cfg.purgeAfter := lease;
 		RETURN cfg
 	END NewConfig;
 
@@ -296,6 +332,7 @@ MODULE RaftGrainMembership;
 	BEGIN
 		ASSERT(cfg # NIL, 20);
 		IF cfg.ref # NIL THEN
+			IF cfg.actor # NIL THEN cfg.actor.leaving := TRUE END;
 			body := RaftMembership.LeaveCmd(cfg.id);
 			RaftMembership.Submit(cfg.ms, TRUE, leaveTag, body, cfg.ref)
 		END
@@ -322,6 +359,13 @@ MODULE RaftGrainMembership;
 		ASSERT(cfg # NIL, 20);
 		IF cfg.actor = NIL THEN RETURN NIL ELSE RETURN cfg.actor.last END
 	END List;
+
+	PROCEDURE Purges* (cfg: Config): INTEGER;
+	(** Пост: сколько команд уборки этого участника служба приняла. *)
+	BEGIN
+		ASSERT(cfg # NIL, 20);
+		IF cfg.actor = NIL THEN RETURN 0 ELSE RETURN cfg.actor.purges END
+	END Purges;
 
 	PROCEDURE Status* (cfg: Config; OUT joined: BOOLEAN; OUT now, members, lists: INTEGER);
 	(** Наблюдение: вступил ли узел, его тик, размер последнего списка и

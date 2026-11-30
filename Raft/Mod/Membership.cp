@@ -2,14 +2,24 @@ MODULE RaftMembership;
 (** Служба состава: список участников кластера в журнале Raft.
 
 	Автомат состояний (Machine) хранит записи участников: номер, адрес
-	(пропуск ActorNet.Export хозяина), открытый ключ, срок аренды и время
-	вступления. Вступление, выход и продление аренды — команды журнала
-	(записи Raft), поэтому список одинаков на всех узлах службы и
-	переживает перезапуск в снимке. Живость — аренда: участник продлевает
-	её командой Renew, а List считает живым того, у кого
-	leaseUntil > now; now передаёт спрашивающий. Время в командах и
+	(пропуск ActorNet.Export хозяина), открытый ключ, срок аренды, время
+	вступления и номер воплощения. Вступление, выход, продление аренды и
+	уборка — команды журнала (записи Raft), поэтому список одинаков на
+	всех узлах службы и переживает перезапуск в снимке. Живость — аренда:
+	участник продлевает её командой Renew, а List считает живым того, у
+	кого leaseUntil > now; now передаёт спрашивающий. Время в командах и
 	запросах — число самого отправителя (тики водителя или мс), поэтому
 	автомат детерминирован: одинаковые байты дают одинаковое состояние.
+
+	Список не растёт без конца. Выход (Leave) удаляет запись сразу;
+	запись участника, чья аренда истекла не меньше grace назад, удаляет
+	команда уборки (Purge) — её шлёт любой участник, время и grace стоят
+	в команде. maxMembers ограничивает число записей одновременно, а не
+	число вступлений за жизнь службы. Вступление участника, записи
+	которого нет, создаёт запись с новым номером воплощения inc (счётчик
+	вступлений автомата): вернувшийся после выхода или уборки участник
+	отличим от прежнего. Продление для удалённой записи отвечает
+	notFound, и участник вступает заново.
 
 	Ключ сейчас только хранится: проверка подписи и сертификаты — этап 5,
 	шифрование здесь не делается.
@@ -31,7 +41,7 @@ MODULE RaftMembership;
 	CONST
 		maxMembers* = 32;
 		addrLen* = 256;
-		opJoin = 1; opLeave = 2; opRenew = 3;	(* команды журнала *)
+		opJoin = 1; opLeave = 2; opRenew = 3; opPurge = 4;	(* команды журнала *)
 		qList = 1;	(* чтение *)
 		(** итог *)
 		ok* = 0;
@@ -44,6 +54,9 @@ MODULE RaftMembership;
 		mutNoExpire* = 1;	(** живость не смотрит на аренду *)
 		mutNoJoin* = 2;	(** вступление не меняет состав *)
 		mutNoRenew* = 3;	(** продление не двигает срок аренды *)
+		mutNoPurge* = 4;	(** уборка не удаляет записи с истёкшей арендой *)
+		mutKeepLeft* = 5;	(** выход оставляет запись в списке мёртвой *)
+		mutSameInc* = 6;	(** повторное вступление получает прежний номер воплощения *)
 
 	TYPE
 		Bytes = Core.Bytes;
@@ -55,8 +68,9 @@ MODULE RaftMembership;
 			id*: INTEGER;
 			addr*: Addr;
 			key*: Bytes;
-			active*: BOOLEAN;	(** не вышел из состава *)
-			alive*: BOOLEAN;	(** в ответе List: active и аренда не истекла *)
+			active*: BOOLEAN;	(** не вышел из состава (вышедшего оставляет только порча mutKeepLeft) *)
+			alive*: BOOLEAN;	(** в ответе List: аренда не истекла *)
+			inc*: LONGINT;	(** воплощение: номер вступления, создавшего запись *)
 			joined*: LONGINT;	(** время вступления *)
 			leaseUntil*: LONGINT	(** аренда: жив, пока leaseUntil > now *)
 		END;
@@ -70,7 +84,8 @@ MODULE RaftMembership;
 		(** Автомат состояний службы. *)
 		Machine* = POINTER TO RECORD (RaftSm.StateMachine)
 			m: ARRAY maxMembers OF Member;
-			n: INTEGER
+			n: INTEGER;
+			joins: LONGINT	(* вступлений, создавших запись: источник номеров воплощений *)
 		END;
 
 		Buf = RECORD b: Bytes; n: INTEGER END;
@@ -217,6 +232,15 @@ MODULE RaftMembership;
 		f.b := NIL; f.n := 0; Put(f, opRenew, 1); Put(f, id, 4); Put(f, now, 8); Put(f, lease, 8); RETURN Done(f)
 	END RenewCmd;
 
+	PROCEDURE PurgeCmd* (now, grace: LONGINT): Bytes;
+	(** Пред: grace >= 0 — 20. Пост: тело команды уборки: удалить записи,
+		чья аренда истекла не меньше grace назад (leaseUntil <= now - grace). *)
+		VAR f: Buf;
+	BEGIN
+		ASSERT(grace >= 0, 20);
+		f.b := NIL; f.n := 0; Put(f, opPurge, 1); Put(f, now, 8); Put(f, grace, 8); RETURN Done(f)
+	END PurgeCmd;
+
 	PROCEDURE ListQuery* (now: LONGINT): Bytes;
 	(** Пост: тело запроса списка на время now. *)
 		VAR f: Buf;
@@ -247,8 +271,17 @@ MODULE RaftMembership;
 		dst[i] := 0X
 	END CopyAddr;
 
+	PROCEDURE Remove (m: Machine; i: INTEGER);
+	(* убрать запись i; порядок остальных сохраняется, поэтому список на
+	   всех узлах службы один и тот же *)
+		VAR k: INTEGER;
+	BEGIN
+		FOR k := i TO m.n - 2 DO m.m[k] := m.m[k + 1] END;
+		DEC(m.n); m.m[m.n].key := NIL
+	END Remove;
+
 	PROCEDURE (m: Machine) Apply* (index: INTEGER; IN cmd: ARRAY OF BYTE; beg, len: INTEGER): Bytes;
-	(* Применить команду: вступление, выход или продление аренды. *)
+	(* Применить команду: вступление, выход, продление аренды или уборку. *)
 		VAR r: Rd; op, res, i, id, klen: INTEGER; addr: Addr; key: Bytes; now, lease: LONGINT; b: Bytes;
 	BEGIN
 		IF len < 1 THEN RETURN ByteRes(corrupt) END;
@@ -263,12 +296,17 @@ MODULE RaftMembership;
 			IF ~r.ok OR (id < 0) THEN RETURN ByteRes(corrupt) END;
 			IF mutNoJoin IN mutations THEN RETURN ByteRes(ok) END;
 			i := Find(m, id);
+			IF (i >= 0) & ~m.m[i].active THEN	(* вышедший (только с порчей mutKeepLeft): запись заново *)
+				Remove(m, i); i := -1
+			END;
 			IF i >= 0 THEN
-				m.m[i].active := TRUE; CopyAddr(addr, m.m[i].addr); m.m[i].key := key;
+				CopyAddr(addr, m.m[i].addr); m.m[i].key := key;
 				m.m[i].leaseUntil := now + lease; res := ok
 			ELSIF m.n >= maxMembers THEN res := full
 			ELSE
 				i := m.n; m.m[i].id := id; CopyAddr(addr, m.m[i].addr); m.m[i].key := key;
+				INC(m.joins); m.m[i].inc := m.joins;
+				IF mutSameInc IN mutations THEN m.m[i].inc := 1 END;
 				m.m[i].active := TRUE; m.m[i].joined := now; m.m[i].leaseUntil := now + lease;
 				INC(m.n); res := ok
 			END;
@@ -279,8 +317,9 @@ MODULE RaftMembership;
 			IF ~r.ok THEN RETURN ByteRes(corrupt) END;
 			IF mutNoLeave IN mutations THEN RETURN ByteRes(ok) END;
 			i := Find(m, id);
-			IF i < 0 THEN res := notFound
-			ELSE m.m[i].active := FALSE; m.m[i].leaseUntil := 0; res := ok
+			IF (i < 0) OR ~m.m[i].active THEN res := notFound
+			ELSIF mutKeepLeft IN mutations THEN m.m[i].active := FALSE; m.m[i].leaseUntil := 0; res := ok
+			ELSE Remove(m, i); res := ok
 			END;
 			RETURN ByteRes(res)
 		ELSIF op = opRenew THEN
@@ -293,6 +332,17 @@ MODULE RaftMembership;
 			ELSE m.m[i].leaseUntil := now + lease; res := ok
 			END;
 			RETURN ByteRes(res)
+		ELSIF op = opPurge THEN
+			IF len < 1 + 8 + 8 THEN RETURN ByteRes(corrupt) END;
+			now := Get(r, 8); lease := Get(r, 8);	(* lease здесь — grace *)
+			IF ~r.ok OR (lease < 0) THEN RETURN ByteRes(corrupt) END;
+			IF ~(mutNoPurge IN mutations) THEN
+				i := 0;
+				WHILE i < m.n DO
+					IF m.m[i].leaseUntil <= now - lease THEN Remove(m, i) ELSE INC(i) END
+				END
+			END;
+			RETURN ByteRes(ok)
 		END;
 		RETURN ByteRes(corrupt)
 	END Apply;
@@ -300,9 +350,9 @@ MODULE RaftMembership;
 	PROCEDURE (m: Machine) Snapshot* (): Bytes;
 		VAR f: Buf; i: INTEGER;
 	BEGIN
-		f.b := NIL; f.n := 0; Put(f, 1, 4); Put(f, m.n, 4);
+		f.b := NIL; f.n := 0; Put(f, 2, 4); Put(f, m.n, 4); Put(f, m.joins, 8);
 		FOR i := 0 TO m.n - 1 DO
-			Put(f, m.m[i].id, 4); Put(f, m.m[i].joined, 8); Put(f, m.m[i].leaseUntil, 8);
+			Put(f, m.m[i].id, 4); Put(f, m.m[i].inc, 8); Put(f, m.m[i].joined, 8); Put(f, m.m[i].leaseUntil, 8);
 			IF m.m[i].active THEN Put(f, 1, 1) ELSE Put(f, 0, 1) END;
 			PutStr(f, m.m[i].addr);
 			IF m.m[i].key = NIL THEN Put(f, 0, 4) ELSE PutBytes(f, m.m[i].key^, LEN(m.m[i].key^)) END
@@ -313,19 +363,21 @@ MODULE RaftMembership;
 	PROCEDURE (m: Machine) Restore* (b: Bytes);
 		VAR r: Rd; i, n, ver, klen: INTEGER; key: Bytes; addr: Addr; act: INTEGER;
 	BEGIN
-		m.n := 0;
+		m.n := 0; m.joins := 0;
 		IF b = NIL THEN RETURN END;
 		Open(r, b, 0, LEN(b^)); ver := SHORT(Get(r, 4)); n := SHORT(Get(r, 4));
-		IF ~r.ok OR (ver # 1) OR (n < 0) OR (n > maxMembers) THEN m.n := 0; RETURN END;
+		IF ~r.ok OR (ver # 2) OR (n < 0) OR (n > maxMembers) THEN RETURN END;
+		m.joins := Get(r, 8);
 		i := 0;
 		WHILE r.ok & (i < n) DO
-			m.m[i].id := SHORT(Get(r, 4)); m.m[i].joined := Get(r, 8); m.m[i].leaseUntil := Get(r, 8);
+			m.m[i].id := SHORT(Get(r, 4)); m.m[i].inc := Get(r, 8);
+			m.m[i].joined := Get(r, 8); m.m[i].leaseUntil := Get(r, 8);
 			act := SHORT(Get(r, 1)); GetStr(r, addr); GetBytes(r, key, klen);
 			IF r.ok THEN
 				m.m[i].active := act # 0; CopyAddr(addr, m.m[i].addr); m.m[i].key := key; INC(i)
 			END
 		END;
-		IF r.ok THEN m.n := n ELSE m.n := 0 END
+		IF r.ok THEN m.n := n ELSE m.n := 0; m.joins := 0 END
 	END Restore;
 
 	PROCEDURE (m: Machine) Query* (IN q: ARRAY OF BYTE; len: INTEGER): Bytes;
@@ -342,7 +394,7 @@ MODULE RaftMembership;
 			END;
 			Put(f, m.m[i].id, 4);
 			IF alive THEN Put(f, 1, 1) ELSE Put(f, 0, 1) END;
-			Put(f, m.m[i].joined, 8); Put(f, m.m[i].leaseUntil, 8);
+			Put(f, m.m[i].inc, 8); Put(f, m.m[i].joined, 8); Put(f, m.m[i].leaseUntil, 8);
 			PutStr(f, m.m[i].addr);
 			IF m.m[i].key = NIL THEN Put(f, 0, 4) ELSE PutBytes(f, m.m[i].key^, LEN(m.m[i].key^)) END
 		END;
@@ -360,7 +412,7 @@ MODULE RaftMembership;
 		i := 0;
 		WHILE r.ok & (i < n) DO
 			members.m[i].id := SHORT(Get(r, 4)); alive := SHORT(Get(r, 1));
-			members.m[i].joined := Get(r, 8); members.m[i].leaseUntil := Get(r, 8);
+			members.m[i].inc := Get(r, 8); members.m[i].joined := Get(r, 8); members.m[i].leaseUntil := Get(r, 8);
 			GetStr(r, addr); GetBytes(r, key, klen);
 			IF r.ok THEN
 				members.m[i].alive := alive # 0; CopyAddr(addr, members.m[i].addr);

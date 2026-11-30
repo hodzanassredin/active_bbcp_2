@@ -20,7 +20,12 @@ MODULE ActorGrain;
 	следующим тиком.
 
 	Член, чей хозяин пропал (Terminated с byNodeLoss), считается мёртвым,
-	его ключи размещаются среди живых; возврат — Rejoin. Согласования
+	его ключи размещаются среди живых; возврат — Rejoin. Потерю связи узел
+	видел сам, а служба состава числит такого члена живым, пока не истекла
+	его аренда. Поэтому список службы (ApplyMembers) его не оживляет:
+	хозяин шлёт хозяину пропавшего пробу и оживляет члена по ответу. Иначе
+	каждый список возвращал бы ключи мёртвому узлу до конца аренды: письма
+	им пропадали бы, а воплощения уходили бы с живого владельца. Согласования
 	нет: при разделении сети возможны два воплощения. Воплощение —
 	persist-актор с fresh: перед каждым письмом оно сверяет seq с концом
 	потока (Last) и догоняет его, поэтому две копии пишут по очереди, а
@@ -39,6 +44,10 @@ MODULE ActorGrain;
 		mutNoRejoin* = 2;	(** вернувшийся член не оживает *)
 		mutLinearFind* = 3;	(** поиск воплощения перебором списка, не хеш-таблицей *)
 		mutNoMigrate* = 4;	(** воплощение ключа, сменившего владельца, остаётся у прежнего *)
+		mutNoReuse* = 5;	(** место мёртвого члена не отдаётся новому *)
+		mutTrustList* = 6;	(** список службы оживляет члена, потерю связи с которым узел видел сам *)
+		mutKeepWanted* = 7;	(** список без члена не отменяет ожидание ответа на пробу *)
+		mutAnyAck* = 8;	(** ответ на пробу принимается без сверки номера потери *)
 		(* начальное число корзин таблицы воплощений; растёт вдвое *)
 		hashMin = 256;
 
@@ -56,6 +65,9 @@ MODULE ActorGrain;
 			name: Name;
 			host: ActorCore.Ref;
 			alive: BOOLEAN;
+			lost: BOOLEAN;	(* связь с хозяином потеряна (byNodeLoss): оживает по ответу на пробу *)
+			wanted: BOOLEAN;	(* служба числит живым: ответ на пробу оживит *)
+			losses: INTEGER;	(* номер потери связи: проба несёт его, ответ с прежним номером не оживляет *)
 			id: INTEGER;	(** номер узла в службе состава; -1 — не из службы *)
 			key: ActorJournal.Bytes	(** открытый ключ узла (проверка — этап 5) *)
 		END;
@@ -85,6 +97,9 @@ MODULE ActorGrain;
 		TickMsg = POINTER TO RECORD (ActorCore.Msg) END;
 		Passivate = POINTER TO RECORD (ActorCore.Msg) END;
 		WatchHost = POINTER TO RECORD (ActorCore.Msg) i: INTEGER END;
+		ProbeHost = POINTER TO RECORD (ActorCore.Msg) i: INTEGER END;	(* хозяину: спросить хозяина члена i *)
+		Hello = POINTER TO RECORD (ActorNet.Msg) n: INTEGER END;	(* проба: хозяин на связи? n — номер потери у спросившего *)
+		HelloAck = POINTER TO RECORD (ActorNet.Msg) n: INTEGER END;	(* ответ с тем же номером *)
 
 		Held = POINTER TO RECORD e: Envelope; sender: ActorCore.Ref; next: Held END;
 
@@ -270,16 +285,44 @@ MODULE ActorGrain;
 			END
 		ELSIF t.reason = ActorCore.byNodeLoss THEN
 			FOR i := 0 TO h.cl.n - 1 DO
-				IF h.cl.m[i].host = t.who THEN h.cl.m[i].alive := FALSE END
+				IF h.cl.m[i].host = t.who THEN	(* и повторная потеря, пока ждём ответа на пробу *)
+					h.cl.m[i].alive := FALSE; h.cl.m[i].lost := TRUE; INC(h.cl.m[i].losses)
+				END
 			END
 		END
 	END Ended;
 
+	PROCEDURE (h: Host) Answered (c: ActorCore.Context; from: ActorCore.Ref; n: INTEGER), NEW;
+	(* Хозяин узла from ответил на пробу номер n: связь есть. Член, которого
+	   служба числит живым, снова живой и наблюдается; ключи, вернувшиеся к
+	   нему, уходят с этого узла. Ответ на пробу, посланную до последней
+	   потери связи, ничего не значит: отвечавший с тех пор пропал. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF from = NIL THEN RETURN END;
+		FOR i := 1 TO h.cl.n - 1 DO
+			IF h.cl.m[i].lost & (h.cl.m[i].name = from.node)
+					& ((n = h.cl.m[i].losses) OR (mutAnyAck IN mutations)) THEN
+				h.cl.m[i].lost := FALSE;
+				IF h.cl.m[i].wanted & ~h.cl.m[i].alive THEN
+					h.cl.m[i].alive := TRUE; c.Watch(h.cl.m[i].host); h.Rebalance
+				END
+			END
+		END
+	END Answered;
+
 	PROCEDURE (h: Host) Receive (c: ActorCore.Context; m: ActorCore.Msg);
-		VAR x: Act; i: INTEGER;
+		VAR x: Act; i: INTEGER; q: Hello; a: HelloAck;
 	BEGIN
 		WITH m: Envelope DO h.Deliver(c, m, c.Sender())
 		| m: ActorCore.Terminated DO h.Ended(c, m)
+		| m: ProbeHost DO
+			IF (m.i < h.cl.n) & h.cl.m[m.i].lost THEN
+				c.Watch(h.cl.m[m.i].host);	(* потеря связи, пока ждём ответа, придёт сюда же *)
+				NEW(q); q.n := h.cl.m[m.i].losses; c.Tell(h.cl.m[m.i].host, q)
+			END
+		| m: Hello DO NEW(a); a.n := m.n; c.Respond(a)
+		| m: HelloAck DO h.Answered(c, c.Sender(), m.n)
 		| m: WatchHost DO
 			c.Watch(h.cl.m[m.i].host);
 			h.Rebalance	(* член вступил или вернулся: часть ключей теперь его *)
@@ -331,6 +374,18 @@ MODULE ActorGrain;
 
 	(* --- конверт ------------------------------------------------------------- *)
 
+	PROCEDURE (m: Hello) Write- (VAR wr: Stores.Writer);
+	BEGIN wr.WriteInt(m.n) END Write;
+
+	PROCEDURE (m: Hello) Read- (VAR rd: Stores.Reader);
+	BEGIN rd.ReadInt(m.n) END Read;
+
+	PROCEDURE (m: HelloAck) Write- (VAR wr: Stores.Writer);
+	BEGIN wr.WriteInt(m.n) END Write;
+
+	PROCEDURE (m: HelloAck) Read- (VAR rd: Stores.Reader);
+	BEGIN rd.ReadInt(m.n) END Read;
+
 	PROCEDURE (e: Envelope) Write- (VAR wr: Stores.Writer);
 	BEGIN
 		wr.WriteString(e.kind); wr.WriteString(e.key); ActorNet.WriteMsg(wr, e.m)
@@ -370,17 +425,25 @@ MODULE ActorGrain;
 		ActorNet.Export(cl.node, cl.host, cap)
 	END HostCap;
 
+	PROCEDURE SetSlot (cl: Cluster; j: INTEGER; r: ActorCore.Ref);
+	(* место j занимает член с хозяином r; хозяин cl наблюдает его *)
+		VAR w: WatchHost;
+	BEGIN
+		cl.m[j].name := r.node$; cl.m[j].host := r; cl.m[j].alive := TRUE; cl.m[j].id := -1; cl.m[j].key := NIL;
+		cl.m[j].lost := FALSE; cl.m[j].wanted := FALSE; cl.m[j].losses := 0;
+		NEW(w); w.i := j;
+		cl.host.Post(w, NIL)
+	END SetSlot;
+
 	PROCEDURE Member* (cl: Cluster; IN cap: ARRAY OF CHAR);
 	(** Член по пропуску его хозяина (HostCap того узла). Пред: пропуск
 		разобран — 20; мест меньше maxMembers — 21. Пост: член живой; хозяин
 		cl наблюдает его хозяина и просит уйти воплощения ключей, которыми
 		теперь владеет новый член. *)
-		VAR r: ActorCore.Ref; w: WatchHost;
+		VAR r: ActorCore.Ref;
 	BEGIN
 		r := ActorNet.Import(cl.node, cap); ASSERT(r # NIL, 20); ASSERT(cl.n < maxMembers, 21);
-		cl.m[cl.n].name := r.node$; cl.m[cl.n].host := r; cl.m[cl.n].alive := TRUE; cl.m[cl.n].id := -1;
-		NEW(w); w.i := cl.n; INC(cl.n);
-		cl.host.Post(w, NIL)
+		INC(cl.n); SetSlot(cl, cl.n - 1, r)
 	END Member;
 
 	PROCEDURE Alive* (cl: Cluster; IN name: ARRAY OF CHAR): BOOLEAN;
@@ -392,13 +455,15 @@ MODULE ActorGrain;
 	END Alive;
 
 	PROCEDURE Rejoin* (cl: Cluster; IN name: ARRAY OF CHAR);
-	(** Член name вернулся: снова живой, его хозяин снова наблюдается;
-		воплощения ключей, которые вернулись к нему, уходят с этого узла.
+	(** Член name вернулся (решение снаружи): снова живой, его хозяин снова
+		наблюдается; воплощения ключей, которые вернулись к нему, уходят с
+		этого узла. Потеря связи, которую видел узел, забыта: пробы не будет.
 		Пред: член есть — 20. *)
 		VAR i: INTEGER; w: WatchHost;
 	BEGIN
 		i := 0; WHILE (i < cl.n) & (cl.m[i].name # name) DO INC(i) END;
 		ASSERT(i < cl.n, 20);
+		cl.m[i].lost := FALSE;
 		IF ~cl.m[i].alive THEN
 			cl.m[i].alive := TRUE;
 			IF i > 0 THEN NEW(w); w.i := i; cl.host.Post(w, NIL) END
@@ -412,22 +477,32 @@ MODULE ActorGrain;
 	BEGIN
 		i := 1; WHILE (i < cl.n) & (cl.m[i].name # name) DO INC(i) END;
 		ASSERT(i < cl.n, 20);
-		cl.m[i].alive := FALSE
+		cl.m[i].alive := FALSE; cl.m[i].wanted := FALSE
 	END Leave;
 
 	PROCEDURE ApplyMembers* (cl: Cluster; IN list: ARRAY OF MemberInfo; n: INTEGER);
 	(** Состав из службы: привести список членов cl к list[0 .. n-1].
-		Пост: новый член добавлен (Member), вернувшийся снова живой
-		(Rejoin), пропавший из списка — мёртвый (Leave); ключи и номера
-		записаны в записи членов. Сами ключи не проверяются: это этап 5.
-		Размещение ключей считается по живым членам при каждом обращении,
-		поэтому меняется вместе с составом. *)
+		Пост: новый член добавлен, вернувшийся снова живой (Rejoin),
+		пропавший из списка — мёртвый (Leave); ключи и номера записаны в
+		записи членов. Член, связь с которым узел потерял сам (byNodeLoss),
+		по списку не оживает: его хозяину уходит проба, и живым он станет,
+		когда тот ответит, — на это нужен обмен письмами после возврата из
+		ApplyMembers; проба повторяется с каждым списком. Сами ключи не проверяются: это этап 5. Размещение
+		ключей считается по живым членам при каждом обращении, поэтому
+		меняется вместе с составом. Когда свободных мест нет, новый член
+		занимает место мёртвого, которого нет в списке: число членов за
+		жизнь узла не ограничено, одновременно их не больше maxMembers.
+		Новый член, которому места не нашлось, пропускается до следующего
+		списка. *)
 		VAR i, j: INTEGER; r: ActorCore.Ref; seen: ARRAY maxMembers OF BOOLEAN; found: BOOLEAN;
+			add: ARRAY maxMembers OF ActorCore.Ref; p: ProbeHost;
 	BEGIN
 		IF mutNoApply IN mutations THEN RETURN END;
-		FOR i := 0 TO maxMembers - 1 DO seen[i] := FALSE END;
+		FOR i := 0 TO maxMembers - 1 DO seen[i] := FALSE; add[i] := NIL END;
+		IF n > LEN(list) THEN n := LEN(list) END;
+		IF n > maxMembers THEN n := maxMembers END;
 		FOR i := 0 TO n - 1 DO
-			IF (i < LEN(list)) & (list[i].cap # "") THEN
+			IF list[i].cap # "" THEN
 				r := ActorNet.Import(cl.node, list[i].cap);
 				IF r # NIL THEN
 					found := FALSE;
@@ -441,20 +516,41 @@ MODULE ActorGrain;
 						IF j < cl.n THEN
 							seen[j] := TRUE; found := TRUE;
 							cl.m[j].id := list[i].id; cl.m[j].key := list[i].key;
-							IF ~cl.m[j].alive & ~(mutNoRejoin IN mutations) THEN Rejoin(cl, cl.m[j].name) END
+							IF ~cl.m[j].alive & ~(mutNoRejoin IN mutations) THEN
+								IF cl.m[j].lost & ~(mutTrustList IN mutations) THEN	(* потерю видели сами: сначала проба *)
+									cl.m[j].wanted := TRUE; NEW(p); p.i := j; cl.host.Post(p, NIL)
+								ELSE Rejoin(cl, cl.m[j].name)
+								END
+							END
 						END
 					END;
-					IF ~found & (list[i].alive OR (mutKeepAlive IN mutations)) & (cl.n < maxMembers) THEN
-						j := cl.n;
-						Member(cl, list[i].cap);	(* добавляет запись j и наблюдает хозяина *)
-						cl.m[j].id := list[i].id; cl.m[j].key := list[i].key;
-						seen[j] := TRUE
-					END
+					IF ~found & (list[i].alive OR (mutKeepAlive IN mutations)) THEN add[i] := r END
 				END
 			END
 		END;
 		FOR j := 1 TO cl.n - 1 DO
-			IF ~seen[j] & cl.m[j].alive THEN Leave(cl, cl.m[j].name) END
+			IF ~seen[j] THEN
+				IF ~(mutKeepWanted IN mutations) THEN
+					cl.m[j].wanted := FALSE	(* служба не числит живым: ответ на прежнюю пробу не оживит *)
+				END;
+				IF cl.m[j].alive THEN Leave(cl, cl.m[j].name) END
+			END
+		END;
+		(* новые члены — после того как известны все оставшиеся: свободное
+		   место или место мёртвого, которого в списке нет *)
+		FOR i := 0 TO n - 1 DO
+			IF add[i] # NIL THEN
+				IF cl.n < maxMembers THEN j := cl.n; INC(cl.n)
+				ELSE
+					j := 1;
+					WHILE (j < cl.n) & (seen[j] OR cl.m[j].alive OR (mutNoReuse IN mutations)) DO INC(j) END
+				END;
+				IF j < cl.n THEN
+					SetSlot(cl, j, add[i]);
+					cl.m[j].id := list[i].id; cl.m[j].key := list[i].key;
+					seen[j] := TRUE
+				END
+			END
 		END
 	END ApplyMembers;
 

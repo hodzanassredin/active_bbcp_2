@@ -20,6 +20,20 @@ MODULE ObxCluster;
 	номером операции id*3 + шаг; счёт помнит номера и на повтор отвечает
 	прежним итогом, поэтому перевод не применяется дважды.
 
+	Память счёта о номерах ограничена и не растёт с потоком: это окно из
+	maxOps номеров подряд, начиная с нижней границы low. Границу ведёт
+	клиент: она равна 3 * (первый незаконченный перевод), и каждая команда
+	Move несёт её с собой. Перевод закончен, когда его итог записан в
+	журнал координатора, поэтому команда с номером ниже границы — всегда
+	повтор уже решённого шага; счёт её не исполняет. Пока место номера
+	не занял новый, счёт отвечает прежним итогом, после — отказом stale.
+	Номер в окне либо записан (ответ — прежний итог), либо новый
+	(исполняется и записывается). Граница входит в событие Moved и в
+	снимок, поэтому после падения и пассивации счёт помнит её. Клиент не
+	начинает перевод, чьи номера выходят за окно, значит, в работе
+	одновременно не больше maxOps DIV 3 переводов, а длина потока не
+	ограничена.
+
 	Координатор перевода — тоже виртуальный актор ("xfer", ключ — номер
 	перевода). Он не держит адресов счетов: шаг саги он отдаёт клиенту
 	письмом Cmd, клиент исполняет команду и отвечает Done. Журнал
@@ -36,12 +50,15 @@ MODULE ObxCluster;
 
 	Когда все переводы закончены, клиент выжидает тишину, чтобы счета
 	пассивировались, и повторяет первые шаги: ответ после восстановления
-	из снимка должен совпасть с записанным. Затем он собирает остатки и
+	из снимка должен совпасть с записанным, а для перевода, чей номер
+	счёт уже забыл, — быть отказом stale. Затем он собирает остатки и
 	сверяет их с итогами переводов (conserved), поэтому потеря остатка
 	или номеров при Restore видна.
 
 	Короткий прогон Do — два узла в памяти: счета и переводы идут через
-	ActorGrain на общем журнале, один узел теряется посреди работы.
+	ActorGrain на общем журнале, один узел теряется посреди работы. Run —
+	тот же прогон с заданным числом переводов и пассивацией: им тест
+	гонит поток, много длиннее окна.
 	Кластер в процессах — Actor_devCluster, сценарий obxcluster. *)
 
 	IMPORT Tasks, Services, Console, Strings, Stores,
@@ -51,12 +68,23 @@ MODULE ObxCluster;
 		accounts* = 8;	(** счетов в примере *)
 		initial* = 1000;	(** начальный остаток каждого счёта *)
 		limit* = 1300;	(** предел остатка: обычное зачисление сверх него отклоняется *)
-		maxTransfers* = 64;	(** предел числа переводов клиента *)
-		maxOps = 128;	(** номеров операций, которые помнит счёт *)
+		maxTransfers* = 4096;	(** предел числа переводов клиента *)
+		maxOps* = 128;	(** окно счёта: столько номеров операций подряд он помнит *)
 		(* состояния координатора *)
 		begun* = 0; withdrawn* = 1; done* = 2; refunding* = 3; refunded* = 4; failed* = 5;
 		notStarted = -1;
 		steps = 3;	(** шагов перевода: списание, зачисление, возврат *)
+		window* = maxOps DIV steps;	(** переводов в работе одновременно: их номера помещаются в окно счёта *)
+		verifyBatch = 16;	(* проверочных повторов в пути одновременно *)
+		verifyPatience = 20;	(* проходов клиента без ответа до нового прохода проверки *)
+		verifyGiveUp = 30;	(* проходов проверки подряд без единого ответа до отказа от неё *)
+		(** место номера операции относительно окна счёта (Account.Place) *)
+		fresh* = 0;	(** в окне, ещё не исполнялась *)
+		seen* = 1;	(** итог записан *)
+		stale* = 2;	(** ниже границы и уже не записан: перевод давно закончен *)
+		early* = 3;	(** выше окна: клиент обогнал границу *)
+		(** переключатели мутаций — только для тестов *)
+		mutNoWindow* = 0;	(** счёт не смотрит на нижнюю границу окна *)
 		quietDrives = 3;	(** проходов клиента без работы до проверки повтором *)
 
 	TYPE
@@ -64,8 +92,14 @@ MODULE ObxCluster;
 		Msg = ActorCore.Msg;
 
 		(* --- письма между узлами --------------------------------------------- *)
-		Move* = POINTER TO RECORD (ActorNet.Msg) op*: LONGINT; sum*: INTEGER END;
-		Reply* = POINTER TO RECORD (ActorNet.Msg) op*: LONGINT; ok*: BOOLEAN END;
+		Move* = POINTER TO RECORD (ActorNet.Msg)
+			op*: LONGINT; sum*: INTEGER;
+			low*: LONGINT	(** все номера ниже low решены: их переводы закончены *)
+		END;
+		Reply* = POINTER TO RECORD (ActorNet.Msg)
+			op*: LONGINT; ok*: BOOLEAN;
+			stale*: BOOLEAN	(** номер ниже границы окна и забыт: команда не исполнялась, ok не значим *)
+		END;
 		Begin* = POINTER TO RECORD (ActorNet.Msg) id*: LONGINT; from*, to*, sum*: INTEGER END;
 		Tick* = POINTER TO RECORD (ActorNet.Msg) END;
 		Done* = POINTER TO RECORD (ActorNet.Msg) id*: LONGINT; op*: LONGINT; ok*: BOOLEAN END;
@@ -80,24 +114,31 @@ MODULE ObxCluster;
 			done*, failed*, refunded*, total*, sum*, expect*, applied*, dups*: INTEGER;
 			retries*, rejectedRetries*, coordRetries*: INTEGER;
 			verified*, verifyBad*: INTEGER;
+			stale*: INTEGER;	(** проверочных повторов ниже границы окна, чей итог счёт уже забыл: не исполнены *)
 			losses*: INTEGER;	(** сколько первых ответов шага потеряно *)
 			bal*: ARRAY accounts OF INTEGER;
 			conserved*, good*: BOOLEAN
 		END;
 
 		(* --- события --------------------------------------------------------- *)
-		Moved* = POINTER TO RECORD (ActorPersist.Event) op*: LONGINT; sum*: INTEGER; ok*: BOOLEAN END;
+		Moved* = POINTER TO RECORD (ActorPersist.Event)
+			op*: LONGINT; sum*: INTEGER; ok*: BOOLEAN;
+			low*: LONGINT	(** граница окна на момент операции *)
+		END;
 		Step* = POINTER TO RECORD (ActorPersist.Event)
 			id*: LONGINT; from*, to*, sum*, state*: INTEGER
 		END;
 
-		(** Счёт: остаток и номера применённых операций. *)
+		(** Счёт: остаток и окно номеров применённых операций. Номер op из
+			[low, low + maxOps) лежит в месте op MOD maxOps; место занято им,
+			если ops[место] = op. *)
 		Account* = POINTER TO RECORD (ActorGrain.Actor)
 			balance*: INTEGER;
+			low*: LONGINT;	(** нижняя граница окна; не убывает *)
 			ops*: ARRAY maxOps OF LONGINT;
 			oks*: ARRAY maxOps OF BOOLEAN;
-			n*: INTEGER;
-			dups*: INTEGER	(** сколько раз событие с прежним номером всё же пришло *)
+			n*: INTEGER;	(** применено операций за всю жизнь счёта *)
+			dups*: INTEGER	(** сколько раз событие с прежним номером или вне окна всё же пришло *)
 		END;
 
 		(** Координатор перевода: шаг саги и его состояние. *)
@@ -109,6 +150,7 @@ MODULE ObxCluster;
 		(** Клиент узла: рассылка Begin и Tick, исполнение команд, итог. *)
 		Client* = POINTER TO RECORD (ActorCore.Actor)
 			n*, head*: LONGINT; finished*: INTEGER;
+			lowId*: INTEGER;	(** первый незаконченный перевод: 3 * lowId — граница окна в Move *)
 			sequential*, verbose*: BOOLEAN; pace*: INTEGER;
 			sink*: ActorCore.Ref;
 			state*: ARRAY maxTransfers OF INTEGER;
@@ -123,21 +165,32 @@ MODULE ObxCluster;
 			verifying*: BOOLEAN;
 			dropped, repeating: ARRAY maxTransfers OF SET;
 			verifyPending, verifyExpected: ARRAY maxTransfers OF BOOLEAN;
+			verifyCursor, verifyOut, verifyIdle, verifyStalls: INTEGER;	(* следующий к проверке, в пути, проходов без ответа, пустых проходов проверки *)
 			retries*, rejectedRetries*, coordRetries*: INTEGER;
 			verified*, verifyBad*, losses*: INTEGER;
+			stale*: INTEGER;
 			acct*: ARRAY accounts OF ActorCore.Ref;
 			coord*: ARRAY maxTransfers OF ActorCore.Ref
 		END;
 
 		Printer = POINTER TO RECORD (ActorCore.Actor) END;
-		Driver = POINTER TO RECORD (Tasks.Job) client: ActorCore.Ref; n: INTEGER; drive: Drive END;
+		Driver = POINTER TO RECORD (Tasks.Job)
+			client: ActorCore.Ref; n: INTEGER; drive: Drive;
+			crashAt: INTEGER;	(* узел теряется, когда закончено столько переводов *)
+			start, budget: LONGINT;	(* начало прогона и его предел, мс *)
+			other: ActorGrain.Cluster	(* второй узел: ему тоже идут тики простоя *)
+		END;
 
 	VAR
+		mutations*: SET;	(** порчи для тестов; в работе пусто *)
+		lastReport-: Report;	(** итог последнего прогона Do или Run *)
+		lastActivations-: INTEGER;	(** сколько раз в нём узел клиента поднимал счета и координаторы *)
 		cl: ActorGrain.Cluster;
 		lastClient: Client;
 		pendingN: LONGINT; pendingPace: INTEGER;
 		pendingSeq, pendingVerbose: BOOLEAN; pendingSink: ActorCore.Ref;
-		demoDone: BOOLEAN;	crashed: BOOLEAN;
+		demoDone, crashed, verboseRun: BOOLEAN;
+		runs: INTEGER;	(* прогонов Run в этом процессе *)
 		net: ActorNetMem.Net;
 		retryMs: LONGINT;	(* тишина без ответа до повтора шага; 0 — повтор на каждый Tick *)
 		dropStep: INTEGER;	(* шаг, чей первый ответ теряется; -1 — не терять *)
@@ -225,22 +278,22 @@ MODULE ObxCluster;
 
 	PROCEDURE (m: Move) Write- (VAR wr: Stores.Writer);
 	BEGIN
-		wr.WriteLong(m.op); wr.WriteInt(m.sum)
+		wr.WriteLong(m.op); wr.WriteInt(m.sum); wr.WriteLong(m.low)
 	END Write;
 
 	PROCEDURE (m: Move) Read- (VAR rd: Stores.Reader);
 	BEGIN
-		rd.ReadLong(m.op); rd.ReadInt(m.sum)
+		rd.ReadLong(m.op); rd.ReadInt(m.sum); rd.ReadLong(m.low)
 	END Read;
 
 	PROCEDURE (m: Reply) Write- (VAR wr: Stores.Writer);
 	BEGIN
-		wr.WriteLong(m.op); wr.WriteBool(m.ok)
+		wr.WriteLong(m.op); wr.WriteBool(m.ok); wr.WriteBool(m.stale)
 	END Write;
 
 	PROCEDURE (m: Reply) Read- (VAR rd: Stores.Reader);
 	BEGIN
-		rd.ReadLong(m.op); rd.ReadBool(m.ok)
+		rd.ReadLong(m.op); rd.ReadBool(m.ok); rd.ReadBool(m.stale)
 	END Read;
 
 	PROCEDURE (m: Begin) Write- (VAR wr: Stores.Writer);
@@ -315,15 +368,16 @@ MODULE ObxCluster;
 
 	PROCEDURE (e: Moved) Externalize- (VAR wr: Stores.Writer);
 	BEGIN
-		e.Externalize^(wr); wr.WriteVersion(0); wr.WriteLong(e.op); wr.WriteInt(e.sum); wr.WriteBool(e.ok)
+		e.Externalize^(wr); wr.WriteVersion(1);
+		wr.WriteLong(e.op); wr.WriteInt(e.sum); wr.WriteBool(e.ok); wr.WriteLong(e.low)
 	END Externalize;
 
 	PROCEDURE (e: Moved) Internalize- (VAR rd: Stores.Reader);
 		VAR v: INTEGER;
 	BEGIN
 		e.Internalize^(rd); IF rd.cancelled THEN RETURN END;
-		rd.ReadVersion(0, 0, v); IF rd.cancelled THEN RETURN END;
-		rd.ReadLong(e.op); rd.ReadInt(e.sum); rd.ReadBool(e.ok)
+		rd.ReadVersion(1, 1, v); IF rd.cancelled THEN RETURN END;
+		rd.ReadLong(e.op); rd.ReadInt(e.sum); rd.ReadBool(e.ok); rd.ReadLong(e.low)
 	END Internalize;
 
 	PROCEDURE (e: Step) Externalize- (VAR wr: Stores.Writer);
@@ -342,13 +396,21 @@ MODULE ObxCluster;
 
 	(* --- счёт ---------------------------------------------------------------- *)
 
-	PROCEDURE Seen (a: Account; op: LONGINT): INTEGER;
-	(* Пост: место операции op в списке или a.n, если её нет. *)
-		VAR i: INTEGER;
+	PROCEDURE (a: Account) Place* (op, low: LONGINT): INTEGER, NEW;
+	(** Пред: op >= 0 — 20. Пост: место номера op при границе
+		MAX(a.low, low): seen — итог ещё записан в месте op MOD maxOps
+		(хотя бы и ниже границы), stale — ниже границы и уже не записан,
+		early — выше окна, fresh — в окне и не исполнялся. Состояние счёта
+		не меняется. *)
 	BEGIN
-		i := 0; WHILE (i < a.n) & (a.ops[i] # op) DO INC(i) END;
-		RETURN i
-	END Seen;
+		ASSERT(op >= 0, 20);
+		IF a.low > low THEN low := a.low END;
+		IF a.ops[SHORT(op MOD maxOps)] = op THEN RETURN seen
+		ELSIF (op < low) & ~(mutNoWindow IN mutations) THEN RETURN stale
+		ELSIF op >= low + maxOps THEN RETURN early
+		ELSE RETURN fresh
+		END
+	END Place;
 
 	PROCEDURE Fits* (balance: INTEGER; op: LONGINT; sum: INTEGER): BOOLEAN;
 	(** Пост: проходит ли операция шага op MOD 3 по остатку balance:
@@ -365,33 +427,41 @@ MODULE ObxCluster;
 	END Fits;
 
 	PROCEDURE (a: Account) Apply* (e: ActorPersist.Event);
+	(* Граница поднимается событием, поэтому повтор журнала приводит счёт к
+		той же границе и тому же окну. Событие вне окна или с уже записанным
+		номером — порча: оно считается в dups, а деньги двигает, чтобы порчу
+		показала и сверка остатков. *)
 		VAR i: INTEGER;
 	BEGIN
 		WITH e: Moved DO
-			i := Seen(a, e.op);
-			IF i < a.n THEN
-				INC(a.dups);	(* повторное событие: считается порчей *)
-				IF e.ok THEN INC(a.balance, e.sum) END
-			ELSIF a.n < LEN(a.ops) THEN
-				a.ops[a.n] := e.op; a.oks[a.n] := e.ok; INC(a.n);
-				IF e.ok THEN INC(a.balance, e.sum) END
-			ELSE
+			IF e.low > a.low THEN a.low := e.low END;
+			i := SHORT(e.op MOD maxOps);
+			IF (e.op < a.low) OR (e.op >= a.low + maxOps) OR (a.ops[i] = e.op) THEN
 				INC(a.dups)
-			END
+			ELSE
+				a.ops[i] := e.op; a.oks[i] := e.ok	(* прежний номер места ниже границы и больше не нужен *)
+			END;
+			INC(a.n);
+			IF e.ok THEN INC(a.balance, e.sum) END
 		ELSE
 		END
 	END Apply;
 
 	PROCEDURE (a: Account) Handle* (c: ActorCore.Context; m: Msg);
-		VAR e: Moved; r: Reply; s: StatsReply; i: INTEGER;
+		VAR e: Moved; r: Reply; s: StatsReply;
 	BEGIN
 		WITH m: Move DO
-			i := Seen(a, m.op);
-			IF i = a.n THEN
+			IF m.op < 0 THEN RETURN END;
+			CASE a.Place(m.op, m.low) OF
+			| fresh:
 				NEW(e); e.op := m.op; e.sum := m.sum; e.ok := Fits(a.balance, m.op, m.sum);
+				e.low := MAX(a.low, m.low);
 				a.Persist(c, e, m.op)
-			ELSE
-				NEW(r); r.op := m.op; r.ok := a.oks[i]; c.Respond(r)
+			| seen:	(* повтор: прежний итог, деньги не двигаются *)
+				NEW(r); r.op := m.op; r.ok := a.oks[SHORT(m.op MOD maxOps)]; r.stale := FALSE; c.Respond(r)
+			| stale:	(* перевод давно закончен, итог забыт: команда не исполняется *)
+				NEW(r); r.op := m.op; r.ok := FALSE; r.stale := TRUE; c.Respond(r)
+			| early:	(* клиент обогнал окно: молчим, он повторит с новой границей *)
 			END
 		| m: Stats DO
 			NEW(s); s.acc := m.acc; s.balance := a.balance; s.n := a.n; s.dups := a.dups; c.Respond(s)
@@ -402,21 +472,21 @@ MODULE ObxCluster;
 	PROCEDURE (a: Account) Persisted* (c: ActorCore.Context; e: ActorPersist.Event);
 		VAR r: Reply;
 	BEGIN
-		WITH e: Moved DO NEW(r); r.op := e.op; r.ok := e.ok; c.Respond(r) ELSE END
+		WITH e: Moved DO NEW(r); r.op := e.op; r.ok := e.ok; r.stale := FALSE; c.Respond(r) ELSE END
 	END Persisted;
 
 	PROCEDURE (a: Account) Externalize- (VAR wr: Stores.Writer);
 		VAR i: INTEGER;
 	BEGIN
-		wr.WriteVersion(0); wr.WriteInt(a.balance); wr.WriteInt(a.n); wr.WriteInt(a.dups);
+		wr.WriteVersion(1); wr.WriteInt(a.balance); wr.WriteLong(a.low); wr.WriteInt(a.n); wr.WriteInt(a.dups);
 		FOR i := 0 TO maxOps - 1 DO wr.WriteLong(a.ops[i]); wr.WriteBool(a.oks[i]) END
 	END Externalize;
 
 	PROCEDURE (a: Account) Internalize- (VAR rd: Stores.Reader);
 		VAR v, i: INTEGER;
 	BEGIN
-		rd.ReadVersion(0, 0, v); IF rd.cancelled THEN RETURN END;
-		rd.ReadInt(a.balance); rd.ReadInt(a.n); rd.ReadInt(a.dups);
+		rd.ReadVersion(1, 1, v); IF rd.cancelled THEN RETURN END;
+		rd.ReadInt(a.balance); rd.ReadLong(a.low); rd.ReadInt(a.n); rd.ReadInt(a.dups);
 		FOR i := 0 TO maxOps - 1 DO rd.ReadLong(a.ops[i]); rd.ReadBool(a.oks[i]) END
 	END Internalize;
 
@@ -424,16 +494,18 @@ MODULE ObxCluster;
 		VAR i: INTEGER;
 	BEGIN
 		WITH s: Account DO
-			a.balance := s.balance; a.n := s.n; a.dups := s.dups;
+			a.balance := s.balance; a.low := s.low; a.n := s.n; a.dups := s.dups;
 			FOR i := 0 TO maxOps - 1 DO a.ops[i] := s.ops[i]; a.oks[i] := s.oks[i] END
 		ELSE
 		END
 	END Restore;
 
 	PROCEDURE NewAccount* (): ActorCore.Actor;
-		VAR a: Account;
+		VAR a: Account; i: INTEGER;
 	BEGIN
-		NEW(a); a.balance := initial; a.n := 0; a.dups := 0; RETURN a
+		NEW(a); a.balance := initial; a.low := 0; a.n := 0; a.dups := 0;
+		FOR i := 0 TO maxOps - 1 DO a.ops[i] := -1 END;	(* место свободно: номера неотрицательны *)
+		RETURN a
 	END NewAccount;
 
 	(* --- координатор ---------------------------------------------------------- *)
@@ -539,10 +611,15 @@ MODULE ObxCluster;
 		IF c.acct[0] = NIL THEN
 			FOR i := 0 TO accounts - 1 DO Key(i, s); c.acct[i] := ActorGrain.Ref(cl, "acct", s) END
 		END;
-		IF c.coord[0] = NIL THEN
-			FOR i := 0 TO maxTransfers - 1 DO Key(i, s); c.coord[i] := ActorGrain.Ref(cl, "xfer", s) END
-		END
 	END Ensure;
+
+	PROCEDURE (c: Client) CoordOf (id: INTEGER): ActorCore.Ref, NEW;
+	(* Адрес координатора перевода id; строится при первом обращении. *)
+		VAR s: ARRAY 16 OF CHAR;
+	BEGIN
+		IF c.coord[id] = NIL THEN Key(id, s); c.coord[id] := ActorGrain.Ref(cl, "xfer", s) END;
+		RETURN c.coord[id]
+	END CoordOf;
 
 	PROCEDURE (c: Client) Note (id: INTEGER; st: INTEGER), NEW;
 	(* Конечное состояние не меняется: запоздавшее письмо прежнего шага
@@ -563,7 +640,9 @@ MODULE ObxCluster;
 					Console.WriteLn
 				END
 			END;
-			c.state[id] := st
+			c.state[id] := st;
+			(* граница окна: все переводы до lowId закончены *)
+			WHILE (c.lowId < c.n) & Final(c.state[c.lowId]) DO INC(c.lowId) END
 		END
 	END Note;
 
@@ -608,7 +687,7 @@ MODULE ObxCluster;
 		END;
 		r.retries := c.retries; r.rejectedRetries := c.rejectedRetries;
 		r.coordRetries := c.coordRetries;
-		r.verified := c.verified; r.verifyBad := c.verifyBad; r.losses := c.losses;
+		r.verified := c.verified; r.verifyBad := c.verifyBad; r.stale := c.stale; r.losses := c.losses;
 		r.conserved := TRUE;
 		FOR i := 0 TO accounts - 1 DO
 			r.bal[i] := c.statBal[i];
@@ -617,17 +696,18 @@ MODULE ObxCluster;
 		END;
 		r.good := (r.done + r.failed + r.refunded = r.total)
 			& (r.sum = accounts * initial) & (r.dups = 0) & (r.applied = r.expect)
-			& r.conserved & (r.verified = r.total) & (r.verifyBad = 0);
+			& r.conserved & (r.verified + r.stale = r.total) & (r.verifyBad = 0);
 		ctx.Tell(c.sink, r); c.reported := TRUE
 	END SendReport;
 
 	PROCEDURE (c: Client) SendVerify (ctx: ActorCore.Context; id: INTEGER), NEW;
 	(* Повторить первый шаг перевода: счёт после пассивации должен ответить
-		прежним итогом из снимка и не двинуть деньги. *)
+		прежним итогом из снимка или отказом stale и не двинуть деньги.
+		Граница в письме — ноль: решает граница, которую счёт помнит сам. *)
 		VAR from, to, sum: INTEGER; mv: Move;
 	BEGIN
 		Plan(id, from, to, sum);
-		NEW(mv); mv.op := id * 3; mv.sum := -sum;
+		NEW(mv); mv.op := id * 3; mv.sum := -sum; mv.low := 0;
 		c.verifyExpected[id] := (c.state[id] = done) OR (c.state[id] = refunded);
 		c.verifyPending[id] := TRUE;
 		ctx.Tell(c.acct[from], mv)
@@ -636,8 +716,8 @@ MODULE ObxCluster;
 	PROCEDURE (c: Client) StartVerify (ctx: ActorCore.Context), NEW;
 		VAR i: INTEGER;
 	BEGIN
-		c.verifying := TRUE;
-		FOR i := 0 TO SHORT(c.n) - 1 DO c.SendVerify(ctx, i) END
+		c.verifying := TRUE; c.verifyCursor := 0; c.verifyOut := 0; c.verifyIdle := 0; c.verifyStalls := 0;
+		FOR i := 0 TO SHORT(c.n) - 1 DO c.verifyPending[i] := TRUE END
 	END StartVerify;
 
 	PROCEDURE (c: Client) Collect (ctx: ActorCore.Context), NEW;
@@ -655,7 +735,7 @@ MODULE ObxCluster;
 	BEGIN
 		Plan(id, from, to, sum);
 		NEW(b); b.id := id; b.from := from; b.to := to; b.sum := sum;
-		c.begun[id] := TRUE; ctx.Tell(c.coord[id], b)
+		c.begun[id] := TRUE; ctx.Tell(c.CoordOf(id), b)
 	END Launch;
 
 	PROCEDURE (c: Client) DriveOne (ctx: ActorCore.Context; id: INTEGER), NEW;
@@ -665,29 +745,44 @@ MODULE ObxCluster;
 		ELSIF c.state[id] = notStarted THEN	(* Begin пропал *)
 			IF c.drives MOD 5 = 0 THEN c.Launch(ctx, id) END
 		ELSIF c.drives MOD 5 = 0 THEN	(* Tick — часы тайм-аута координатора *)
-			NEW(t); ctx.Tell(c.coord[id], t)
+			NEW(t); ctx.Tell(c.CoordOf(id), t)
 		END
 	END DriveOne;
 
 	PROCEDURE (c: Client) Drive (ctx: ActorCore.Context), NEW;
-		VAR i, k: INTEGER;
+		VAR i, k, top: INTEGER;
 	BEGIN
 		c.Ensure; INC(c.drives);
 		IF c.reporting THEN
 			IF ~c.reported THEN c.Collect(ctx) END
 		ELSIF c.verifying THEN
-			(* проверка после пассивации: повторяем неотвеченные шаги *)
-			FOR i := 0 TO SHORT(c.n) - 1 DO
-				IF c.verifyPending[i] THEN c.SendVerify(ctx, i) END
+			(* проверка после пассивации: в пути не больше verifyBatch
+			   повторов, иначе длинный поток завалит счета письмами. Ответов
+			   нет verifyPatience проходов — письма потеряны, проход сначала. *)
+			INC(c.verifyIdle);
+			IF c.verifyIdle > verifyPatience THEN
+				c.verifyCursor := 0; c.verifyOut := 0; c.verifyIdle := 0; INC(c.verifyStalls);
+				IF c.verifyStalls >= verifyGiveUp THEN	(* счета молчат: неотвеченное — провал проверки *)
+					FOR i := 0 TO SHORT(c.n) - 1 DO
+						IF c.verifyPending[i] THEN c.verifyPending[i] := FALSE; INC(c.verifyBad) END
+					END
+				END
 			END;
-			IF c.verified + c.verifyBad >= c.n THEN c.StartStats(ctx) END
+			WHILE (c.verifyCursor < c.n) & (c.verifyOut < verifyBatch) DO
+				IF c.verifyPending[c.verifyCursor] THEN
+					c.SendVerify(ctx, c.verifyCursor); INC(c.verifyOut)
+				END;
+				INC(c.verifyCursor)
+			END;
+			IF c.verified + c.verifyBad + c.stale >= c.n THEN c.StartStats(ctx) END
 		ELSE
 			IF c.sequential THEN
 				WHILE (c.head < c.n) & Final(c.state[c.head]) DO INC(c.head) END;
 				IF c.head < c.n THEN c.DriveOne(ctx, SHORT(c.head)) END
 			ELSE
-				k := c.pace;
-				FOR i := 0 TO SHORT(c.n) - 1 DO
+				(* в работе только переводы, чьи номера помещаются в окно счёта *)
+				k := c.pace; top := SHORT(MIN(c.n, c.lowId + window));
+				FOR i := c.lowId TO top - 1 DO
 					IF ~Final(c.state[i]) THEN
 						IF ~c.begun[i] & (c.pace > 0) THEN
 							IF k > 0 THEN DEC(k); c.DriveOne(ctx, i) END
@@ -717,7 +812,7 @@ MODULE ObxCluster;
 						INC(c.coordRetries);
 						INCL(c.repeating[id], SHORT(m.op MOD steps))
 					END;
-					NEW(mv); mv.op := m.op; mv.sum := m.sum;
+					NEW(mv); mv.op := m.op; mv.sum := m.sum; mv.low := LONG(c.lowId) * steps;
 					ctx.Tell(c.acct[m.acc], mv)
 				END
 			END
@@ -731,8 +826,14 @@ MODULE ObxCluster;
 					(* ответ на проверочный повтор: сверяем с итогом перевода *)
 					c.verifyPending[id] := FALSE;
 					INC(c.retries);	(* повтор шага после пассивации *)
-					IF ~m.ok THEN INC(c.rejectedRetries) END;
-					IF m.ok = c.verifyExpected[id] THEN INC(c.verified) ELSE INC(c.verifyBad) END
+					c.verifyIdle := 0; c.verifyStalls := 0; IF c.verifyOut > 0 THEN DEC(c.verifyOut) END;
+					IF m.stale THEN INC(c.stale)	(* ниже окна: счёт не исполнял и не должен был *)
+					ELSE
+						IF ~m.ok THEN INC(c.rejectedRetries) END;
+						IF m.ok = c.verifyExpected[id] THEN INC(c.verified) ELSE INC(c.verifyBad) END
+					END
+				ELSIF m.stale THEN
+					(* перевод уже закончен другим ответом: отказ не итог шага *)
 				ELSIF ~c.verifying & (c.dropStep >= 0) & (step = c.dropStep)
 						& ~(step IN c.dropped[id]) THEN
 					INCL(c.dropped[id], step);	(* первый ответ потерян: ждём повтора *)
@@ -744,7 +845,7 @@ MODULE ObxCluster;
 						IF ~m.ok THEN INC(c.rejectedRetries) END
 					END;
 					NEW(d); d.id := id; d.op := m.op; d.ok := m.ok;
-					ctx.Tell(c.coord[id], d)
+					ctx.Tell(c.CoordOf(id), d)
 				END
 			END
 		| m: StatsReply DO
@@ -761,10 +862,11 @@ MODULE ObxCluster;
 	BEGIN
 		NEW(c); c.n := pendingN; c.pace := pendingPace;
 		c.sequential := pendingSeq; c.verbose := pendingVerbose; c.sink := pendingSink;
-		c.head := 0; c.finished := 0; c.drives := 0; c.reporting := FALSE; c.reported := FALSE;
+		c.head := 0; c.lowId := 0; c.finished := 0; c.drives := 0; c.reporting := FALSE; c.reported := FALSE;
 		c.verifying := FALSE; c.quiet := 0; c.dropStep := dropStep;
+		c.verifyCursor := 0; c.verifyOut := 0; c.verifyIdle := 0; c.verifyStalls := 0;
 		c.retries := 0; c.rejectedRetries := 0; c.coordRetries := 0;
-		c.verified := 0; c.verifyBad := 0; c.losses := 0;
+		c.verified := 0; c.verifyBad := 0; c.stale := 0; c.losses := 0;
 		FOR i := 0 TO maxTransfers - 1 DO
 			c.state[i] := notStarted; c.begun[i] := FALSE;
 			c.dropped[i] := {}; c.repeating[i] := {};
@@ -793,19 +895,22 @@ MODULE ObxCluster;
 		VAR i: INTEGER;
 	BEGIN
 		WITH m: Report DO
-			Console.WriteStr("transfers: done="); WInt(m.done);
-			Console.WriteStr(" failed="); WInt(m.failed);
-			Console.WriteStr(" refunded="); WInt(m.refunded);
-			Console.WriteLn;
-			Console.WriteStr("accounts:");
-			FOR i := 0 TO accounts - 1 DO
-				Console.WriteStr(" "); WInt(m.bal[i])
+			lastReport := m;
+			IF verboseRun THEN
+				Console.WriteStr("transfers: done="); WInt(m.done);
+				Console.WriteStr(" failed="); WInt(m.failed);
+				Console.WriteStr(" refunded="); WInt(m.refunded);
+				Console.WriteLn;
+				Console.WriteStr("accounts:");
+				FOR i := 0 TO accounts - 1 DO
+					Console.WriteStr(" "); WInt(m.bal[i])
+				END;
+				Console.WriteStr(" sum="); WInt(m.sum); Console.WriteLn;
+				Console.WriteStr("events="); WInt(m.applied);
+				Console.WriteStr(" dup="); WInt(m.dups);
+				IF m.good THEN Console.WriteStr(" ok") ELSE Console.WriteStr(" bad") END;
+				Console.WriteLn
 			END;
-			Console.WriteStr(" sum="); WInt(m.sum); Console.WriteLn;
-			Console.WriteStr("events="); WInt(m.applied);
-			Console.WriteStr(" dup="); WInt(m.dups);
-			IF m.good THEN Console.WriteStr(" ok") ELSE Console.WriteStr(" bad") END;
-			Console.WriteLn;
 			demoDone := TRUE
 		ELSE
 		END
@@ -828,44 +933,74 @@ MODULE ObxCluster;
 		WHILE ~demoDone DO
 			IF ActorSim.Step() THEN END;
 			IF ActorNetMem.Pump(net) THEN END;
-			IF ~crashed & (Progress() >= 4) & (ActiveState() = withdrawn) THEN
+			IF ~crashed & (Progress() >= t.crashAt) & (ActiveState() = withdrawn) THEN
 				Plan(Active(), from, to, sum);
 				Key(to, s);
 				ActorGrain.Owner(cl, "acct", s, owner);
-				Console.WriteStr("node "); Console.WriteStr(owner); Console.WriteStr(" crashes");
-				Console.WriteLn;
-				ActorNetMem.Crash(net, owner); crashed := TRUE; Settle
+				IF owner = t.other.node.name THEN	(* теряется узел без клиента, когда получатель живёт на нём *)
+					IF verboseRun THEN
+						Console.WriteStr("node "); Console.WriteStr(owner); Console.WriteStr(" crashes");
+						Console.WriteLn
+					END;
+					ActorNetMem.Crash(net, owner); crashed := TRUE; Settle
+				END
 			END;
 			IF t.n MOD 4 = 0 THEN
 				NEW(t.drive); ActorCore.Tell(t.client, t.drive)
 			END;
+			IF (cl.idle > 0) & (t.n MOD 16 = 0) THEN	(* тик простоя: счета и координаторы засыпают *)
+				ActorGrain.Tick(cl);
+				IF ~crashed THEN ActorGrain.Tick(t.other) END
+			END;
 			INC(t.n);
+			IF Services.Ticks() - t.start > t.budget THEN demoDone := TRUE END;	(* прогон застрял: итога нет *)
 			IF ActorSim.Idle() & (ActorNetMem.Pending(net) = 0) THEN Tasks.Sleep(1) END
 		END
 	END Body;
 
-	PROCEDURE Do*;
-	(** Короткий прогон: два узла, 16 переводов, падение узла посреди работы. *)
+	PROCEDURE Run* (n, idle: INTEGER; verbose: BOOLEAN);
+	(** Прогон в памяти: два узла, n переводов по одному, узел без клиента
+		теряется после четверти переводов. idle > 0 — счета и координаторы
+		пассивируются после idle тиков простоя и поднимаются из снимка.
+		Пред: 0 < n <= maxTransfers — 20; idle >= 0 — 21. Пост: lastReport —
+		итог прогона (NIL — прогон не уложился в 10 с + 5 мс на перевод и
+		брошен), lastActivations — число подъёмов на узле клиента;
+		verbose — ход и итог напечатаны в журнал. *)
 		VAR a, b: ActorNet.Node; ca, cb: ActorGrain.Cluster; j: ActorJournal.Journal;
-			cap: ARRAY 256 OF CHAR; d: Driver; printer, client: ActorCore.Ref;
+			cap: ARRAY 256 OF CHAR; d: Driver; printer, client: ActorCore.Ref; x: ARRAY 16 OF CHAR;
 	BEGIN
+		ASSERT((n > 0) & (n <= maxTransfers), 20); ASSERT(idle >= 0, 21);
+		(* имена узлов и акторов прогона не повторяются: первый прогон — A и B *)
+		INC(runs); IF runs = 1 THEN x := "" ELSE Strings.IntToString(runs, x) END;
 		ActorSim.Install; net := ActorNetMem.New(1);
 		j := ActorJournal.NewMem();
-		a := ActorNet.New("A", net, 11); ActorNetMem.Add(net, a);
-		b := ActorNet.New("B", net, 22); ActorNetMem.Add(net, b);
+		a := ActorNet.New("A" + x, net, 11); ActorNetMem.Add(net, a);
+		b := ActorNet.New("B" + x, net, 22); ActorNetMem.Add(net, b);
 		ca := ActorGrain.New(a, j); ActorGrain.Register(ca, "acct", NewAccount);
 		ActorGrain.Register(ca, "xfer", NewCoord);
 		cb := ActorGrain.New(b, j); ActorGrain.Register(cb, "acct", NewAccount);
 		ActorGrain.Register(cb, "xfer", NewCoord);
 		ActorGrain.HostCap(ca, cap); ActorGrain.Member(cb, cap);
 		ActorGrain.HostCap(cb, cap); ActorGrain.Member(ca, cap);
-		cl := cb; crashed := FALSE; demoDone := FALSE;
-		printer := ActorCore.Spawn(NIL, ActorCore.NewProps(NewPrinter), "printer");
-		client := SpawnClient(NIL, "client", 16, 0, TRUE, TRUE, printer);
-		Console.WriteStr("ObxCluster: "); WInt(accounts);
-		Console.WriteStr(" accounts, 16 transfers"); Console.WriteLn;
-		NEW(d); d.client := client; d.n := 0; Tasks.Start(d);
-		WHILE ~demoDone DO Services.actionHook.Step END
+		ca.idle := idle; cb.idle := idle;
+		cl := cb; crashed := FALSE; demoDone := FALSE; verboseRun := verbose; lastReport := NIL;
+		printer := ActorCore.Spawn(NIL, ActorCore.NewProps(NewPrinter), "printer" + x);
+		client := SpawnClient(NIL, "client" + x, n, 0, TRUE, verbose, printer);
+		IF verbose THEN
+			Console.WriteStr("ObxCluster: "); WInt(accounts);
+			Console.WriteStr(" accounts, "); WInt(n); Console.WriteStr(" transfers"); Console.WriteLn
+		END;
+		NEW(d); d.client := client; d.n := 0; d.crashAt := n DIV 4; d.other := ca;
+		d.start := Services.Ticks(); d.budget := 10000 + 5 * LONG(n); Tasks.Start(d);
+		WHILE ~demoDone DO Services.actionHook.Step END;
+		lastActivations := SHORT(cb.activations);
+		ActorCore.StopActor(client); ActorCore.StopActor(printer)
+	END Run;
+
+	PROCEDURE Do*;
+	(** Короткий прогон: два узла, 16 переводов, падение узла посреди работы. *)
+	BEGIN
+		Run(16, 0, TRUE)
 	END Do;
 
 BEGIN
@@ -914,7 +1049,10 @@ events=37 dup=0 ok
 2. Перевод — сага: координатор вида `"xfer"` записывает шаг в свой журнал, отдаёт шаг клиенту
    письмом `Cmd`, клиент шлёт команду `Move` счёту и отвечает `Done`.
 3. Номер операции — `перевод * 3 + шаг`. Счёт помнит номера, поэтому повтор операции возвращает
-   записанный итог и не двигает деньги второй раз.
+   записанный итог и не двигает деньги второй раз. Помнит он окно из `maxOps` (128) номеров подряд
+   от нижней границы `low`, которую присылает клиент: `3 * (первый незаконченный перевод)`. Номер
+   ниже границы — повтор уже решённого шага: счёт отвечает прежним итогом, пока помнит его, а потом
+   отказом `stale`, и в обоих случаях ничего не исполняет. Поэтому поток может быть любой длины.
 4. Списание проходит, если остаток не ниже нуля; зачисление — если остаток не выше `limit`; возврат
    проходит всегда. Отклонённое зачисление возвращает списанную сумму.
 5. Узел A теряется после первых четырёх переводов. Его воплощения останавливаются, уцелевший
@@ -926,11 +1064,16 @@ events=37 dup=0 ok
 Координатор повторяет шаг, если `Done` не пришёл за `retryMs`; клиент теряет первый ответ шага 0
 (`SetDropStep`), поэтому счёт отвечает на этот шаг из списка номеров операций. Когда все переводы
 закончены, клиент ждёт `quietDrives` проходов, пока счета пассивируются, и снова шлёт шаг 0 каждого
-перевода; ответ обязан совпасть с записанным итогом. Только после этого он читает остатки и сверяет
+перевода; ответ обязан совпасть с записанным итогом или быть отказом `stale`, если счёт номер уже
+забыл (в отчёте — `verified` и `stale`). Только после этого он читает остатки и сверяет
 каждый с итогами переводов: `done` двигает `sum` от источника к получателю, `failed` и `refunded`
 не двигают ничего. В отчёте есть `retries`, `rejectedRetries`, `coordRetries`, `verified`,
 `verifyBad`, `losses` и `conserved`; сценарий требует положительного `retries` у каждого узла,
 положительного `losses` хотя бы у одного, нулевого `verifyBad` и `conserved=1`.
+
+`Run(n, idle, verbose)` — тот же прогон в памяти с `n` переводами и пассивацией счетов; им тест
+`Obx_devCluster.TestLongStream` гонит 2000 переводов — 6000 номеров операций при окне 128 — и
+проверяет, что каждый шаг исполнен один раз.
 
 Пример показывает автомат перевода и сагу на стороне клиента; кластерный прогон добавляет журнал
 Raft, службу состава и перезапуски — о них в

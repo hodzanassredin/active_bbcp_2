@@ -52,6 +52,7 @@ Actor_devEvent|proc|300|ActorCore ActorSup ActorRun ActorEvent
 Actor_devPersist|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal
 Actor_devNet|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorNetTcp AsyncIO
 Actor_devGrain|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorGrain ActorHash
+Actor_devReliable|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorReliable
 Actor_devBounded|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorSim
 Actor_devTls|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet AsyncIO CryptoAosCommStreams CryptoTLS ActorNetTls Actor_devTlsData
 Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal System_devCRaw System_devClock
@@ -85,6 +86,8 @@ Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxE
 Obx_devCluster||180|ObxCluster ActorCore
 # Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
 Obx_devAnts||180|ObxAnts ObxAntsNode
+# Счёт и координатор ObxCluster: границы Fits, окно 128 номеров, поток в двадцать окон, 600 переводов по сети в памяти.
+Obx_devCluster||300|ObxCluster ActorCore
 # Транзакционная память: откат, Retry, OrElse, ожидание, цена.
 Async_devStm|proc slow|300|AsyncStm AsyncSelect AsyncChan
 # Парные замеры задач, каналов и свободного монитора-объекта (итог обмена).
