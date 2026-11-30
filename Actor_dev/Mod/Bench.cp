@@ -19,6 +19,8 @@ MODULE Actor_devBench;
 		Ball = POINTER TO RECORD (Msg) END;
 		Counter = POINTER TO RECORD (ActorCore.Actor) END;
 		Pinger = POINTER TO RECORD (ActorCore.Actor) kick: ActorCore.Ref END;
+		WatchBatch = POINTER TO RECORD (Msg) from, n: INTEGER END;
+		Herder = POINTER TO RECORD (ActorCore.Actor) END;
 		Driver = POINTER TO RECORD (Tasks.Task) body: PROCEDURE END;
 
 		Added = POINTER TO RECORD (ActorPersist.Event) n: INTEGER END;
@@ -38,6 +40,8 @@ MODULE Actor_devBench;
 		total: LONGINT;
 		kvDone: INTEGER;
 		smallNs, largeNs: LONGINT;
+		herd: POINTER TO ARRAY OF ActorCore.Ref;
+		herdNs: LONGINT; herded: INTEGER;
 
 	PROCEDURE W (IN s: ARRAY OF CHAR);
 	BEGIN
@@ -326,6 +330,61 @@ MODULE Actor_devBench;
 		UnitAssert.True(largeNs < 3 * smallNs, "spawn cost does not grow with the number of live actors");
 		ActorRun.Shutdown
 	END TestSlowDirectoryScales;
+
+	PROCEDURE (h: Herder) Receive (c: ActorCore.Context; m: Msg);
+		VAR i: INTEGER; t0: LONGINT;
+	BEGIN
+		WITH m: WatchBatch DO
+			t0 := System_devClock.now();
+			FOR i := m.from TO m.from + m.n - 1 DO c.Watch(herd[i]) END;
+			herdNs := (System_devClock.now() - t0) DIV m.n; INC(herded, m.n)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewHerder (): ActorCore.Actor;
+		VAR h: Herder;
+	BEGIN
+		NEW(h); RETURN h
+	END NewHerder;
+
+	PROCEDURE WatchScale;
+	(* Цена Watch у актора, который следит за 2 тыс. и за 40 тыс. адресов:
+	   набор наблюдения раскладывает адреса по корзинам, поэтому Watch не
+	   проходит всех, за кем актор уже следит. *)
+		CONST all = 42000; part = 2000;
+		VAR p: ActorCore.Props; h: ActorCore.Ref; i: INTEGER; b: WatchBatch;
+	BEGIN
+		Kernel.blockCollect := TRUE;
+		NEW(herd, all); p := ActorCore.NewProps(NewCounter); starts := 0;
+		FOR i := 0 TO all - 1 DO
+			herd[i] := ActorCore.Spawn(NIL, p, "");
+			IF i MOD 256 = 0 THEN Tasks.Yield END
+		END;
+		WHILE starts < all DO Tasks.Yield END;
+		h := ActorCore.Spawn(NIL, ActorCore.NewProps(NewHerder), ""); herded := 0;
+		NEW(b); b.from := 0; b.n := part; ActorCore.Tell(h, b);
+		WHILE herded < part DO Tasks.Yield END;
+		smallNs := herdNs;
+		NEW(b); b.from := part; b.n := all - 2 * part; ActorCore.Tell(h, b);
+		WHILE herded < all - part DO Tasks.Yield END;
+		NEW(b); b.from := all - part; b.n := part; ActorCore.Tell(h, b);
+		WHILE herded < all DO Tasks.Yield END;
+		largeNs := herdNs;
+		Kernel.blockCollect := FALSE; herd := NIL
+	END WatchScale;
+
+	PROCEDURE TestSlowWatchScales*;
+	(* Со списком наблюдаемых без корзин Watch при 40 тыс. наблюдаемых стоил
+	   в десятки раз больше, чем при 2 тыс.: каждый Watch проходил весь список. *)
+	BEGIN
+		ActorRun.Start(4);
+		UnitAssert.True(Drive(WatchScale, 300000), "bench finished");
+		W("BENCH actor-watch-at-2000 nsPerOp="); N(smallNs); Console.WriteLn;
+		W("BENCH actor-watch-at-40000 nsPerOp="); N(largeNs); Console.WriteLn;
+		UnitAssert.True(largeNs < 3 * smallNs, "watch cost does not grow with the number of watched actors");
+		ActorRun.Shutdown
+	END TestSlowWatchScales;
 
 	PROCEDURE PingPong;
 	(* Пост: два актора обменялись 2 * exchanges письмами; строка BENCH. *)

@@ -34,6 +34,7 @@ MODULE Actor_devMain;
 		Sup = POINTER TO RECORD (ActorCore.Actor) END;
 		Top = POINTER TO RECORD (ActorCore.Actor) END;
 		Watcher = POINTER TO RECORD (ActorCore.Actor) END;
+		CrowdWatcher = POINTER TO RECORD (ActorCore.Actor) END;
 		SelfAsker = POINTER TO RECORD (ActorCore.Actor) END;
 		TestStrategy = POINTER TO RECORD (ActorCore.Strategy)
 			napMs, d42, dOther: INTEGER
@@ -61,6 +62,9 @@ MODULE Actor_devMain;
 		factoryTrap: BOOLEAN;	(* фабрика в задаче трапует 43 *)
 		watchTwice, unwatch: BOOLEAN;	(* режим наблюдателя *)
 		terms: INTEGER;	(* сколько Terminated получил наблюдатель *)
+		crowd: POINTER TO ARRAY OF ActorCore.Ref;	(* за кем следит наблюдатель многих *)
+		crowdSeen: POINTER TO ARRAY OF INTEGER;	(* сколько Terminated пришло от crowd[i] *)
+		crowdTerms: INTEGER;
 		napTask: Tasks.Task;	(* задача, исполнявшая последний Nap *)
 		midProps: ActorCore.Props;
 		behA: BehA; behB: BehB;
@@ -797,6 +801,59 @@ MODULE Actor_devMain;
 		Idle(30);
 		UnitAssert.EqualInt(1, terms, "one Terminated for two Watch")
 	END TestWatchTwiceGivesOneTerminated;
+
+	PROCEDURE (w: CrowdWatcher) Receive (c: ActorCore.Context; m: Msg);
+		VAR i, res: INTEGER; d: ARRAY 16 OF CHAR;
+	BEGIN
+		WITH m: ActorCore.Started DO
+			FOR i := 0 TO LEN(crowd^) - 1 DO c.Watch(crowd[i]) END;
+			FOR i := 0 TO LEN(crowd^) - 1 DO c.Watch(crowd[i]) END;
+			FOR i := 0 TO LEN(crowd^) - 1 BY 10 DO c.Unwatch(crowd[i]) END
+		| m: ActorCore.Terminated DO
+			Strings.Extract(m.who.name, 3, 12, d); Strings.StringToInt(d, i, res);
+			IF (res = 0) & (i >= 0) & (i < LEN(crowd^)) & (crowd[i] = m.who) THEN INC(crowdSeen[i]) END;
+			INC(crowdTerms)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewCrowdWatcher (): ActorCore.Actor;
+		VAR w: CrowdWatcher;
+	BEGIN
+		NEW(w); RETURN w
+	END NewCrowdWatcher;
+
+	PROCEDURE TestWatcherOfManyGetsEachTerminatedOnce*;
+	(* Наблюдатель следит за 3000 акторами — больше, чем держит список набора
+	   наблюдения, и набор несколько раз растёт. Каждый Watch повторён, каждый
+	   десятый актор снят Unwatch. После остановки всех наблюдатель получает по
+	   одному Terminated от каждого оставшегося и ни одного от снятых. *)
+		CONST n = 3000;
+		VAR p: ActorCore.Props; i, once, wrong: INTEGER; name: ActorCore.Name; d: ARRAY 16 OF CHAR;
+			w: ActorCore.Ref;
+	BEGIN
+		NEW(crowd, n); NEW(crowdSeen, n); crowdTerms := 0; p := ActorCore.NewProps(NewSilent);
+		FOR i := 0 TO n - 1 DO
+			Strings.IntToString(i, d); name := "cw-" + d; crowd[i] := ActorCore.Spawn(NIL, p, name)
+		END;
+		w := ActorCore.Spawn(NIL, ActorCore.NewProps(NewCrowdWatcher), "");
+		Idle(50);
+		FOR i := 0 TO n - 1 DO ActorCore.StopActor(crowd[i]) END;
+		UnitAssert.True(UntilInt(crowdTerms, n - n DIV 10, 20000), "a Terminated from every watched actor");
+		Idle(50);
+		once := 0; wrong := 0;
+		FOR i := 0 TO n - 1 DO
+			IF i MOD 10 = 0 THEN
+				IF crowdSeen[i] # 0 THEN INC(wrong) END
+			ELSIF crowdSeen[i] = 1 THEN INC(once)
+			ELSE INC(wrong)
+			END
+		END;
+		UnitAssert.EqualInt(n - n DIV 10, once, "one Terminated for each watched actor");
+		UnitAssert.EqualInt(0, wrong, "none after Unwatch and none twice");
+		UnitAssert.EqualInt(n - n DIV 10, crowdTerms, "no other Terminated");
+		ActorCore.StopActor(w)
+	END TestWatcherOfManyGetsEachTerminatedOnce;
 
 	PROCEDURE TestUnwatchGivesNoTerminated*;
 	BEGIN
