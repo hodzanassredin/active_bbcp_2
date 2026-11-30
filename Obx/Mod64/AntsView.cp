@@ -22,9 +22,9 @@ MODULE ObxAntsView;
 
 	Команды:
 		ObxAntsView.Start	кластер из трёх узлов и окно: 60 муравьёв, каждый — актор;
-		ObxAntsView.Start1k	1000 муравьёв, каждый — актор;
+		ObxAntsView.Start1k	1000 муравьёв в 100 стадах;
 		ObxAntsView.Start100k	100 000 муравьёв в 100 стадах;
-		ObxAntsView.Start1m	1 000 000 муравьёв в 200 стадах;
+		ObxAntsView.Start1m	1 000 000 муравьёв в 100 стадах;
 		ObxAntsView.AddNode	ещё один узел;
 		ObxAntsView.RemoveNode	последний узел выходит из состава и завершается;
 		ObxAntsView.KillNode	последний узел убит (kill -9);
@@ -563,9 +563,9 @@ MODULE ObxAntsView;
 	END Start;
 
 	PROCEDURE Start1k*;
-	(** 1000 муравьёв, каждый — отдельный актор. *)
+	(** 1000 муравьёв в 100 стадах по десять. *)
 	BEGIN
-		StartWith(1000, 1000)
+		StartWith(1000, 100)
 	END Start1k;
 
 	PROCEDURE Start100k*;
@@ -575,9 +575,9 @@ MODULE ObxAntsView;
 	END Start100k;
 
 	PROCEDURE Start1m*;
-	(** 1 000 000 муравьёв в 200 стадах: актор — стадо из пяти тысяч муравьёв. *)
+	(** 1 000 000 муравьёв в 100 стадах: актор — стадо из десяти тысяч муравьёв. *)
 	BEGIN
-		StartWith(1000000, 200)
+		StartWith(1000000, 100)
 	END Start1m;
 
 	PROCEDURE AddNode*;
