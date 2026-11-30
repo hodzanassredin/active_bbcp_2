@@ -85,6 +85,17 @@ voter; on each tick it counts those heard within an election timeout, itself inc
 below a majority, the leader becomes a follower in the same term. It stops sending heartbeats and its
 pending reads are dropped; a higher term is not needed for this.
 
+PreVote protects the leader only from nodes that run it. A node without PreVote, or a node removed from
+the configuration that has not learned of it, raises its term by itself and asks for votes in it. By the
+rules of Raft a message with a higher term makes the receiver adopt that term; the receiver then answers
+the leader with it, and the leader steps down. Hence the *vote lease* (§4.2.3 and §6.2 of the
+dissertation): a node that heard from a leader within its election timeout, and the leader itself, drop a
+vote request of a higher term — no answer, no term change. The lease is on together with CheckQuorum:
+without it a leader in a minority does not step down by itself, and the lease would keep it from being
+replaced. A leader that the majority no longer hears holds no lease: the followers time out, grant
+pre-votes and then votes. The lease does not delay an election with PreVote: the majority that granted
+the pre-votes no longer hears the leader and accepts the vote request.
+
 A node grants a vote by the freshness of the candidate's log, not by its own place in the configuration.
 The candidate counts only voters of its effective configuration, so a vote from a learner or from a removed
 node does not make a majority. The rule also lets a server vote before it has learned that it is a voter:
@@ -303,13 +314,13 @@ echo 'Raft_devSim.Replay' | ./blackbox-console --RAFT_SEED=<seed> --RAFT_N=5 --R
 echo 'Raft_devSim.ReplayM' | ./blackbox-console --RAFT_SEED=<seed> --RAFT_N=5 --RAFT_INIT=3 --RAFT_STEPS=3000
 ```
 
-Twenty-two mutations of the algorithm are switched on by `RaftCore.mutations` (tests only) and must be
+Twenty-three mutations of the algorithm are switched on by `RaftCore.mutations` (tests only) and must be
 caught. The original eight: a vote without the up-to-date check, committing an old-term entry by counting
 replicas, answering before saving, keeping a conflicting tail, two votes in a term, applying uncommitted
 entries, reading without confirming leadership, retrying without a session. The new ones: elections
 without PreVote, a pre-vote granted against a heard leader, a pre-vote term adopted as one's own; a
 leader in a minority that does not step down, CheckQuorum that counts any past answer, CheckQuorum that
-demands every voter; a configuration change without the current-term barrier, a voter added without
+demands every voter; a higher-term vote accepted against the lease; a configuration change without the current-term barrier, a voter added without
 catch-up, a removed leader that keeps leading, a removal that changes nothing, a commit forgotten on
 restart; sessions that never expire, a session of the current term expired, and a session term not
 updated. Two old mutations (two votes in a term, a stale read) are checked in a run with PreVote off:
@@ -324,6 +335,19 @@ that must fail: `TestMutNoPreVote`, `TestMutPreVoteIgnoreLeader`, `TestMutPreVot
 `TestMutNoCheckQuorum`, `TestMutCheckQuorumEver`, `TestMutCheckQuorumStrict`, `TestMutNoConfBarrier`,
 `TestMutNoLearner`, `TestMutNoStepDownRemoved`, `TestMutRemoveNoEffect`, `TestMutNoCommitRestore`,
 `TestMutNoSessionExpire`, `TestMutExpireCurrent`, `TestMutSessionTermStale`.
+The vote lease is checked by `TestVoteLeaseKeepsLeader`: a node without PreVote raised its term while
+partitioned, its vote requests reach a follower, and the leader does not hear it; the follower keeps its
+term and the leader stays. The twin `TestMutNoVoteLease` must fail.
+
+Three liveness properties are checked over seeds, with no message loss but with client commands and a
+random choice of nodes and duration. `TestReturnKeepsTerm` cuts off a minority without the leader for
+30–330 rounds and brings it back: the leader is the same and every node keeps the old term (200 seeds on
+3 nodes, 100 on 5). `TestCutLeaderStepsDown` cuts off the leader, alone or with a minority: it steps down
+within two election timeouts and does not lead again while cut off, the majority elects a leader in a new
+term, and after healing the cluster commits commands (the same seed counts). `TestLossyLiveness` drops
+every fifth message under skewed clocks, with no crashes and no partitions: the cluster must commit 30
+entries (100 seeds on 3 nodes, 50 on 5). The twins `TestMutReturnNoPreVote` and
+`TestMutCutNoCheckQuorum` fail on the first seed.
 
 `Raft_devNode` tests the driver: `RaftNode` nodes on `ActorNetMem` with lost, duplicated, delayed and
 reordered frames, network cuts (islands and one-way), node crashes (the leader more often) and storage
@@ -343,7 +367,7 @@ was written from the state right before it (no interleaving of two incarnations)
 actor's state equals the fold of the journal. The normal run is 300 seeds of 1500 steps (about 2 s); the
 long one is `Raft_devPersist.Long` (2000 seeds of 3000 steps and the mutation search). Mutations are
 caught: `RaftJournal.mutNoWait` on seed 1, `ActorPersist.mutNoStash` on seed 1,
-`RaftJournal.mutNoExpected` on seed 8.
+`RaftJournal.mutNoExpected` on seed 10.
 
 `Raft_devGrainJournal` joins the two: virtual actors on `RaftJournal` under `ActorSim` with the
 membership service. Three journal nodes and three service nodes share one `ActorNetMem`; three
