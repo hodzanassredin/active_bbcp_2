@@ -425,3 +425,29 @@
   amd64 `--runs 1` и `--tls --runs 1` — ок; test-crypto-tls 64 и `--world 32` — PASS (по 175
   случаев); test-robust 64 и `--world 32` — 1, 4, 16 процессов.
 - 27.11: i386 влит (Crypto/Async/Actor/Raft/кластер/TLS на 32 битах), приёмка мной: порча MontCore (потерян верхний перенос) — красные Crypto_devEC; чисто: test32 без провалов, test 77/77, tls --world 32 PASS, cluster --world 32 --tls и amd64 ок. Хвосты: System_devUnload на i386, GcMany/Stacks не компилируются, odc* в /tmp от Computons.
+
+## 27.11.2026 — хвосты 64/32: ветка `tails`
+
+- `CommTCP__Fbsd/Nbsd/Obsd.WriteBytes` закрывает сокет на ошибке `send` кроме EAGAIN/ENOTCONN/EINTR
+  (как `TCP__Lin`, a70720f1). Проверено только компиляцией i386 (`compile32.sh` в копии
+  установки): запуска на BSD нет; порча с несуществующей константой — ошибка компиляции.
+- `ActorNetTls`: закрытый читатель уходит из `net.readers` (`Unlink`); новые `ConfigurePem` и
+  `Listed`. `Actor_devTls` впервые в `tests.txt` и `test32.sh`; `TestReconnectReaders` — 8
+  переподключений с настоящими рукопожатиями (сертификаты `Actor_devTlsData`, генератор
+  `Actor_dev/Vectors/make-tls-data.py`, срок 10 лет). Порча (без `Unlink`) — красный.
+- `System_devUnload` на i386: причина — тест звал `DevCompiler64.CompileText`, новая версия
+  компутона собиралась кодом amd64. Теперь `DevCompiler` (в amd64 — фасад к DevCompiler64); тест в
+  test32. Порча (обратно DevCompiler64) — 1009 → -1.
+- `System_devGcMany` и `Async_devStacks` переносимы: адреса — `SYSTEM.ADDRESS`, поддельный
+  `Kernel.Type` — массив слов; `System_devCRaw` (i386) получил `c_minflt`/`c_perf` с INTEGER.
+  В test32: GcMany — общий модуль, Stacks — этап (`Depth`, `LoadSmall`).
+- Утечка `/tmp/odc*`: `AsyncComputon.Serialize/Deserialize` не закрывали `Files.dir.Temp`.
+  Тест `TestSerializeNoTempFiles`; `test.sh` теперь тоже проверяет прирост odc в /tmp,
+  исключение для Computons в test32 снято.
+- Замер EC до/после CryptoArch (amd64, `Crypto_devEC.Bench`): P-256 +3,6 %, P-384 +3,1 % —
+  ниже порога 10 %, цикл остаётся в `CryptoArch` (docs/measurements.md §19).
+- i386: `Cas/Kv/Actor/Async_devBench` в test32; `Async_devBench.Spawn` на i386 — 10 тыс. задач
+  (100 тыс. стеков по 64 КБ не помещаются в адреса). AsyncMpi — пропуск (нет 32-битной libmpi).
+- Прогоны: test.sh 78/78, test32 76 этапов (единственный провал Actor_devTls — конфликт портов
+  при параллельном прогоне, исправлен проверкой свободы портов), примеры 0 расхождений (122
+  прогона), ссылки 0.

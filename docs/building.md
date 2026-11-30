@@ -150,7 +150,10 @@ tools/unit.sh Check_devMain --marks proc --compile "CheckMath64 CheckRealFormat6
 `tools/tests.txt` — манифест в формате `<модуль>|<marks>|<таймаут>|<доп. модули>|<опции>`.
 `tools/test.sh` для каждого модуля зовёт `tools/unit.sh`: тот собирает `libtest64.so`,
 компилирует `Unit` и зависимости (до трёх проходов), запускает отдельный `blackbox-console`
-командой `UnitRunner.Run <модуль> <marks> quit` и требует итог `failed 0` и код 0.
+командой `UnitRunner.Run <модуль> <marks> quit` и требует итог `failed 0` и код 0. В конце
+`test.sh` (и `test32.sh`) сверяет число временных файлов BlackBox в `/tmp` (`odc` и девять цифр) до
+и после прогона: прирост — провал. Такие файлы создаёт `Files.dir.Temp`, а стирает `Close` или
+финализатор; процесс, который завершается без сборки, оставляет незакрытые навсегда.
 
 В манифест входят тесты ядра и `Tasks` (`System_dev*`, `Unit_devMain`), библиотеки `Async`,
 хранилищ `Cas` и `Kv`, акторов и Raft (`Actor_dev*`, `Raft_dev*`), примеров (`Demo_devExamples`).
@@ -199,7 +202,10 @@ tools/compile32.sh [--mod64 "A B"] C D     # CompileThis в build/BB32LIN
 `AsyncComputon`, `RobustParallel`. Фильтр `Mod64` меняет только выбор исходника; компилятор
 и установка остаются i386. `test32.sh` компилирует тестовые модули по требованию (зависимости
 общих с `test.sh` модулей — из `tools/tests.txt`) и запускает каждый отдельным процессом;
-чего на i386 нет и почему — в шапке сценария.
+чего на i386 нет и почему — в шапке сценария. Замеры `Cas_devBench`, `Kv_devBench`,
+`Actor_devBench` и `Async_devBench` идут как тесты (проверяется итог, а не время);
+`Async_devStacks` — отдельный этап: `Depth` и `LoadSmall` обязаны напечатать строки `DEPTH` и
+`BENCH` без трапа.
 
 Главная ловушка i386: компилятор `DevCompiler` считает `LONGINT` в выражениях (`*`, `+`, `-`,
 `DIV`, `MOD`) на FPU, и результат вне [-2^63, 2^63) — трап 143 «undefined real result», а не
