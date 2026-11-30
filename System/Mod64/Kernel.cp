@@ -36,6 +36,12 @@ MODULE Kernel;
 
 	CONST
 		strictStackSweep = TRUE;
+		(* Правило запуска сборки: при нехватке свободного блока NewBlock собирает
+		   мусор, только если с прошлой сборки выделено не меньше gcPercent
+		   процентов выжившего в ней, но не меньше gcMinGrowth байт; иначе
+		   растит кучу. *)
+		gcPercent = 100;
+		gcMinGrowth = 4 * 1024 * 1024;
 		maxStackScan = 64 * 1024 * 1024;	(* 64-бит: предел сканирования стека в MarkLocals *)
 
 		nameLen* = 256;
@@ -352,6 +358,7 @@ MODULE Kernel;
 		candidates: ARRAY 1024 OF LONGINT;
 		nofcand: INTEGER;
 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
+		gcGoal: LONGINT;	(* Инвариант: после Sweep = выжившее + MAX(выжившее * gcPercent DIV 100, gcMinGrowth) *)
 		clusterIndex: ARRAY clusterIndexMax OF Cluster;	(* отсортирован по адресу *)
 		nofClusterIndex: INTEGER;
 		clusterIndexFull: BOOLEAN;	(* индекс переполнен: InHeap идёт по root *)
@@ -2197,7 +2204,8 @@ MODULE Kernel;
 			WHILE b # sentinel DO t := b; b := t.next; t.next := fblk; fblk := t END;
 			free[i] := fblk;
 			IF fblk # sentinel THEN INCL(nonEmpty[i DIV 16], i MOD 16) END
-		UNTIL i = 0
+		UNTIL i = 0;
+		gcGoal := allocated + MAX(allocated * gcPercent DIV 100, gcMinGrowth)
 	END Sweep;
 
 	PROCEDURE Collect*;
@@ -2403,18 +2411,22 @@ MODULE Kernel;
 	END MakeFreeMulticluster;
 
 	PROCEDURE NewBlock (size: INTEGER): Block;
-		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; 
+		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; collected: BOOLEAN;
 	BEGIN
 		ASSERT(size >= 0, 20);
 		IF size > MAX(INTEGER) - 55 THEN RETURN NIL END; (* rounded block plus cluster header must fit INTEGER *)
 		tsize := (size + 23) DIV 16 * 16;	(* 64-бит: тег 8 байт + запас; минимум для Erase от b+8 *)
 		IF tsize < 32 THEN tsize := 32 END;	(* FreeDesc = 24 байта, но шаг обязан быть кратен 16 *)
 		GetOldFreeBlock(tsize, b);	(* 1) search for free block *)
-		IF (b = NIL) & ~dontCollect THEN
+		(* 2) Сборка — только когда с прошлой сборки выделено достаточно (gcGoal);
+		   иначе куча растёт без сборки. Не удалось вырастить — собираем. *)
+		collected := FALSE;
+		IF (b = NIL) & ~dontCollect & (allocated >= gcGoal) THEN
 			FastCollect; GetOldFreeBlock(tsize, b);	(* 2) collect *)
 			IF b = NIL THEN
 				Collect; GetOldFreeBlock(tsize, b);	(* 2a) fully collect *)
-			END
+			END;
+			collected := TRUE
 		END;
 		IF b = NIL THEN 
 			IF monoClusterMem THEN
@@ -2422,6 +2434,10 @@ MODULE Kernel;
 			ELSE
 				MakeFreeMulticluster(tsize, b)
 			END
+		END;
+		IF (b = NIL) & ~dontCollect & ~collected THEN
+			FastCollect; GetOldFreeBlock(tsize, b);
+			IF b = NIL THEN Collect; GetOldFreeBlock(tsize, b) END
 		END;
 		IF b # NIL THEN (* b # NIL *)
 			a := b.size + 8 - tsize;	(* free size field = total - 8 *)
