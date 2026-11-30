@@ -83,6 +83,8 @@ Async_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent
 Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5
 # Счёт и координатор ObxCluster: границы Fits, снимок 128 номеров, повтор операции.
 Obx_devCluster||180|ObxCluster ActorCore
+# Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
+Obx_devAnts||180|ObxAnts ObxAntsNode
 # Транзакционная память: откат, Retry, OrElse, ожидание, цена.
 Async_devStm|proc slow|300|AsyncStm AsyncSelect AsyncChan
 # Парные замеры задач, каналов и свободного монитора-объекта (итог обмена).
