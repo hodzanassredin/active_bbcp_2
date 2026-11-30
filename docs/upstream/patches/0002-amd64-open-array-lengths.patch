@@ -1,0 +1,92 @@
+From 9f84a04f57b2ba1d3aec157fb1d5eb53c78cf2dc Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:36:29 +0300
+Subject: [PATCH 02/19] =?UTF-8?q?DevCPCamd64,=20DevCPVamd64:=20=D0=B4?=
+ =?UTF-8?q?=D0=BB=D0=B8=D0=BD=D1=8B=20=D0=BC=D0=BD=D0=BE=D0=B3=D0=BE=D0=BC?=
+ =?UTF-8?q?=D0=B5=D1=80=D0=BD=D0=BE=D0=B3=D0=BE=20=D0=BE=D1=82=D0=BA=D1=80?=
+ =?UTF-8?q?=D1=8B=D1=82=D0=BE=D0=B3=D0=BE=20=D0=BF=D0=B0=D1=80=D0=B0=D0=BC?=
+ =?UTF-8?q?=D0=B5=D1=82=D1=80=D0=B0=20=D1=87=D0=B8=D1=82=D0=B0=D1=8E=D1=82?=
+ =?UTF-8?q?=D1=81=D1=8F=20=D1=81=D0=BB=D0=BE=D1=82=D0=B0=D0=BC=D0=B8=20?=
+ =?UTF-8?q?=D0=BF=D0=BE=208=20=D0=B1=D0=B0=D0=B9=D1=82?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. На amd64 у параметра ARRAY OF ARRAY OF T (IN, VAR, по значению)
+вызывающий (VarParDynArr) кладёт каждую длину отдельным push — 8 байт на
+длину; так же кладёт их Kernel.Call для Meta. Вызываемый (LenDesc) читал
+длины плотно, по 4 байта, а GTypeSize считал размер параметра 12 + 4 на
+каждое лишнее измерение.
+
+Как проявляется. Для одного измерения раскладки совпадают. Для двух и
+более LEN(a) даёт 0 (читается старшая половина слота внутренней длины),
+индексация — трап 135 (index out of range), параметры, идущие после
+открытого массива, читаются со сдвигом. LEN(a, 1) верен. i386 не затронут.
+
+Правка. Принята раскладка вызывающего: [адрес 8][длина 8]... LenDesc читает
+длину измерения n по смещению адрес + 8 + 8 * n, GTypeSize даёт 16 + 8 на
+каждое лишнее измерение, CopyDynArray (копия параметра по значению) и
+InitOutPar идут по длинам с шагом 8. Динамические массивы в куче
+([last][actual][first][len 4]...) не менялись.
+---
+ Dev/Mod/CPCamd64.cp | 9 +++++----
+ Dev/Mod/CPVamd64.cp | 7 ++++---
+ 2 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/Dev/Mod/CPCamd64.cp b/Dev/Mod/CPCamd64.cp
+index 02baaf9c..2157a15b 100644
+--- a/Dev/Mod/CPCamd64.cp
++++ b/Dev/Mod/CPCamd64.cp
+@@ -543,7 +543,8 @@ MODULE DevCPCamd64;
+ 		IF x.tmode = VarPar THEN
+ 			LevelBase(len, x.obj.mnolev, {}, {}); len.offset := x.obj.adr; len.form := Int32;
+ 			len.typ := DevCPT.int32typ;
+-			INC(len.offset, typ.n * 4 + 8);	(* стековый open-array: [adr8][len0 4]... *)
++			INC(len.offset, typ.n * 8 + 8)	(* открытый массив-параметр: [adr 8][len_0 8]..[len_N-1 8],
++				каждую длину вызывающий кладёт своим push (VarParDynArr, Kernel.Call) *)
+ 		ELSE ASSERT((x.tmode = Ind) & (x.mode = Ind));
+ 			len := x; len.offset := ArrDOffs; len.scale := 0; len.form := Int32;
+ 			INC(len.offset, typ.n * 4 + 16);	(* heap dyn array: [last8][actual8][first8][len0 4]... *)
+@@ -2185,7 +2186,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 		DevCPLamd64.MakeReg(src, SI, Int32); DevCPLamd64.MakeReg(dst, DI, Int32);
+ 		DevCPLamd64.GenMove(ptr, len); bt := typ.BaseTyp;
+ 		WHILE bt.comp = DynArr DO
+-			INC(ptr.offset, 4); DevCPLamd64.GenMul(ptr, len, FALSE); bt := bt.BaseTyp
++			INC(ptr.offset, 8); DevCPLamd64.GenMul(ptr, len, FALSE); bt := bt.BaseTyp	(* длины по 8 байт, см. LenDesc *)
+ 		END;
+ 		ptr.offset := adr; DevCPLamd64.GenMove(ptr, src);
+ 		DevCPLamd64.MakeConst(c, bt.size, Int32); DevCPLamd64.GenMul(c, len, FALSE);
+@@ -2292,10 +2293,10 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 		ELSIF initializeDyn & ~par.typ.untagged THEN	(* untagged open arrays not initialized !!! *)
+ 			DevCPLamd64.GenMove(x, y);
+ 			DevCPLamd64.MakeReg(len, CX, Int32);
+-			INC(x.offset, 4); DevCPLamd64.GenMove(x, len); (* first len *)
++			INC(x.offset, 8); DevCPLamd64.GenMove(x, len); (* first len; длины по 8 байт, см. LenDesc *)
+ 			bt := par.typ.BaseTyp;
+ 			WHILE bt.comp = DynArr DO
+-				INC(x.offset, 4); DevCPLamd64.GenMul(x, len, FALSE); bt := bt.BaseTyp
++				INC(x.offset, 8); DevCPLamd64.GenMul(x, len, FALSE); bt := bt.BaseTyp
+ 			END;
+ 			size := bt.size;
+ 			IF size MOD 4 = 0 THEN size := size DIV 4; s := 4
+diff --git a/Dev/Mod/CPVamd64.cp b/Dev/Mod/CPVamd64.cp
+index ea0919a4..910a9b40 100644
+--- a/Dev/Mod/CPVamd64.cp
++++ b/Dev/Mod/CPVamd64.cp
+@@ -264,9 +264,10 @@ MODULE DevCPVamd64;
+ 				GTypeSize(btyp, guarded);
+ 				IF (typ.sysflag = untagged) OR typ.untagged THEN typ.size := 8
+ 				ELSE
+-					IF btyp.comp = DynArr THEN typ.size := btyp.size + 4
+-					ELSE typ.size := 12
+-					END
++					IF btyp.comp = DynArr THEN typ.size := btyp.size + 8
++					ELSE typ.size := 16
++					END	(* параметр: адрес 8 байт и по 8-байтному слоту на длину каждого измерения;
++						CPCamd64.VarParDynArr и Kernel.Call кладут каждую длину своим push *)
+ 				END
+ 			END
+ 		END
+-- 
+2.43.0
+

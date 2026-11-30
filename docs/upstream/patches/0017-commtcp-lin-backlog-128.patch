@@ -1,0 +1,38 @@
+From 05c0256de75ba55fadf24c068d91548c26c35b8c Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:48:06 +0300
+Subject: [PATCH 17/19] =?UTF-8?q?CommTCP=5F=5FLin:=20=D0=BE=D1=87=D0=B5?=
+ =?UTF-8?q?=D1=80=D0=B5=D0=B4=D1=8C=20=D0=BF=D1=80=D0=B8=D0=BD=D1=8F=D1=82?=
+ =?UTF-8?q?=D1=8B=D1=85=20=D1=81=D0=BE=D0=B5=D0=B4=D0=B8=D0=BD=D0=B5=D0=BD?=
+ =?UTF-8?q?=D0=B8=D0=B9=20128=20=D0=B2=D0=BC=D0=B5=D1=81=D1=82=D0=BE=205?=
+ =?UTF-8?q?=20(=D1=83=D0=BB=D1=83=D1=87=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+NewListener зовёт listen с очередью длиной 5. Accept в CommTCP опрашивается
+из главного цикла, то есть редко по меркам сети; при одновременном приходе
+десятков клиентов очередь переполняется, и ядро отбрасывает SYN — клиенты
+получают задержку повторной передачи (секунда и больше) или отказ.
+Длина очереди поднята до 128 (обычное значение SOMAXCONN в Linux).
+Варианты BSD и Windows не тронуты.
+---
+ Comm/Mod/TCP__Lin.cp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Comm/Mod/TCP__Lin.cp b/Comm/Mod/TCP__Lin.cp
+index e230d241..17ace7c6 100644
+--- a/Comm/Mod/TCP__Lin.cp
++++ b/Comm/Mod/TCP__Lin.cp
+@@ -297,7 +297,7 @@ MODULE CommTCP__Lin;
+ 
+ 	PROCEDURE NewListener* (localAdr: ARRAY OF CHAR; OUT l: CommStreams.Listener; OUT res: INTEGER);
+ 		(* localAdr must contain a port number *)
+-		CONST SOMAXCONN = 5;	(* use default length of listener backlog queue *)
++		CONST SOMAXCONN = 128;	(* length of listener backlog queue *)
+ 		VAR portnr, namelen, optval: INTEGER; ok: BOOLEAN; tcplistener: Listener;
+ 			adr: Net.sockaddr_in; sock: Net.SOCKET;
+ 			peername: ARRAY 64 OF CHAR;
+-- 
+2.43.0
+

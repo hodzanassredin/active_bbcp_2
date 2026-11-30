@@ -1,0 +1,155 @@
+From 51e6b0c5f65ddc767c441959f898589ff462b406 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:41:32 +0300
+Subject: [PATCH 07/19] =?UTF-8?q?CommTCP=5F=5FLin:=20poll=20=D0=B2=D0=BC?=
+ =?UTF-8?q?=D0=B5=D1=81=D1=82=D0=BE=20select=20=E2=80=94=20=D1=81=D0=BE?=
+ =?UTF-8?q?=D0=BA=D0=B5=D1=82=20=D1=81=20=D0=BD=D0=BE=D0=BC=D0=B5=D1=80?=
+ =?UTF-8?q?=D0=BE=D0=BC=20=D0=BE=D1=82=201024=20=D0=BD=D0=B5=20=D1=80?=
+ =?UTF-8?q?=D0=BE=D0=BD=D1=8F=D0=B5=D1=82=20Accept=20=D0=B8=20IsConnected?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. Listener.Accept и Stream.IsConnected проверяют готовность сокета
+через select и ставят бит дескриптора в Net.fd_set, рассчитанный на 1024
+дескриптора. Номер сокета не проверяется.
+
+Как проявляется. Когда у процесса открыто больше 1023 дескрипторов (много
+соединений, файлов), очередной сокет получает номер от 1024, и FD_SET даёт
+трап 135 (index out of range) в Accept и IsConnected. Пример —
+DemoFixTcpManyFds.
+
+Правка. Готовность проверяется вызовом poll с одной записью pollfd; для него
+в LinLibc (Lin/Mod и Lin/Mod64) добавлены тип pollfd и привязка poll.
+IsConnected: есть POLLIN — судим по FIONREAD, как раньше; POLLERR или
+POLLHUP без POLLIN — соединение закрыто; иначе открыто. Отличие от прежнего
+кода: при исключительном состоянии сокета IsConnected возвращает FALSE, но
+сам сокет не закрывает. Варианты BSD используют тот же select и не тронуты.
+---
+ Comm/Mod/TCP__Lin.cp | 34 ++++++++++++++--------------------
+ Lin/Mod/Libc.cp      | 10 ++++++++++
+ Lin/Mod64/Libc.cp    | 10 ++++++++++
+ 3 files changed, 34 insertions(+), 20 deletions(-)
+
+diff --git a/Comm/Mod/TCP__Lin.cp b/Comm/Mod/TCP__Lin.cp
+index 1ffd185f..e230d241 100644
+--- a/Comm/Mod/TCP__Lin.cp
++++ b/Comm/Mod/TCP__Lin.cp
+@@ -256,13 +256,13 @@ MODULE CommTCP__Lin;
+ 	END LocalAdr;
+ 
+ 	PROCEDURE (l: Listener) Accept (OUT s: CommStreams.Stream);
+-		VAR timeout: Net.timeval; set: Net.fd_set; res, namelen: INTEGER;
++		VAR p: Libc.pollfd; res, namelen: INTEGER;
+ 			sock: Net.SOCKET; tcpstream: Stream;
+ 			adr: Net.sockaddr_storage;
+ 	BEGIN
+-		timeout.tv_sec := 0; timeout.tv_usec := 0;
+-		MakeFdSet(l.sock, set);
+-		res := Net.select(l.sock + 1, set, NIL, NIL, timeout);
++		(* poll, не select: fd_set вмещает только дескрипторы меньше 1024 *)
++		p.fd := l.sock; p.events := 1; p.revents := 0;
++		res := Libc.poll(SYSTEM.ADR(p), 1, 0);
+ 		ASSERT(res # SOCKET_ERROR, 100);
+ 		IF res > 0 THEN
+ 			namelen := SIZE(Net.sockaddr_storage);
+@@ -347,30 +347,24 @@ MODULE CommTCP__Lin;
+ 
+ 	PROCEDURE (s: Stream) IsConnected (): BOOLEAN;
+ 		(* Give an educated guess on whether the peer has closed the connection. *)
+-		(* This is not a guarantee that data sent on s will arrive at the peer. *)
+-		VAR timeout: Net.timeval; set: Net.fd_set; n, res, avail: INTEGER;
++		(* This is not a guarantee that data sent on s will arrive at the peer.
++		   poll вместо select: без ограничения fd < 1024. *)
++		VAR p: Libc.pollfd; n, res, avail: INTEGER;
+ 	BEGIN
+ 		IF s.sock = INVALID_SOCKET THEN
+ 			RETURN FALSE
+ 		ELSE
+-			timeout.tv_sec := 0; timeout.tv_usec := 0;
+-			MakeFdSet(s.sock, set);
+-			n := Net.select(s.sock + 1, set, NIL, NIL, timeout);
++			p.fd := s.sock; p.events := 1; p.revents := 0;	(* POLLIN *)
++			n := Libc.poll(SYSTEM.ADR(p), 1, 0);
+ 			ASSERT(n # SOCKET_ERROR, 100);
+-			IF n = 1 THEN	(* a recv on s.sock would not block; find out whether there is data queued *)
++			IF (n > 0) & ODD(p.revents) THEN	(* POLLIN: есть данные или EOF *)
+ 				res := Ioctl.ioctl1(s.sock, Ioctl.FIONREAD, avail);
+ 				ASSERT(res = 0, 101);
+-				(* if there is data queued, we assume the socket is still open.
+-					if no data is queued, then we know that a recv can only return with zero bytes
+-					read, telling us that the socket has been closed. *)
+ 				RETURN avail > 0
+-			ELSE (* a recv on s.sock would block, so the peer has not closed the socket yet or the connect failed entirely *)
+-				timeout.tv_sec := 0; timeout.tv_usec := 0;
+-				MakeFdSet(s.sock, set);
+-				n := Net.select(s.sock + 1, NIL, NIL, set, timeout);
+-				ASSERT(n # SOCKET_ERROR, 102);
+-				IF n = 1 THEN s.Close END;
+-				RETURN n = 0
++			ELSIF (n > 0) & (p.revents # 0) THEN	(* POLLERR/POLLHUP *)
++				RETURN FALSE
++			ELSE	(* recv заблокировался бы: соединение открыто/устанавливается *)
++				RETURN TRUE
+ 			END
+ 		END
+ 	END IsConnected;
+diff --git a/Lin/Mod/Libc.cp b/Lin/Mod/Libc.cp
+index 877be5f1..acf8f464 100644
+--- a/Lin/Mod/Libc.cp
++++ b/Lin/Mod/Libc.cp
+@@ -359,6 +359,13 @@ MODULE LinLibc ["libc.so.6"];
+ 		sigset_t* = ARRAY [untagged] 128 OF BYTE;
+ 		PtrSigset_t* = POINTER [untagged] TO sigset_t;
+ 
++		(* struct pollfd: int fd; short events; short revents *)
++		pollfd* = RECORD [untagged]
++			fd*: int;
++			events*: SHORTINT;
++			revents*: SHORTINT
++		END;
++
+ 
+ 		tm* = POINTER TO tmDesc;
+ 		tmDesc* = RECORD [untagged]
+@@ -723,6 +730,9 @@ MODULE LinLibc ["libc.so.6"];
+ 	(* POSIX.1 *)
+ 		PROCEDURE [ccall] fileno* (stream: PtrFILE): int;
+ 
++	(* POSIX.1: wait for fd readiness; timeout in ms, -1 = infinite *)
++		PROCEDURE [ccall] poll* (fds: POINTER [untagged] TO pollfd; nfds: ulong; timeout: int): int;
++
+ 	(* POSIX.1 *)
+ 		PROCEDURE [ccall] rename* (from, to: PtrSTR): int;
+ 		PROCEDURE [ccall] mkdir* (path: PtrSTR; mode: mode_t): int;
+diff --git a/Lin/Mod64/Libc.cp b/Lin/Mod64/Libc.cp
+index 837e9a3d..8a8fc893 100644
+--- a/Lin/Mod64/Libc.cp
++++ b/Lin/Mod64/Libc.cp
+@@ -363,6 +363,13 @@ MODULE LinLibc ["libc.so.6"];
+ 		sigset_t* = ARRAY [untagged] 128 OF BYTE;
+ 		PtrSigset_t* = POINTER [untagged] TO sigset_t;
+ 
++		(* struct pollfd: int fd; short events; short revents *)
++		pollfd* = RECORD [untagged]
++			fd*: int;
++			events*: SHORTINT;
++			revents*: SHORTINT
++		END;
++
+ 
+ 		tm* = POINTER TO tmDesc;
+ 		tmDesc* = RECORD [untagged]
+@@ -709,6 +716,9 @@ MODULE LinLibc ["libc.so.6"];
+ 	(* POSIX.1 *)
+ 		PROCEDURE [ccall] fileno* (stream: PtrFILE): int;
+ 
++	(* POSIX.1: wait for fd readiness; timeout in ms, -1 = infinite *)
++		PROCEDURE [ccall] poll* (fds: POINTER [untagged] TO pollfd; nfds: ulong; timeout: int): int;
++
+ 	(* POSIX.1 *)
+ 		PROCEDURE [ccall] rename* (from, to: PtrSTR): int;
+ 		PROCEDURE [ccall] mkdir* (path: PtrSTR; mode: mode_t): int;
+-- 
+2.43.0
+

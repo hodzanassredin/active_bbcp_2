@@ -1,0 +1,120 @@
+From 6f5622b0f671a7a4d33013e694dc786911216b6f Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:48:06 +0300
+Subject: [PATCH 15/19] =?UTF-8?q?DevCPE,=20DevCPM:=20=D0=B2=D0=BD=D0=B5?=
+ =?UTF-8?q?=D1=88=D0=BD=D0=B8=D0=B9=20=D0=BF=D0=B0=D1=80=D0=B0=D0=BC=D0=B5?=
+ =?UTF-8?q?=D1=82=D1=80=20BB=5FCOMPILE=5FTIME=20=E2=80=94=20=D0=B2=D0=BE?=
+ =?UTF-8?q?=D1=81=D0=BF=D1=80=D0=BE=D0=B8=D0=B7=D0=B2=D0=BE=D0=B4=D0=B8?=
+ =?UTF-8?q?=D0=BC=D0=B0=D1=8F=20=D0=BC=D0=B5=D1=82=D0=BA=D0=B0=20=D0=B2?=
+ =?UTF-8?q?=D1=80=D0=B5=D0=BC=D0=B5=D0=BD=D0=B8=20=D0=BA=D0=BE=D0=BC=D0=BF?=
+ =?UTF-8?q?=D0=B8=D0=BB=D1=8F=D1=86=D0=B8=D0=B8=20(=D1=83=D0=BB=D1=83?=
+ =?UTF-8?q?=D1=87=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Компилятор пишет в описатель модуля (.ocf) текущие дату и время, поэтому
+две сборки одного исходника никогда не совпадают побайтно, и результат
+самосборки компилятора приходится сравнивать с маскированием 12 байт
+в каждом файле.
+
+DevCPE читает внешний параметр BB_COMPILE_TIME="ГГГГ-ММ-ДД ЧЧ:ММ:СС"
+(через новую DevCPM.GetPar -> Dialog.GetPar; связь компилятора с хостом
+идёт через DevCPM) и пишет его вместо текущего времени. Без параметра
+или при неверном формате поведение прежнее.
+
+Проверка: мир x64, собранный консолью стадии N и консолью стадии N + 1
+с --BB_COMPILE_TIME="2000-01-01 00:00:00", совпал побайтно: 604 файла
+.ocf/.osf и сам blackbox-console.
+---
+ Dev/Mod/CPE.cp | 40 ++++++++++++++++++++++++++++++++++++++--
+ Dev/Mod/CPM.cp |  8 ++++++++
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/Dev/Mod/CPE.cp b/Dev/Mod/CPE.cp
+index 9d38e31e..afdade58 100644
+--- a/Dev/Mod/CPE.cp
++++ b/Dev/Mod/CPE.cp
+@@ -773,6 +773,42 @@ MODULE DevCPE;
+ 		END
+ 	END OutDesc;
+ 
++	PROCEDURE ParseDec (IN s: ARRAY OF CHAR; pos, n: INTEGER; OUT x: INTEGER; OUT ok: BOOLEAN);
++		VAR i, d: INTEGER;
++	BEGIN
++		x := 0; ok := TRUE;
++		FOR i := pos TO pos + n - 1 DO
++			d := ORD(s[i]) - ORD("0");
++			IF (d < 0) OR (d > 9) THEN ok := FALSE; RETURN END;
++			x := x * 10 + d
++		END
++	END ParseDec;
++
++	PROCEDURE CompileTime (OUT d: Dates.Date; OUT t: Dates.Time);
++	(** Метка времени компиляции. Если задан внешний параметр
++		BB_COMPILE_TIME="ГГГГ-ММ-ДД ЧЧ:ММ:СС", пишется он — тогда .ocf
++		двух сборок одного исходника совпадают побайтно. Иначе — текущее
++		время. *)
++		VAR val: ARRAY 32 OF CHAR; res, i: INTEGER; ok: BOOLEAN;
++	BEGIN
++		DevCPM.GetPar("BB_COMPILE_TIME", val, res);
++		IF res = 0 THEN
++			i := 0; WHILE (i < LEN(val)) & (val[i] # 0X) DO INC(i) END;
++			ok := i >= 19;
++			IF ok THEN ParseDec(val, 0, 4, d.year, ok) END;
++			IF ok THEN ParseDec(val, 5, 2, d.month, ok) END;
++			IF ok THEN ParseDec(val, 8, 2, d.day, ok) END;
++			IF ok THEN ParseDec(val, 11, 2, t.hour, ok) END;
++			IF ok THEN ParseDec(val, 14, 2, t.minute, ok) END;
++			IF ok THEN ParseDec(val, 17, 2, t.second, ok) END;
++			IF ok & (1 <= d.month) & (d.month <= 12) & (1 <= d.day) & (d.day <= 31)
++					& (0 <= t.hour) & (t.hour < 24) & (t.minute < 60) & (t.second < 60) THEN
++				RETURN
++			END
++		END;
++		Dates.GetDate(d); Dates.GetTime(t)
++	END CompileTime;
++
+ 	PROCEDURE OutModDesc (nofptr, refSize, namePos, ptrPos, expPos, impPos: INTEGER);
+ 		VAR i: INTEGER; t: Dates.Time; d: Dates.Date;
+ 	BEGIN
+@@ -780,7 +816,7 @@ MODULE DevCPE;
+ 			Out4(0); Out4(0);	(* next @0 *)
+ 			Out4(ORD(options));	(* opts @8 *)
+ 			Out4(0);	(* refcnt @12 *)
+-			Dates.GetDate(d); Dates.GetTime(t); 	(* compile time @16, 12 bytes *)
++			CompileTime(d, t); 	(* compile time @16, 12 bytes *)
+ 			Out2(d.year); Out2(d.month); Out2(d.day);
+ 			Out2(t.hour); Out2(t.minute); Out2(t.second);
+ 			Out4(0); Out4(0); Out4(0); 	(* load time @28, 12 bytes *)
+@@ -816,7 +852,7 @@ MODULE DevCPE;
+ 			Out4(0);	(* link *)
+ 			Out4(ORD(options));	(* opts *)
+ 			Out4(0);	(* refcnt *)
+-			Dates.GetDate(d); Dates.GetTime(t); 	(* compile time *)
++			CompileTime(d, t); 	(* compile time *)
+ 			Out2(d.year); Out2(d.month); Out2(d.day);
+ 			Out2(t.hour); Out2(t.minute); Out2(t.second);
+ 			Out4(0); Out4(0); Out4(0); 	(* load time *)
+diff --git a/Dev/Mod/CPM.cp b/Dev/Mod/CPM.cp
+index f60ddaa4..fc877a83 100644
+--- a/Dev/Mod/CPM.cp
++++ b/Dev/Mod/CPM.cp
+@@ -475,6 +475,14 @@ MODULE DevCPM;
+ 	BEGIN
+ 		StdLog.Ln
+ 	END LogWLn;
++
++	PROCEDURE GetPar* (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR; OUT res: INTEGER);
++	(** Чтение внешнего параметра компилятора: BB_COMPILE_TIME для
++		детерминированной метки времени в .ocf. *)
++	BEGIN
++		Dialog.GetPar(key, val, res)
++	END GetPar;
++
+ (*	
+ 	PROCEDURE LogW* (ch: CHAR);
+ 	BEGIN
+-- 
+2.43.0
+
