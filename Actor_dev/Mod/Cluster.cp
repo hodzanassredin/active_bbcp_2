@@ -1612,6 +1612,33 @@ MODULE Actor_devCluster;
 		END
 	END Handle;
 
+	(* Снимок: воплощение уходит с узла (простой, смена владельца) и
+	   поднимается из снимка; без Restore остаток и номера операций пропали бы. *)
+	PROCEDURE (a: GrainAcct) Externalize- (VAR wr: Stores.Writer);
+		VAR i: INTEGER;
+	BEGIN
+		wr.WriteVersion(0); wr.WriteInt(a.balance); wr.WriteInt(a.n);
+		FOR i := 0 TO LEN(a.ops) - 1 DO wr.WriteLong(a.ops[i]) END
+	END Externalize;
+
+	PROCEDURE (a: GrainAcct) Internalize- (VAR rd: Stores.Reader);
+		VAR v, i: INTEGER;
+	BEGIN
+		rd.ReadVersion(0, 0, v); IF rd.cancelled THEN RETURN END;
+		rd.ReadInt(a.balance); rd.ReadInt(a.n);
+		FOR i := 0 TO LEN(a.ops) - 1 DO rd.ReadLong(a.ops[i]) END
+	END Internalize;
+
+	PROCEDURE (a: GrainAcct) Restore (s: Stores.Store);
+		VAR i: INTEGER;
+	BEGIN
+		WITH s: GrainAcct DO
+			a.balance := s.balance; a.n := s.n;
+			FOR i := 0 TO LEN(a.ops) - 1 DO a.ops[i] := s.ops[i] END
+		ELSE
+		END
+	END Restore;
+
 	PROCEDURE (a: GrainAcct) Persisted (c: ActorCore.Context; e: ActorPersist.Event);
 		VAR r: GrainBalance;
 	BEGIN
@@ -1844,6 +1871,10 @@ MODULE Actor_devCluster;
 		IF joined THEN s := s + " joined=1" ELSE s := s + " joined=0" END;
 		IntToText(RaftGrainMembership.Errors(memCfg), x); s := s + " errors=" + x;
 		IntToText(lists, x); s := s + " lists=" + x;
+		(* движение воплощений: поднято, ушло из-за смены владельца, сейчас на узле *)
+		IntToText(memCl.activations, x); s := s + " acts=" + x;
+		IntToText(memCl.migrations, x); s := s + " migr=" + x;
+		IntToText(memCl.active, x); s := s + " active=" + x;
 		PutText(role + ".status", s)
 	END WriteGrainStatus;
 
@@ -2065,11 +2096,15 @@ MODULE Actor_devCluster;
 
 	PROCEDURE MemDeposit (gr: ActorCore.Ref; op, sum: INTEGER; ms: LONGINT): BOOLEAN;
 	(* Вклад в текущий ключ: ответ — баланс этого ключа, не меньше суммы вкладов. *)
-		VAR bal: INTEGER;
+		VAR bal: INTEGER; s: ARRAY 96 OF CHAR; x: ARRAY 16 OF CHAR;
 	BEGIN
 		IF ~GrainDeposit(gr, op, sum, bal, ms) THEN RETURN FALSE END;
 		INC(memExpect, sum);
-		IF bal # memExpect THEN PutText("driver.fail", "balance"); RETURN FALSE END;
+		IF bal # memExpect THEN	(* причина отдельным файлом: driver.fail перепишет вызывающий *)
+			IntToText(op, x); s := "op=" + x; IntToText(bal, x); s := s + " bal=" + x;
+			IntToText(memExpect, x); s := s + " expect=" + x;
+			PutText("driver.balance", s); PutText("driver.fail", "balance"); RETURN FALSE
+		END;
 		INC(memBalance, sum);
 		RETURN TRUE
 	END MemDeposit;

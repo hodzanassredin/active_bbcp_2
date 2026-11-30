@@ -56,6 +56,7 @@ MODULE Actor_devGrain;
 		ownerBest, ownerGot: Name;
 		joinBefore, joinAfter, joinMoved: INTEGER;
 		staleForeign: INTEGER;
+		lostDead, lostBack: BOOLEAN; lostReplies, lostBalance, lostActs: INTEGER; lostMigr: LONGINT;
 
 	(* --- обвязка ----------------------------------------------------------- *)
 
@@ -518,6 +519,72 @@ MODULE Actor_devGrain;
 		Journal(key, s);
 		UnitAssert.EqualInt(2, s.n, "two events")
 	END TestStaleSenderActivationLeaves;
+
+	PROCEDURE LostListBody;
+	(* A, B, C; ключ владельца B, после B — владельца A. B падает: A видит
+		потерю связи сам, ключ поднимается на A. Служба ещё числит B живым
+		(аренда не истекла) и присылает прежний список. Затем B поднимается,
+		и тот же список приходит снова. *)
+		VAR r: ActorCore.Ref; i, q: INTEGER; k: Name; cap: ARRAY 256 OF CHAR;
+			list: ARRAY 3 OF ActorGrain.MemberInfo; wa, wc: LONGINT;
+	BEGIN
+		Cluster(3, TRUE); Settle;
+		i := 0;
+		REPEAT
+			INC(i); NumKey(i, k);
+			wa := ActorHash.Weight(nd[0].name, "acct", k); wc := ActorHash.Weight(nd[2].name, "acct", k)
+		UNTIL OwnerIs(k, 1) & (wa > wc);
+		key := k; r := ActorGrain.Ref(cl[0], "acct", key);
+		FOR i := 0 TO 2 DO
+			ActorGrain.HostCap(cl[i], cap); list[i].cap := cap$; list[i].id := i; list[i].key := NIL; list[i].alive := TRUE
+		END;
+		Ask(r, 1, 100); Settle;
+		ActorNetMem.Crash(net, nd[1].name); Settle;
+		Ask(r, 2, 5); Settle;	(* ключ поднят на A *)
+		ActorGrain.ApplyMembers(cl[0], list, 3); Settle;	(* служба: B жив *)
+		lostDead := ~ActorGrain.Alive(cl[0], nd[1].name); lostMigr := cl[0].migrations;
+		Ask(r, 3, 7); Settle;
+		lostReplies := replies; lostBalance := lastBalance; lostActs := SHORT(cl[0].activations);
+		ActorNet.Up(nd[1]);	(* B вернулся: новый хозяин *)
+		cl[1] := ActorGrain.New(nd[1], j); ActorGrain.Register(cl[1], "acct", NewAccount);
+		FOR q := 0 TO 2 DO
+			IF q # 1 THEN ActorGrain.HostCap(cl[q], cap); ActorGrain.Member(cl[1], cap) END
+		END;
+		Settle;
+		ActorGrain.ApplyMembers(cl[0], list, 3); Settle;	(* тот же список: теперь B отвечает на пробу *)
+		lostBack := ActorGrain.Alive(cl[0], nd[1].name);
+		Ask(r, 4, 1); Settle
+	END LostListBody;
+
+	PROCEDURE TestListDoesNotReviveLostMember*;
+	(* Член, потерю связи с которым узел видел сам, по списку службы не
+		оживает, пока его хозяин не ответит: ключ остаётся у живого владельца,
+		письмо ему не пропадает. После возврата члена тот же список оживляет
+		его, и ключ переезжает обратно с прежним состоянием. *)
+		VAR s: Sum;
+	BEGIN
+		UnitAssert.True(Drive(LostListBody, 10000), "run");
+		UnitAssert.True(lostDead, "список службы оживил члена, связь с которым потеряна");
+		UnitAssert.EqualInt(0, SHORT(lostMigr), "воплощение ушло с живого владельца к мёртвому");
+		UnitAssert.EqualInt(3, lostReplies, "письмо ключу пропало: ушло мёртвому узлу");
+		UnitAssert.EqualInt(112, lostBalance, "остаток после третьего вклада");
+		UnitAssert.EqualInt(1, lostActs, "ключ поднят на A один раз");
+		UnitAssert.True(lostBack, "вернувшийся член не ожил по списку после ответа на пробу");
+		UnitAssert.EqualInt(1, SHORT(cl[0].migrations), "ключ не вернулся к ожившему владельцу");
+		UnitAssert.EqualInt(1, SHORT(cl[1].activations), "ключ не поднят на вернувшемся B");
+		UnitAssert.EqualInt(4, replies, "письмо после возврата не дошло");
+		UnitAssert.EqualInt(113, lastBalance, "состояние после переезда обратно");
+		Journal(key, s); UnitAssert.EqualInt(4, s.n, "событий в потоке не четыре")
+	END TestListDoesNotReviveLostMember;
+
+	PROCEDURE TestMutTrustList*;
+	(* Порча: список оживляет потерянного члена сразу — письмо уходит мёртвому узлу. *)
+	BEGIN
+		ActorGrain.mutations := {ActorGrain.mutTrustList};
+		UnitAssert.True(Drive(LostListBody, 10000), "run");
+		ActorGrain.mutations := {};
+		UnitAssert.True(~lostDead & (lostMigr = 1) & (lostReplies = 2), "порча mutTrustList не поймана")
+	END TestMutTrustList;
 
 	PROCEDURE TestLetterDuringMigration*;
 	(* Пул исполнителей: хозяин A узнаёт о возврате B и сразу следом получает

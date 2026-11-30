@@ -795,17 +795,29 @@ MODULE Raft_devGrain;
 	END TestMutNoRenew;
 
 
+	PROCEDURE SilentGrain (i: INTEGER);
+	(* Узел замолчал, но связь с ним не оборвалась: соседи не получают Lost и
+	   узнают о нём только по истёкшей аренде. (Падение, которое сосед видит
+	   сам, — DownGrain: такого члена ActorGrain не оживляет и без службы.) *)
+	BEGIN
+		IF upG[i] THEN
+			IF gms[i] # NIL THEN RaftMembership.Close(gms[i]); gms[i] := NIL END;
+			ActorNet.Down(gnd[i]); upG[i] := FALSE
+		END
+	END SilentGrain;
+
 	PROCEDURE ExpiredBody;
 	(* Участник с истёкшей арендой не должен получать ключи: его ключ
-		переезжает к живому, вклад доходит до него. *)
+		переезжает к живому, вклад доходит до него. Участник молчит без
+		обрыва связи: аренда — единственный признак. *)
 		VAR key, owner: ActorCore.Name;
 	BEGIN
 		Reset; clock := 0; SetupService; AddGrain(0); AddGrain(1);
 		IF ~AllAlive(2, -1, 1500) THEN Fail("состав из двух не сошёлся") END;
 		KeyOwnedBy(1, key);
 		IF key = "" THEN Fail("ключ узла 1 не найден") END;
-		DownGrain(1);
-		IF ~AllAlive(1, 1, 2000) THEN Fail("аренда упавшего не истекла") END;
+		SilentGrain(1);
+		IF ~AllAlive(1, 1, 2000) THEN Fail("аренда замолчавшего не истекла") END;
 		IF ActorGrain.Alive(cl[0], gnd[1].name) THEN Fail("участник с истёкшей арендой считается живым") END;
 		ActorGrain.Owner(cl[0], "acct", key, owner);
 		IF owner = gnd[1].name THEN Fail("ключ остался у участника с истёкшей арендой") END;

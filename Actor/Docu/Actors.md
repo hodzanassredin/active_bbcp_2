@@ -921,7 +921,10 @@ another node. A repeated command is guarded, as in the saga, by an operation num
 
 **Passivation.** The host counts idle ticks of each activation: `ActorGrain.Tick(cl)`; after `idle`
 ticks without letters the activation saves a snapshot and stops. The next letter brings it up from
-the snapshot (`TestPassivateAndReactivate`). A letter that reaches the host after the passivation
+the snapshot (`TestPassivateAndReactivate`). A snapshot is taken whenever an activation leaves — on
+idleness and when its key moves — so an activation must be able to read it back:
+`Externalize`/`Internalize` for the state, and `Restore`. An activation without `Restore` comes up
+from its own snapshot empty: the events before the snapshot are no longer read. A letter that reaches the host after the passivation
 request but before the activation ends is not handed to the leaving activation: the host holds it
 and after `Terminated` passes it to the new one in order (`TestLetterDuringPassivation`). Letters that
 reach an activation between a journal-conflict trap and its stop are not foreseen by the host: they
@@ -932,6 +935,13 @@ the driver gives it, on a live node a `Services` action.
 `byNodeLoss` makes the member dead, and its keys are placed among the live ones
 (`TestMoveOnNodeLoss`); a returning member announces `Rejoin`. A letter on its way to the lost node is
 lost; the client repeats it with the same operation number.
+
+The membership service learns of a crash later than the node does: it counts the crashed member
+alive until its lease expires. So a member whose connection the node lost by itself is not revived
+by the service's list. `ApplyMembers` sends its host a probe and revives the member when the host
+answers; until then the keys stay with the live owners and letters to them do not go to the dead
+node (`TestListDoesNotReviveLostMember`, ADR 0043). A member that died by the list (left, lease
+expired) is revived by the list as before.
 
 **Moving on a join.** Account 42 is up on node A. Node B joins the cluster, and by weight the key
 now belongs to B. Letters to the account go to the host of B at once, and it brings the activation
@@ -2108,6 +2118,8 @@ DEFINITION ActorGrain;
 		mutNoRejoin = 2;
 		mutLinearFind = 3;
 		mutNoMigrate = 4;
+		mutNoReuse = 5;
+		mutTrustList = 6;
 
 	TYPE
 		Actor = POINTER TO ABSTRACT RECORD (ActorPersist.Actor)
@@ -2168,7 +2180,8 @@ is the only member.
 **PROCEDURE ApplyMembers (cl: Cluster; IN list: ARRAY OF MemberInfo; n: INTEGER)** — Pre: each
 `list[i].cap` parses with `ActorNet.Import`; not checked. Post: the members of `cl` are the entries of
 `list[0 .. n-1]` with `alive = TRUE`; a new entry is added, a returning one is alive again, an absent
-one is marked dead; `id` and `key` are kept in the member record. Placement is computed from the live
+one is marked dead; a member whose connection the node lost by itself (`byNodeLoss`) comes alive not
+at once but when its host answers a probe — a probe is sent with every list; `id` and `key` are kept in the member record. Placement is computed from the live
 members on the next send. When all `maxMembers` slots are taken, a new entry takes the slot of a dead
 member that is not in the list; a new entry that finds no slot is skipped until the next list.
 **PROCEDURE Key (cl: Cluster; IN name: ARRAY OF CHAR): ActorJournal.Bytes** — Post: the open key of
@@ -2181,8 +2194,8 @@ member `i` (0 is the node itself); empty outside the list.
 than `maxMembers` members — 21. Post: the member is alive, its host is watched; the activations of
 the keys it now owns are asked to leave.
 **PROCEDURE Rejoin (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists — 20. Post: the
-member is alive and watched again; the activations of the keys that returned to it are asked to
-leave.
+member is alive and watched again, the loss of its connection is forgotten (no probe); the
+activations of the keys that returned to it are asked to leave.
 **PROCEDURE Leave (cl: Cluster; IN name: ARRAY OF CHAR)** — Pre: the member exists and is not the
 node itself — 20. Post: the member is considered dead (a decision from outside).
 **PROCEDURE Alive (cl: Cluster; IN name: ARRAY OF CHAR): BOOLEAN** — Post: the member is alive in
@@ -2201,7 +2214,9 @@ a row are passivated; activations brought up away from the owner of the key are 
 `mutations` — for tests only: `mutNoApply` — `ApplyMembers` does not change the list; `mutKeepAlive`
 — every record of the list counts as alive; `mutNoRejoin` — a returning member does not come alive;
 `mutLinearFind` — the activation is found by walking the list; `mutNoMigrate` — the activation of a
-key that changed its owner stays at the former one.
+key that changed its owner stays at the former one; `mutNoReuse` — the slot of a dead member is not
+given to a new one; `mutTrustList` — the service's list revives a member whose connection the node
+lost by itself.
 
 ### 15.15. ActorRouter
 
