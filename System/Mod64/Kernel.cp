@@ -2530,7 +2530,9 @@ MODULE Kernel;
 				(* репорт в stdout и при GUI trapViewer'е тоже (иначе виден только в окне) *)
 				IF (trapViewer # NIL) & (blog.buf # NIL) THEN platform.String(blog.buf^) END;
 
-				IF (err # silentTrap) & (trapViewer = NIL) THEN
+				(* Фатален только трап, который не ловит ни один Kernel.Try: из-под Try
+				   управление вернёт платформа, процесс продолжает жить. *)
+				IF (err # silentTrap) & (trapViewer = NIL) & (tryCount = 0) THEN
 					platform.FatalError(trapMessage, blog.buf)
 				END;
 				

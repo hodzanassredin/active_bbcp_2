@@ -2353,7 +2353,9 @@ MODULE Kernel;
 				IF ~(defLogger IN dirty) THEN LogThisStack(pc, fp) END;
 				SigRepFooter();
 				
-				IF (err # silentTrap) & (trapViewer = NIL) THEN
+				(* fatal only if no Kernel.Try catches the trap: from inside Try
+				   the platform returns control to the caller of Try *)
+				IF (err # silentTrap) & (trapViewer = NIL) & (tryCount = 0) THEN
 					platform.FatalError(trapMessage, blog.buf)
 				END;
 				
