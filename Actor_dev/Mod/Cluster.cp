@@ -2258,6 +2258,7 @@ MODULE Actor_devCluster;
 			t := t + " coordRetries="; IntToText(m.coordRetries, d); t := t + d;
 			t := t + " verified="; IntToText(m.verified, d); t := t + d;
 			t := t + " verifyBad="; IntToText(m.verifyBad, d); t := t + d;
+			t := t + " stale="; IntToText(m.stale, d); t := t + d;
 			t := t + " losses="; IntToText(m.losses, d); t := t + d;
 			IF m.conserved THEN t := t + " conserved=1" ELSE t := t + " conserved=0" END;
 			IF m.good THEN t := t + " good=1" ELSE t := t + " good=0" END;
@@ -2392,6 +2393,7 @@ MODULE Actor_devCluster;
 		GetPar("DIR", dir); GetPar("ROLE", role); GetPar("SCENARIO", scenario);
 		GetPar("CERTDIR", certDir); secure := GetInt("TLS", 0) # 0;
 		serveMs := 120000; IF secure THEN serveMs := 600000 END;
+		serveMs := GetInt("SERVE", SHORT(serveMs));	(* длинный поток obxcluster живёт дольше *)
 		idx := GetInt("IDX", 0); n := GetInt("N", 0); tickMs := GetInt("TICK", 20);
 		leaseMode := scenario = "lease";
 		burst := GetInt("BURST", 300);

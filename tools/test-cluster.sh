@@ -833,9 +833,11 @@ if [ "${INNER:-0}" = 1 ]; then
 			echo "M$i $(addr_of "M$i")" >> "$dir/nodes"
 			echo "K$i $(addr_of "K$i")" >> "$dir/nodes"
 		done
-		local ops="$OBX_OPS" idle=2 retry=150
+		local ops="$OBX_OPS" idle=2 retry=150 serve stale anystale=0
+		# предел жизни процесса растёт с длиной потока: 24 перевода — прежние 120 с (TLS — 600 с)
+		serve=$((120000 + ops * 1500)); [ "$TLS" = 1 ] && serve=$((600000 + ops * 4000))
 		for ((i = 0; i < 5; i++)); do
-			launch_role "$dir" "P$i" --SCENARIO=obxcluster --IDX="$i" --N=5 --TICK="$TICK" --OPS="$ops" --IDLE="$idle" --RETRY="$retry" --DROP=0
+			launch_role "$dir" "P$i" --SCENARIO=obxcluster --IDX="$i" --N=5 --TICK="$TICK" --OPS="$ops" --IDLE="$idle" --RETRY="$retry" --DROP=0 --SERVE="$serve"
 			PIDS[P$i]=$LASTPID
 		done
 		tmo=3000; [ "$TLS" = 1 ] && tmo=30000
@@ -872,13 +874,13 @@ if [ "${INNER:-0}" = 1 ]; then
 		# перезапуск убитых узлов с тем же хранилищем
 		say "obxcluster: поднимаю P$v1 и P$v2"
 		for c in "$v1" "$v2"; do
-			launch_role "$dir" "P$c" --SCENARIO=obxcluster --IDX="$c" --N=5 --TICK="$TICK" --OPS="$ops" --IDLE="$idle" --RETRY="$retry" --DROP=0
+			launch_role "$dir" "P$c" --SCENARIO=obxcluster --IDX="$c" --N=5 --TICK="$TICK" --OPS="$ops" --IDLE="$idle" --RETRY="$retry" --DROP=0 --SERVE="$serve"
 			PIDS[P$c]=$LASTPID
 		done
 		anycoord=0
 		anyloss=0
 		for ((i = 0; i < 5; i++)); do
-			waitfile "$dir/P$i.result" 6000 || { bad "$dir" "obxcluster: нет итога P$i"; return 1; }
+			waitfile "$dir/P$i.result" "$((serve / 20))" || { bad "$dir" "obxcluster: нет итога P$i"; return 1; }
 		done
 		for ((i = 0; i < 5; i++)); do
 			grep -q 'good=1' "$dir/P$i.result" || { bad "$dir" "obxcluster: P$i $(cat "$dir/P$i.result" 2>/dev/null)"; return 1; }
@@ -892,6 +894,7 @@ if [ "${INNER:-0}" = 1 ]; then
 			coord=$(field "$dir/P$i.result" coordRetries)
 			verified=$(field "$dir/P$i.result" verified)
 			verifybad=$(field "$dir/P$i.result" verifyBad)
+			stale=$(field "$dir/P$i.result" stale)
 			conserved=$(field "$dir/P$i.result" conserved)
 			losses=$(field "$dir/P$i.result" losses)
 			[ "$sum" = "$OBX_SUM" ] \
@@ -914,16 +917,29 @@ if [ "${INNER:-0}" = 1 ]; then
 				|| { bad "$dir" "obxcluster: P$i нет повторов отклонённого шага"; return 1; }
 			anycoord=$((anycoord + ${coord:-0}))
 			anyloss=$((anyloss + ${losses:-0}))
-			[ "${verified:-0}" = "$total" ] \
-				|| { bad "$dir" "obxcluster: P$i проверено $verified из $total"; return 1; }
+			# повтор первого шага: прежний итог из окна счёта или отказ stale для забытого номера
+			[ "$(( ${verified:-0} + ${stale:-0} ))" = "$total" ] \
+				|| { bad "$dir" "obxcluster: P$i проверено $verified и ниже окна $stale из $total"; return 1; }
+			[ "${verified:-0}" -ge 1 ] \
+				|| { bad "$dir" "obxcluster: P$i ни один повтор не ответил из окна счёта"; return 1; }
+			anystale=$((anystale + ${stale:-0}))
 			[ "${verifybad:-1}" = 0 ] \
 				|| { bad "$dir" "obxcluster: P$i повтор после пассивации дал другой итог ($verifybad)"; return 1; }
 			[ "${conserved:-0}" = 1 ] \
 				|| { bad "$dir" "obxcluster: P$i остатки не сошлись с итогами переводов"; return 1; }
-			MEAS="$MEAS obxcluster-P$i done=$done failed=$failed refunded=$refunded retries=$retries losses=$losses coord=$coord"
+			MEAS="$MEAS obxcluster-P$i done=$done failed=$failed refunded=$refunded retries=$retries losses=$losses coord=$coord stale=${stale:-0}"
 		done
 		[ "$anycoord" -ge 1 ] \
 			|| { bad "$dir" "obxcluster: координатор ни разу не повторил шаг по тайм-ауту"; return 1; }
+		# окно счёта — 128 номеров (42 перевода): короткий поток помнится целиком,
+		# поток длиннее четырёх окон на восемь счетов обязан что-то забыть
+		if [ "$((OBX_OPS * 3))" -le 128 ]; then
+			[ "$anystale" = 0 ] \
+				|| { bad "$dir" "obxcluster: короткий поток, а $anystale повторов получили отказ stale"; return 1; }
+		elif [ "$OBX_OPS" -ge 300 ]; then
+			[ "$anystale" -ge 1 ] \
+				|| { bad "$dir" "obxcluster: длинный поток, а счета ничего не забыли"; return 1; }
+		fi
 		[ "$anyloss" -ge 1 ] \
 			|| { bad "$dir" "obxcluster: ни один первый ответ шага не потерян — повтор не проверен"; return 1; }
 		check_conflict_traps "$dir" || { bad "$dir" "obxcluster: трап"; return 1; }
