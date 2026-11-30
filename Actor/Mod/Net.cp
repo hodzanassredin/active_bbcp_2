@@ -29,6 +29,8 @@ MODULE ActorNet;
 		kMsg = 0; kWatch = 1; kUnwatch = 2; kTerm = 3; kStop = 4;
 		window = 256;	(* окно номеров кадров против дублей *)
 		macLen = 16;
+		remoteBuckets = 256;	(* корзин таблицы удалённых адресов вначале *)
+		hashMod = 67108859;	(* простое меньше 2^26: h * 31 + ORD(знак) помещается в INTEGER *)
 		notNetMsg* = 30;	(** трап: удалённому адресу послано письмо не ActorNet.Msg *)
 
 	TYPE
@@ -49,7 +51,9 @@ MODULE ActorNet;
 			secret: ARRAY 8 OF BYTE;
 			seq: LONGINT;
 			peers: Peer;
-			remotes: Remote;
+			remotes: Remote;	(* все удалённые адреса узла списком next *)
+			rtab: POINTER TO ARRAY OF Remote;	(* они же по корзинам (узел, имя), цепочка hnext *)
+			nRemotes: INTEGER;
 			proxies: Proxy;
 			next: Node
 		END;
@@ -68,7 +72,7 @@ MODULE ActorNet;
 		Remote = POINTER TO RECORD (ActorCore.Ref)
 			owner: Node; mac: Mac;
 			watchers: Watcher;
-			next: Remote
+			next, hnext: Remote
 		END;
 
 		(* наблюдатель на узле-владельце за своим актором по просьбе узла peer *)
@@ -166,14 +170,51 @@ MODULE ActorNet;
 
 	(* --- удалённые адреса ------------------------------------------------------ *)
 
-	PROCEDURE (n: Node) Intern (IN node, name: ARRAY OF CHAR; IN mac: Mac): Remote, NEW;
-	(* Пост: единственный Remote узла n для (node, name); метка обновлена. *)
+	PROCEDURE RemoteHash (IN node, name: ARRAY OF CHAR): INTEGER;
+	(* Пост: число из 0 .. hashMod-1, одно для пары при любом размере таблицы. *)
+		VAR h, i: INTEGER;
+	BEGIN
+		h := 0; i := 0;
+		WHILE node[i] # 0X DO h := (h * 31 + ORD(node[i])) MOD hashMod; INC(i) END;
+		i := 0;
+		WHILE name[i] # 0X DO h := (h * 31 + ORD(name[i])) MOD hashMod; INC(i) END;
+		RETURN h
+	END RemoteHash;
+
+	PROCEDURE (n: Node) Known (IN node, name: ARRAY OF CHAR): Remote, NEW;
+	(* Пост: Remote узла n для (node, name) или NIL. *)
 		VAR r: Remote;
 	BEGIN
-		r := n.remotes;
-		WHILE (r # NIL) & ((r.node # node) OR (r.name # name)) DO r := r.next END;
+		IF n.rtab = NIL THEN RETURN NIL END;
+		r := n.rtab[RemoteHash(node, name) MOD LEN(n.rtab^)];
+		WHILE (r # NIL) & ((r.name # name) OR (r.node # node)) DO r := r.hnext END;
+		RETURN r
+	END Known;
+
+	PROCEDURE (n: Node) SpreadRemotes (nb: INTEGER), NEW;
+	(* Пост: таблица из nb корзин, каждый Remote узла — в корзине своей пары. *)
+		VAR r: Remote; b: INTEGER;
+	BEGIN
+		NEW(n.rtab, nb); r := n.remotes;
+		WHILE r # NIL DO
+			b := RemoteHash(r.node, r.name) MOD nb; r.hnext := n.rtab[b]; n.rtab[b] := r; r := r.next
+		END
+	END SpreadRemotes;
+
+	PROCEDURE (n: Node) Intern (IN node, name: ARRAY OF CHAR; IN mac: Mac): Remote, NEW;
+	(* Пост: единственный Remote узла n для (node, name); метка обновлена.
+	   Адрес отправителя есть в каждом кадре с письмом, и Remote ищется на
+	   каждый кадр: без корзин поиск проходил бы всех, кто узлу когда-либо писал. *)
+		VAR r: Remote; b: INTEGER;
+	BEGIN
+		r := n.Known(node, name);
 		IF r = NIL THEN
-			NEW(r); ActorCore.InitRef(r, node, name); r.owner := n; r.next := n.remotes; n.remotes := r
+			NEW(r); ActorCore.InitRef(r, node, name); r.owner := n; r.next := n.remotes; n.remotes := r;
+			INC(n.nRemotes);
+			IF n.rtab = NIL THEN n.SpreadRemotes(remoteBuckets)
+			ELSIF n.nRemotes > 2 * LEN(n.rtab^) THEN n.SpreadRemotes(2 * LEN(n.rtab^))
+			ELSE b := RemoteHash(node, name) MOD LEN(n.rtab^); r.hnext := n.rtab[b]; n.rtab[b] := r
+			END
 		END;
 		r.mac := mac;
 		RETURN r
@@ -457,8 +498,7 @@ MODULE ActorNet;
 		IF ~ok OR (blen < 0) OR (pos + blen > len) THEN INC(n.refused); RETURN END;
 		(* метка проверяется до окна повторов: окно двигает только держатель пропуска *)
 		IF kind = kTerm THEN	(* адрес на узле from кончился; метка — та, что выдал владелец *)
-			r := n.remotes;
-			WHILE (r # NIL) & ((r.node # from) OR (r.name # name)) DO r := r.next END;
+			r := n.Known(from, name);
 			IF (r = NIL) OR ~SameMac(r.mac, mac) THEN INC(n.refused); RETURN END;
 			IF ~n.Fresh(from, inc, seq) THEN INC(n.duplicates); RETURN END;
 			INC(n.received); r.Ended(reason);
@@ -530,7 +570,7 @@ MODULE ActorNet;
 		хранилище не затронуты. *)
 		VAR root: ActorCore.Ref;
 	BEGIN
-		n.up := FALSE; n.peers := NIL; n.proxies := NIL; n.remotes := NIL;
+		n.up := FALSE; n.peers := NIL; n.proxies := NIL; n.remotes := NIL; n.rtab := NIL; n.nRemotes := 0;
 		root := ActorCore.dir.Lookup(ActorCore.node, n.name);
 		IF root # NIL THEN ActorCore.StopActor(root) END
 	END Down;

@@ -446,6 +446,43 @@ MODULE Actor_devNet;
 		WHILE (target = NIL) & (Services.Ticks() - t <= 2000) DO Services.actionHook.Step; AsyncIO.Poll(0) END
 	END WaitTarget;
 
+	(* --- таблица удалённых адресов --------------------------------------------- *)
+
+	PROCEDURE ImportMany (from, n: INTEGER; VAR last: ActorCore.Ref): LONGINT;
+	(* Пост: узел na знает адреса "r-from" .. "r-(from+n-1)" узла nb; last —
+	   последний из них; результат — миллисекунды. *)
+		VAR i: INTEGER; t: LONGINT; d: ARRAY 16 OF CHAR; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		t := Kernel.Time();
+		FOR i := from TO from + n - 1 DO
+			Strings.IntToString(i, d);
+			cap := nb.name + "|r-" + d + "|00000000000000000000000000000000";
+			last := ActorNet.Import(na, cap)
+		END;
+		RETURN Kernel.Time() - t
+	END ImportMany;
+
+	PROCEDURE TestManyRemoteAddressesStayCheapAndSingle*;
+	(* Узел, которому пишут десятки тысяч адресов, ищет адрес отправителя на
+	   каждый кадр. Со списком адресов без корзин 3000 новых адресов при 60000
+	   известных стоили в десятки раз больше, чем первые 3000. Адрес пары
+	   (узел, имя) остаётся один и после роста таблицы. *)
+		CONST part = 3000; all = 60000;
+		VAR first, again, x: ActorCore.Ref; small, large, t: LONGINT; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		Pair(3, TRUE);
+		small := ImportMany(0, part, x);
+		cap := nb.name + "|r-0|00000000000000000000000000000000";
+		first := ActorNet.Import(na, cap);
+		t := ImportMany(part, all - part, x);
+		large := ImportMany(all, part, x);
+		again := ActorNet.Import(na, cap);
+		UnitAssert.True(first # NIL, "address parsed");
+		UnitAssert.Same(first, again, "one address for a node and a name after the table grew");
+		UnitAssert.True(x # first, "another name is another address");
+		UnitAssert.True(large <= 3 * small + 20, "a new address does not cost more with 60000 known")
+	END TestManyRemoteAddressesStayCheapAndSingle;
+
 	(* --- Ask через узел ------------------------------------------------------- *)
 
 	PROCEDURE AskBody;
