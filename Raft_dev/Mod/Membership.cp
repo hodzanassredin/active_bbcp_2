@@ -3,9 +3,14 @@ MODULE Raft_devMembership;
 	выход, продление аренды), живость по аренде, снимок и порчи.
 
 	Автомат проверяется напрямую: команды кодируются JoinCmd/LeaveCmd/
-	RenewCmd, применяются Apply, читаются ListQuery/Query. Порчи
-	(mutNoLeave, mutNoExpire, mutNoJoin, mutNoRenew) обязаны ломать те же
-	проверки: так видно, что тест краснеет на испорченном коде. *)
+	RenewCmd/PurgeCmd, применяются Apply, читаются ListQuery/Query. Порчи
+	(mutNoLeave, mutNoExpire, mutNoJoin, mutNoRenew, mutNoPurge,
+	mutKeepLeft, mutSameInc) обязаны ломать те же проверки: так видно, что
+	тест краснеет на испорченном коде.
+
+	Список не растёт: вступлений и выходов подряд больше maxMembers
+	(TestChurn), заполнение истёкшими арендами и уборка (TestPurge),
+	новое воплощение вернувшегося участника (TestRejoinIncarnation). *)
 
 	IMPORT Services, Tasks, Strings, ActorCore, ActorNet, ActorNetMem, ActorSim,
 		Core := RaftCore, RaftSm, RaftStorage, RaftNode, RaftMembership, UnitAssert;
@@ -235,17 +240,18 @@ MODULE Raft_devMembership;
 		Leave(m, 2, res); IF res # RaftMembership.ok THEN Fail("leave 2"); ok := FALSE END;
 		IF List(m, 25, members) # RaftMembership.ok THEN Fail("list после leave"); ok := FALSE
 		ELSIF Alive(members, 2) THEN Fail("leave не вывел"); ok := FALSE
+		ELSIF At(members, 2) >= 0 THEN Fail("запись вышедшего осталась в списке"); ok := FALSE
 		END;
 		Join(m, 3, "C", 30, 10, res); IF res # RaftMembership.ok THEN Fail("join 3"); ok := FALSE END;
 		Renew(m, 1, 31, 10, res); IF res # RaftMembership.ok THEN Fail("renew 1 снова"); ok := FALSE END;
 		IF List(m, 35, members) # RaftMembership.ok THEN Fail("list 35"); ok := FALSE
-		ELSIF members.n # 3 THEN Fail("в списке не три"); ok := FALSE
+		ELSIF members.n # 2 THEN Fail("в списке не двое"); ok := FALSE
 		ELSIF ~Alive(members, 1) OR ~Alive(members, 3) OR Alive(members, 2) THEN Fail("живость после смен"); ok := FALSE
 		END;
 		(* снимок и восстановление: состояние то же *)
 		b := m.Snapshot(); m.Restore(b);
 		IF List(m, 35, members) # RaftMembership.ok THEN Fail("list после restore"); ok := FALSE
-		ELSIF members.n # 3 THEN Fail("restore потерял записи"); ok := FALSE
+		ELSIF members.n # 2 THEN Fail("restore изменил число записей"); ok := FALSE
 		ELSIF ~Alive(members, 1) OR ~Alive(members, 3) OR Alive(members, 2) THEN Fail("restore изменил живость"); ok := FALSE
 		END;
 		RaftMembership.mutations := {};
@@ -261,6 +267,155 @@ MODULE Raft_devMembership;
 		UnitAssert.True(ok, msg)
 	END TestBasic;
 
+	PROCEDURE Purge (m: RaftMembership.Machine; now, grace: LONGINT; OUT res: INTEGER);
+	BEGIN Apply(m, RaftMembership.PurgeCmd(now, grace), res) END Purge;
+
+	PROCEDURE Churn (mut: SET; OUT msg: ARRAY OF CHAR): BOOLEAN;
+	(* Впятеро больше maxMembers вступлений и выходов подряд, каждый раз
+	   новый участник: список не растёт, места хватает всегда. *)
+		VAR m: RaftMembership.Machine; members: RaftMembership.Members; res, k, total: INTEGER; ok: BOOLEAN;
+	BEGIN
+		why := ""; RaftMembership.mutations := mut; NEW(m); ok := TRUE;
+		total := 5 * RaftMembership.maxMembers;
+		Join(m, 0, "keeper", 0, 1000000, res);	(* постоянный участник остаётся на месте *)
+		k := 1;
+		WHILE ok & (k <= total) DO
+			Join(m, 1000 + k, "N", k, 100, res);
+			IF res # RaftMembership.ok THEN Fail("вступление отклонено: список переполнен"); ok := FALSE END;
+			IF ok THEN
+				Leave(m, 1000 + k, res);
+				IF res # RaftMembership.ok THEN Fail("выход отклонён"); ok := FALSE END
+			END;
+			INC(k)
+		END;
+		IF ok THEN
+			IF List(m, total, members) # RaftMembership.ok THEN Fail("list"); ok := FALSE
+			ELSIF members.n # 1 THEN Fail("вышедшие остались в списке"); ok := FALSE
+			ELSIF ~Alive(members, 0) THEN Fail("постоянный участник пропал"); ok := FALSE
+			END
+		END;
+		RaftMembership.mutations := {}; msg := why$;
+		RETURN ok
+	END Churn;
+
+	PROCEDURE TestChurn*;
+	(* Вступлений и выходов подряд больше maxMembers: запись вышедшего удаляется. *)
+		VAR msg: ARRAY 256 OF CHAR; ok: BOOLEAN;
+	BEGIN
+		ok := Churn({}, msg); UnitAssert.True(ok, msg)
+	END TestChurn;
+
+	PROCEDURE TestMutKeepLeft*;
+		VAR msg: ARRAY 256 OF CHAR;
+	BEGIN
+		UnitAssert.True(~Churn({RaftMembership.mutKeepLeft}, msg), "порча mutKeepLeft не поймана")
+	END TestMutKeepLeft;
+
+	PROCEDURE PurgeCheck (mut: SET; OUT msg: ARRAY OF CHAR): BOOLEAN;
+	(* Участники, которые перестали продлевать аренду, заполняют список;
+	   уборка удаляет тех, чья аренда истекла grace назад, и только их. *)
+		VAR m: RaftMembership.Machine; members: RaftMembership.Members; res, k, round: INTEGER; ok: BOOLEAN;
+			now: LONGINT; b: Bytes;
+	BEGIN
+		why := ""; RaftMembership.mutations := mut; NEW(m); ok := TRUE; now := 0;
+		Join(m, 0, "keeper", now, 20, res);
+		round := 0;
+		WHILE ok & (round < 4) DO
+			(* список заполняется участниками с арендой 20; продлевает только постоянный *)
+			FOR k := 1 TO RaftMembership.maxMembers - 1 DO
+				Join(m, 1000 * (round + 1) + k, "N", now, 20, res);
+				IF res # RaftMembership.ok THEN Fail("вступление отклонено после уборки"); ok := FALSE END
+			END;
+			Join(m, 999, "extra", now, 20, res);
+			IF ok & (res # RaftMembership.full) THEN Fail("полный список принял ещё одного"); ok := FALSE END;
+			INC(now, 25); Renew(m, 0, now, 100, res);	(* аренда остальных истекла 5 назад *)
+			Purge(m, now, 10, res);
+			IF ok & (res # RaftMembership.ok) THEN Fail("уборка отклонена"); ok := FALSE END;
+			IF ok & ((List(m, now, members) # RaftMembership.ok) OR (members.n # RaftMembership.maxMembers)) THEN
+				Fail("уборка удалила запись раньше срока grace"); ok := FALSE
+			END;
+			INC(now, 10); Renew(m, 0, now, 100, res);	(* теперь 15 назад: пора *)
+			Purge(m, now, 10, res);
+			IF ok THEN
+				IF List(m, now, members) # RaftMembership.ok THEN Fail("list"); ok := FALSE
+				ELSIF members.n # 1 THEN Fail("уборка не удалила записи с истёкшей арендой"); ok := FALSE
+				ELSIF ~Alive(members, 0) THEN Fail("уборка удалила живого участника"); ok := FALSE
+				END
+			END;
+			INC(round)
+		END;
+		IF ok THEN	(* удалённый получает notFound на продление и вступает заново *)
+			Renew(m, 1001, now, 20, res);
+			IF res # RaftMembership.notFound THEN Fail("продление удалённой записи не notFound"); ok := FALSE END;
+			Join(m, 1001, "N", now, 20, res);
+			IF res # RaftMembership.ok THEN Fail("удалённый не вступил заново"); ok := FALSE END;
+			b := m.Snapshot(); m.Restore(b);
+			IF (List(m, now, members) # RaftMembership.ok) OR (members.n # 2) OR ~Alive(members, 1001) THEN
+				Fail("снимок после уборки"); ok := FALSE
+			END
+		END;
+		RaftMembership.mutations := {}; msg := why$;
+		RETURN ok
+	END PurgeCheck;
+
+	PROCEDURE TestPurge*;
+	(* Истёкшие аренды не занимают список: четыре заполнения подряд проходят. *)
+		VAR msg: ARRAY 256 OF CHAR; ok: BOOLEAN;
+	BEGIN
+		ok := PurgeCheck({}, msg); UnitAssert.True(ok, msg)
+	END TestPurge;
+
+	PROCEDURE TestMutNoPurge*;
+		VAR msg: ARRAY 256 OF CHAR;
+	BEGIN
+		UnitAssert.True(~PurgeCheck({RaftMembership.mutNoPurge}, msg), "порча mutNoPurge не поймана")
+	END TestMutNoPurge;
+
+	PROCEDURE IncOf (m: RaftMembership.Machine; id: INTEGER; now: LONGINT): LONGINT;
+		VAR members: RaftMembership.Members; i: INTEGER;
+	BEGIN
+		IF List(m, now, members) # RaftMembership.ok THEN RETURN -1 END;
+		i := At(members, id);
+		IF i < 0 THEN RETURN -1 ELSE RETURN members.m[i].inc END
+	END IncOf;
+
+	PROCEDURE Incarnation (mut: SET; OUT msg: ARRAY OF CHAR): BOOLEAN;
+	(* Запись, созданная заново после выхода или уборки, получает новый
+	   номер воплощения; продление и повторное вступление живого — прежний. *)
+		VAR m: RaftMembership.Machine; res: INTEGER; ok: BOOLEAN; a, b, c, d: LONGINT; snap: Bytes;
+	BEGIN
+		why := ""; RaftMembership.mutations := mut; NEW(m); ok := TRUE;
+		Join(m, 7, "A", 0, 100, res); a := IncOf(m, 7, 1);
+		IF a <= 0 THEN Fail("у записи нет номера воплощения"); ok := FALSE END;
+		Renew(m, 7, 10, 100, res); Join(m, 7, "A", 20, 100, res);
+		IF ok & (IncOf(m, 7, 21) # a) THEN Fail("живой участник сменил воплощение"); ok := FALSE END;
+		Leave(m, 7, res); Join(m, 7, "A", 30, 100, res); b := IncOf(m, 7, 31);
+		IF ok & (b <= a) THEN Fail("после выхода воплощение прежнее"); ok := FALSE END;
+		Purge(m, 1000, 10, res);
+		IF ok & (IncOf(m, 7, 1000) # -1) THEN Fail("запись с истёкшей арендой не удалена"); ok := FALSE END;
+		Join(m, 7, "A", 1000, 100, res); c := IncOf(m, 7, 1001);
+		IF ok & (c <= b) THEN Fail("после уборки воплощение прежнее"); ok := FALSE END;
+		(* счётчик вступлений переживает снимок: иначе номер повторится *)
+		Leave(m, 7, res); snap := m.Snapshot(); NEW(m); m.Restore(snap);
+		Join(m, 7, "A", 1100, 100, res); d := IncOf(m, 7, 1101);
+		IF ok & (d <= c) THEN Fail("после снимка номер воплощения повторился"); ok := FALSE END;
+		RaftMembership.mutations := {}; msg := why$;
+		RETURN ok
+	END Incarnation;
+
+	PROCEDURE TestRejoinIncarnation*;
+	(* Вернувшийся участник вступает заново с новым воплощением. *)
+		VAR msg: ARRAY 256 OF CHAR; ok: BOOLEAN;
+	BEGIN
+		ok := Incarnation({}, msg); UnitAssert.True(ok, msg)
+	END TestRejoinIncarnation;
+
+	PROCEDURE TestMutSameInc*;
+		VAR msg: ARRAY 256 OF CHAR;
+	BEGIN
+		UnitAssert.True(~Incarnation({RaftMembership.mutSameInc}, msg), "порча mutSameInc не поймана")
+	END TestMutSameInc;
+
 	PROCEDURE TestCorrupt*;
 	(* Обрезанная и чужая команда — corrupt, автомат не меняется. *)
 		VAR m: RaftMembership.Machine; r: Bytes; cmd: Bytes; members: RaftMembership.Members; res: INTEGER; empty: ARRAY 1 OF BYTE;
@@ -273,7 +428,11 @@ MODULE Raft_devMembership;
 		r := m.Apply(1, cmd^, 0, 3); UnitAssert.EqualInt(RaftMembership.corrupt, r[0], "обрезанный join");
 		IF List(m, 20, members) # RaftMembership.ok THEN UnitAssert.True(FALSE, "list") END;
 		UnitAssert.EqualInt(1, members.n, "состояние не изменилось");
-		UnitAssert.True(Alive(members, 1), "запись жива")
+		UnitAssert.True(Alive(members, 1), "запись жива");
+		cmd := RaftMembership.PurgeCmd(1000, 0);
+		r := m.Apply(1, cmd^, 0, 9); UnitAssert.EqualInt(RaftMembership.corrupt, r[0], "обрезанная уборка");
+		IF List(m, 20, members) # RaftMembership.ok THEN UnitAssert.True(FALSE, "list") END;
+		UnitAssert.EqualInt(1, members.n, "обрезанная уборка ничего не удалила")
 	END TestCorrupt;
 
 
@@ -331,6 +490,14 @@ MODULE Raft_devMembership;
 		UnitAssert.True(AliveIn(sink.data, 0, n), "продлённый жив");
 		UnitAssert.True(~AliveIn(sink.data, 1, n), "вышедший мёртв");
 		UnitAssert.True(AliveIn(sink.data, 2, n), "третий жив");
+		UnitAssert.EqualInt(2, n, "запись вышедшего удалена на новом лидере");
+		(* уборка через клиента: аренда узла 2 (до 1000) истекла, узел 0 продлён до 1800 *)
+		body := RaftMembership.PurgeCmd(1500, 100); ok := Call(TRUE, 1, body, res);
+		UnitAssert.True(ok & (res = RaftMembership.ok), "purge");
+		body := RaftMembership.ListQuery(1500); ok := Call(FALSE, 2, body, res);
+		UnitAssert.True(ok & (res = RaftMembership.ok), "list после purge");
+		UnitAssert.True(AliveIn(sink.data, 0, n), "продлённый пережил уборку");
+		UnitAssert.EqualInt(1, n, "запись с истёкшей арендой удалена");
 		TeardownCluster
 	END ClientBody;
 

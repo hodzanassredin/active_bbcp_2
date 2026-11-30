@@ -12,8 +12,14 @@ MODULE Raft_devGrain;
 	упавшего узла; операция исполняется ровно один раз (баланс и номера
 	операций); чтение списка идёт через ReadIndex узла Raft (после
 	выхода состав меняется). Порчи моста (mutNoJoin, mutIgnoreList,
-	mutAllAlive, mutNoRenew) и ActorGrain (mutNoApply, mutKeepAlive)
-	обязаны ломать те же проверки. *)
+	mutAllAlive, mutNoRenew, mutNoPurge) и ActorGrain (mutNoApply,
+	mutKeepAlive, mutNoReuse) обязаны ломать те же проверки.
+
+	Список не растёт: запись участника, отрезанного от службы дольше
+	аренды и срока уборки, удаляется, а сам он после лечения вступает
+	заново с новым воплощением (TestPurgeRejoin); через один узел
+	ActorGrain проходит втрое больше членов, чем maxMembers
+	(TestApplyChurn). *)
 
 	IMPORT Int64, Services, Tasks, Strings, Stores,
 		ActorCore, ActorJournal, ActorPersist, ActorNet, ActorNetMem, ActorSim, ActorGrain,
@@ -26,6 +32,7 @@ MODULE Raft_devGrain;
 		timeoutTicks = 100; giveUpTicks = 300;
 		maxOps = 64;
 		bufLen = 4096;
+		asConfig = -1; noPurge = -2;	(* значения purgeAfter прогона *)
 
 	TYPE
 		Bytes = Core.Bytes;
@@ -54,6 +61,7 @@ MODULE Raft_devGrain;
 	VAR
 		net: ActorNetMem.Net; cut: Cut;
 		seed, x, clock: LONGINT;
+		purgeAfter: INTEGER;	(* срок уборки участников; asConfig — как в NewConfig, noPurge — уборки нет *)
 		gen, nextClient: INTEGER;
 		snd: ARRAY ns OF ActorNet.Node;
 		sref: ARRAY ns OF ActorCore.Ref;
@@ -304,6 +312,9 @@ MODULE Raft_devGrain;
 		gms[i].tickMs := 0; gms[i].timeoutTicks := timeoutTicks; gms[i].giveUpTicks := giveUpTicks;
 		key[0] := SHORT(SHORT(i + 1)); key[1] := 3;
 		gcfg[i] := RaftGrainMembership.NewConfig(i, cl[i], gms[i], key, 2, lease, renewEvery, refreshEvery, 0);
+		IF purgeAfter = noPurge THEN gcfg[i].purgeAfter := -1
+		ELSIF purgeAfter # asConfig THEN gcfg[i].purgeAfter := purgeAfter
+		END;
 		IF RaftGrainMembership.Start(gcfg[i]) # NIL THEN END; upG[i] := TRUE;
 		IF i >= ng THEN ng := i + 1 END
 	END AddGrain;
@@ -395,6 +406,7 @@ MODULE Raft_devGrain;
 		Rounds(20);
 		IF ActorSim.Drain(100000) THEN END;
 		RaftMembership.mutations := {}; RaftGrainMembership.mutations := {}; ActorGrain.mutations := {};
+		purgeAfter := asConfig;
 		IF clientRef # NIL THEN ActorCore.StopActor(clientRef); clientRef := NIL END;
 		FOR i := 0 TO ngMax - 1 DO gcfg[i] := NIL; gms[i] := NIL; cl[i] := NIL; gnd[i] := NIL; upG[i] := FALSE END;
 		ng := 0
@@ -431,6 +443,7 @@ MODULE Raft_devGrain;
 		RaftGrainMembership.Leave(gcfg[1]);
 		IF ~AllAlive(1, 1, 1500) THEN Fail("вышедший узел остался живым") END;
 		IF ActorGrain.Alive(cl[0], gnd[1].name) THEN Fail("вышедший жив для соседа") END;
+		IF RaftGrainMembership.List(gcfg[0]).n # 1 THEN Fail("запись вышедшего осталась в списке") END;
 		ActorGrain.Owner(cl[0], "acct", key, owner);
 		IF owner = gnd[1].name THEN Fail("ключ остался у вышедшего") END;
 		Ask(ref, 3, 25); Settle;
@@ -562,6 +575,124 @@ MODULE Raft_devGrain;
 
 	PROCEDURE TestMutApplyNoRejoin*;
 	BEGIN UnitAssert.True(~DirectCheck({ActorGrain.mutNoRejoin}), "порча mutNoRejoin не поймана") END TestMutApplyNoRejoin;
+
+
+	PROCEDURE ChurnCheck (mut: SET): BOOLEAN;
+	(* Через узел проходит втрое больше членов, чем maxMembers: каждый
+	   новый занимает место ушедшего. FALSE — новому места не нашлось. *)
+		CONST total = 3 * ActorGrain.maxMembers;
+		VAR c0, ck: ActorGrain.Cluster; n0, nk: ActorNet.Node; j: ActorJournal.Journal;
+			cap0, first: ARRAY ActorGrain.capLen OF CHAR; firstName, nm: ActorCore.Name;
+			infos: ARRAY 3 OF ActorGrain.MemberInfo; ok: BOOLEAN; k: INTEGER; d, dk: ARRAY 16 OF CHAR;
+	BEGIN
+		INC(gen); Strings.IntToString(gen, d);
+		ActorSim.Install; net := ActorNetMem.New(1);
+		nm := "C" + d$; n0 := ActorNet.New(nm, net, 100); ActorNetMem.Add(net, n0);
+		j := ActorJournal.NewMem();
+		c0 := ActorGrain.New(n0, j); ActorGrain.Register(c0, "acct", NewAccount);
+		ActorGrain.HostCap(c0, cap0);
+		ActorGrain.mutations := mut;
+		infos[0].id := 0; infos[0].cap := cap0$; infos[0].alive := TRUE;
+		ok := TRUE; k := 1;
+		WHILE ok & (k <= total) DO
+			Strings.IntToString(k, dk); nm := "C" + d$ + "x" + dk$;
+			nk := ActorNet.New(nm, net, 200 + k); ActorNetMem.Add(net, nk);
+			ck := ActorGrain.New(nk, j);
+			infos[1].id := k; ActorGrain.HostCap(ck, infos[1].cap); infos[1].alive := TRUE;
+			IF k = 1 THEN first := infos[1].cap$; firstName := nk.name$ END;
+			ActorGrain.ApplyMembers(c0, infos, 2);	(* прежний член из списка пропал, новый пришёл *)
+			ok := ActorGrain.Alive(c0, nk.name) & (ActorGrain.AliveCount(c0) = 2)
+				& (ActorGrain.Members(c0) <= ActorGrain.maxMembers);
+			INC(k)
+		END;
+		IF ok THEN	(* давно ушедший возвращается: его место занято другим, он получает новое *)
+			infos[2].id := 1; infos[2].cap := first$; infos[2].alive := TRUE;
+			ActorGrain.ApplyMembers(c0, infos, 3);
+			ok := ActorGrain.Alive(c0, firstName) & ActorGrain.Alive(c0, nk.name) & (ActorGrain.AliveCount(c0) = 3)
+		END;
+		ActorGrain.mutations := {};
+		RETURN ok
+	END ChurnCheck;
+
+	PROCEDURE TestApplyChurn*;
+	(* Членов за жизнь узла больше maxMembers: места ушедших отдаются новым. *)
+	BEGIN
+		UnitAssert.True(ChurnCheck({}), "новому члену не нашлось места")
+	END TestApplyChurn;
+
+	PROCEDURE TestMutApplyNoReuse*;
+	BEGIN UnitAssert.True(~ChurnCheck({ActorGrain.mutNoReuse}), "порча mutNoReuse не поймана") END TestMutApplyNoReuse;
+
+
+	(* --- уборка записей и возврат участника ---------------------------------- *)
+
+	PROCEDURE IncOf (i, id: INTEGER): LONGINT;
+	(* номер воплощения участника id в списке, который видит участник i; -1 — записи нет *)
+		VAR list: RaftMembership.Members; k: INTEGER;
+	BEGIN
+		list := RaftGrainMembership.List(gcfg[i]);
+		IF list = NIL THEN RETURN -1 END;
+		k := 0; WHILE (k < list.n) & (list.m[k].id # id) DO INC(k) END;
+		IF k = list.n THEN RETURN -1 ELSE RETURN list.m[k].inc END
+	END IncOf;
+
+	PROCEDURE PurgeBody;
+	(* Участник 1 отрезан от службы дольше аренды и срока уборки: его
+	   запись удаляется командой журнала. После лечения он получает
+	   notFound на продление, вступает заново — с новым воплощением — и
+	   снова держит ключи. *)
+		VAR key, name: ActorCore.Name; a, b: LONGINT; i, g, s, rounds: INTEGER;
+	BEGIN
+		Reset; clock := 0; purgeAfter := 50; SetupService; AddGrain(0); AddGrain(1);
+		IF ~AllAlive(2, -1, 1500) THEN Fail("состав из двух не сошёлся") END;
+		a := IncOf(0, 1);
+		IF a <= 0 THEN Fail("у записи участника нет воплощения") END;
+		NodeNameG(1, name); g := cut.Index(name);
+		FOR i := 0 TO ns - 1 DO
+			NodeNameS(i, name); s := cut.Index(name);
+			IF (g >= 0) & (s >= 0) THEN cut.Block(g, s) ELSE Fail("узел не найден в транспорте") END
+		END;
+		rounds := 0;
+		WHILE (IncOf(0, 1) # -1) & (rounds < lease + 50 + 600) DO Round; INC(rounds) END;
+		IF IncOf(0, 1) # -1 THEN Fail("запись с истёкшей арендой осталась в списке") END;
+		IF runOk & (RaftGrainMembership.Purges(gcfg[0]) < 1) THEN Fail("уборку послал не живой участник с наименьшим номером") END;
+		IF runOk & ActorGrain.Alive(cl[0], gnd[1].name) THEN Fail("удалённый участник жив для соседа") END;
+		cut.Heal;
+		IF ~AllAlive(2, -1, 1500) THEN Fail("вернувшийся участник не вступил заново") END;
+		b := IncOf(0, 1);
+		IF runOk & (b <= a) THEN Fail("вернувшийся вступил с прежним воплощением") END;
+		KeyOwnedBy(1, key);
+		IF key = "" THEN Fail("вернувшийся не получил ключей") END;
+		Ask(ActorGrain.Ref(cl[0], "acct", key), 1, 100); Settle;
+		IF lastBalance # 100 THEN Fail("вклад не дошёл до вернувшегося") END;
+		Teardown
+	END PurgeBody;
+
+	PROCEDURE TestPurgeRejoin*;
+	(* Запись отрезанного участника убрана, после лечения он в составе заново. *)
+	BEGIN
+		seed := 6; genG := 0;
+		UnitAssert.True(TestRun(PurgeBody, 60000), "run");
+		UnitAssert.True(runOk, runMsg)
+	END TestPurgeRejoin;
+
+	PROCEDURE TestMutNoPurge*;
+	(* Порча моста: уборку никто не шлёт — запись остаётся. *)
+	BEGIN
+		seed := 6; genG := 0;
+		RaftGrainMembership.mutations := {RaftGrainMembership.mutNoPurge};
+		UnitAssert.True(TestRun(PurgeBody, 60000), "run");
+		UnitAssert.True(~runOk, "порча mutNoPurge не поймана")
+	END TestMutNoPurge;
+
+	PROCEDURE TestMutSameInc*;
+	(* Порча службы: вернувшийся получает прежний номер воплощения. *)
+	BEGIN
+		seed := 6; genG := 0;
+		RaftMembership.mutations := {RaftMembership.mutSameInc};
+		UnitAssert.True(TestRun(PurgeBody, 60000), "run");
+		UnitAssert.True(~runOk, "порча mutSameInc не поймана")
+	END TestMutSameInc;
 
 
 	(* --- прогоны от зерна: разрыв службы, падение и выход ------------------ *)
@@ -696,6 +827,7 @@ MODULE Raft_devGrain;
 		истёкшей арендой, вклад до него не доходит. *)
 	BEGIN
 		seed := 4; genG := 0;
+		purgeAfter := noPurge;	(* иначе запись мёртвого уберёт уборка, и порча не видна *)
 		RaftGrainMembership.mutations := {RaftGrainMembership.mutAllAlive};
 		UnitAssert.True(TestRun(ExpiredBody, 40000), "run");
 		UnitAssert.True(~runOk, "порча mutAllAlive не поймана")
@@ -721,6 +853,6 @@ MODULE Raft_devGrain;
 		UnitAssert.True(~ok, "порча mutNoApply не поймана")
 	END TestMutGrainNoApply;
 
-
-
+BEGIN
+	purgeAfter := asConfig
 END Raft_devGrain.

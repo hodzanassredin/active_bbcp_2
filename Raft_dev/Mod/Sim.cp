@@ -42,6 +42,8 @@ MODULE Raft_devSim;
 
 		Op = RECORD kind, inv, resp, v: INTEGER; done: BOOLEAN END;
 
+		Scenario = PROCEDURE (size: INTEGER; s: LONGINT; OUT res: BOOLEAN; OUT msg: ARRAY OF CHAR);
+
 	VAR
 		n: INTEGER;	(* всего узлов в прогоне *)
 		sms: ARRAY maxN OF RaftSm.Sessions;
@@ -76,6 +78,8 @@ MODULE Raft_devSim;
 		sessionExpiry: INTEGER;
 		confChanges, removes: INTEGER;
 		promoted: BOOLEAN;
+		dropPct: INTEGER;	(* доля потерянных писем в прогоне живучести, %; 0 — потерь нет *)
+		topTerm*: INTEGER;	(* наибольший срок последнего прогона живучести *)
 
 	PROCEDURE Rand (k: INTEGER): INTEGER;
 	BEGIN
@@ -388,7 +392,8 @@ MODULE Raft_devSim;
 		IF lossy & (Rand(100) < 4) THEN	(* дубль: копия уходит в конец пула *)
 			NEW(c); c^ := m^; c.next := NIL; pool[np] := c; INC(np)
 		END;
-		IF (nodes[m.to] # NIL) & ~blocked[m.from, m.to] & ~(lossy & (Rand(100) < 4)) THEN
+		IF (nodes[m.to] # NIL) & ~blocked[m.from, m.to] & ~(lossy & (Rand(100) < 4))
+			& ~((dropPct > 0) & (Rand(100) < dropPct)) THEN
 			StepAt(m.to, m)
 		END
 	END Deliver;
@@ -542,7 +547,7 @@ MODULE Raft_devSim;
 		ok := TRUE; why := ""; np := 0; dlast := 0; maxCommit := 0; proposals := 0; commits := 0;
 		now := 0; nextCtx := 0; crashNext := -1; nops := 0; NEW(ops, 256);
 		initVoters := {}; FOR i := 0 TO initial - 1 DO INCL(initVoters, i) END;
-		initLearners := {}; confChanges := 0; removes := 0; promoted := FALSE;
+		initLearners := {}; confChanges := 0; removes := 0; promoted := FALSE; dropPct := 0;
 		FOR i := 0 TO nClients - 1 DO cl[i].state := idle; cl[i].seq := 0 END;
 		NEW(decided, 64); decided[0].term := 0;
 		NEW(leaderOf, maxTerm); FOR i := 0 TO maxTerm - 1 DO leaderOf[i] := Core.none END;
@@ -1105,6 +1110,258 @@ MODULE Raft_devSim;
 		QuorumStrict({Core.mutCheckQuorumStrict}, d); Core.mutations := {};
 		UnitAssert.True(d, "строгий CheckQuorum не сложил полномочия без ответа всех")
 	END TestMutCheckQuorumStrict;
+
+	(* --- аренда голоса --------------------------------------------------- *)
+
+	PROCEDURE VoteLease (mut: SET; OUT deposed: BOOLEAN; OUT grew: INTEGER);
+	(* лидер 0, узлы 1 и 2 его слышат; узел 2 работает без PreVote (узел
+	   старой сборки или удалённый из состава) и отрезан: его срок растёт.
+	   Затем его просьбы о голосе доходят до узла 1, а письма лидера до узла
+	   2 — нет. Узел 1 слышит лидера и обязан пропустить просьбу: иначе он
+	   примет больший срок, ответит им лидеру, и лидер уйдёт. *)
+		VAR t, r, t0: INTEGER;
+	BEGIN
+		Core.mutations := mut;
+		Setup(3, 3, 26, FALSE, FALSE, FALSE, 0); lossy := FALSE; compactEvery := 0;
+		Elect(0, 1); Replicate(0, 1, 4); Replicate(0, 2, 4);
+		Features(TRUE, TRUE); Core.SetFeatures(nodes[2], FALSE, TRUE);
+		t0 := nodes[0].term;
+		Block(2, 0); Block(2, 1);
+		FOR t := 1 TO 60 DO Core.Tick(nodes[2]); Process(2) END;
+		DropAll; Heal;
+		blocked[0, 2] := TRUE; blocked[1, 2] := TRUE; blocked[2, 0] := TRUE;	(* слышно только 2 -> 1 *)
+		FOR r := 1 TO 120 DO
+			Core.Tick(nodes[0]); Process(0); Core.Tick(nodes[1]); Process(1); Core.Tick(nodes[2]); Process(2);
+			WHILE np > 0 DO Deliver END;
+			CheckAll
+		END;
+		deposed := nodes[0].role # Core.leader;
+		grew := nodes[1].term - t0;
+		Heal; DropAll
+	END VoteLease;
+
+	PROCEDURE TestVoteLeaseKeepsLeader*;
+		VAR d: BOOLEAN; g: INTEGER;
+	BEGIN
+		VoteLease({}, d, g); Core.mutations := {};
+		UnitAssert.True(ok, why);
+		UnitAssert.True(nodes[2].term > nodes[0].term, "отрезанный узел без PreVote поднял срок");
+		UnitAssert.True(~d, "просьба о голосе сбила лидера, которого слышит большинство");
+		UnitAssert.EqualInt(0, g, "узел, слышащий лидера, принял срок кандидата")
+	END TestVoteLeaseKeepsLeader;
+
+	PROCEDURE TestMutNoVoteLease*;
+		VAR d: BOOLEAN; g: INTEGER;
+	BEGIN
+		VoteLease({Core.mutNoVoteLease}, d, g); Core.mutations := {};
+		UnitAssert.True(d OR (g > 0), "без аренды голоса просьба о голосе не подняла срок")
+	END TestMutNoVoteLease;
+
+	(* --- PreVote, CheckQuorum и потери по зёрнам -------------------------- *)
+
+	PROCEDURE Settle (maxRounds: INTEGER): INTEGER;
+	(* без потерь: тикать и доставлять, пока все узлы не признают одного
+	   лидера и не применят запись его срока; -1 — не дождались *)
+		VAR r, i, l: INTEGER; all: BOOLEAN;
+	BEGIN
+		r := 0;
+		REPEAT
+			Quiet(1); INC(r); l := -1;
+			FOR i := 0 TO n - 1 DO IF nodes[i].role = Core.leader THEN l := i END END;
+			all := l >= 0;
+			IF all THEN
+				FOR i := 0 TO n - 1 DO
+					all := all & (nodes[i].term = nodes[l].term) & ((i = l) OR (nodes[i].leader = l))
+						& (nodes[i].commit = nodes[l].last)
+				END
+			END
+		UNTIL all OR ~ok OR (r >= maxRounds);
+		IF all THEN RETURN l ELSE RETURN -1 END
+	END Settle;
+
+	PROCEDURE Cut (IN side: ARRAY OF BOOLEAN);
+	(* отрезать узлы side от остальных; внутри каждой стороны связь цела *)
+		VAR i, j: INTEGER;
+	BEGIN
+		FOR i := 0 TO n - 1 DO
+			FOR j := 0 TO n - 1 DO IF side[i] # side[j] THEN blocked[i, j] := TRUE END END
+		END
+	END Cut;
+
+	PROCEDURE Rounds (k: INTEGER);
+	(* тики, доставка без потерь и редкие команды клиентов *)
+		VAR r: INTEGER;
+	BEGIN
+		r := 0;
+		WHILE ok & (r < k) DO
+			INC(now, 10);	(* круг — десяток ходов: срок повтора клиента истекает за 30 кругов *)
+			IF Rand(3) = 0 THEN ClientMove END;
+			Quiet(1); INC(r)
+		END
+	END Rounds;
+
+	PROCEDURE Returns (size: INTEGER; s: LONGINT; OUT res: BOOLEAN; OUT msg: ARRAY OF CHAR);
+	(* Меньшинство без лидера отрезано на случайное время и возвращается:
+	   лидер тот же, срок кластера не вырос, вернувшиеся узлы в том же сроке. *)
+		VAR l, t0, i, k, v: INTEGER; side: ARRAY maxN OF BOOLEAN;
+	BEGIN
+		Setup(size, size, s, TRUE, TRUE, FALSE, 0); lossy := FALSE;
+		l := Settle(600);
+		IF l < 0 THEN Violation("лидер не выбран", 0)
+		ELSE
+			t0 := nodes[l].term;
+			FOR i := 0 TO maxN - 1 DO side[i] := FALSE END;
+			k := 1 + Rand((size - 1) DIV 2);	(* сколько узлов отрезать: меньшинство *)
+			WHILE k > 0 DO
+				v := Rand(size);
+				IF (v # l) & ~side[v] THEN side[v] := TRUE; DEC(k) END
+			END;
+			Cut(side);
+			Rounds(30 + Rand(300));
+			IF ok & (nodes[l].role # Core.leader) THEN Violation("лидер с большинством ушёл во время разрыва", l) END;
+			Heal;
+			Rounds(150);
+			IF ok THEN
+				IF nodes[l].role # Core.leader THEN Violation("вернувшийся узел сбил лидера", l) END;
+				FOR i := 0 TO size - 1 DO
+					IF nodes[i].term # t0 THEN Violation("срок вырос после возвращения узла", i)
+					ELSIF (i # l) & (nodes[i].leader # l) THEN Violation("узел не признал прежнего лидера", i)
+					END
+				END
+			END
+		END;
+		res := ok; msg := why$
+	END Returns;
+
+	PROCEDURE LeaderCut (size: INTEGER; s: LONGINT; OUT res: BOOLEAN; OUT msg: ARRAY OF CHAR);
+	(* Лидер отрезан от большинства (один или с меньшинством): он слагает
+	   полномочия за два тайм-аута выборов и лидером в разрыве больше не
+	   становится; большинство выбирает нового лидера; после лечения старый
+	   лидер — последователь нового, и кластер фиксирует. *)
+		VAR l, l2, t0, i, k, v, r, before: INTEGER; side: ARRAY maxN OF BOOLEAN; down: BOOLEAN;
+	BEGIN
+		Setup(size, size, s, TRUE, TRUE, FALSE, 0); lossy := FALSE;
+		l := Settle(600);
+		IF l < 0 THEN Violation("лидер не выбран", 0)
+		ELSE
+			t0 := nodes[l].term;
+			FOR i := 0 TO maxN - 1 DO side[i] := FALSE END;
+			side[l] := TRUE;
+			k := Rand((size - 1) DIV 2);	(* спутники лидера: вместе с ним — меньшинство *)
+			WHILE k > 0 DO
+				v := Rand(size);
+				IF ~side[v] THEN side[v] := TRUE; DEC(k) END
+			END;
+			Cut(side);
+			down := FALSE; r := 0; l2 := -1;
+			WHILE ok & (r < 300) DO
+				Rounds(1); INC(r);
+				IF nodes[l].role # Core.leader THEN down := TRUE
+				ELSIF down THEN Violation("отрезанный узел снова стал лидером", l)
+				ELSIF r > 2 * electionTicks + 2 THEN Violation("отрезанный лидер не сложил полномочия", l)
+				END
+			END;
+			IF ok THEN
+				FOR i := 0 TO size - 1 DO
+					IF ~side[i] & (nodes[i].role = Core.leader) THEN l2 := i END
+				END;
+				IF l2 < 0 THEN Violation("большинство не выбрало лидера", 0)
+				ELSIF nodes[l2].term <= t0 THEN Violation("новый лидер в старом сроке", l2)
+				END
+			END;
+			Heal;
+			IF ok THEN
+				before := maxCommit; r := 0;
+				WHILE ok & (r < 400) & (maxCommit <= before + 2) DO INC(now, 10); ClientMove; Quiet(1); INC(r) END;
+				IF ok & (maxCommit <= before + 2) THEN Violation("кластер не фиксирует после лечения", 0) END;
+				IF ok & (nodes[l].role = Core.leader) & (nodes[l].term = t0) THEN
+					Violation("старый лидер остался лидером", l)
+				END
+			END
+		END;
+		res := ok; msg := why$
+	END LeaderCut;
+
+	PROCEDURE LossyLive (size: INTEGER; s: LONGINT; OUT res: BOOLEAN; OUT msg: ARRAY OF CHAR);
+	(* Сеть теряет каждое пятое письмо и дублирует, часы узлов идут с разным
+	   темпом, узлы не падают и сеть не делится: кластер обязан выбирать
+	   лидера и фиксировать команды — предголоса, аренда голоса и CheckQuorum
+	   не должны его останавливать. *)
+		CONST target = 30; maxMoves = 120000;
+		VAR k, mv, i: INTEGER;
+	BEGIN
+		Setup(size, size, s, TRUE, TRUE, FALSE, 0); lossy := FALSE; dropPct := 20;
+		mv := 0;
+		WHILE ok & (maxCommit < target) & (mv < maxMoves) DO
+			INC(now); k := Rand(100);
+			IF (k < 60) & (np > 0) THEN Deliver; IF np > 0 THEN Deliver END
+			ELSIF k < 85 THEN TickOne
+			ELSE ClientMove
+			END;
+			CheckAll; INC(mv)
+		END;
+		IF ok & (maxCommit < target) THEN Violation("кластер не фиксирует при потере писем", maxCommit) END;
+		topTerm := 0;
+		FOR i := 0 TO size - 1 DO IF nodes[i].term > topTerm THEN topTerm := nodes[i].term END END;
+		dropPct := 0;
+		res := ok; msg := why$
+	END LossyLive;
+
+	PROCEDURE SeedsOf (run: Scenario; size, from, count: INTEGER; mut: SET; OUT found: INTEGER; OUT msg: ARRAY OF CHAR);
+	(* found — зерно первого провала или -1 *)
+		VAR s: INTEGER; r: BOOLEAN;
+	BEGIN
+		Core.mutations := mut; found := -1; msg := ""; s := from;
+		WHILE (found < 0) & (s < from + count) DO
+			run(size, s, r, msg);
+			IF ~r THEN found := s END;
+			INC(s)
+		END;
+		Core.mutations := {}
+	END SeedsOf;
+
+	PROCEDURE TestReturnKeepsTerm*;
+	(** Отрезанное меньшинство возвращается: лидер и срок кластера прежние. *)
+		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		SeedsOf(Returns, 3, 1, 200, {}, f, msg);
+		IF f < 0 THEN SeedsOf(Returns, 5, 1000, 100, {}, f, msg) END;
+		UnitAssert.True(f < 0, msg)
+	END TestReturnKeepsTerm;
+
+	PROCEDURE TestMutReturnNoPreVote*;
+		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		SeedsOf(Returns, 3, 1, 20, {Core.mutNoPreVote}, f, msg);
+		UnitAssert.True(f >= 0, "без PreVote вернувшийся узел не поднял срок");
+		IF f >= 0 THEN Log.String("без PreVote: " + msg$); Log.Ln END
+	END TestMutReturnNoPreVote;
+
+	PROCEDURE TestCutLeaderStepsDown*;
+	(** Отрезанный лидер слагает полномочия, большинство выбирает нового. *)
+		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		SeedsOf(LeaderCut, 3, 1, 200, {}, f, msg);
+		IF f < 0 THEN SeedsOf(LeaderCut, 5, 1000, 100, {}, f, msg) END;
+		UnitAssert.True(f < 0, msg)
+	END TestCutLeaderStepsDown;
+
+	PROCEDURE TestMutCutNoCheckQuorum*;
+		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		SeedsOf(LeaderCut, 3, 1, 20, {Core.mutNoCheckQuorum}, f, msg);
+		UnitAssert.True(f >= 0, "без CheckQuorum отрезанный лидер сложил полномочия");
+		IF f >= 0 THEN Log.String("без CheckQuorum: " + msg$); Log.Ln END
+	END TestMutCutNoCheckQuorum;
+
+	PROCEDURE TestLossyLiveness*;
+	(** Потеря каждого пятого письма не останавливает кластер. *)
+		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		SeedsOf(LossyLive, 3, 1, 100, {}, f, msg);
+		IF f < 0 THEN SeedsOf(LossyLive, 5, 1000, 50, {}, f, msg) END;
+		UnitAssert.True(f < 0, msg)
+	END TestLossyLiveness;
 
 	(* --- смена состава --------------------------------------------------- *)
 

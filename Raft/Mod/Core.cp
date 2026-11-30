@@ -32,7 +32,12 @@ MODULE RaftCore;
 	PreVote (§9.6): перед выборами узел спрашивает разрешения, не поднимая
 	срок; узел, недавно слышавший лидера, разрешения не даёт. Вернувшийся
 	из разрыва узел не свергает лидера. CheckQuorum: лидер, не собравший
-	ответов большинства за тайм-аут выборов, слагает полномочия. *)
+	ответов большинства за тайм-аут выборов, слагает полномочия. Аренда
+	голоса (§4.2.3, §6.2): узел, который слышал лидера в течение тайм-аута
+	выборов, и сам лидер пропускают RequestVote большего срока, не меняя
+	свой срок; так кандидат, начавший выборы без предголосов большинства
+	(узел без PreVote, удалённый из состава узел), не сбивает лидера,
+	которого слышит большинство. *)
 
 	IMPORT Int64;
 
@@ -72,6 +77,7 @@ MODULE RaftCore;
 		mutExpireCurrent* = 19;	(** вытеснять сеанс текущего срока (RaftSm) *)
 		mutSessionTermStale* = 20;	(** не записывать срок последней операции (RaftSm) *)
 		mutNoCommitRestore* = 21;	(** забыть commit при перезапуске: откат к составу старше журнала *)
+		mutNoVoteLease* = 22;	(** принимать RequestVote большего срока, слыша лидера *)
 		maxReads = 64;
 
 	TYPE
@@ -661,12 +667,23 @@ MODULE RaftCore;
 		END
 	END HandleAppendResp;
 
+	PROCEDURE InLease (nd: Node): BOOLEAN;
+	(* узел считает лидера действующим: он сам лидер (CheckQuorum снимет его
+	   без большинства) или слышал лидера в течение своего тайм-аута выборов *)
+	BEGIN
+		RETURN nd.checkQuorum
+			& ((nd.role = leader) OR (nd.leader # none) & (nd.leaderElapsed < nd.timeout))
+	END InLease;
+
 	PROCEDURE Step* (nd: Node; m: Msg);
 	(** Пред: m.to = id — 20. Принять письмо. *)
 	BEGIN
 		ASSERT(m.to = nd.id, 20);
 		IF m.kind = prevoteReq THEN HandlePreVote(nd, m); RETURN END;
 		IF m.kind = prevoteResp THEN HandlePreVoteResp(nd, m); RETURN END;
+		(* аренда голоса: просьба о голосе в большем сроке не меняет срок узла,
+		   пока он считает лидера действующим; ответа нет — кандидат повторит *)
+		IF (m.kind = voteReq) & (m.term > nd.term) & InLease(nd) & ~(mutNoVoteLease IN mutations) THEN RETURN END;
 		IF m.term > nd.term THEN
 			IF (m.kind = appendReq) OR (m.kind = snapReq) THEN BecomeFollower(nd, m.term, m.from)
 			ELSE BecomeFollower(nd, m.term, none)
@@ -779,7 +796,9 @@ MODULE RaftCore;
 	END MaybePromote;
 
 	PROCEDURE SetFeatures* (nd: Node; preVote, checkQuorum: BOOLEAN);
-	(** Включить PreVote и CheckQuorum (для модельных прогонов). *)
+	(** Включить PreVote и CheckQuorum (для модельных прогонов). Аренда
+		голоса действует вместе с CheckQuorum: без него лидер в меньшинстве
+		не слагает полномочия, и аренда мешала бы его сменить. *)
 	BEGIN
 		nd.preVote := preVote; nd.checkQuorum := checkQuorum
 	END SetFeatures;

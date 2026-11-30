@@ -288,7 +288,7 @@ tools/bench-gc.sh System_devGcBench.Do        # с 50 млн
 tools/iso.sh tools/test-cluster.sh                  # 20 прогонов подряд
 tools/iso.sh tools/test-cluster.sh --quick          # один короткий прогон
 tools/iso.sh tools/test-cluster.sh --runs 3
-tools/iso.sh tools/test-cluster.sh --only raft      # ask, reconnect, secure, raft, saga, grain, membership, obxcluster, bench
+tools/iso.sh tools/test-cluster.sh --only raft      # ask, reconnect, reliable, secure, raft, saga, grain, membership, obxcluster, bench
 tools/iso.sh tools/test-cluster.sh --only obxcluster --runs 5
 tools/iso.sh tools/test-cluster.sh --obx-ops 16
 tools/iso.sh tools/test-cluster.sh --bench-ops 2000
@@ -325,7 +325,9 @@ tools/iso.sh tools/test-ants-gui.sh [муравьёв стад] # команды
 шага (потеря первого ответа и повтор координатора по тайм-ауту) и совпадение остатков с итогами
 после пассивации счетов;
 `bench` — запись в секунду по TCP; `reconnect` — узел-сервер убит и поднят снова, второй `Ask`
-клиента должен пройти через заново открытое соединение. Каталог удачного прогона удаляется,
+клиента должен пройти через заново открытое соединение; `reliable` — надёжная доставка
+`ActorReliable`: получатель убит при ста письмах в окне отправителя и поднят снова, затем убит и
+поднят отправитель, адресат видит каждое письмо один раз и по порядку. Каталог удачного прогона удаляется,
 `--keep` оставляет его в `.work/cluster-keep` (и при запуске через `tools/iso.sh`).
 
 Режим `--tls` выдаёт в каталоге прогона корень кластера и сертификаты узлов

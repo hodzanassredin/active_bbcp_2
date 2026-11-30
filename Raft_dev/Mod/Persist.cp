@@ -740,7 +740,7 @@ MODULE Raft_devPersist;
 	(* автомат не сверяет expected: два воплощения пишут вперемешку *)
 		VAR f: INTEGER;
 	BEGIN
-		RaftJournal.mutations := {RaftJournal.mutNoExpected}; Caught("mutNoExpected", 200, 8, f)
+		RaftJournal.mutations := {RaftJournal.mutNoExpected}; Caught("mutNoExpected", 200, 10, f)
 	END TestMutNoExpected;
 
 	PROCEDURE Report (count, steps: INTEGER; mut, pmut: SET);
