@@ -221,9 +221,14 @@ repeated step after passivation, and a balance that follows the outcomes on ever
   nodes come from the membership service (`RaftGrainMembership.SetTransport`): leaving and lease
   expiry remove the certificate fingerprint and cut the node's links (scenario `lease`). There are
   no revocation lists (CRL/OCSP).
-- Delivery is at most once. The transport does not repeat a lost frame; the application does: the
-  client sends `Tick`, the coordinator sends the step again, the account recognises the operation
-  number. An application that makes no repeats simply loses a letter when a frame is lost.
+- The transport delivers at most once and does not repeat a lost frame — as in Erlang, Akka and
+  proto-actor (ADR 0041). In the example the application repeats: the client sends `Tick`, the
+  coordinator sends the step again, the account recognises the operation number. A link that needs
+  repeating until acknowledged without code of its own gets a pair of `ActorReliable` actors (the
+  [Actors.md](Actors.md) guide, section 10): numbers, repeats, dropping of duplicates, a bounded
+  window and a bounded number of repeats, and what could not be delivered returns to the owner.
+  Its memory is in RAM: it does not give "exactly once" across a receiver crash; that takes an
+  operation number in the target's journal, as the account has. The example does not use it.
 - The client does not know about a change of leader in advance: `RaftJournal` and `RaftMembership`
   move to the named leader and repeat the request themselves, but this is visible as a delay, not as
   an immediate refusal.

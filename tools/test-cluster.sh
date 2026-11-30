@@ -7,7 +7,7 @@
 #   tools/test-cluster.sh --veth          # две «машины»: два netns с veth
 #   tools/test-cluster.sh --keep          # не удалять каталог прогона
 #   tools/test-cluster.sh --tls           # узлы на TLS 1.3 со взаимной проверкой
-#   tools/test-cluster.sh --only raft     # один сценарий: ask, reconnect, secure, raft, saga, grain, membership, lease, obxcluster, bench
+#   tools/test-cluster.sh --only raft     # один сценарий: ask, reconnect, reliable, secure, raft, saga, grain, membership, lease, obxcluster, bench
 #   tools/test-cluster.sh --obx-ops 16    # переводов в сценарии obxcluster
 #   tools/test-cluster.sh --world 32      # на i386-сборке build/BB32LIN (tools/build32.sh)
 #
@@ -28,7 +28,9 @@
 # отклонённых переводов.
 # bench — запись в секунду по TCP на хранилище в памяти.
 # reconnect — перезапуск узла и повторный Ask через заново открытое
-# соединение. secure (только с --tls) — отрицательные случаи: чужой
+# соединение. reliable — надёжная доставка ActorReliable: получатель
+# убит при полном окне отправителя и поднят снова, затем убит и поднят
+# отправитель; адресат видит каждое письмо один раз и по порядку. secure (только с --tls) — отрицательные случаи: чужой
 # корень, подделанное «от кого», узел, удалённый из состава; в ask
 # при --tls трафик идёт через прокси и в захвате ищется известная строка.
 #
@@ -305,6 +307,73 @@ if [ "${INNER:-0}" = 1 ]; then
 		waitfile "$dir/C.second" 5000 || { bad "$dir" "reconnect: повторный Ask не прошёл"; return 1; }
 		[ "$(cat "$dir/C.second" 2>/dev/null)" = "ok 43" ] || { bad "$dir" "reconnect: второй ответ $(cat "$dir/C.second" 2>/dev/null)"; return 1; }
 		check_no_traps "$dir" || { bad "$dir" "reconnect: трап"; return 1; }
+		stop_all "$dir"
+		return 0
+	}
+
+	# --- надёжная доставка ---------------------------------------------------------
+
+	waitfield() {
+		# Пост: 0 — поле key файла f стало равно val за n опросов по 20 мс.
+		local f=$1 key=$2 val=$3 n=${4:-500} i
+		for ((i = 0; i < n; i++)); do
+			[ "$(field "$f" "$key")" = "$val" ] && return 0
+			sleep 0.02
+		done
+		return 1
+	}
+
+	run_reliable() {
+		local dir=$1 pS pC k e1 e2 t0 t1
+		mkdir -p "$dir"
+		printf 'Actor_devCluster.Run\n' > "$dir/cmd"
+		PIDS=()
+		alloc_role S 1; alloc_role C 2
+		printf 'S %s\nC %s\n' "$(addr_of S)" "$(addr_of C)" > "$dir/nodes"
+		launch_role "$dir" S --SCENARIO=reliable; pS=$LASTPID; PIDS[S]=$pS
+		launch_role "$dir" C --SCENARIO=reliable; pC=$LASTPID; PIDS[C]=$pC
+		waitfile "$dir/S.ready" 5000 || { bad "$dir" "reliable: S не поднялся"; return 1; }
+		# 1. Первая пачка: 0..99 дошли и подтверждены.
+		touch "$dir/batch1"
+		waitfield "$dir/C.stat" acked 100 || { bad "$dir" "reliable: первая пачка не подтверждена: $(cat "$dir/C.stat" 2>/dev/null)"; return 1; }
+		waitfield "$dir/S.got" got 100 || { bad "$dir" "reliable: первая пачка не дошла: $(cat "$dir/S.got" 2>/dev/null)"; return 1; }
+		[ "$(field "$dir/S.got" first)" = 0 ] && [ "$(field "$dir/S.got" last)" = 99 ] && [ "$(field "$dir/S.got" bad)" = 0 ] \
+			|| { bad "$dir" "reliable: первая пачка: $(cat "$dir/S.got")"; return 1; }
+		# 2. Получатель убит; вторая пачка ложится в окно отправителя и повторяется.
+		kill -9 "$pS"; wait "$pS" 2>/dev/null; unset "PIDS[S]"
+		rm -f "$dir/S.ready" "$dir/S.got"
+		touch "$dir/batch2"
+		waitfield "$dir/C.stat" accepted 200 || { bad "$dir" "reliable: вторая пачка не принята в окно: $(cat "$dir/C.stat")"; return 1; }
+		for ((k = 0; k < 250; k++)); do
+			[ "$(field "$dir/C.stat" resent)" -ge 100 ] 2>/dev/null && break
+			sleep 0.02
+		done
+		[ "$(field "$dir/C.stat" resent)" -ge 100 ] || { bad "$dir" "reliable: отправитель не повторяет при мёртвом получателе: $(cat "$dir/C.stat")"; return 1; }
+		[ "$(field "$dir/C.stat" acked)" = 100 ] && [ "$(field "$dir/C.stat" pending)" = 100 ] \
+			|| { bad "$dir" "reliable: при мёртвом получателе: $(cat "$dir/C.stat")"; return 1; }
+		# 3. Получатель поднят заново: вторая пачка доходит один раз и по порядку.
+		t0=$(date +%s%N)
+		launch_role "$dir" S --SCENARIO=reliable; pS=$LASTPID; PIDS[S]=$pS
+		waitfield "$dir/S.got" got 100 || { bad "$dir" "reliable: вторая пачка не дошла после перезапуска: $(cat "$dir/S.got" 2>/dev/null) / $(cat "$dir/C.stat")"; return 1; }
+		t1=$(date +%s%N)
+		waitfield "$dir/C.stat" acked 200 || { bad "$dir" "reliable: вторая пачка не подтверждена: $(cat "$dir/C.stat")"; return 1; }
+		e1=$(field "$dir/C.stat" epoch)
+		# 4. Отправитель убит и поднят заново: новое воплощение, номера с нуля.
+		kill -9 "$pC"; wait "$pC" 2>/dev/null; unset "PIDS[C]"
+		rm -f "$dir/batch1" "$dir/batch2" "$dir/C.stat"
+		launch_role "$dir" C --SCENARIO=reliable --FROM=200; pC=$LASTPID; PIDS[C]=$pC
+		touch "$dir/batch1"
+		waitfield "$dir/C.stat" acked 100 || { bad "$dir" "reliable: пачка нового отправителя не подтверждена: $(cat "$dir/C.stat" 2>/dev/null) / $(cat "$dir/S.got")"; return 1; }
+		waitfield "$dir/S.got" got 200 || { bad "$dir" "reliable: пачка нового отправителя не дошла: $(cat "$dir/S.got")"; return 1; }
+		e2=$(field "$dir/C.stat" epoch)
+		[ "${e2:-0}" -gt "${e1:-0}" ] || { bad "$dir" "reliable: воплощение отправителя не выросло: $e1 -> $e2"; return 1; }
+		sleep 0.3	# запоздавший повтор успел бы прийти
+		[ "$(field "$dir/S.got" got)" = 200 ] && [ "$(field "$dir/S.got" first)" = 100 ] && [ "$(field "$dir/S.got" last)" = 299 ] \
+			&& [ "$(field "$dir/S.got" bad)" = 0 ] && [ "$(field "$dir/S.got" stale)" = 0 ] \
+			|| { bad "$dir" "reliable: итог адресата: $(cat "$dir/S.got")"; return 1; }
+		[ "$(field "$dir/C.stat" undelivered)" = 0 ] || { bad "$dir" "reliable: письма возвращены: $(cat "$dir/C.stat")"; return 1; }
+		MEAS="$MEAS reliable-recover-ms=$(( (t1 - t0) / 1000000 ))"
+		check_no_traps "$dir" || { bad "$dir" "reliable: трап"; return 1; }
 		stop_all "$dir"
 		return 0
 	}
@@ -1018,6 +1087,7 @@ if [ "${INNER:-0}" = 1 ]; then
 		want() { [ "$ONLY" = all ] || [ "$ONLY" = "$1" ]; }
 		if want ask; then run_ask "$d/ask" || break; fi
 		if want reconnect; then run_reconnect "$d/reconnect" || break; fi
+		if want reliable; then run_reliable "$d/reliable" || break; fi
 		if want secure; then
 			[ "$TLS" = 1 ] || { say "secure: пропуск без --tls"; }
 			[ "$TLS" = 1 ] && { run_secure "$d/secure" || break; }
@@ -1082,7 +1152,7 @@ fi
 clean() { [ "$KEEP" = 1 ] && echo "cluster: каталог прогона $work" >&2 || rm -rf "$work"; }
 trap clean EXIT INT TERM
 
-mods="ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash CasStore ActorNet ActorNetTcp ActorNetTls CryptoAosCommStreams CryptoTLS AsyncIO AsyncSelect AsyncChan LinNative LinThreads RaftCore RaftSm RaftStorage RaftKvStorage KvPages KvStore KvFault KvLin KvTree KvDb RaftNode RaftJournal ActorGrain ActorFileJournal RaftMembership RaftGrainMembership ObxCluster Actor_devCluster"
+mods="ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash CasStore ActorNet ActorNetTcp ActorNetTls CryptoAosCommStreams CryptoTLS AsyncIO AsyncSelect AsyncChan LinNative LinThreads RaftCore RaftSm RaftStorage RaftKvStorage KvPages KvStore KvFault KvLin KvTree KvDb RaftNode RaftJournal ActorGrain ActorFileJournal RaftMembership RaftGrainMembership ActorReliable ObxCluster Actor_devCluster"
 pass=0
 while [ "$pass" -lt 3 ]; do
 	pass=$((pass + 1))
@@ -1105,6 +1175,7 @@ certs_for() {
 	case "$1" in
 		ask) echo "E Q";;
 		reconnect) echo "S C";;
+		reliable) echo "S C";;
 		secure) echo "E E2 e X M Y";;
 		raft) echo "C R0 R1 R2 R3 R4";;
 		saga) echo "A B C";;
@@ -1120,7 +1191,7 @@ CERTDIR=""
 if [ "$TLS" = 1 ]; then
 	CERTDIR="$work/certs"
 	if [ "$ONLY" = all ]; then
-		nodes=$(for s in ask reconnect secure raft saga grain membership lease obxcluster bench; do
+		nodes=$(for s in ask reconnect reliable secure raft saga grain membership lease obxcluster bench; do
 			certs_for "$s"; done | tr ' ' '\n' | sort -u | tr '\n' ' ')
 	else
 		nodes=$(certs_for "$ONLY" | tr ' ' '\n' | sort -u | tr '\n' ' ')

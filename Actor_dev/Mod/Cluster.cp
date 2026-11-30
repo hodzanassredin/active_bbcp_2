@@ -14,6 +14,10 @@ MODULE Actor_devCluster;
 	- raft — кластер RaftNode из N процессов плюс клиент; выборы, запись,
 	  kill -9 лидера, перевыборы, перезапуск узла с тем же хранилищем,
 	  согласие журналов;
+	- reliable — надёжная доставка ActorReliable между двумя процессами:
+	  kill -9 получателя при полном окне отправителя, его перезапуск,
+	  затем kill -9 и перезапуск отправителя; адресат видит каждое письмо
+	  один раз и по порядку;
 	- saga — сага ObxActor7 в трёх процессах: счета A и B, координатор C;
 	  kill -9 координатора посреди перевода, перезапуск, повтор шага из
 	  журнала;
@@ -33,7 +37,7 @@ MODULE Actor_devCluster;
 		CommStreams,
 		ActorCore, ActorRun, ActorNet, ActorNetTcp, ActorNetTls, ActorJournal, ActorFileJournal,
 		CryptoTLS,
-		ActorPersist, ActorGrain, ObxCluster,
+		ActorPersist, ActorGrain, ActorReliable, ObxCluster,
 		CasStore, KvLin, KvStore, KvDb,
 		Core := RaftCore, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
 		RaftMembership, RaftGrainMembership;
@@ -73,6 +77,7 @@ MODULE Actor_devCluster;
 		SecureEcho = POINTER TO RECORD (ActorCore.Actor) file: Name END;
 		Watcher = POINTER TO RECORD (ActorCore.Actor) END;
 		Sink = POINTER TO RECORD (ActorCore.Actor) END;
+		Tally = POINTER TO RECORD (ActorCore.Actor) END;	(* адресат сценария reliable *)
 
 		(* --- raft -------------------------------------------------------------- *)
 		Counter = POINTER TO RECORD (RaftSm.StateMachine) n: INTEGER END;
@@ -113,6 +118,9 @@ MODULE Actor_devCluster;
 		idx, n, tickMs: INTEGER;
 		serveMs: LONGINT;	(* предел жизни процесса-службы в прогоне *)
 		stop, finished: BOOLEAN;
+		(* reliable: что видел адресат этого процесса и связь отправителя *)
+		relGot, relFirst, relLast, relBad: INTEGER;
+		relRcv: ActorReliable.Receiver; relSnd: ActorReliable.Sender;
 		adrs: ARRAY maxRoles OF Addr; nadr: INTEGER;
 		t0: LONGINT;
 		pong, watchReason: INTEGER;
@@ -826,6 +834,106 @@ MODULE Actor_devCluster;
 		Serve;
 		NetClose(t)
 	END RunReconnectClient;
+
+	(* --- надёжная доставка: получатель S и отправитель C ------------------------ *)
+
+	PROCEDURE (a: Tally) Receive (c: ActorCore.Context; m: ActorCore.Msg);
+	(* Письма связи должны идти подряд: любое другое число — дубль, пропуск
+	   или перестановка. *)
+	BEGIN
+		WITH m: Ping DO
+			IF relGot = 0 THEN relFirst := m.n
+			ELSIF m.n # relLast + 1 THEN INC(relBad)
+			END;
+			relLast := m.n; INC(relGot)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewTally (): ActorCore.Actor;
+		VAR a: Tally;
+	BEGIN NEW(a); RETURN a END NewTally;
+
+	PROCEDURE AddField (VAR s: ARRAY OF CHAR; IN key: ARRAY OF CHAR; x: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		IntToText(x, d); s := s + key + "=" + d + " "
+	END AddField;
+
+	PROCEDURE ReliableServerStat;
+	(* Состояние адресата — в файл S.got при каждой перемене. *)
+		VAR s, last: ARRAY 256 OF CHAR;
+	BEGIN
+		last := "";
+		WHILE ~stop DO
+			s := "";
+			AddField(s, "got", relGot); AddField(s, "first", relFirst); AddField(s, "last", relLast);
+			AddField(s, "bad", relBad); AddField(s, "dups", relRcv.duplicates); AddField(s, "gaps", relRcv.gaps);
+			AddField(s, "stale", relRcv.stale); AddField(s, "links", relRcv.links);
+			IF s # last THEN PutText("S.got", s); last := s$ END;
+			Tasks.Sleep(20)
+		END
+	END ReliableServerStat;
+
+	PROCEDURE RunReliableServer;
+		VAR t: Net; nd: ActorNet.Node; cap: ARRAY 256 OF CHAR; tally: ActorCore.Ref; d: Driver;
+	BEGIN
+		relGot := 0; relFirst := -1; relLast := -1; relBad := 0;
+		OpenNode("S", t, nd); PeerAll(t, "S");
+		tally := ActorCore.Spawn(NIL, ActorCore.NewProps(NewTally), "tally");
+		relRcv := ActorReliable.NewReceiver(nd, "r", tally);
+		ActorNet.Export(nd, relRcv.ref, cap);
+		PutText("S.cap", cap);
+		NEW(d); d.body := ReliableServerStat; Tasks.Start(d);
+		PutText("S.ready", "1");
+		Serve;
+		NetClose(t)
+	END RunReliableServer;
+
+	PROCEDURE ReliableClientStat;
+		VAR s: ARRAY 256 OF CHAR;
+	BEGIN
+		s := "";
+		AddField(s, "accepted", relSnd.accepted); AddField(s, "acked", relSnd.acked);
+		AddField(s, "resent", relSnd.resent); AddField(s, "undelivered", relSnd.undelivered);
+		AddField(s, "pending", relSnd.pending); AddField(s, "epoch", relSnd.epoch);
+		PutText("C.stat", s)
+	END ReliableClientStat;
+
+	PROCEDURE ReliableBody;
+	(* Пачка k — письма с номерами FROM + (k - 1) * BATCH ...; пачку шлём,
+	   когда сценарий положил файл batch<k>. *)
+		VAR cap: ARRAY 256 OF CHAR; d: ARRAY 16 OF CHAR; remote: ActorCore.Ref; p: Ping;
+			from, batch, k, i: INTEGER; at: LONGINT;
+	BEGIN
+		WHILE ~Exists("S.cap") & ~stop DO Tasks.Sleep(10) END;
+		GetText("S.cap", cap);
+		remote := ActorNet.Import(ndQ, cap);
+		from := GetInt("FROM", 0); batch := GetInt("BATCH", 100);
+		relSnd := ActorReliable.NewSender(ndQ, "s", remote, NIL, GetInt("WINDOW", 128), 4, MAX(INTEGER), 25);
+		k := 1; at := 0;
+		WHILE ~stop DO
+			IntToText(k, d);
+			IF Exists("batch" + d) THEN
+				FOR i := 0 TO batch - 1 DO
+					NEW(p); p.n := from + (k - 1) * batch + i; p.tag := "";
+					ActorReliable.Send(relSnd, p, NIL)
+				END;
+				INC(k)
+			END;
+			IF Services.Ticks() - at >= 50 THEN ReliableClientStat; at := Services.Ticks() END;
+			Tasks.Sleep(10)
+		END
+	END ReliableBody;
+
+	PROCEDURE RunReliableClient;
+		VAR t: Net; d: Driver;
+	BEGIN
+		OpenNode("C", t, ndQ); PeerAll(t, "C");
+		NEW(d); d.body := ReliableBody; Tasks.Start(d);
+		Serve;
+		NetClose(t)
+	END RunReliableClient;
 
 	(* --- защищённый канал: приёмник и отправители ------------------------------ *)
 
@@ -2418,6 +2526,8 @@ MODULE Actor_devCluster;
 			IF role = "E" THEN RunEcho ELSIF role = "Q" THEN RunAsker END
 		ELSIF scenario = "reconnect" THEN
 			IF role = "S" THEN RunReconnectServer ELSE RunReconnectClient END
+		ELSIF scenario = "reliable" THEN
+			IF role = "S" THEN RunReliableServer ELSE RunReliableClient END
 		ELSIF scenario = "secure" THEN
 			IF (role = "E") OR (role = "E2") THEN RunSecureVictim ELSE RunSecureSender END
 		ELSIF scenario = "raft" THEN
