@@ -37,6 +37,7 @@ MODULE Actor_devBench;
 		saved, recovered: BOOLEAN;
 		total: LONGINT;
 		kvDone: INTEGER;
+		smallNs, largeNs: LONGINT;
 
 	PROCEDURE W (IN s: ARRAY OF CHAR);
 	BEGIN
@@ -286,6 +287,45 @@ MODULE Actor_devBench;
 		Report("actor-tell", actors, t0);
 		FOR i := 0 TO actors - 1 DO ActorCore.StopActor(refs[i]) END
 	END TenThousand;
+
+	PROCEDURE SpawnMany (k: INTEGER): LONGINT;
+	(* Пост: k акторов создано сверх живущих и каждый обработал Started;
+	   результат — наносекунд на актор. *)
+		VAR p: ActorCore.Props; i, base: INTEGER; t0: LONGINT;
+	BEGIN
+		p := ActorCore.NewProps(NewCounter); base := starts;
+		t0 := System_devClock.now();
+		FOR i := 1 TO k DO
+			IF ActorCore.Spawn(NIL, p, "") = NIL THEN END;
+			IF i MOD 256 = 0 THEN Tasks.Yield END
+		END;
+		WHILE starts < base + k DO Tasks.Yield END;
+		RETURN (System_devClock.now() - t0) DIV k
+	END SpawnMany;
+
+	PROCEDURE DirScale;
+	(* Цена создания актора при 20 тыс. и при 400 тыс. живых: каталог имён
+	   растёт, поэтому поиск имени в Spawn не зависит от числа акторов. *)
+	BEGIN
+		Kernel.blockCollect := TRUE;	(* сборка растёт с кучей и к каталогу не относится *)
+		smallNs := SpawnMany(20000);
+		IF SpawnMany(360000) = 0 THEN END;
+		largeNs := SpawnMany(20000);
+		Kernel.blockCollect := FALSE
+	END DirScale;
+
+	PROCEDURE TestSlowDirectoryScales*;
+	(* С каталогом в 4096 корзин без роста актор при 400 тыс. живых создавался
+	   в несколько раз дольше, чем при 20 тыс.: Spawn проходил цепочку из ста имён. *)
+	BEGIN
+		starts := 0;
+		ActorRun.Start(4);
+		UnitAssert.True(Drive(DirScale, 300000), "bench finished");
+		W("BENCH actor-spawn-at-20000 nsPerOp="); N(smallNs); Console.WriteLn;
+		W("BENCH actor-spawn-at-400000 nsPerOp="); N(largeNs); Console.WriteLn;
+		UnitAssert.True(largeNs < 3 * smallNs, "spawn cost does not grow with the number of live actors");
+		ActorRun.Shutdown
+	END TestSlowDirectoryScales;
 
 	PROCEDURE PingPong;
 	(* Пост: два актора обменялись 2 * exchanges письмами; строка BENCH. *)

@@ -640,6 +640,44 @@ MODULE Actor_devMain;
 		UnitAssert.Same(NIL, ActorCore.dir.Lookup(ActorCore.node, "lookup-me"), "stopped actor leaves the directory")
 	END TestLookupLocalName;
 
+	PROCEDURE DirName (i: INTEGER; OUT name: ActorCore.Name);
+		VAR d: ARRAY 16 OF CHAR;
+	BEGIN
+		Strings.IntToString(i, d); name := "dir-" + d
+	END DirName;
+
+	PROCEDURE TestDirectoryGrowsAndKeepsNames*;
+	(* 20000 имён — больше двух на корзину начального каталога (4096 корзин):
+	   каталог растёт дважды. Каждое имя находится и после роста, остановленное
+	   уходит из выросшего каталога, остальные остаются. *)
+		CONST n = 20000;
+		VAR refs: POINTER TO ARRAY OF ActorCore.Ref; p: ActorCore.Props; i, wrong, left, lost: INTEGER;
+			name: ActorCore.Name;
+	BEGIN
+		NEW(refs, n); p := ActorCore.NewProps(NewSilent);
+		FOR i := 0 TO n - 1 DO DirName(i, name); refs[i] := ActorCore.Spawn(NIL, p, name) END;
+		wrong := 0;
+		FOR i := 0 TO n - 1 DO
+			DirName(i, name);
+			IF ActorCore.dir.Lookup(ActorCore.node, name) # refs[i] THEN INC(wrong) END
+		END;
+		UnitAssert.EqualInt(0, wrong, "every name is found after the directory grew");
+		UnitAssert.Same(NIL, ActorCore.dir.Lookup(ActorCore.node, "dir-20000"), "unknown name is not found");
+		FOR i := 0 TO n - 1 BY 2 DO ActorCore.StopActor(refs[i]) END;
+		UnitAssert.True(UntilStopped(refs[n - 2], 20000), "stopped");
+		Idle(50);
+		left := 0; lost := 0;
+		FOR i := 0 TO n - 1 DO
+			DirName(i, name);
+			IF ODD(i) THEN
+				IF ActorCore.dir.Lookup(ActorCore.node, name) # refs[i] THEN INC(lost) END
+			ELSIF ActorCore.dir.Lookup(ActorCore.node, name) # NIL THEN INC(left)
+			END
+		END;
+		UnitAssert.EqualInt(0, left, "stopped actors leave the grown directory");
+		UnitAssert.EqualInt(0, lost, "the others stay")
+	END TestDirectoryGrowsAndKeepsNames;
+
 	(* --- отмена исполнителя в шагах жизненного цикла и надзора ------------ *)
 
 	PROCEDURE RestartPool;

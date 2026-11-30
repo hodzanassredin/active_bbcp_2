@@ -703,6 +703,9 @@ An address is looked up by name in the directory `ActorCore.dir`, following the 
 `Files.dir`: the abstract type `Directory` with the method `Lookup(node, name)`, the variables `dir`
 and `stdDir` and the procedure `SetDir`. The standard directory knows only its own node
 (`ActorCore.node = "local"`) and answers `NIL` for another one.
+The names are kept in a hash table: it starts with 4096 buckets and doubles when there are more
+than two live actors per bucket, so `Spawn` and `Lookup` do not get more expensive with the number
+of actors (`TestDirectoryGrowsAndKeepsNames`, `Actor_devBench.TestSlowDirectoryScales`).
 
 The name of an actor is the string from `Spawn`: `"counter"` for a top-level actor,
 `"parent/worker"` for a child, `"$7"` for an actor without a name. Two actors with one name trap in

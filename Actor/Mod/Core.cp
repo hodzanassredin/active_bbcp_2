@@ -55,7 +55,8 @@ MODULE ActorCore;
 		cancelTrap = 127;
 		nilActor = 26;	(* фабрика вернула NIL *)
 		ringMin = 4;
-		buckets = 4096;
+		bucketsMin = 4096;	(* корзин каталога имён вначале *)
+		hashMod = 67108859;	(* простое меньше 2^26: h * 31 + ORD(знак) помещается в INTEGER *)
 
 	TYPE
 		Msg* = AsyncSelect.Msg;
@@ -208,7 +209,10 @@ MODULE ActorCore;
 		askSeq: INTEGER;	(* номер следующего адреса ответа *)
 		asks: Future;	(* реестр ждущих Ask *)
 		live: INTEGER;	(* акторов, ещё не остановленных *)
-		table: ARRAY buckets OF Context;	(* каталог локальных имён *)
+		(* Каталог локальных имён: цепочки hnext по корзинам. Инвариант: в
+		   table стоят ровно live неостановленных акторов, актор с именем s —
+		   в корзине Hash(s) MOD LEN(table); live <= 2 * LEN(table) после Spawn. *)
+		table: POINTER TO ARRAY OF Context;
 		started: Started; stoppingM: Stopping; stoppedM: Stopped;
 		restartingM: Restarting; timeoutM: ReceiveTimeout;
 		startS: StartMsg; stopS: StopMsg; resumeS: ResumeMsg; restartS: RestartMsg;
@@ -529,25 +533,45 @@ MODULE ActorCore;
 	(* --- каталог имён ----------------------------------------------------- *)
 
 	PROCEDURE Hash (IN s: ARRAY OF CHAR): INTEGER;
+	(* Пост: число из 0 .. hashMod-1, одно для имени при любом размере каталога. *)
 		VAR h, i: INTEGER;
 	BEGIN
 		h := 0; i := 0;
-		WHILE s[i] # 0X DO h := (h * 31 + ORD(s[i])) MOD buckets; INC(i) END;
+		WHILE s[i] # 0X DO h := (h * 31 + ORD(s[i])) MOD hashMod; INC(i) END;
 		RETURN h
 	END Hash;
 
 	PROCEDURE Find (IN name: ARRAY OF CHAR): Context;
 		VAR c: Context;
 	BEGIN
-		c := table[Hash(name)];
+		c := table[Hash(name) MOD LEN(table^)];
 		WHILE (c # NIL) & (c.name # name) DO c := c.hnext END;
 		RETURN c
 	END Find;
 
+	PROCEDURE Grow;
+	(* Пост: корзин вдвое больше, каждый актор — в корзине своего имени.
+	   Без роста цепочка корзины удлинялась бы с числом акторов, и Spawn,
+	   который ищет имя перед созданием, стоил бы тем больше, чем больше
+	   акторов уже живёт. *)
+		VAR old: POINTER TO ARRAY OF Context; c, next: Context; i, h: INTEGER;
+	BEGIN
+		old := table; NEW(table, 2 * LEN(old^));
+		FOR i := 0 TO LEN(old^) - 1 DO
+			c := old[i];
+			WHILE c # NIL DO
+				next := c.hnext;
+				h := Hash(c.name) MOD LEN(table^);
+				c.hnext := table[h]; table[h] := c;
+				c := next
+			END
+		END
+	END Grow;
+
 	PROCEDURE Unregister (c: Context);
 		VAR h: INTEGER; p: Context;
 	BEGIN
-		h := Hash(c.name);
+		h := Hash(c.name) MOD LEN(table^);
 		IF table[h] = c THEN table[h] := c.hnext
 		ELSE
 			p := table[h];
@@ -839,7 +863,7 @@ MODULE ActorCore;
 		VAR i: INTEGER; c: Context;
 	BEGIN
 		ASSERT(d = dispatcher, 20);
-		FOR i := 0 TO buckets - 1 DO
+		FOR i := 0 TO LEN(table^) - 1 DO
 			c := table[i];
 			WHILE c # NIL DO
 				IF c.parent = NIL THEN PostSys(c, stopS) END;
@@ -1052,7 +1076,7 @@ MODULE ActorCore;
 		Пост: новый актор, ребёнок parent (NIL — корня); имя — name
 		(у ребёнка — "имя родителя/name"), пустое name — "$номер";
 		первым его обработчик получит Started. *)
-		VAR c: Context; s: ARRAY 16 OF CHAR;
+		VAR c: Context; s: ARRAY 16 OF CHAR; h: INTEGER;
 	BEGIN
 		ASSERT((p # NIL) & (p.new # NIL), 20); ASSERT(p.capacity >= 0, 21);
 		ASSERT(dispatcher # NIL, 22);
@@ -1073,7 +1097,9 @@ MODULE ActorCore;
 			IF parent.first # NIL THEN parent.first.sibPrev := c END;
 			parent.first := c; INC(parent.nChildren)
 		END;
-		c.hnext := table[Hash(c.name)]; table[Hash(c.name)] := c;
+		IF live >= 2 * LEN(table^) THEN Grow END;
+		h := Hash(c.name) MOD LEN(table^);
+		c.hnext := table[h]; table[h] := c;
 		INC(live);
 		PostSys(c, startS);
 		RETURN c
@@ -1210,6 +1236,7 @@ MODULE ActorCore;
 		node := "local";
 		NEW(started); NEW(stoppingM); NEW(stoppedM); NEW(restartingM); NEW(timeoutM);
 		NEW(startS); NEW(stopS); NEW(resumeS); NEW(restartS); NEW(newS); NEW(deadM);
+		NEW(table, bucketsMin);
 		NEW(d); SetDir(d)
 	END Init;
 
