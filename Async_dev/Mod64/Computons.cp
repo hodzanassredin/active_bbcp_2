@@ -336,6 +336,39 @@ MODULE Async_devComputons;
 		UnitAssert.EqualInt(before, TempFiles(), "temporary files in /tmp")
 	END TestSerializeNoTempFiles;
 
+	(* --- запуск программы --------------------------------------------------- *)
+
+	PROCEDURE FileText (IN name: Files.Name; OUT text: ARRAY OF CHAR);
+		VAR f: Files.File; r: Files.Reader; i, len: INTEGER; b: BYTE;
+	BEGIN
+		text := "";
+		f := Files.dir.Old(Files.dir.This("/tmp"), name, Files.shared);
+		IF f = NIL THEN RETURN END;
+		len := f.Length(); IF len > LEN(text) - 1 THEN len := LEN(text) - 1 END;
+		r := f.NewReader(NIL);
+		FOR i := 0 TO len - 1 DO r.ReadByte(b); text[i] := CHR(b MOD 256) END;
+		text[len] := 0X;
+		f.Close
+	END FileText;
+
+	PROCEDURE TestLaunch*;
+	(** Launch запускает программу с аргументами: процесс читает со stdin
+		текст cmd до конца файла, его stdout и stderr дописываются в log. *)
+		VAR pid, res: INTEGER; t: LONGINT; text: ARRAY 128 OF CHAR;
+	BEGIN
+		Files.dir.Delete(Files.dir.This("/tmp"), "bb-launch-test.log");
+		AsyncComputon.Launch("/bin/sh",
+			"-c" + 0AX + "read x; read y; echo out $x $1 $y; echo err $2 >&2" + 0AX + "sh" + 0AX + "one" + 0AX + "two",
+			"hello" + 0AX, "/tmp/bb-launch-test.log", pid);
+		UnitAssert.True(pid > 0, "process started");
+		t := Kernel.Time(); text := "";
+		WHILE (text # "out hello one" + 0AX + "err two" + 0AX) & (Kernel.Time() - t < 5000) DO
+			res := LinNative.usleep(10000); FileText("bb-launch-test.log", text)
+		END;
+		UnitAssert.EqualStr("out hello one" + 0AX + "err two" + 0AX, text, "arguments, stdin with end of file, log");
+		Files.dir.Delete(Files.dir.This("/tmp"), "bb-launch-test.log")
+	END TestLaunch;
+
 	(* --- поздний ответ после тайм-аута ------------------------------------ *)
 
 	PROCEDURE (t: LateTask) Run;

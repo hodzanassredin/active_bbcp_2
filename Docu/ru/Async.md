@@ -1762,6 +1762,7 @@ DEFINITION AsyncComputon;
 	PROCEDURE Deserialize (VAR b: ARRAY OF SHORTCHAR; len: INTEGER): Computon;
 	PROCEDURE SetTransport (IN name: ARRAY OF CHAR): BOOLEAN;
 	PROCEDURE SetTransportObject (t: Transport);
+	PROCEDURE Launch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER);
 	PROCEDURE AltPull (rank, tag: INTEGER): AsyncSelect.Signal;
 	PROCEDURE Push (c: Computon; rank, tag: INTEGER);
 	PROCEDURE PullTimeout (rank, tag: INTEGER; ms: LONGINT): Computon;
@@ -1831,6 +1832,18 @@ END AsyncComputon.
 
 **PROCEDURE SetHook (h: Hook)**, **LogMsg (IN msg)**, **Wait**
 Ставят обработчик ошибок, пишут строку в консоль; `Wait` ничего не делает.
+
+**PROCEDURE Launch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER)**
+Запускает программу `exe` отдельным процессом тем же `fork` и `execv`, что и исполнителей. `args` —
+аргументы, по одному в строке (разделитель `0AX`), не больше 31; `cmd` — текст, который процесс
+прочтёт со stdin, после него — конец файла; `log` — файл, куда дописываются stdout и stderr
+(`""` — как у родителя). Каталог и окружение — как у родителя. К пулу исполнителей процесс не
+относится: `Stop` его не трогает.
+Пред: `exe # ""` — трап 20; `exe`, `args`, `cmd` и `log` переводятся в UTF-8 и помещаются в 512,
+4096, 60000 и 512 байт — трап 21.
+Пост: `pid > 0` — номер процесса; `pid <= 0` — не запущен. Процесс не ждут: `SIGCHLD` в BlackBox
+игнорируется; гасит его владелец вызовом `LinNative.kill`. Так пример `ObxAntsView` запускает узлы
+кластера — процессы `blackbox-console` с командой на stdin.
 
 ### 14.8. AsyncMpi
 
