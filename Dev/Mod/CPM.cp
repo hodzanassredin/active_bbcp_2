@@ -475,6 +475,14 @@ MODULE DevCPM;
 	BEGIN
 		StdLog.Ln
 	END LogWLn;
+
+	PROCEDURE GetPar* (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR; OUT res: INTEGER);
+	(** Чтение внешнего параметра компилятора: BB_COMPILE_TIME для
+		детерминированной метки времени в .ocf. *)
+	BEGIN
+		Dialog.GetPar(key, val, res)
+	END GetPar;
+
 (*	
 	PROCEDURE LogW* (ch: CHAR);
 	BEGIN
