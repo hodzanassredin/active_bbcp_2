@@ -21,6 +21,7 @@ MODULE Loop;
 	
 	VAR
 		gc: INTEGER;	(* how many events must be executed before next GC *)
+		lastAlloc: LONGINT;	(* Kernel.AllocCount at the last periodic collection *)
 		Validate, Iterate: PROCEDURE;
 		Guard: ExitGuard;
 		quantum*: LONGINT; (** minimal indivisible interval between Services.Action invocations *)
@@ -46,7 +47,12 @@ MODULE Loop;
 			IF Validate # NIL THEN Validate END;
 			exit := Guard();
 			IF (gc <= 0) OR Kernel.WouldFinalize() & ~exit THEN
-				Kernel.Collect; gc := gcCycle;
+				(* a periodic collection is useful only if something has been allocated
+				   since the last one; a full Collect of a large live heap is expensive *)
+				IF Kernel.WouldFinalize() OR (Kernel.AllocCount() # lastAlloc) THEN
+					Kernel.Collect; lastAlloc := Kernel.AllocCount()
+				END;
+				gc := gcCycle
 			END;
 			now := Kernel.Time();
 			IF now >= itstime THEN 
@@ -66,11 +72,13 @@ MODULE Loop;
 		Guard := exitGuard;
 		Kernel.InstallCleaner(Collect);
 		Validate := viewsValidator;
+		lastAlloc := Kernel.AllocCount();	(* InstallCleaner above has already allocated a node *)
 		Kernel.Start(Loop);
 		Kernel.RemoveCleaner(Collect)
 	END Start;
 
 BEGIN
 	gc := gcCycle;
+	lastAlloc := -1;	(* the first periodic collection is always done *)
 	quantum := 10
 END Loop.

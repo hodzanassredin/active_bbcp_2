@@ -358,6 +358,7 @@ MODULE Kernel;
 		candidates: ARRAY 1024 OF LONGINT;
 		nofcand: INTEGER;
 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
+		allocCount: LONGINT;	(* монотонный счётчик успешных NewBlock (для Loop) *)
 		gcGoal: LONGINT;	(* Инвариант: после Sweep = выжившее + MAX(выжившее * gcPercent DIV 100, gcMinGrowth) *)
 		clusterIndex: ARRAY clusterIndexMax OF Cluster;	(* отсортирован по адресу *)
 		nofClusterIndex: INTEGER;
@@ -2445,7 +2446,7 @@ MODULE Kernel;
 			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
 			IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21) END;	(* NewBlock накрыл живой FList-узел *)
 			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
-			INC(allocated, tsize)
+			INC(allocated, tsize); INC(allocCount)
 		END;
 		RETURN S.VAL(Block, b)
 	END NewBlock;
@@ -2456,6 +2457,13 @@ MODULE Kernel;
 	BEGIN
 		RETURN allocated
 	END Allocated;
+
+	PROCEDURE AllocCount* (): LONGINT;
+	(** Монотонный счётчик успешных выделений. Loop сравнивает его со снимком
+		на прошлой сборке: нет выделений — нет и новой работы для сборщика. *)
+	BEGIN
+		RETURN allocCount
+	END AllocCount;
 
 	PROCEDURE Used* (): LONGINT;
 	BEGIN
@@ -2717,7 +2725,7 @@ MODULE Kernel;
 	BEGIN
 		
 		(* monoClusterMem := FALSE; *)
-		allocated := 0; (*total := 0;*) used := 0;
+		allocated := 0; (*total := 0;*) used := 0; allocCount := 0;
 		nofClusterIndex := 0; clusterIndexFull := FALSE;
 		sentinelBlock.size := MAX(INTEGER);
 		sentinel := S.ADR(sentinelBlock); 
