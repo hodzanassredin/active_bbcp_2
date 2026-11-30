@@ -452,3 +452,4 @@
   при параллельном прогоне, исправлен проверкой свободы портов), примеры 0 расхождений (122
   прогона), ссылки 0.
 - 30.11: tails влит (TCP BSD WriteBytes, ActorNetTls readers, i386 Unload/GcMany/Stacks/Bench, /tmp odc*, замер EC). Агент упёрся в лимит 27.11, приёмка мной: порча (Computon без f.Close) — красный Async_devComputons; чисто: test 77/78, test32 ок, примеры 0, ссылки 0, cluster amd64 и --world 32 --tls ок. ОТКРЫТО: Crypto_devPSS.TestSign «PSS rejects changed hash» упал 1 раз в полном прогоне, 0 из 28 отдельных — причина не найдена.
+- 30.11: Crypto_devPSS — 10 полных прогонов test.sh подряд без провалов (и 28 отдельных); провал не воспроизводится, остаётся открытым наблюдением.
