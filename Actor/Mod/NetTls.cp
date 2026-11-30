@@ -29,6 +29,8 @@ MODULE ActorNetTls;
 	CONST
 		maxFrame = 16 * 1024 * 1024;	(* больший кадр — обрыв соединения *)
 		idleMs = 20;	(* писатель без кадров проверяет обрыв так часто *)
+		retryMs = 500;	(* после неудачного рукопожатия новое — не раньше *)
+		noticeMs = 20;	(* отказ в паузу сообщается узлу с такой задержкой *)
 		waitMs = 1000;	(* одноразовое ожидание дескриптора: не дольше *)
 		tlsStack = 2 * 1024 * 1024;	(* рукопожатие TLS строит большие кадры на стеке *)
 		maxMembers = 64;
@@ -55,6 +57,7 @@ MODULE ActorNetTls;
 			name: Name; adr: ARRAY 64 OF CHAR;
 			allowed: BOOLEAN;
 			nextTry: LONGINT;	(* пауза после неудачного рукопожатия *)
+			noticed: BOOLEAN;	(* потеря за кадр, отброшенный в паузу, уже в пути *)
 			out: Writer;
 			next: Link
 		END;
@@ -85,6 +88,14 @@ MODULE ActorNetTls;
 		END;
 
 		Acceptor = POINTER TO RECORD (Tasks.Task) net: Net END;
+
+		(* Сообщает узлу о потере за кадры, отброшенные в паузу. Отдельная
+		   задача, а не вызов из Send: адрес ставит наблюдателя в свой список
+		   после отправки просьбы, синхронная потеря его бы не застала. Задержка
+		   noticeMs собирает кадры одной пачки в одну потерю и не даёт
+		   наблюдателю, который в ответ на потерю наблюдает снова, занять
+		   процессор на всю паузу. *)
+		Notice = POINTER TO RECORD (Tasks.Task) net: Net; peer: Link END;
 
 	VAR
 		(** Журнал проверок: владелец ставит сюда запись в свой файл.
@@ -453,7 +464,7 @@ MODULE ActorNetTls;
 
 	PROCEDURE (net: Net) Send* (IN from, to: ARRAY OF CHAR; IN frame: ARRAY OF BYTE; len: INTEGER);
 		VAR p: Link; it: Item; i, res: INTEGER; w: Writer; tls: CryptoTLS.Connection;
-			cert: CryptoX509.Certificate; fp: Fingerprint; ok: BOOLEAN;
+			cert: CryptoX509.Certificate; fp: Fingerprint; ok: BOOLEAN; n: Notice;
 	BEGIN
 		IF net.closed THEN RETURN END;
 		IF ~net.AllowedName(to) THEN INC(net.refused); Log("frame to non-member dropped", to, ""); RETURN END;
@@ -461,8 +472,14 @@ MODULE ActorNetTls;
 		IF p = NIL THEN INC(net.refused); RETURN END;
 		IF ~p.allowed THEN INC(net.refused); RETURN END;
 		IF (p.out = NIL) & (Services.Ticks() < p.nextTry) THEN
-			(* узел недавно не ответил: новое рукопожатие дорого, ждём *)
-			INC(net.refused); RETURN
+			(* узел недавно не ответил: новое рукопожатие дорого, ждём. Кадр
+			   пропадает, и отправитель обязан об этом узнать: без потери
+			   наблюдатель адреса ждал бы узел, пока сам не пошлёт ему ещё кадр *)
+			INC(net.refused);
+			IF ~p.noticed THEN
+				p.noticed := TRUE; NEW(n); n.net := net; n.peer := p; Tasks.Start(n)
+			END;
+			RETURN
 		END;
 		IF p.out = NIL THEN
 			NEW(w); w.net := net; w.peer := p; p.out := w;
@@ -475,6 +492,13 @@ MODULE ActorNetTls;
 		w.tail := it;
 		IF w.parked THEN w.parked := FALSE; Tasks.Unpark(w) END
 	END Send;
+
+	PROCEDURE (n: Notice) Run;
+	BEGIN
+		Tasks.Sleep(noticeMs);
+		n.peer.noticed := FALSE;
+		IF ~n.net.closed & (n.net.node # NIL) THEN ActorNet.Lost(n.net.node, n.peer.name) END
+	END Run;
 
 	(* --- писатель -------------------------------------------------------------- *)
 
@@ -508,7 +532,7 @@ MODULE ActorNetTls;
 		ELSE
 			INC(w.net.rejected); INC(w.net.hsFail); Log("handshake failed", w.peer.name, "")
 		END;
-		IF ok THEN w.peer.nextTry := 0 ELSE w.peer.nextTry := Services.Ticks() + 500 END;
+		IF ok THEN w.peer.nextTry := 0 ELSE w.peer.nextTry := Services.Ticks() + retryMs END;
 		WHILE ok & ~w.net.closed & w.peer.allowed DO
 			IF w.head = NIL THEN
 				(* Сон до кадра: Send разбудит сразу; idleMs — только

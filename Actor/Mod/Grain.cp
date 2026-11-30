@@ -46,6 +46,8 @@ MODULE ActorGrain;
 		mutNoMigrate* = 4;	(** воплощение ключа, сменившего владельца, остаётся у прежнего *)
 		mutNoReuse* = 5;	(** место мёртвого члена не отдаётся новому *)
 		mutTrustList* = 6;	(** список службы оживляет члена, потерю связи с которым узел видел сам *)
+		mutKeepWanted* = 7;	(** список без члена не отменяет ожидание ответа на пробу *)
+		mutAnyAck* = 8;	(** ответ на пробу принимается без сверки номера потери *)
 		(* начальное число корзин таблицы воплощений; растёт вдвое *)
 		hashMin = 256;
 
@@ -65,6 +67,7 @@ MODULE ActorGrain;
 			alive: BOOLEAN;
 			lost: BOOLEAN;	(* связь с хозяином потеряна (byNodeLoss): оживает по ответу на пробу *)
 			wanted: BOOLEAN;	(* служба числит живым: ответ на пробу оживит *)
+			losses: INTEGER;	(* номер потери связи: проба несёт его, ответ с прежним номером не оживляет *)
 			id: INTEGER;	(** номер узла в службе состава; -1 — не из службы *)
 			key: ActorJournal.Bytes	(** открытый ключ узла (проверка — этап 5) *)
 		END;
@@ -95,8 +98,8 @@ MODULE ActorGrain;
 		Passivate = POINTER TO RECORD (ActorCore.Msg) END;
 		WatchHost = POINTER TO RECORD (ActorCore.Msg) i: INTEGER END;
 		ProbeHost = POINTER TO RECORD (ActorCore.Msg) i: INTEGER END;	(* хозяину: спросить хозяина члена i *)
-		Hello = POINTER TO RECORD (ActorNet.Msg) END;	(* проба: хозяин на связи? *)
-		HelloAck = POINTER TO RECORD (ActorNet.Msg) END;
+		Hello = POINTER TO RECORD (ActorNet.Msg) n: INTEGER END;	(* проба: хозяин на связи? n — номер потери у спросившего *)
+		HelloAck = POINTER TO RECORD (ActorNet.Msg) n: INTEGER END;	(* ответ с тем же номером *)
 
 		Held = POINTER TO RECORD e: Envelope; sender: ActorCore.Ref; next: Held END;
 
@@ -122,7 +125,7 @@ MODULE ActorGrain;
 		mutations*: SET;	(** включённые мутации; пусто в рабочем пути *)
 		newCl: Cluster;	(* для фабрик: кластер, вид и ключ создаваемого *)
 		newKind: Kind; newKey: Name;
-		tick: TickMsg; passivate: Passivate; hello: Hello; helloAck: HelloAck;
+		tick: TickMsg; passivate: Passivate;
 
 	(* --- размещение -------------------------------------------------------- *)
 
@@ -282,20 +285,24 @@ MODULE ActorGrain;
 			END
 		ELSIF t.reason = ActorCore.byNodeLoss THEN
 			FOR i := 0 TO h.cl.n - 1 DO
-				IF h.cl.m[i].host = t.who THEN h.cl.m[i].alive := FALSE; h.cl.m[i].lost := TRUE END
+				IF h.cl.m[i].host = t.who THEN	(* и повторная потеря, пока ждём ответа на пробу *)
+					h.cl.m[i].alive := FALSE; h.cl.m[i].lost := TRUE; INC(h.cl.m[i].losses)
+				END
 			END
 		END
 	END Ended;
 
-	PROCEDURE (h: Host) Answered (c: ActorCore.Context; from: ActorCore.Ref), NEW;
-	(* Хозяин узла from ответил на пробу: связь есть. Член, которого служба
-	   числит живым, снова живой и наблюдается; ключи, вернувшиеся к нему,
-	   уходят с этого узла. *)
+	PROCEDURE (h: Host) Answered (c: ActorCore.Context; from: ActorCore.Ref; n: INTEGER), NEW;
+	(* Хозяин узла from ответил на пробу номер n: связь есть. Член, которого
+	   служба числит живым, снова живой и наблюдается; ключи, вернувшиеся к
+	   нему, уходят с этого узла. Ответ на пробу, посланную до последней
+	   потери связи, ничего не значит: отвечавший с тех пор пропал. *)
 		VAR i: INTEGER;
 	BEGIN
 		IF from = NIL THEN RETURN END;
 		FOR i := 1 TO h.cl.n - 1 DO
-			IF h.cl.m[i].lost & (h.cl.m[i].name = from.node) THEN
+			IF h.cl.m[i].lost & (h.cl.m[i].name = from.node)
+					& ((n = h.cl.m[i].losses) OR (mutAnyAck IN mutations)) THEN
 				h.cl.m[i].lost := FALSE;
 				IF h.cl.m[i].wanted & ~h.cl.m[i].alive THEN
 					h.cl.m[i].alive := TRUE; c.Watch(h.cl.m[i].host); h.Rebalance
@@ -305,14 +312,17 @@ MODULE ActorGrain;
 	END Answered;
 
 	PROCEDURE (h: Host) Receive (c: ActorCore.Context; m: ActorCore.Msg);
-		VAR x: Act; i: INTEGER;
+		VAR x: Act; i: INTEGER; q: Hello; a: HelloAck;
 	BEGIN
 		WITH m: Envelope DO h.Deliver(c, m, c.Sender())
 		| m: ActorCore.Terminated DO h.Ended(c, m)
 		| m: ProbeHost DO
-			IF (m.i < h.cl.n) & h.cl.m[m.i].lost THEN c.Tell(h.cl.m[m.i].host, hello) END
-		| m: Hello DO c.Respond(helloAck)
-		| m: HelloAck DO h.Answered(c, c.Sender())
+			IF (m.i < h.cl.n) & h.cl.m[m.i].lost THEN
+				c.Watch(h.cl.m[m.i].host);	(* потеря связи, пока ждём ответа, придёт сюда же *)
+				NEW(q); q.n := h.cl.m[m.i].losses; c.Tell(h.cl.m[m.i].host, q)
+			END
+		| m: Hello DO NEW(a); a.n := m.n; c.Respond(a)
+		| m: HelloAck DO h.Answered(c, c.Sender(), m.n)
 		| m: WatchHost DO
 			c.Watch(h.cl.m[m.i].host);
 			h.Rebalance	(* член вступил или вернулся: часть ключей теперь его *)
@@ -364,6 +374,18 @@ MODULE ActorGrain;
 
 	(* --- конверт ------------------------------------------------------------- *)
 
+	PROCEDURE (m: Hello) Write- (VAR wr: Stores.Writer);
+	BEGIN wr.WriteInt(m.n) END Write;
+
+	PROCEDURE (m: Hello) Read- (VAR rd: Stores.Reader);
+	BEGIN rd.ReadInt(m.n) END Read;
+
+	PROCEDURE (m: HelloAck) Write- (VAR wr: Stores.Writer);
+	BEGIN wr.WriteInt(m.n) END Write;
+
+	PROCEDURE (m: HelloAck) Read- (VAR rd: Stores.Reader);
+	BEGIN rd.ReadInt(m.n) END Read;
+
 	PROCEDURE (e: Envelope) Write- (VAR wr: Stores.Writer);
 	BEGIN
 		wr.WriteString(e.kind); wr.WriteString(e.key); ActorNet.WriteMsg(wr, e.m)
@@ -408,7 +430,7 @@ MODULE ActorGrain;
 		VAR w: WatchHost;
 	BEGIN
 		cl.m[j].name := r.node$; cl.m[j].host := r; cl.m[j].alive := TRUE; cl.m[j].id := -1; cl.m[j].key := NIL;
-		cl.m[j].lost := FALSE; cl.m[j].wanted := FALSE;
+		cl.m[j].lost := FALSE; cl.m[j].wanted := FALSE; cl.m[j].losses := 0;
 		NEW(w); w.i := j;
 		cl.host.Post(w, NIL)
 	END SetSlot;
@@ -508,7 +530,9 @@ MODULE ActorGrain;
 		END;
 		FOR j := 1 TO cl.n - 1 DO
 			IF ~seen[j] THEN
-				cl.m[j].wanted := FALSE;	(* служба не числит живым: ответ на прежнюю пробу не оживит *)
+				IF ~(mutKeepWanted IN mutations) THEN
+					cl.m[j].wanted := FALSE	(* служба не числит живым: ответ на прежнюю пробу не оживит *)
+				END;
 				IF cl.m[j].alive THEN Leave(cl, cl.m[j].name) END
 			END
 		END;
@@ -588,5 +612,5 @@ MODULE ActorGrain;
 	END Tick;
 
 BEGIN
-	NEW(tick); NEW(passivate); NEW(hello); NEW(helloAck)
+	NEW(tick); NEW(passivate)
 END ActorGrain.

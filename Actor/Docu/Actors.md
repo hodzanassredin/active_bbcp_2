@@ -814,6 +814,11 @@ several ECDSA operations, so opening a connection takes about 0.1 s on the test 
 frame in an established connection costs about 0.45 ms; the figures and their conditions are in
 `docs/measurements.md`.
 
+After a failed handshake a new one to the same node starts no sooner than 500 ms later. A frame sent
+to the node during this pause is dropped, but not silently: 20 ms later the node receives the loss
+of this peer (`ActorNet.Lost`), and the watchers of its addresses receive `Terminated` with
+`byNodeLoss`. The frames of one burst give one loss.
+
 **Issuing certificates.** `tools/cluster-certs.sh` creates the root and the node certificates with
 `openssl` (ECDSA P-256, SAN) in the run directory. `tools/test-cluster.sh --tls` runs every scenario
 on these certificates and adds the negative cases: a certificate of a foreign root, a valid
@@ -2120,6 +2125,8 @@ DEFINITION ActorGrain;
 		mutNoMigrate = 4;
 		mutNoReuse = 5;
 		mutTrustList = 6;
+		mutKeepWanted = 7;
+		mutAnyAck = 8;
 
 	TYPE
 		Actor = POINTER TO ABSTRACT RECORD (ActorPersist.Actor)
@@ -2216,7 +2223,8 @@ a row are passivated; activations brought up away from the owner of the key are 
 `mutLinearFind` — the activation is found by walking the list; `mutNoMigrate` — the activation of a
 key that changed its owner stays at the former one; `mutNoReuse` — the slot of a dead member is not
 given to a new one; `mutTrustList` — the service's list revives a member whose connection the node
-lost by itself.
+lost by itself; `mutKeepWanted` — a list without the member does not cancel the wait for the probe
+reply; `mutAnyAck` — a probe reply is accepted without comparing the loss number.
 
 ### 15.15. ActorRouter
 

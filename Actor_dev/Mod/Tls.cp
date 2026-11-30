@@ -5,12 +5,17 @@ MODULE Actor_devTls;
 	того же списка счётчик не двигает, а вернувшийся узел снова допущен
 	(иначе закрытая когда-то связь не открылась бы никогда).
 	TestReconnectReaders — настоящие рукопожатия на localhost с
-	сертификатами Actor_devTlsData. *)
+	сертификатами Actor_devTlsData. TestPauseReportsLoss — кадр узлу в
+	паузу после неудачного рукопожатия: наблюдатель обязан узнать о потере. *)
 
-	IMPORT Services, AsyncIO, ActorNet, ActorNetTls, Actor_devTlsData, CommStreams, Strings, UnitAssert;
+	IMPORT Services, AsyncIO, ActorCore, ActorNet, ActorNetTls, Actor_devTlsData, CommStreams, Strings, UnitAssert;
 
 	CONST
 		reconnects = 8;
+
+	TYPE
+		(* наблюдатель без актора: считает Terminated с причиной byNodeLoss *)
+		Probe = POINTER TO RECORD (ActorCore.Ref) lost: INTEGER END;
 
 	PROCEDURE Set (OUT m: ActorNetTls.Member; IN name: ARRAY OF CHAR; b: BYTE);
 		VAR i: INTEGER;
@@ -185,5 +190,64 @@ MODULE Actor_devTls;
 		UnitAssert.True(ActorNetTls.Listed(tb) <= 1, "список читателей B не растёт");
 		ActorNetTls.Close(ta); ActorNetTls.Close(tb); Pump(50)
 	END TestReconnectReaders;
+
+	PROCEDURE (p: Probe) Post (m: ActorCore.Msg; sender: ActorCore.Ref);
+	BEGIN
+		WITH m: ActorCore.Terminated DO
+			IF m.reason = ActorCore.byNodeLoss THEN INC(p.lost) END
+		ELSE
+		END
+	END Post;
+
+	PROCEDURE (p: Probe) AddWatcher (w: ActorCore.Ref);
+	END AddWatcher;
+
+	PROCEDURE (p: Probe) RemoveWatcher (w: ActorCore.Ref);
+	END RemoveWatcher;
+
+	PROCEDURE (p: Probe) Stop;
+	END Stop;
+
+	PROCEDURE TestPauseReportsLoss*;
+	(* Узел B не отвечает: рукопожатие A не удаётся, наблюдатель адреса на B
+	   получает Terminated (byNodeLoss). После неудачи транспорт полсекунды не
+	   начинает нового рукопожатия. Наблюдение, начатое в эту паузу, обязано
+	   кончиться тем же Terminated: иначе наблюдатель ждал бы мёртвый узел,
+	   пока сам не пошлёт ему что-нибудь ещё. *)
+		VAR ta, tb: ActorNetTls.Net; na, nb: ActorNet.Node; res, port: INTEGER;
+			m: ARRAY 2 OF ActorNetTls.Member; adrA, adrB: ARRAY 64 OF CHAR;
+			cap: ARRAY 256 OF CHAR; w, target: Probe; r: ActorCore.Ref; t, fails: LONGINT;
+			d: ARRAY 16 OF CHAR;
+	BEGIN
+		port := FreePair();
+		Strings.IntToString(port, d); adrA := "127.0.0.1:" + d;
+		Strings.IntToString(port + 1, d); adrB := "127.0.0.1:" + d;
+		ActorNetTls.New(adrA, ta, res); UnitAssert.EqualInt(CommStreams.done, res, "сеть A");
+		ActorNetTls.New(adrB, tb, res); UnitAssert.EqualInt(CommStreams.done, res, "сеть B");
+		ta.ConfigurePem(Actor_devTlsData.RootPem, Actor_devTlsData.ACertPem, Actor_devTlsData.AKeyPem, res);
+		UnitAssert.EqualInt(0, res, "настройка A");
+		m[0].name := "A"; HexFp(Actor_devTlsData.AFp, m[0].fp);
+		m[1].name := "B"; HexFp(Actor_devTlsData.BFp, m[1].fp);
+		ta.SetMembers(m, 2);
+		na := ActorNet.New("A", ta, 1); ActorNetTls.Attach(ta, na);
+		nb := ActorNet.New("B", tb, 2);
+		NEW(target); ActorCore.InitRef(target, "B", "x");
+		ActorNet.Export(nb, target, cap);
+		ActorNetTls.Close(tb); Pump(50);	(* B больше не слушает: рукопожатие к нему не удастся *)
+		ActorNetTls.Peer(ta, "B", adrB);
+		r := ActorNet.Import(na, cap); UnitAssert.True(r # NIL, "адрес на B");
+		NEW(w); ActorCore.InitRef(w, "A", "w"); w.lost := 0;
+		r.AddWatcher(w);	(* просьба наблюдать уходит B: первое рукопожатие *)
+		t := Services.Ticks();
+		WHILE (w.lost < 1) & (Services.Ticks() - t < 5000) DO Pump(1) END;
+		UnitAssert.EqualInt(1, w.lost, "неудачное рукопожатие не дало потери узла");
+		fails := ta.hsFail;
+		r.AddWatcher(w);	(* снова, сразу: транспорт в паузе *)
+		t := Services.Ticks();
+		WHILE (w.lost < 2) & (Services.Ticks() - t < 300) DO Pump(1) END;
+		UnitAssert.EqualInt(2, w.lost, "кадр в паузу после неудачного рукопожатия пропал молча: наблюдатель не узнал о потере");
+		UnitAssert.EqualInt(SHORT(fails), SHORT(ta.hsFail), "в паузу началось новое рукопожатие");
+		ActorNetTls.Close(ta); Pump(50)
+	END TestPauseReportsLoss;
 
 END Actor_devTls.
