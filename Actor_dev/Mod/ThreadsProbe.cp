@@ -308,12 +308,13 @@ MODULE Actor_devThreadsProbe;
 
 	(* --- главная нить: обычные акторы ActorV ------------------------------ *)
 
-	PROCEDURE (VAR h: Hopper) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR h: Hopper) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR next: Hop;
 	BEGIN
 		WITH m: Hop DO
 			INC(h.got); INC(vHops);
-			m.n := m.n + 1;
-			IF ActorV.Tell(vrefs[(h.me + 1 + m.n MOD 7) MOD vActors], m) THEN END
+			next := m; next.n := m.n + 1;	(* письмо только для чтения: копия *)
+			IF ActorV.Tell(vrefs[(h.me + 1 + next.n MOD 7) MOD vActors], next) THEN END
 		| m: ActorV.Started DO
 		ELSE
 		END

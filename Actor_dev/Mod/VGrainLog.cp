@@ -50,7 +50,7 @@ MODULE Actor_devVGrainLog;
 		disk: ARRAY rn OF RaftStorage.Storage;
 		pool: ARRAY poolSize OF Core.Msg; head, tail: INTEGER;
 
-	PROCEDURE (VAR s: Ant) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Ant) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Tick DO INC(s.food); INC(s.n); INC(s.sum, m.x)
 		ELSE

@@ -64,7 +64,7 @@ MODULE ObxActor15;
 		IF ~ActorVGrain.Request(bank, c, payMs, o.rid) THEN o.rid := 0 END
 	END Pay;
 
-	PROCEDURE (VAR o: Order) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR o: Order) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; IN m: ActorV.Msg);
 	(* Центральный диспетчер автомата: событие (WITH), затем состояние (CASE). *)
 	BEGIN
 		WITH m: Place DO
@@ -104,7 +104,7 @@ MODULE ObxActor15;
 		END
 	END Handle;
 
-	PROCEDURE (VAR b: Bank) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR b: Bank) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; IN m: ActorV.Msg);
 	(* Платёжка 1 молчит на первые два запроса, платёжка 2 молчит всегда;
 		больше 100 — отказ. *)
 		VAR ok: PayOk; fail: PayFail;

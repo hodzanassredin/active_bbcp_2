@@ -28,7 +28,7 @@ MODULE ObxActor14;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; IN m: ActorV.Msg);
 		VAR ans: Answer;
 	BEGIN
 		WITH m: ActorV.Started DO Say("up, sum = ", a.sum)

@@ -51,7 +51,7 @@ MODULE Actor_devVStress;
 		ticks: LONGINT;
 		good, ptr: BOOLEAN;
 
-	PROCEDURE Handle (IN self: ActorV.Ref; VAR m: ActorV.Msg; VAR food, hp, asked, answered, rg: INTEGER);
+	PROCEDURE Handle (IN self: ActorV.Ref; IN m: ActorV.Msg; VAR food, hp, asked, answered, rg: INTEGER);
 		VAR b: Ball; a: Ans; q: Ask; id: INTEGER; ok: BOOLEAN;
 	BEGIN
 		WITH m: Tick DO INC(food)
@@ -66,12 +66,12 @@ MODULE Actor_devVStress;
 		END
 	END Handle;
 
-	PROCEDURE (VAR s: Ant) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Ant) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		Handle(self, m, s.food, s.hops, s.asked, s.answered, s.rings)
 	END Receive;
 
-	PROCEDURE (VAR s: PAnt) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: PAnt) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		IF m IS ActorV.Started THEN NEW(s.p); s.p.a := 1 END;	(* у каждого свой маленький объект кучи *)
 		Handle(self, m, s.food, s.hops, s.asked, s.answered, s.rings)

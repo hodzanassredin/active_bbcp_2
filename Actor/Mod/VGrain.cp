@@ -239,7 +239,7 @@ MODULE ActorVGrain;
 
 	(* --- методы, которые пишет пользователь ------------------------------------------- *)
 
-	PROCEDURE (VAR s: State) Handle* (IN self: Id; VAR t: Temp; VAR m: ActorV.Msg), NEW, ABSTRACT;
+	PROCEDURE (VAR s: State) Handle* (IN self: Id; VAR t: Temp; IN m: ActorV.Msg), NEW, ABSTRACT;
 	(** Обработчик письма. self — адрес актора, t — временная часть, m —
 		письмо (лежит в блоке ActorV до возврата). Первое письмо после
 		подъёма — ActorV.Started (состояние уже из снимка), последнее —
@@ -726,7 +726,7 @@ MODULE ActorVGrain;
 		RETURN lastTi
 	END TypeIdx;
 
-	PROCEDURE Journal (k: Kind; key: LONGINT; VAR m: ActorV.Msg);
+	PROCEDURE Journal (k: Kind; key: LONGINT; IN m: ActorV.Msg);
 	(* Письмо m актора key в пачку: без выделений, кроме роста bb. *)
 		VAR len, ki, ti: INTEGER; t: Kernel.Type;
 	BEGIN
@@ -838,7 +838,7 @@ MODULE ActorVGrain;
 
 	(* --- обработчик ячейки ---------------------------------------------------------- *)
 
-	PROCEDURE Deliver (VAR s: State; IN self: Id; VAR t: Temp; VAR m: ActorV.Msg);
+	PROCEDURE Deliver (VAR s: State; IN self: Id; VAR t: Temp; IN m: ActorV.Msg);
 	BEGIN
 		s.Handle(self, t, m)
 	END Deliver;
@@ -858,7 +858,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE ^ PassivateAt (k: Kind; p: INTEGER): BOOLEAN;
 
-	PROCEDURE AfterLetter (k: Kind; IN self: ActorV.Ref; sd: Side; VAR m: ActorV.Msg);
+	PROCEDURE AfterLetter (k: Kind; IN self: ActorV.Ref; sd: Side; IN m: ActorV.Msg);
 	(* Письмо разобрано: в пачку, срок снимка, отложенная выгрузка. *)
 		VAR p, cnt: INTEGER; okp: BOOLEAN;
 	BEGIN
@@ -876,7 +876,7 @@ MODULE ActorVGrain;
 		END
 	END AfterLetter;
 
-	PROCEDURE (VAR s: State) Receive* (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: State) Receive* (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. *)
 		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got: BOOLEAN; pk: Kind; pi: INTEGER;
 	BEGIN
@@ -1402,7 +1402,7 @@ MODULE ActorVGrain;
 
 	(* --- Ask: ожидание ответа вне Run ------------------------------------------------- *)
 
-	PROCEDURE (VAR s: AskBox) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: AskBox) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Kernel.Type; id: INTEGER;
 	BEGIN
 		IF m IS ActorV.Started THEN RETURN END;

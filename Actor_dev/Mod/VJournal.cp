@@ -33,7 +33,7 @@ MODULE Actor_devVJournal;
 		nextKey: LONGINT;
 		logPath, storePath: ARRAY 64 OF CHAR;	(* свои у каждого процесса (TestProc — отдельный) *)
 
-	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 		VAR a: Add; ok: BOOLEAN; id: INTEGER; q: Q;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)

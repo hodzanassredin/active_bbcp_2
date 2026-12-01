@@ -85,3 +85,5 @@
 `docs/vactors-plan.md`; `docs/zero-alloc-actors.md`; ADR 0044; `Actor_devV` (28 тестов, порчи —
 в журнале `docs/current-tasks.md`); `Actor_devVStress`, `tools/stress-v.sh`;
 `docs/measurements.md`, раздел 23.
+
+Изменено 01.12.2026 (решение владельца): письмо в обработчике — `IN m: Msg` (только чтение), а не `VAR`; обработчик, которому нужно изменённое письмо, копирует его в локальную переменную.
