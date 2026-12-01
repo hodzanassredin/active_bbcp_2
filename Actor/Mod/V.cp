@@ -132,7 +132,7 @@ MODULE ActorV;
 
 		MsgType = POINTER TO RECORD
 			typ: Kernel.Type;
-			size, cls, tail, tailLen, tailCh: INTEGER;	(* tail < 0 — нет строки в конце *)
+			size, cls, tail, tailLen, tailCh, ngaps: INTEGER;	(* tail < 0 — нет строки в конце *)
 			gaps: Ints	(* пары (смещение, длина) заполнителей *)
 		END;
 		MsgTypes = POINTER TO ARRAY OF MsgType;
@@ -496,7 +496,9 @@ MODULE ActorV;
 		IF (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0) THEN res := hasPointers; RETURN END;
 		okk := TRUE;
 		CalcRec(t, 4, s32, a32, f32, okk); CalcRec(t, 8, s64, a64, f64, okk);
-		IF ~okk OR (s32 # s64) OR (f32 # f64) OR (t.size # s32) THEN res := notPortable; RETURN END;
+		IF ~okk OR (s32 # s64) OR (f32 # f64) OR (t.size # s32) & (SIZE(S.ADDRESS) = 4) OR (t.size # s64) & (SIZE(S.ADDRESS) = 8) THEN
+			res := notPortable; RETURN
+		END;
 		IF t.size > maxMsg THEN res := tooBig; RETURN END;
 		res := ok
 	END Check;
@@ -516,7 +518,7 @@ MODULE ActorV;
 		WHILE i < t.size DO
 			IF ~map[i] THEN INC(g); WHILE (i < t.size) & ~map[i] DO INC(i) END ELSE INC(i) END
 		END;
-		NEW(mt.gaps, 2 * g); g := 0; i := 0;
+		NEW(mt.gaps, 2 * g + 2); mt.ngaps := 2 * g; g := 0; i := 0;
 		WHILE i < t.size DO
 			IF ~map[i] THEN
 				mt.gaps[g] := i; WHILE (i < t.size) & ~map[i] DO INC(i) END;
@@ -547,7 +549,7 @@ MODULE ActorV;
 	BEGIN
 		n := Learn(Kernel.TypeOf(sample), res);
 		IF n = 0 THEN RETURN -1 END;
-		RETURN LEN(types[n].gaps) DIV 2
+		RETURN types[n].ngaps DIV 2
 	END Gaps;
 
 	(* --- виды и ячейки ----------------------------------------------------------- *)
@@ -741,7 +743,7 @@ MODULE ActorV;
 		IF used > 0 THEN S.MOVE(src, p, used) END;
 		IF used < mt.size THEN Zero(p + used, mt.size - used) END;
 		g := 0;
-		WHILE g < LEN(mt.gaps) DO
+		WHILE g < mt.ngaps DO
 			IF mt.gaps[g] < used THEN Zero(p + mt.gaps[g], mt.gaps[g + 1]) END;
 			INC(g, 2)
 		END;
