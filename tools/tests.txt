@@ -56,6 +56,8 @@ Actor_devReliable|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec A
 Actor_devBounded|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorSim
 Actor_devTls|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet AsyncIO CryptoAosCommStreams CryptoTLS ActorNetTls Actor_devTlsData
 Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal System_devCRaw System_devClock
+# Плотные акторы ActorDense (опытный модуль): ячейки и очередь вне кучи, сборщик их не видит.
+Actor_devDense|proc|300|ActorDense
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
