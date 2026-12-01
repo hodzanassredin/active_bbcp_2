@@ -123,10 +123,11 @@ MODULE Actor_devThreadsProbe;
 	END GetInt;
 
 	PROCEDURE Now (): LONGINT;
-		VAR ts: Libc.timespec_t;
+		VAR ts: Libc.timespec_t; sec: LONGINT;
 	BEGIN
 		IF Libc.clock_gettime(Libc.CLOCK_MONOTONIC, ts) # 0 THEN RETURN Kernel.Time() * 1000000 END;
-		RETURN LONG(ts.tv_sec) * 1000000000 + ts.tv_nsec
+		sec := ts.tv_sec;	(* i386: time_t — INTEGER, произведение переполнилось бы *)
+		RETURN sec * 1000000000 + ts.tv_nsec
 	END Now;
 
 	(* --- память и очереди (рабочие нити: без кучи, без Kernel) ----------- *)
