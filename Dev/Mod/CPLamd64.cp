@@ -501,8 +501,14 @@ MODULE DevCPLamd64;
 			DevCPE.GenByte(48H); DevCPE.GenByte(50H + src.reg)
 		ELSE
 			ASSERT(src.form >= Int32);
-			IF Size[src.form] >= 8 THEN DevCPE.GenByte(REXW) END;
-			DevCPE.GenByte(0FFH); GenCExt(30H, src)
+			IF Size[src.form] >= 8 THEN DevCPE.GenByte(REXW); DevCPE.GenByte(0FFH); GenCExt(30H, src)
+			ELSIF src.mode = Stk THEN DevCPE.GenByte(0FFH); GenCExt(30H, src)
+			ELSE
+				(* push m64 читает 8 байт: у 4-байтного значения в конце
+				   отображённой памяти это трап 203. mov r11d, m32; push r11 *)
+				DevCPE.GenByte(44H); DevCPE.GenByte(8BH); GenCExt(18H, src);
+				DevCPE.GenByte(41H); DevCPE.GenByte(53H)
+			END
 		END
 	END GenPush;
 	
