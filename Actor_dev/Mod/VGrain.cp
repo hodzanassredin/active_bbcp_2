@@ -205,6 +205,7 @@ MODULE Actor_devVGrain;
 		a[0] := CHR(416H); a[1] := 0X; b[0] := CHR(516H); b[1] := 0X;
 		UnitAssert.True(VG.KeyOf(a) # VG.KeyOf(b), "старший байт знака входит в ключ");
 		UnitAssert.True(VG.KeyOf("alice") = VG.KeyOf("alice"), "та же строка — тот же ключ");
+		UnitAssert.True(VG.KeyOf("alice") = 5326673366315188023, "FNV-1a 64 по байтам UTF-16LE");
 		UnitAssert.True(VG.KeyOf("alice") # VG.KeyOf("alicf"), "разные строки — разные ключи");
 		UnitAssert.True(VG.KeyOf("ab") # VG.KeyOf("ba"), "порядок знаков важен");
 		UnitAssert.True(VG.KeyOf("") = -3750763034362895579, "пустая строка — начальное значение FNV-1a")

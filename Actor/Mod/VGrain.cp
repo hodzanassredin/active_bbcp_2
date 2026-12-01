@@ -215,22 +215,52 @@ MODULE ActorVGrain;
 		WHILE n > 0 DO S.PUT(a, z); INC(a); DEC(n) END
 	END Zero;
 
+	(* LONGINT по 16 бит. На i386 умножение LONGINT идёт через FPU и при
+	   переполнении даёт трап 143, поэтому хеши считаются без переполнения
+	   LONGINT: частями по 16 бит (INTEGER-умножение переносится по модулю). *)
+
+	PROCEDURE Split (x: LONGINT; VAR l: ARRAY OF INTEGER);
+		VAR j: INTEGER;
+	BEGIN
+		FOR j := 0 TO 2 DO l[j] := SHORT(x MOD 10000H); x := x DIV 10000H END;
+		l[3] := SHORT(x MOD 10000H)
+	END Split;
+
+	PROCEDURE Join (IN l: ARRAY OF INTEGER): LONGINT;
+		VAR top: INTEGER;
+	BEGIN
+		top := l[3]; IF top >= 8000H THEN DEC(top, 10000H) END;
+		RETURN ((LONG(top) * 10000H + l[2]) * 10000H + l[1]) * 10000H + l[0]
+	END Join;
+
 	PROCEDURE Slot (key: LONGINT; kind, cap: INTEGER): INTEGER;
 	(* Пост: 0 <= результат < cap (cap — степень двойки). *)
-		VAR h: LONGINT;
+		VAR l: ARRAY 4 OF INTEGER; x: INTEGER;
 	BEGIN
-		h := (key + kind) * 6364136223846793005;
-		RETURN SHORT(ASH(h, -32)) MOD cap
+		Split(key, l);
+		x := ((l[3] * 31 + l[2]) * 65599 + l[1]) * 65599 + l[0] + kind;
+		x := x * (-1640531535);	(* 9E3779B1H *)
+		x := ORD(BITS(x) / BITS(ASH(x, -15)));
+		x := x * (-2048144789);	(* 85EBCA6BH *)
+		x := ORD(BITS(x) / BITS(ASH(x, -13)));
+		RETURN x MOD cap
 	END Slot;
 
 	(* --- ключ из строки ---------------------------------------------------------------- *)
 
 	PROCEDURE Mix (h: LONGINT; b: INTEGER): LONGINT;
-		VAR lo: INTEGER;
+	(* (h XOR b) * (2^40 + 1B3H) по модулю 2^64 — шаг FNV-1a 64. *)
+		VAR l, r: ARRAY 4 OF INTEGER; c: LONGINT; j: INTEGER;
 	BEGIN
-		lo := SHORT(h MOD 256);
-		h := h - lo + ORD(BITS(lo) / BITS(b));
-		RETURN h * 1099511628211
+		Split(h, l);
+		l[0] := ORD(BITS(l[0]) / BITS(b));
+		c := 0;
+		FOR j := 0 TO 3 DO
+			c := c + LONG(l[j]) * 1B3H;
+			IF j >= 2 THEN c := c + LONG(l[j - 2]) * 100H END;	(* 2^40 = 100H в части 2 *)
+			r[j] := SHORT(c MOD 10000H); c := c DIV 10000H
+		END;
+		RETURN Join(r)
 	END Mix;
 
 	PROCEDURE KeyOf* (IN s: ARRAY OF CHAR): LONGINT;
