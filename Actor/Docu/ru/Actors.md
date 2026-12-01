@@ -2710,3 +2710,92 @@ END ActorDense.
 трап 23. Пост: `res = ok` — акторы вида те же, что в снимке, адреса, выданные до `Save` этим видом,
 действуют; иначе вид не изменён: `badFormat` — буфер не снимок или обрезан, `badType` — снимок
 сделан с типа с другим именем или размером, `noMemory`.
+
+## 17. Ядро местных акторов без выделений (опытное)
+
+Модуль `ActorV` опытный: интерфейс не согласован с владельцем и может измениться (план —
+`docs/vactors-plan.md`, решение — ADR 0045, замеры — `docs/measurements.md`, раздел 23).
+
+`ActorV` — шаг от плотных акторов к полному ядру: у каждого актора свой ящик, письмо — запись
+пользователя любого типа без указателей, есть надзор, наблюдение, запрос без ожидания и таймеры, а
+на горячем пути нет ни одного объекта кучи.
+
+- *Письмо* — расширение `ActorV.Msg` без указателей. `Tell(to, m)` копирует байты записи в *блок*
+  из пула вне кучи (классы 64 … 4096 байт); `Receive` получает `VAR m: Msg` прямо в блоке, тип
+  узнаётся охраной `WITH`. Тип письма проверяется при первом письме (или заранее `RegisterMsg`):
+  указатель — `hasPointers`; раскладка на i386 и amd64 расходится — `notPortable`; больше
+  `maxMsg` — `tooBig`. Поле от 8 байт (`LONGINT`, `REAL`, `Ref`, строка от 8 байт) должно стоять на
+  смещении, кратном 8, иначе amd64 и i386 разложат запись по-разному. Заполнители обнуляются.
+- *Использованная длина*: переменная часть письма — последним полем; строка `ARRAY OF CHAR`
+  копируется до `0X`, для другой части запись даёт метод `Used`.
+- *Ящик* — цепочка блоков у ячейки актора; служебные письма (`Started`, `Stopping`, `Terminated`)
+  — во второй цепочке и разбираются раньше. `Stash(m)` откладывает текущее письмо, `Unstash`
+  возвращает отложенные в начало ящика. `SetCapacity` ставит предел: полный ящик — отказ `Tell`
+  (`mailboxFull`, счётчик `full`).
+- *Адрес* `Ref` — четыре числа (узел, вид, ячейка, поколение); имена — в местном каталоге
+  (`Register`, `Lookup`).
+- *Вид* (`RegisterKind`) хранит состояния без указателей вне кучи, с указателями — в массивах кучи
+  того же типа: выбор по описателю типа. `SpawnWith` передаёт запись-аргумент (приходит письмом
+  после `Started`) и, для вида с указателями, объект владельца в `State.Init`.
+- *Надзор*: трап в `Receive` — письмо потеряно, решает стратегия родителя (`SetStrategy`:
+  `resume`, `restart`, `stop`, `escalate`) или корня (`SetRootStrategy`); перезапуск обнуляет
+  состояние и снова шлёт `Started` и аргумент. `Watch` даёт `Terminated`, остановка родителя
+  останавливает детей.
+- *Запрос без ожидания* `Request(to, m, ms, id)` из `Receive`: ответ (`Reply`) — обычное письмо с
+  `RequestId = id`, по сроку — `Timeout(id)`. *Таймер* `After(to, ms, m, id)`, отмена `Cancel(id)`.
+- *Исполнитель* — `Run(max)` (не больше `quantum` писем одному актору подряд) или действие
+  `Services` после `Attach`.
+
+```
+MODULE ObxActor13;
+	IMPORT Console, Strings, ActorV;
+
+	TYPE
+		Count = RECORD (ActorV.Msg) n: INTEGER END;
+		Total = RECORD (ActorV.Msg) n: INTEGER END;
+		Hello = RECORD (ActorV.Msg) from: ActorV.Ref; text: ARRAY 32 OF CHAR END;
+
+		Counter = RECORD (ActorV.State) sum: INTEGER END;
+
+	VAR
+		counters: ActorV.Kind;
+
+	PROCEDURE Say (IN s: ARRAY OF CHAR; n: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
+	END Say;
+
+	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+		VAR t: Total;
+	BEGIN
+		WITH m: ActorV.Started DO Console.WriteStr("started"); Console.WriteLn
+		| m: Count DO
+			INC(c.sum, m.n);
+			IF ActorV.RequestId(m) # 0 THEN t.n := c.sum; IF ActorV.Reply(t) THEN END END
+		| m: Hello DO Console.WriteStr("hello: "); Console.WriteStr(m.text); Console.WriteLn
+		| m: ActorV.Stopping DO Say("stopping, sum = ", c.sum)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE Do*;
+		VAR sample: Counter; r, none: ActorV.Ref; m: Count; h: Hello; i, res, n: INTEGER;
+	BEGIN
+		ActorV.RegisterKind(sample, counters, res);
+		ActorV.Clear(none);
+		ASSERT(ActorV.Spawn(counters, none, r), 100);
+		FOR i := 1 TO 10 DO m.n := i; ASSERT(ActorV.Tell(r, m), 101) END;
+		h.from := none; h.text := "only the used part is copied";
+		ASSERT(ActorV.Tell(r, h), 102);
+		n := ActorV.Run(-1);
+		Say("letters delivered: ", n);
+		ASSERT(ActorV.Stop(r), 103);
+		n := ActorV.Run(-1);
+		IF ~ActorV.Tell(r, m) THEN Console.WriteStr("a stopped actor takes no letters"); Console.WriteLn END
+	END Do;
+
+END ObxActor13.
+```
+
+Вывод — как на странице [ObxActor13](../../../Obx/Docu/ru/Actor13.md).

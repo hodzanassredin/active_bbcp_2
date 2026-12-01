@@ -2789,3 +2789,96 @@ of the kind is empty — trap 23. Post: `res = ok` — the actors of the kind ar
 snapshot, addresses given by this kind before `Save` are valid; otherwise the kind is unchanged:
 `badFormat` — the buffer is not a snapshot or is cut short, `badType` — the snapshot was made from
 a type with another name or size, `noMemory`.
+
+## 17. Local actors without allocations (experimental)
+
+The module `ActorV` is experimental: its interface is not agreed with the owner and may change
+(plan — `docs/vactors-plan.md`, decision — ADR 0045, measurements — `docs/measurements.md`,
+section 23).
+
+`ActorV` is a step from dense actors to a full kernel: each actor has its own mailbox, a letter is
+a user record of any type without pointers, there is supervision, watching, a request without
+waiting and timers, and the hot path creates no heap object.
+
+- A *letter* extends `ActorV.Msg` and has no pointers. `Tell(to, m)` copies the bytes of the
+  record into a *block* from a pool outside the heap (classes of 64 … 4096 bytes); `Receive` gets
+  `VAR m: Msg` right in the block and recognises the type with `WITH`. The letter type is checked
+  at the first letter (or in advance with `RegisterMsg`): a pointer — `hasPointers`; the layout on
+  i386 and amd64 differs — `notPortable`; larger than `maxMsg` — `tooBig`. A field of 8 bytes or
+  more (`LONGINT`, `REAL`, `Ref`, a string of 8 bytes or more) must sit at an offset that is a
+  multiple of 8, otherwise amd64 and i386 lay the record out differently. Padding is zeroed.
+- *Used length*: the variable part of a letter is the last field; an `ARRAY OF CHAR` is copied up
+  to `0X`, for another part the record gives the method `Used`.
+- The *mailbox* is a chain of blocks of the actor's cell; service letters (`Started`, `Stopping`,
+  `Terminated`) are in a second chain and are handled first. `Stash(m)` puts the current letter
+  aside, `Unstash` returns the stashed letters to the front of the mailbox. `SetCapacity` sets a
+  limit: a full mailbox refuses `Tell` (`mailboxFull`, counter `full`).
+- The *address* `Ref` is four numbers (node, kind, cell, generation); names are in a local
+  directory (`Register`, `Lookup`).
+- A *kind* (`RegisterKind`) keeps states without pointers outside the heap and states with
+  pointers in heap arrays of the same type, chosen by the type descriptor. `SpawnWith` passes an
+  argument record (it arrives as a letter after `Started`) and, for a kind with pointers, an owner
+  object to `State.Init`.
+- *Supervision*: a trap in `Receive` loses the letter, and the strategy of the parent
+  (`SetStrategy`: `resume`, `restart`, `stop`, `escalate`) or of the root (`SetRootStrategy`)
+  decides; a restart zeroes the state and sends `Started` and the argument again. `Watch` gives
+  `Terminated`; stopping a parent stops its children.
+- A *request without waiting* `Request(to, m, ms, id)` from `Receive`: the answer (`Reply`) is an
+  ordinary letter with `RequestId = id`, on expiry — `Timeout(id)`. A *timer* `After(to, ms, m,
+  id)`, cancelled by `Cancel(id)`.
+- The *executor* is `Run(max)` (at most `quantum` letters to one actor in a row) or a `Services`
+  action after `Attach`.
+
+```
+MODULE ObxActor13;
+	IMPORT Console, Strings, ActorV;
+
+	TYPE
+		Count = RECORD (ActorV.Msg) n: INTEGER END;
+		Total = RECORD (ActorV.Msg) n: INTEGER END;
+		Hello = RECORD (ActorV.Msg) from: ActorV.Ref; text: ARRAY 32 OF CHAR END;
+
+		Counter = RECORD (ActorV.State) sum: INTEGER END;
+
+	VAR
+		counters: ActorV.Kind;
+
+	PROCEDURE Say (IN s: ARRAY OF CHAR; n: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
+	END Say;
+
+	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+		VAR t: Total;
+	BEGIN
+		WITH m: ActorV.Started DO Console.WriteStr("started"); Console.WriteLn
+		| m: Count DO
+			INC(c.sum, m.n);
+			IF ActorV.RequestId(m) # 0 THEN t.n := c.sum; IF ActorV.Reply(t) THEN END END
+		| m: Hello DO Console.WriteStr("hello: "); Console.WriteStr(m.text); Console.WriteLn
+		| m: ActorV.Stopping DO Say("stopping, sum = ", c.sum)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE Do*;
+		VAR sample: Counter; r, none: ActorV.Ref; m: Count; h: Hello; i, res, n: INTEGER;
+	BEGIN
+		ActorV.RegisterKind(sample, counters, res);
+		ActorV.Clear(none);
+		ASSERT(ActorV.Spawn(counters, none, r), 100);
+		FOR i := 1 TO 10 DO m.n := i; ASSERT(ActorV.Tell(r, m), 101) END;
+		h.from := none; h.text := "only the used part is copied";
+		ASSERT(ActorV.Tell(r, h), 102);
+		n := ActorV.Run(-1);
+		Say("letters delivered: ", n);
+		ASSERT(ActorV.Stop(r), 103);
+		n := ActorV.Run(-1);
+		IF ~ActorV.Tell(r, m) THEN Console.WriteStr("a stopped actor takes no letters"); Console.WriteLn END
+	END Do;
+
+END ObxActor13.
+```
+
+The output is on the page [ObxActor13](../../Obx/Docu/Actor13.md).
