@@ -2979,3 +2979,35 @@ END ObxActor14.
 ```
 
 The output is on the page [ObxActor14](../../Obx/Docu/Actor14.md).
+
+### 18.2. Network and cluster (experimental)
+
+`ActorVNet` (ADR 0049) spreads virtual actors over nodes, one node per process.
+
+```
+VG.RegisterKind("account", sample, none, VG.NewMemStore(), accs, res);
+ActorVNetTcp.New("10.0.0.1:7100", w, res);
+ActorVNetTcp.Peer(w, "B", "10.0.0.2:7100");
+ActorVNet.Join("A", w);	(* the module becomes the ActorVGrain router *)
+ok := ActorVNet.SetAlive("B", TRUE); moved := ActorVNet.Rebalance();
+LOOP	(* the node's main loop *)
+	k := ActorVNetTcp.Poll(w, 1); n := ActorV.Run(-1);
+	ok := VG.Flush(); k := ActorVNet.Flush()
+END
+```
+
+- **Route.** A key falls into one of 4096 buckets. A bucket belongs to the live member with the
+  largest rendezvous-hash weight, as in `ActorGrain`. Membership is set with `SetAlive` or
+  `Follow(ActorGrain.Cluster)`. `VG.Tell` to another node's key puts the letter's bytes into that
+  node's batch. `VG.Request` and `VG.Ask` to such a key are refused with `remote`.
+- **Frame.** At the end of a pass, `ActorVNet.Flush` hands one frame per node to the wire. A frame
+  carries a dictionary of kinds and letter types with their layout fingerprints. When the receiver's
+  fingerprint differs, letters of that type are rejected (`badLayout`).
+- **Handshake.** A node with a different fingerprint of kinds (and of types from `Declare`) is not
+  connected. i386 and amd64 nodes connect: portable records have one layout.
+- **Moving.** After a membership change, `Rebalance` passivates the keys of buckets that moved and
+  sends their snapshots to the new owner (`TakeOut`/`PutIn`). The next letter activates the actor
+  there.
+- Delivery is at most once. There are no requests and no supervision between nodes yet.
+
+Checked over TCP by `tools/test-vcluster.sh` (`--mixed` runs one node on i386).
