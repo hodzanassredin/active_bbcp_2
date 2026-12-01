@@ -2,8 +2,9 @@
 # Опыт шага 8 docs/vactors-plan.md: акторы без указателей на рабочих нитях ОС
 # (Actor_devThreadsProbe). Компилирует модуль опыта и гоняет ступени:
 # нитей 1, 2, 4, 8 × доля писем на чужую нить 0, 10, 50 % при сборке мусора
-# в главной нити; затем трап в рабочих нитях (свой обработчик) и цена
-# вызовов (pthread_self, атомарные операции).
+# в главной нити; затем трап в рабочих нитях (обработчик LinKernel.SetWorkerTrap),
+# NEW на рабочей нити (трап ядра), трап без обработчика (выход 3), цена
+# вызовов (pthread_self, атомарные операции) и горячего NEW.
 #
 #   tools/iso.sh tools/threads-probe.sh             # amd64, по 2 с на ступень
 #   tools/iso.sh tools/threads-probe.sh --ms 5000
@@ -51,6 +52,19 @@ for r in 0 10 50; do
 done
 one --THREADS=8 --REMOTE=0 --GC=0
 one --THREADS=4 --REMOTE=50 --TRAP=1000
+# NEW на рабочей нити: трап ядра Kernel.foreignThread (ADR 0047), куча цела.
+for n in 100 1000 100000; do one --THREADS=4 --REMOTE=50 --NEWW=$n; done
+# Без обработчика рабочих нитей: строка отчёта без кучи и выход 3, не порча.
+dead() {
+	out=$(echo 'Actor_devThreadsProbe.Run' | (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL" \
+		timeout -k 5 120 ./blackbox-console --MS="$MS" --GUARD=0 "$@") 2>&1); code=$?
+	line=$(printf '%s\n' "$out" | grep '^TRAP in worker thread')
+	echo "THREADS phase=noguard $* code=$code report=\"$line\""
+	[ "$code" = 3 ] && [ -n "$line" ] && printf '%s' "$line" | grep -q "$WANT" || FAILED=1
+}
+WANT='err=77\|err=203'; dead --THREADS=4 --REMOTE=50 --TRAP=1000
+WANT='err=124'; dead --THREADS=4 --REMOTE=50 --NEWW=100
 echo 'Actor_devThreadsProbe.Cost' | (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL" ./blackbox-console) 2>&1 | grep '^THREADS'
+echo 'Actor_devThreadsProbe.NewCost' | (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL" ./blackbox-console) 2>&1 | grep '^THREADS'
 [ "$FAILED" = 0 ] && echo "threads-probe: готово" && exit 0
 echo "threads-probe: есть неудачные ступени"; exit 1
