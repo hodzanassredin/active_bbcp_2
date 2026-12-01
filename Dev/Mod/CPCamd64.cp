@@ -2144,16 +2144,20 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 				Ms64PreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
 				GenB(41H); GenB(0FFH); GenB(0D3H);
 				ExternalPostCall(CCallSlots(NIL, x.typ))
+			ELSIF x.typ.sysflag = ccall THEN
+				(* адрес процедуры — в r11 до SysVPreCall: она грузит аргументы в
+				   rdi, rsi, rdx, rcx, r8, r9 и обнуляет eax, а x может держать
+				   в одном из них базу или индекс (olds[k].h(a, b, c)) *)
+				Load(x, {AX}, wreg - {AX});
+				GenB(49H); GenB(89H); GenB(0C3H); Free(x); (* mov r11, rax *)
+				cc := TRUE; SysVPreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
+				GenB(41H); GenB(0FFH); GenB(0D3H); (* call r11 *)
+				ExternalPostCall(CCallSlots(NIL, x.typ))
 			ELSE
-				IF x.typ.sysflag = ccall THEN cc := TRUE; SysVPreCall(NIL, x.typ, CCallSlots(NIL, x.typ)) END;
 				DevCPLamd64.GenCall(x); Free(x);
-				IF (x.typ.sysflag = ccall) OR (x.typ.sysflag = ccall16) THEN	
-					IF x.typ.sysflag = ccall THEN 
-						ExternalPostCall(CCallSlots(NIL, x.typ))
-					ELSE (* ccall16*)
-						n:=CCallParSize(NIL, x.typ);
-						PostCcall16(n)
-					END
+				IF x.typ.sysflag = ccall16 THEN
+					n:=CCallParSize(NIL, x.typ);
+					PostCcall16(n)
 				END;
 			END;
 			x.typ := x.typ.BaseTyp
