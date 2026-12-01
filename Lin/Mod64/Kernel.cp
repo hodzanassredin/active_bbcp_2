@@ -418,9 +418,81 @@ MODULE LinKernel;
 		passing := FALSE
 	END GetTrapInfo;
 	
+	PROCEDURE [code] ExitGroup
+		0BFH, 3, 0, 0, 0, 0B8H, 0E7H, 0, 0, 0, 0FH, 05H;	(* mov edi, 3; mov eax, 231 (exit_group); syscall *)
+
+	PROCEDURE WorkerErr (sig, code: INTEGER; pc: S.ADDRESS): INTEGER;
+	(* Номер трапа без кучи и без IsReadable (тот не годится для чужой нити): SIGILL исполнился
+	   по pc, значит pc читаем. *)
+		VAR x, err: INTEGER;
+	BEGIN
+		err := 0;
+		IF sig = Libc.SIGILL THEN
+			err := 202; S.GET(pc, x);
+			IF x MOD 100H = 8DH THEN
+				IF x DIV 100H MOD 100H = 0F0H THEN err := x DIV 10000H MOD 100H
+				ELSIF x DIV 1000H MOD 10H = 0EH THEN err := 128 + x DIV 100H MOD 10H
+				END
+			END
+		ELSIF sig = Libc.SIGFPE THEN
+			IF code = Libc.FPE_INTDIV THEN err := 139 ELSIF code = Libc.FPE_INTOVF THEN err := 138 ELSE err := 143 END
+		ELSIF (sig = Libc.SIGSEGV) OR (sig = Libc.SIGBUS) THEN err := 203
+		END;
+		RETURN err
+	END WorkerErr;
+
+	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	(* Трап не на главной нити ОС: отчёт ядра (куча, Try главной нити, siglongjmp на чужой стек)
+	   здесь недопустим. Одна строка в stderr через write(2) без кучи и stdio, выход exit_group(3)
+	   (Libc.exit звал бы atexit и сброс stdio с чужой нити). *)
+		VAR b: ARRAY 256 OF SHORTCHAR;	(* строка до ~180 байт; Str/Int/Hex не пишут за LEN(b) - 1 *)
+			n, err: INTEGER; pc, val: S.ADDRESS; res: Libc.ssize_t;
+
+		PROCEDURE Str (IN s: ARRAY OF SHORTCHAR);
+			VAR i: INTEGER;
+		BEGIN
+			i := 0; WHILE (s[i] # 0X) & (n < LEN(b) - 1) DO b[n] := s[i]; INC(n); INC(i) END
+		END Str;
+
+		PROCEDURE Int (x: INTEGER);
+			VAR d: ARRAY 12 OF SHORTCHAR; i: INTEGER;
+		BEGIN
+			i := 0; REPEAT d[i] := SHORT(CHR(ORD("0") + x MOD 10)); x := x DIV 10; INC(i) UNTIL x = 0;
+			WHILE (i > 0) & (n < LEN(b) - 1) DO DEC(i); b[n] := d[i]; INC(n) END
+		END Int;
+
+		PROCEDURE Hex (x: S.ADDRESS);
+			VAR i, h: INTEGER;
+		BEGIN
+			Str("0x");
+			FOR i := SIZE(S.ADDRESS) * 2 - 1 TO 0 BY -1 DO
+				h := SHORT(S.LSH(x, -4 * i) MOD 16);
+				IF n < LEN(b) - 1 THEN
+					IF h < 10 THEN b[n] := SHORT(CHR(ORD("0") + h)) ELSE b[n] := SHORT(CHR(ORD("A") + h - 10)) END;
+					INC(n)
+				END
+			END
+		END Hex;
+
+	BEGIN
+		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
+			RETURN	(* SIGPIPE, SIGINT, SIGTERM на чужой нити: пропуск *)
+		END;
+		pc := context.uc_mcontext.gregs[Libc.REG_EIP];
+		val := siginfo._sifields._sigfault.si_addr;
+		err := WorkerErr(sig, siginfo.si_code, pc);
+		n := 0;
+		Str("TRAP in non-main OS thread: sig="); Int(sig); Str(" err="); Int(err);
+		IF err = Kernel.foreignThread THEN Str(" (NEW or collection outside the main OS thread)") END;
+		Str(" pc="); Hex(pc); Str(" val="); Hex(val); Str(". Exit 3."); b[n] := 0AX; INC(n);
+		res := Libc.write(2, S.ADR(b), n);
+		ExitGroup
+	END WorkerTrapped;
+
 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
+		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
 		IF isReadableCheck THEN
 			isReadableCheck := FALSE;	(* probe-read faulted: тихо возвращаем FALSE *)
 			Libc.siglongjmp(isReadableContext, 1)
@@ -657,6 +729,7 @@ MODULE LinKernel;
 		trap.depth := 0; trap.top := -1; pc := 0;
 		platform.tag := S.VAL(LONGINT, S.TYP(Platform));
 		Kernel.SetPlatform(S.VAL(S.PTR, S.ADR(platform.p)));
+		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
 		Kernel.SetErr(ErrString, ErrLn);
 	END Init;
 

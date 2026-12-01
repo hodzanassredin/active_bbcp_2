@@ -45,6 +45,9 @@ MODULE Kernel;
 
 		nameLen* = 256;
 
+		(* Трап «NEW или сборка не на главной нити ОС». *)
+		foreignThread* = 124;
+
 		littleEndian* = TRUE;
 		timeResolution* = 1000;	(* ticks per second *)
 
@@ -321,6 +324,11 @@ MODULE Kernel;
 		modList-: Module;	(* root of module list *)
 		trapCount-: INTEGER;
 		err-, pc-, sp-, fp-, stack-, val-: INTEGER;
+
+		(* Главная нить ОС: указатель TCB, снятый SetThreadCheck. Пока threadCheck = FALSE
+		   (Windows, BSD, ранний старт), проверка нити выключена. *)
+		mainThread-: S.ADDRESS;
+		threadCheck-: BOOLEAN;
 		
 		(* required for FreeBSD executable for Libc when ElfLinker used *)
 		__progname*: INTEGER;
@@ -433,6 +441,11 @@ MODULE Kernel;
 	PROCEDURE [code] FINIT 0DBH, 0E3H;
 	PROCEDURE [code] FLDCW 0D9H, 06DH, 0FCH;	(* -4, FP *)
 	PROCEDURE [code] FSTCW 0D9H, 07DH, 0FCH;	(* -4, FP *)
+
+	(* Текущая нить ОС — указатель TCB из сегментного регистра; верен только там,
+	   где платформа включила SetThreadCheck (Linux). Одна загрузка, без вызова. *)
+	PROCEDURE [code] ThreadReg (): S.ADDRESS
+		065H, 0A1H, 0, 0, 0, 0;	(* mov eax, gs:[0] — указатель TCB = pthread_self (glibc i386) *)
 
 	(* code procedure for memory erase *)
 
@@ -981,6 +994,29 @@ MODULE Kernel;
 	END ReleaseIPtrs;
 
 
+	(* --------------------- главная нить ОС -------------------- *)
+
+	PROCEDURE SetThreadCheck* (on: BOOLEAN);
+	(** Платформа (LinKernel при старте): on — текущая нить объявляется главной, NewRec, NewArr,
+		Collect и FastCollect на другой нити дают трап foreignThread. Pre: зовётся на главной нити. *)
+	BEGIN
+		IF on THEN mainThread := ThreadReg() ELSE mainThread := 0 END;
+		threadCheck := on
+	END SetThreadCheck;
+
+	PROCEDURE ThisThread* (): S.ADDRESS;
+	(** Указатель TCB текущей нити ОС (на Linux/glibc равен pthread_self); 0 — проверка нити выключена. *)
+	BEGIN
+		IF threadCheck THEN RETURN ThreadReg() ELSE RETURN 0 END
+	END ThisThread;
+
+	PROCEDURE InMainThread* (): BOOLEAN;
+	(** TRUE — текущая нить главная или проверка нити выключена. *)
+	BEGIN
+		RETURN ~threadCheck OR (ThreadReg() = mainThread)
+	END InMainThread;
+
+
 	(* --------------------- NEW implementation (portable) -------------------- *)
 
 	PROCEDURE^ NewBlock (size: INTEGER): Block;
@@ -988,6 +1024,7 @@ MODULE Kernel;
 	PROCEDURE NewRec* (typ: INTEGER): INTEGER;	(* implementation of NEW(ptr) *)
 		VAR size: INTEGER; b: Block; tag: Type; l: FList;
 	BEGIN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF ODD(typ) THEN	(* record contains interface pointers *)
 			tag := S.VAL(Type, typ - 1);
 			b := NewBlock(tag.size);
@@ -1014,6 +1051,7 @@ MODULE Kernel;
 	PROCEDURE NewArr* (eltyp, nofelem, nofdim: INTEGER): INTEGER;	(* impl. of NEW(ptr, dim0, dim1, ...) *)
 		VAR b: Block; size, headSize: INTEGER; t: Type; fin: BOOLEAN; l: FList;
 	BEGIN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF (nofdim < 0) OR (nofdim > (MAX(INTEGER) - 12) DIV 4) THEN RETURN 0 END;
 		headSize := 4 * nofdim + 12; 
 		fin := FALSE;
@@ -1923,6 +1961,7 @@ MODULE Kernel;
 
 	PROCEDURE Collect*;
 	BEGIN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF (root # NIL) & ~blockCollect THEN
 			CallFinalizers;	(* trap cleanup *)
 			IF debug & (watcher # NIL) THEN watcher(1) END;
@@ -1936,6 +1975,7 @@ MODULE Kernel;
 	
 	PROCEDURE FastCollect*;
 	BEGIN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF (root # NIL) & ~blockCollect THEN
 			IF debug & (watcher # NIL) THEN watcher(2) END;
 			MarkGlobals;
@@ -2313,6 +2353,7 @@ MODULE Kernel;
 		ELSE blog.Int(err);
 			IF err = 126 THEN blog.String(" (not yet implemented)")
 			ELSIF err = 125 THEN blog.String(" (call of obsolete procedure)")
+			ELSIF err = foreignThread THEN blog.String(" (NEW or collection outside the main OS thread)")
 			ELSIF err >= 100 THEN blog.String(" (invariant violated)")
 			ELSIF err >= 60 THEN blog.String(" (postcondition violated)")
 			ELSIF err >= 20 THEN blog.String(" (precondition violated)")
