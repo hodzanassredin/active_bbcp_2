@@ -289,6 +289,22 @@ MODULE Actor_devDense;
 		UnitAssert.EqualInt(0, g.y, "нарушений порядка нет")
 	END TestQueueKeepsOrderWhenRingWrapsAndGrows;
 
+	PROCEDURE TestTrimReturnsEmptyQueueAndPostWorksAgain*;
+		VAR a: ActorDense.Ref; i, n: INTEGER;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		FOR i := 1 TO 3000 DO Send(a, add, 1) END;
+		ActorDense.Trim(ants);
+		UnitAssert.EqualInt(3000, ActorDense.Pending(ants), "непустая очередь не тронута");
+		n := ActorDense.Run(ants, -1);
+		ActorDense.Trim(ants);
+		UnitAssert.EqualInt(0, ActorDense.Pending(ants), "очередь пуста");
+		FOR i := 1 TO 3000 DO Send(a, add, 1) END;
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.EqualInt(3000, n, "после возврата памяти очередь заводится снова");
+		UnitAssert.EqualInt(6000, Food(a), "все письма доставлены")
+	END TestTrimReturnsEmptyQueueAndPostWorksAgain;
+
 	(* --- два вида ------------------------------------------------------------- *)
 
 	PROCEDURE TestReceiveDispatchesByKind*;

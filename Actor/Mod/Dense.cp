@@ -425,6 +425,18 @@ MODULE ActorDense;
 		RETURN k.qcount
 	END Pending;
 
+	PROCEDURE Trim* (k: Kind);
+	(** Возвращает системе память пустой очереди: очередь растёт до
+		наибольшего числа ждущих писем и сама не сжимается.
+		Пред: k # NIL — 20.
+		Пост: очередь была пуста — её участок возвращён; иначе ничего. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		IF (k.qcount = 0) & (k.q # 0) THEN
+			Unmap(k.q, Bytes(k.qcap, SIZE(Entry))); k.q := 0; k.qcap := 0; k.qhead := 0
+		END
+	END Trim;
+
 	PROCEDURE Deliver (VAR s: State; IN self: Ref; IN m: Msg);
 	BEGIN
 		s.Receive(self, m)
