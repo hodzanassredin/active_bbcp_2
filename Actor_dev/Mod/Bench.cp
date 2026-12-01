@@ -13,6 +13,7 @@ MODULE Actor_devBench;
 		exchanges = 100000;
 		events = 100000;
 		kvEvents = 2048;	(* с Sync на каждое событие *)
+		watchAll = 120000; watchPart = 20000;	(* наблюдаемых всего и в замеряемой пачке *)
 
 	TYPE
 		Msg = ActorCore.Msg;
@@ -337,7 +338,7 @@ MODULE Actor_devBench;
 		WITH m: WatchBatch DO
 			t0 := System_devClock.now();
 			FOR i := m.from TO m.from + m.n - 1 DO c.Watch(herd[i]) END;
-			herdNs := (System_devClock.now() - t0) DIV m.n; INC(herded, m.n)
+			herdNs := System_devClock.now() - t0; INC(herded, m.n)
 		ELSE
 		END
 	END Receive;
@@ -349,10 +350,12 @@ MODULE Actor_devBench;
 	END NewHerder;
 
 	PROCEDURE WatchScale;
-	(* Цена Watch у актора, который следит за 2 тыс. и за 40 тыс. адресов:
-	   набор наблюдения раскладывает адреса по корзинам, поэтому Watch не
-	   проходит всех, за кем актор уже следит. *)
-		CONST all = 42000; part = 2000;
+	(* Время 20 тыс. Watch у актора, который ещё ни за кем не следит и который
+	   следит за 100 тыс. адресов: набор наблюдения раскладывает адреса по
+	   корзинам, поэтому Watch не проходит всех, за кем актор уже следит.
+	   Пачка в 20 тыс. выбрана под часы i386: там System_devClock считает
+	   миллисекундами, и 2 тыс. Watch в одно деление не попадают. *)
+		CONST all = watchAll; part = watchPart;
 		VAR p: ActorCore.Props; h: ActorCore.Ref; i: INTEGER; b: WatchBatch;
 	BEGIN
 		Kernel.blockCollect := TRUE;
@@ -375,16 +378,28 @@ MODULE Actor_devBench;
 	END WatchScale;
 
 	PROCEDURE TestSlowWatchScales*;
-	(* Со списком наблюдаемых без корзин Watch при 40 тыс. наблюдаемых стоил
-	   в десятки раз больше, чем при 2 тыс.: каждый Watch проходил весь список. *)
+	(* Со списком наблюдаемых без корзин пачка Watch при 100 тыс. наблюдаемых
+	   стоит в десятки раз больше первой: каждый Watch проходит весь список.
+	   Две миллисекунды сверху — деление часов i386. *)
 	BEGIN
 		ActorRun.Start(4);
 		UnitAssert.True(Drive(WatchScale, 300000), "bench finished");
-		W("BENCH actor-watch-at-2000 nsPerOp="); N(smallNs); Console.WriteLn;
-		W("BENCH actor-watch-at-40000 nsPerOp="); N(largeNs); Console.WriteLn;
-		UnitAssert.True(largeNs < 3 * smallNs, "watch cost does not grow with the number of watched actors");
+		W("BENCH actor-watch-first-"); N(watchPart); W(" totalNs="); N(smallNs); Console.WriteLn;
+		W("BENCH actor-watch-after-"); N(watchAll - watchPart); W(" totalNs="); N(largeNs); Console.WriteLn;
+		UnitAssert.True(largeNs <= 3 * smallNs + 2000000, "watch cost does not grow with the number of watched actors");
 		ActorRun.Shutdown
 	END TestSlowWatchScales;
+
+	PROCEDURE WatchReport*;
+	(** Замер без проверки: строки BENCH actor-watch-… в консоль. *)
+	BEGIN
+		ActorRun.Start(4);
+		IF Drive(WatchScale, 300000) THEN
+			W("BENCH actor-watch-first-"); N(watchPart); W(" totalNs="); N(smallNs); Console.WriteLn;
+			W("BENCH actor-watch-after-"); N(watchAll - watchPart); W(" totalNs="); N(largeNs); Console.WriteLn
+		END;
+		ActorRun.Shutdown
+	END WatchReport;
 
 	PROCEDURE PingPong;
 	(* Пост: два актора обменялись 2 * exchanges письмами; строка BENCH. *)
