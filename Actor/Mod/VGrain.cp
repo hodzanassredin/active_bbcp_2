@@ -92,6 +92,7 @@ MODULE ActorVGrain;
 		mutJournalAll* = 18;	(** в журнал пишет и вид без хранилища *)
 		mutCompactStale* = 19;	(** MemStore.Compact не переносит адреса записей *)
 		mutKeepMoved* = 20;	(** TakeOut не удаляет снимок ушедшего ключа *)
+		mutAfterDirect* = 21;	(** After ставит таймер прямо на ячейку: после выгрузки письмо мёртвое *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
@@ -215,6 +216,15 @@ MODULE ActorVGrain;
 			types: ARRAY maxBt + 1 OF Kernel.Type
 		END;
 		AskSet = RECORD (ActorV.Visitor) to: ActorV.Ref; ms: INTEGER END;
+
+		(* After: письмо виртуальному актору в конверте местному посреднику *)
+		Envelope = RECORD (ActorV.Msg)
+			to: Id;	(* 0 *)
+			typ: LONGINT;	(* 16: описатель типа письма (адрес) *)
+			len, pad: INTEGER;	(* 24 *)
+			buf: ARRAY ActorV.maxMsg - 32 OF BYTE	(* 32: занятая часть письма *)
+		END;
+		Relay = RECORD (ActorV.State) END;
 		AskGet = RECORD (ActorV.Visitor) phase, timedOut, len: INTEGER; typ, dst: S.ADDRESS END;
 
 	VAR
@@ -244,6 +254,9 @@ MODULE ActorVGrain;
 		router: Router;
 
 		askKind: ActorV.Kind; asker: ActorV.Ref; askSample: AskBox; startedSample: ActorV.Started;
+
+		relayKind: ActorV.Kind; relay: ActorV.Ref; relaySample: Relay; env: Envelope; escr: S.ADDRESS;
+		timerLetters-, timerLost-: LONGINT;	(** After: писем доставлено адресату; не доставлено (отказ Tell) *)
 
 	(* --- методы, которые пишет пользователь ------------------------------------------- *)
 
@@ -1456,6 +1469,13 @@ MODULE ActorVGrain;
 		router := r
 	END SetRouter;
 
+	PROCEDURE Local* (IN id: Id): BOOLEAN;
+	(** Пост: ключ id живёт на этом узле (маршрутизатора нет или он так
+		решил). Без выделений. *)
+	BEGIN
+		RETURN (router = NIL) OR router.Here(id)
+	END Local;
+
 	PROCEDURE KindCount* (): INTEGER;
 	(** Пост: видов зарегистрировано; номера видов — 1 .. KindCount(). *)
 	BEGIN
@@ -1561,6 +1581,55 @@ MODULE ActorVGrain;
 		RETURN TRUE
 	END PutIn;
 
+	(* --- After: таймер виртуальному актору (переживает выгрузку) -------------------- *)
+
+	PROCEDURE (IN e: Envelope) Used (): INTEGER;
+	BEGIN
+		RETURN 32 + e.len
+	END Used;
+
+	PROCEDURE (VAR s: Relay) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR a: S.ADDRESS; t: Kernel.Type;
+	BEGIN
+		WITH m: Envelope DO
+			a := 0; S.GET(S.ADR(m.typ), a); t := S.VAL(Kernel.Type, a);
+			Zero(escr, t.size); IF m.len > 0 THEN S.MOVE(S.ADR(m.buf[0]), escr, m.len) END;
+			IF Tell(m.to, S.THISRECORD(escr, a)) THEN INC(timerLetters) ELSE INC(timerLost) END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE After* (IN to: Id; ms: INTEGER; IN m: ActorV.Msg; OUT tid: INTEGER): BOOLEAN;
+	(** Через ms мс копия m придёт виртуальному актору to обычным письмом
+		(Tell): выгруженный к сроку актор поднимается, а не теряет письмо.
+		Таймер живёт в памяти процесса (ActorV.After местному посреднику с
+		конвертом: адрес и занятая часть письма); перезапуск процесса его не
+		переживает — для этого напоминания ActorVRemind. Снять — ActorV.Cancel(tid).
+		На проигрыше (Replaying) таймер не ставится: TRUE, tid = 0.
+		Пред: to — адрес зарегистрированного вида — 20.
+		Пост: TRUE — таймер tid > 0 заведён; FALSE — письмо больше конверта
+		или ActorV отказал (lastRes = refused, причина — ActorV.lastRes). *)
+		VAR k: Kind; r, none: ActorV.Ref; len: INTEGER; t: Kernel.Type;
+	BEGIN
+		tid := 0; k := KindOf(to); ASSERT(k # NIL, 20);
+		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF mutAfterDirect IN mutations THEN
+			IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
+			IF ~ActorV.After(r, ms, m, tid) THEN lastRes := refused; RETURN FALSE END;
+			RETURN TRUE
+		END;
+		t := Kernel.TypeOf(m);
+		IF t.size > LEN(env.buf) THEN lastRes := refused; RETURN FALSE END;
+		IF ~ActorV.Pack(m, env.buf, 0, len) THEN lastRes := refused; RETURN FALSE END;
+		env.to := to; env.typ := 0; S.PUT(S.ADR(env.typ), S.VAL(S.ADDRESS, t)); env.len := len; env.pad := 0;
+		IF ~ActorV.Alive(relay) THEN
+			ActorV.Clear(none);
+			IF ~ActorV.Spawn(relayKind, none, relay) THEN lastRes := refused; RETURN FALSE END
+		END;
+		IF ~ActorV.After(relay, ms, env, tid) THEN lastRes := refused; RETURN FALSE END;
+		RETURN TRUE
+	END After;
+
 	(* --- Ask: ожидание ответа вне Run ------------------------------------------------- *)
 
 	PROCEDURE (VAR s: AskBox) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
@@ -1633,7 +1702,9 @@ MODULE ActorVGrain;
 		NEW(bb, 65536); bn := bHead; batchLimit := 100000H;
 		msgBase := Kernel.TypeOf(startedSample).base[0];
 		rscr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(rscr # 0, 101);
-		ActorV.RegisterKind(askSample, askKind, res); ASSERT(res = ActorV.ok, 100)
+		ActorV.RegisterKind(askSample, askKind, res); ASSERT(res = ActorV.ok, 100);
+		ActorV.RegisterKind(relaySample, relayKind, res); ASSERT(res = ActorV.ok, 100);
+		escr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(escr # 0, 101)
 	END Init;
 
 BEGIN

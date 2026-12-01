@@ -367,6 +367,20 @@ MODULE ActorVJournal;
 		IF Append(st, kind, key, 0, -1, off) & Remember(st, kind, key, off, -1) THEN END
 	END Delete;
 
+	PROCEDURE (st: FileStore) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Обход ключей вида kind по указателю в памяти (без чтения файла).
+		Запись, добавленная или удалённая во время обхода, может сдвинуть
+		указатель: ключи сначала собирают, потом меняют. *)
+		VAR e: FE; ek: INTEGER;
+	BEGIN
+		key := 0;
+		WHILE pos < st.cap DO
+			e := FAt(st, pos); ek := e.kind; INC(pos);
+			IF ek = kind THEN key := e.key; RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Next;
+
 	PROCEDURE (st: FileStore) Sync* (): BOOLEAN;
 	BEGIN
 		RETURN (st.fd >= 0) & (Libc.fsync(st.fd) = 0)

@@ -13,18 +13,23 @@
 #    принятых = LETTERS. Время — от команды до последнего Fin: письма/с.
 # 2) Вступает последний узел: все Rebalance; ключи его корзин переезжают
 #    снимками. Время — от команды до тишины счётчика принятых снимков.
+#    До вступления каждый узел ставит разовое напоминание (ActorVRemind,
+#    через RDELAY мс) своим ключам из 1..RKEYS; напоминания корзин нового
+#    узла переезжают при Rebalance и срабатывают уже там.
 # 3) Сверка: ключей всего = числу разных ключей, сумма = LETTERS, ни один
-#    ключ не живёт на двух узлах; трапов нет.
+#    ключ не живёт на двух узлах; писем Reminder всего = RKEYS, у нового
+#    узла = принятым переездом; трапов нет.
 # Перед прогоном — tools/build64.sh (и tools/build32.sh для --mixed).
 set -u
 . "$(dirname "$0")/env.sh"
 
-NODES=3; LETTERS=200000; KEYS=20000; MIXED=0; KEEP=0; BASE=7300
+NODES=3; LETTERS=200000; KEYS=20000; MIXED=0; KEEP=0; BASE=7300; RKEYS=10000; RDELAY=6000
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--nodes) NODES=$2; shift 2;;
 		--letters) LETTERS=$2; shift 2;;
 		--keys) KEYS=$2; shift 2;;
+		--rkeys) RKEYS=$2; shift 2;;
 		--mixed) MIXED=1; shift;;
 		--keep) KEEP=1; shift;;
 		*) echo "test-vcluster: неизвестный ключ $1" >&2; exit 2;;
@@ -32,17 +37,18 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "${VC_IN_NS:-}" ]; then
-	exec unshare -rn env VC_IN_NS=1 "$0" --nodes "$NODES" --letters "$LETTERS" --keys "$KEYS" \
+	exec unshare -rn env VC_IN_NS=1 "$0" --nodes "$NODES" --letters "$LETTERS" --keys "$KEYS" --rkeys "$RKEYS" \
 		$([ "$MIXED" = 1 ] && echo --mixed) $([ "$KEEP" = 1 ] && echo --keep)
 fi
 ip link set lo up 2>/dev/null || true
+[ "$RKEYS" -gt "$KEYS" ] && RKEYS=$KEYS
 
 I32="${BB32INSTALL:-$BB/build/BB32LIN}"
-MODS="ActorV ActorVGrain ActorHash ActorGrain ActorVNet ActorVNetTcp Actor_devVNode"
+MODS="ActorV ActorVGrain ActorVRemind ActorHash ActorGrain ActorVNet ActorVNetTcp Actor_devVNode"
 "$BB/tools/go64.sh" $MODS > /tmp/vcluster-compile.log 2>&1 || { tail -20 /tmp/vcluster-compile.log; exit 1; }
 if [ "$MIXED" = 1 ]; then
 	[ -x "$I32/blackbox-console" ] || { echo "test-vcluster: нет $I32 — tools/build32.sh" >&2; exit 2; }
-	"$BB/tools/compile32.sh" ActorV ActorVGrain ActorVNet ActorVNetTcp Actor_devVNode > /tmp/vcluster-compile32.log 2>&1 \
+	"$BB/tools/compile32.sh" ActorV ActorVGrain ActorVRemind ActorVNet ActorVNetTcp Actor_devVNode > /tmp/vcluster-compile32.log 2>&1 \
 		|| { tail -20 /tmp/vcluster-compile32.log; exit 1; }
 fi
 
@@ -62,7 +68,7 @@ launch() {	# i
 	[ "$MIXED" = 1 ] && [ "$1" = 1 ] && inst="$I32"
 	echo "Actor_devVNode.Run" > "$work/cmd"
 	( cd "$inst" && exec env LD_LIBRARY_PATH="$inst" ./blackbox-console --DIR="$work" --ROLE="N$1" --IDX="$1" \
-		--N="$NODES" --BASE="$BASE" --LETTERS="$LETTERS" --KEYS="$KEYS" --JOIN=1 \
+		--N="$NODES" --BASE="$BASE" --LETTERS="$LETTERS" --KEYS="$KEYS" --JOIN=1 --RKEYS="$RKEYS" --RDELAY="$RDELAY" \
 		< "$work/cmd" > "$work/log-N$1.txt" 2>&1 ) &
 	pids+=($!)
 }
@@ -81,6 +87,12 @@ ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -gt 0 ] || ms=1
 remote=$((total - $(cat "$work/N0.fin")))
 echo "vcluster: узлов $last, писем $LETTERS за $ms мс: $(( LETTERS * 1000 / ms )) писем/с, из них на другие узлы $remote: $(( remote * 1000 / ms )) писем/с (mixed=$MIXED)"
 
+# 1а) напоминания до вступления
+t0=$(now); touch "$work/remind"
+rreg=0; for ((i = 0; i < last; i++)); do wait_for "$work/N$i.rreg" 3000 || fail "N$i: нет напоминаний"; rreg=$((rreg + $(cat "$work/N$i.rreg"))); done
+[ "$rreg" = "$RKEYS" ] || fail "напоминаний зарегистрировано $rreg из $RKEYS"
+echo "vcluster: напоминаний $rreg (срок через $RDELAY мс), регистрация $(( ($(now) - t0) / 1000000 )) мс"
+
 # 2) вступление и переезд
 launch $last; wait_for "$work/N$last.ready" 3000 || fail "N$last не поднялся"
 t0=$(now); touch "$work/join"
@@ -96,6 +108,20 @@ done
 echo "vcluster: вступил N$last, переехало ключей $cur (отдано $gave); Rebalance у отдающего до $gms мс, всё — не дольше $(( (t1 - t0) / 1000000 )) мс (опрос 200 мс)"
 [ "$cur" = "$gave" ] || fail "отдано $gave, принято $cur"
 [ "$cur" -gt 0 ] || fail "ничего не переехало"
+
+# 2а) напоминания: сработали все, переехавшие — на новом узле
+rf=0
+for _ in $(seq 1 300); do
+	rf=0; for ((i = 0; i <= last; i++)); do [ -f "$work/N$i.rfired" ] && rf=$((rf + $(cat "$work/N$i.rfired"))); done
+	[ "$rf" -ge "$RKEYS" ] && break; sleep 0.1
+done
+sleep 0.5
+rf=0; for ((i = 0; i <= last; i++)); do [ -f "$work/N$i.rfired" ] && rf=$((rf + $(cat "$work/N$i.rfired"))); done
+rin=$(cat "$work/N$last.rin" 2>/dev/null || echo 0); rlast=$(cat "$work/N$last.rfired" 2>/dev/null || echo 0)
+echo "vcluster: напоминаний пришло $rf из $RKEYS; переехало на N$last $rin, сработало там $rlast"
+[ "$rf" = "$RKEYS" ] || fail "напоминаний пришло $rf из $RKEYS"
+[ "$rin" -gt 0 ] || fail "напоминания не переехали"
+[ "$rlast" = "$rin" ] || fail "на N$last сработало $rlast, переехало $rin"
 
 # 3) сверка
 rm -f "$work/join"; touch "$work/audit"
