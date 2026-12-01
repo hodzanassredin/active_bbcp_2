@@ -29,6 +29,8 @@ MODULE ActorCore;
 	  в каталоге нет, наблюдателей и наблюдаемых нет;
 	- state = alive & ~suspended => actor # NIL;
 	- адрес в watchers и в watching — не более одного раза;
+	- набор наблюдения (WatchSet): list — все n записей, новые впереди;
+	  tab # NIL => каждая запись ещё и в цепочке hnext корзины Slot(r);
 	- nChildren = длина списка first/sibNext. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, Console, Strings, Stores, Tasks, AsyncSelect, AsyncChan;
@@ -55,7 +57,9 @@ MODULE ActorCore;
 		cancelTrap = 127;
 		nilActor = 26;	(* фабрика вернула NIL *)
 		ringMin = 4;
-		buckets = 4096;
+		bucketsMin = 4096;	(* корзин каталога имён вначале *)
+		watchList = 16;	(* набор наблюдения до стольких записей — список, дальше корзины *)
+		hashMod = 67108859;	(* простое меньше 2^26: h * 31 + ORD(знак) помещается в INTEGER *)
 
 	TYPE
 		Msg* = AsyncSelect.Msg;
@@ -132,6 +136,11 @@ MODULE ActorCore;
 		END;
 
 		Watcher = POINTER TO WatcherDesc;
+		WatchSet = POINTER TO RECORD	(* NIL — пустой набор: актор без наблюдений за него не платит *)
+			list: Watcher;
+			tab: POINTER TO ARRAY OF Watcher;
+			n: INTEGER
+		END;
 		Timer = POINTER TO TimerDesc;
 		BehNode = POINTER TO RECORD b: Behavior; next: BehNode END;
 
@@ -145,8 +154,8 @@ MODULE ActorCore;
 			behStack: BehNode;
 			parent, first, sibPrev, sibNext: Context;
 			nChildren: INTEGER;
-			watchers: Watcher;	(* кто ждёт Terminated от этого актора *)
-			watching: Watcher;	(* за кем следит этот актор (Watch) *)
+			watchers: WatchSet;	(* кто ждёт Terminated от этого актора *)
+			watching: WatchSet;	(* за кем следит этот актор (Watch) *)
 			user, sys: Queue;
 			held: Queue;	(* отказы детей, отложенные, пока актор приостановлен *)
 			stash: Queue;	(* письма, отложенные обработчиком (Stash) *)
@@ -168,7 +177,7 @@ MODULE ActorCore;
 			done: BOOLEAN
 		END;
 
-		WatcherDesc = RECORD next: Watcher; r: Ref END;
+		WatcherDesc = RECORD next, prev, hnext: Watcher; r: Ref END;
 		TimerDesc = RECORD (Services.Action) c: Context END;
 
 		(* системные сообщения *)
@@ -208,7 +217,10 @@ MODULE ActorCore;
 		askSeq: INTEGER;	(* номер следующего адреса ответа *)
 		asks: Future;	(* реестр ждущих Ask *)
 		live: INTEGER;	(* акторов, ещё не остановленных *)
-		table: ARRAY buckets OF Context;	(* каталог локальных имён *)
+		(* Каталог локальных имён: цепочки hnext по корзинам. Инвариант: в
+		   table стоят ровно live неостановленных акторов, актор с именем s —
+		   в корзине Hash(s) MOD LEN(table); live <= 2 * LEN(table) после Spawn. *)
+		table: POINTER TO ARRAY OF Context;
 		started: Started; stoppingM: Stopping; stoppedM: Stopped;
 		restartingM: Restarting; timeoutM: ReceiveTimeout;
 		startS: StartMsg; stopS: StopMsg; resumeS: ResumeMsg; restartS: RestartMsg;
@@ -295,23 +307,83 @@ MODULE ActorCore;
 
 	(* --- списки наблюдения ------------------------------------------------ *)
 
-	PROCEDURE Add (VAR l: Watcher; r: Ref);
-	(* Пост: r в l ровно один раз. *)
+	PROCEDURE Slot (r: Ref; nb: INTEGER): INTEGER;
+	(* Пост: корзина адреса r из nb. Сборщик записей не двигает, поэтому
+	   адрес записи — её постоянный признак. *)
+		VAR a: LONGINT;
+	BEGIN
+		a := S.VAL(S.ADDRESS, r);
+		RETURN SHORT(a DIV 16 MOD nb)
+	END Slot;
+
+	PROCEDURE TakeAll (VAR s: WatchSet): Watcher;
+	(* Пост: результат — записи s списком next, новые впереди; s пуст. *)
+		VAR all: Watcher;
+	BEGIN
+		IF s = NIL THEN RETURN NIL END;
+		all := s.list; s := NIL;
+		RETURN all
+	END TakeAll;
+
+	PROCEDURE Spread (s: WatchSet; nb: INTEGER);
+	(* Пост: записи s разложены по nb корзинам. Без корзин актор, который
+	   наблюдает тысячи адресов (хозяин виртуальных акторов), проходил бы
+	   их список на каждый Watch и на каждый Terminated. Порядок обхода
+	   задаёт list, а не корзины: он не зависит от адресов, и прогон под
+	   ActorSim повторяется шаг в шаг. *)
+		VAR w: Watcher; b: INTEGER;
+	BEGIN
+		NEW(s.tab, nb); w := s.list;
+		WHILE w # NIL DO b := Slot(w.r, nb); w.hnext := s.tab[b]; s.tab[b] := w; w := w.next END
+	END Spread;
+
+	PROCEDURE Seek (s: WatchSet; r: Ref): Watcher;
+	(* Пост: запись адреса r в s или NIL. *)
 		VAR w: Watcher;
 	BEGIN
-		w := l;
-		WHILE (w # NIL) & (w.r # r) DO w := w.next END;
-		IF w = NIL THEN NEW(w); w.r := r; w.next := l; l := w END
+		IF s = NIL THEN w := NIL
+		ELSIF s.tab = NIL THEN
+			w := s.list; WHILE (w # NIL) & (w.r # r) DO w := w.next END
+		ELSE
+			w := s.tab[Slot(r, LEN(s.tab^))]; WHILE (w # NIL) & (w.r # r) DO w := w.hnext END
+		END;
+		RETURN w
+	END Seek;
+
+	PROCEDURE Add (VAR s: WatchSet; r: Ref);
+	(* Пост: r в s ровно один раз. *)
+		VAR w: Watcher; b: INTEGER;
+	BEGIN
+		IF Seek(s, r) = NIL THEN
+			IF s = NIL THEN NEW(s) END;
+			NEW(w); w.r := r; w.next := s.list;
+			IF s.list # NIL THEN s.list.prev := w END;
+			s.list := w; INC(s.n);
+			IF s.tab # NIL THEN
+				IF s.n > 2 * LEN(s.tab^) THEN Spread(s, 2 * LEN(s.tab^))
+				ELSE b := Slot(r, LEN(s.tab^)); w.hnext := s.tab[b]; s.tab[b] := w
+				END
+			ELSIF s.n > watchList THEN Spread(s, 4 * watchList)
+			END
+		END
 	END Add;
 
-	PROCEDURE Remove (VAR l: Watcher; r: Ref): BOOLEAN;
-	(* Пост: r нет в l; TRUE — был. *)
-		VAR w, prev: Watcher;
+	PROCEDURE Remove (VAR s: WatchSet; r: Ref): BOOLEAN;
+	(* Пост: r нет в s; TRUE — был. Опустевший набор отдаёт корзины, а запись
+	   набора остаётся: Ask добавляет и снимает наблюдателя на каждый вопрос. *)
+		VAR w, x, p: Watcher; b: INTEGER;
 	BEGIN
-		w := l; prev := NIL;
-		WHILE (w # NIL) & (w.r # r) DO prev := w; w := w.next END;
+		w := Seek(s, r);
 		IF w = NIL THEN RETURN FALSE END;
-		IF prev = NIL THEN l := w.next ELSE prev.next := w.next END;
+		IF w.prev = NIL THEN s.list := w.next ELSE w.prev.next := w.next END;
+		IF w.next # NIL THEN w.next.prev := w.prev END;
+		IF s.tab # NIL THEN
+			b := Slot(r, LEN(s.tab^)); p := NIL; x := s.tab[b];
+			WHILE x # w DO p := x; x := x.hnext END;
+			IF p = NIL THEN s.tab[b] := w.hnext ELSE p.hnext := w.hnext END
+		END;
+		DEC(s.n);
+		IF s.n = 0 THEN s.tab := NIL END;
 		RETURN TRUE
 	END Remove;
 
@@ -529,25 +601,45 @@ MODULE ActorCore;
 	(* --- каталог имён ----------------------------------------------------- *)
 
 	PROCEDURE Hash (IN s: ARRAY OF CHAR): INTEGER;
+	(* Пост: число из 0 .. hashMod-1, одно для имени при любом размере каталога. *)
 		VAR h, i: INTEGER;
 	BEGIN
 		h := 0; i := 0;
-		WHILE s[i] # 0X DO h := (h * 31 + ORD(s[i])) MOD buckets; INC(i) END;
+		WHILE s[i] # 0X DO h := (h * 31 + ORD(s[i])) MOD hashMod; INC(i) END;
 		RETURN h
 	END Hash;
 
 	PROCEDURE Find (IN name: ARRAY OF CHAR): Context;
 		VAR c: Context;
 	BEGIN
-		c := table[Hash(name)];
+		c := table[Hash(name) MOD LEN(table^)];
 		WHILE (c # NIL) & (c.name # name) DO c := c.hnext END;
 		RETURN c
 	END Find;
 
+	PROCEDURE Grow;
+	(* Пост: корзин вдвое больше, каждый актор — в корзине своего имени.
+	   Без роста цепочка корзины удлинялась бы с числом акторов, и Spawn,
+	   который ищет имя перед созданием, стоил бы тем больше, чем больше
+	   акторов уже живёт. *)
+		VAR old: POINTER TO ARRAY OF Context; c, next: Context; i, h: INTEGER;
+	BEGIN
+		old := table; NEW(table, 2 * LEN(old^));
+		FOR i := 0 TO LEN(old^) - 1 DO
+			c := old[i];
+			WHILE c # NIL DO
+				next := c.hnext;
+				h := Hash(c.name) MOD LEN(table^);
+				c.hnext := table[h]; table[h] := c;
+				c := next
+			END
+		END
+	END Grow;
+
 	PROCEDURE Unregister (c: Context);
 		VAR h: INTEGER; p: Context;
 	BEGIN
-		h := Hash(c.name);
+		h := Hash(c.name) MOD LEN(table^);
 		IF table[h] = c THEN table[h] := c.hnext
 		ELSE
 			p := table[h];
@@ -603,9 +695,9 @@ MODULE ActorCore;
 			IF m IS WatchMsg THEN Add(c.watchers, m(WatchMsg).watcher) END
 		END;
 		WHILE c.held.count > 0 DO Pop(c.held, m, s) END;
-		w := c.watchers; c.watchers := NIL;
+		w := TakeAll(c.watchers);
 		WHILE w # NIL DO Gone(w.r, c); w := w.next END;
-		w := c.watching; c.watching := NIL;
+		w := TakeAll(c.watching);
 		WHILE w # NIL DO w.r.RemoveWatcher(c); w := w.next END;
 		IF c.parent # NIL THEN NEW(g); g.child := c; PostSys(c.parent, g) END;
 		Unregister(c)
@@ -839,7 +931,7 @@ MODULE ActorCore;
 		VAR i: INTEGER; c: Context;
 	BEGIN
 		ASSERT(d = dispatcher, 20);
-		FOR i := 0 TO buckets - 1 DO
+		FOR i := 0 TO LEN(table^) - 1 DO
 			c := table[i];
 			WHILE c # NIL DO
 				IF c.parent = NIL THEN PostSys(c, stopS) END;
@@ -1052,7 +1144,7 @@ MODULE ActorCore;
 		Пост: новый актор, ребёнок parent (NIL — корня); имя — name
 		(у ребёнка — "имя родителя/name"), пустое name — "$номер";
 		первым его обработчик получит Started. *)
-		VAR c: Context; s: ARRAY 16 OF CHAR;
+		VAR c: Context; s: ARRAY 16 OF CHAR; h: INTEGER;
 	BEGIN
 		ASSERT((p # NIL) & (p.new # NIL), 20); ASSERT(p.capacity >= 0, 21);
 		ASSERT(dispatcher # NIL, 22);
@@ -1073,7 +1165,9 @@ MODULE ActorCore;
 			IF parent.first # NIL THEN parent.first.sibPrev := c END;
 			parent.first := c; INC(parent.nChildren)
 		END;
-		c.hnext := table[Hash(c.name)]; table[Hash(c.name)] := c;
+		IF live >= 2 * LEN(table^) THEN Grow END;
+		h := Hash(c.name) MOD LEN(table^);
+		c.hnext := table[h]; table[h] := c;
 		INC(live);
 		PostSys(c, startS);
 		RETURN c
@@ -1210,6 +1304,7 @@ MODULE ActorCore;
 		node := "local";
 		NEW(started); NEW(stoppingM); NEW(stoppedM); NEW(restartingM); NEW(timeoutM);
 		NEW(startS); NEW(stopS); NEW(resumeS); NEW(restartS); NEW(newS); NEW(deadM);
+		NEW(table, bucketsMin);
 		NEW(d); SetDir(d)
 	END Init;
 

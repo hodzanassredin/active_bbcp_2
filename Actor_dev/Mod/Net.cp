@@ -20,6 +20,7 @@ MODULE Actor_devNet;
 		maxOps = 64;
 		quickSeeds = 200;	(* зёрен в обычном тесте *)
 		longSeeds = 3000;	(* зёрен в долгом прогоне Long *)
+		manyNodes = 300;	(* узлов с адресом одного имени: больше корзин таблицы адресов (256) *)
 
 		(* состояния перевода *)
 		begun = 0; withdrawn = 1; done = 2; refunding = 3; refunded = 4; failed = 5;
@@ -46,6 +47,9 @@ MODULE Actor_devNet;
 		Echo = POINTER TO RECORD (ActorCore.Actor) END;
 		Client = POINTER TO RECORD (ActorCore.Actor) END;
 		Watcher = POINTER TO RECORD (ActorCore.Actor) END;
+		Pinger = POINTER TO RECORD (ActorCore.Actor) END;	(* шлёт по просьбе и считает ответы по числу *)
+		TwoWatcher = POINTER TO RECORD (ActorCore.Actor) END;	(* следит за watchB и watchC *)
+		ManyWatcher = POINTER TO RECORD (ActorCore.Actor) END;	(* следит за manyRefs *)
 		Root = POINTER TO RECORD (ActorCore.Actor) kind: INTEGER END;
 
 		Account = POINTER TO RECORD (ActorPersist.Actor)
@@ -79,7 +83,15 @@ MODULE Actor_devNet;
 		net: ActorNetMem.Net;
 		na, nb, nc: ActorNet.Node;
 		ja, jb, jc: ActorJournal.Journal;
-		capA, capB: ARRAY 256 OF CHAR;
+		capA, capB, capC: ARRAY 256 OF CHAR;
+		pong12, pong22, pongOther: INTEGER;
+		watchB, watchC, askTo: ActorCore.Ref;
+		termB, termC, termOther: INTEGER;
+		dropB: BOOLEAN;	(* TwoWatcher по письму Tick снимает наблюдение за watchB, иначе за watchC *)
+		many: ARRAY manyNodes OF ActorNet.Node;	(* узлы, через которые достижим один актор *)
+		manyRefs: ARRAY manyNodes OF ActorCore.Ref;
+		manySeen: ARRAY manyNodes OF INTEGER;	(* Terminated адреса i *)
+		manyTerms, manyPongs: INTEGER;
 		states: ARRAY maxT OF INTEGER; nStates: INTEGER;
 		crashAt, crashNode, point: INTEGER; dropAll: BOOLEAN;	(* падение в заданной точке саги *)
 		seed: LONGINT; trace: Trace; sagaOk: BOOLEAN; sagaMsg: ARRAY 256 OF CHAR;
@@ -251,6 +263,59 @@ MODULE Actor_devNet;
 		ELSE
 		END
 	END Receive;
+
+	PROCEDURE (a: Pinger) Receive (c: ActorCore.Context; m: Msg);
+	BEGIN
+		WITH m: Send DO c.Tell(m.to, m.m)
+		| m: Pong DO
+			IF m.n = 12 THEN INC(pong12) ELSIF m.n = 22 THEN INC(pong22) ELSE INC(pongOther) END;
+			INC(manyPongs)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewPinger (): ActorCore.Actor;
+		VAR a: Pinger;
+	BEGIN
+		NEW(a); RETURN a
+	END NewPinger;
+
+	PROCEDURE (w: TwoWatcher) Receive (c: ActorCore.Context; m: Msg);
+	BEGIN
+		WITH m: ActorCore.Started DO c.Watch(watchB); c.Watch(watchC)
+		| m: Tick DO IF dropB THEN c.Unwatch(watchB) ELSE c.Unwatch(watchC) END
+		| m: ActorCore.Terminated DO
+			IF m.who = watchB THEN INC(termB) ELSIF m.who = watchC THEN INC(termC) ELSE INC(termOther) END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (w: ManyWatcher) Receive (c: ActorCore.Context; m: Msg);
+		VAR i: INTEGER;
+	BEGIN
+		WITH m: ActorCore.Started DO
+			FOR i := 0 TO manyNodes - 1 DO c.Watch(manyRefs[i]) END
+		| m: Tick DO	(* чётные адреса больше не наблюдаются *)
+			FOR i := 0 TO manyNodes - 1 BY 2 DO c.Unwatch(manyRefs[i]) END
+		| m: ActorCore.Terminated DO
+			i := 0; WHILE (i < manyNodes) & (manyRefs[i] # m.who) DO INC(i) END;
+			IF i < manyNodes THEN INC(manySeen[i]) END;
+			INC(manyTerms)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewManyWatcher (): ActorCore.Actor;
+		VAR w: ManyWatcher;
+	BEGIN
+		NEW(w); RETURN w
+	END NewManyWatcher;
+
+	PROCEDURE NewTwoWatcher (): ActorCore.Actor;
+		VAR w: TwoWatcher;
+	BEGIN
+		NEW(w); RETURN w
+	END NewTwoWatcher;
 
 	(* --- счёт -------------------------------------------------------------------- *)
 
@@ -445,6 +510,301 @@ MODULE Actor_devNet;
 		t := Services.Ticks();
 		WHILE (target = NIL) & (Services.Ticks() - t <= 2000) DO Services.actionHook.Step; AsyncIO.Poll(0) END
 	END WaitTarget;
+
+	(* --- таблица удалённых адресов --------------------------------------------- *)
+
+	PROCEDURE ImportMany (from, n: INTEGER; VAR last: ActorCore.Ref): LONGINT;
+	(* Пост: узел na знает адреса "r-from" .. "r-(from+n-1)" узла nb; last —
+	   последний из них; результат — миллисекунды. *)
+		VAR i: INTEGER; t: LONGINT; d: ARRAY 16 OF CHAR; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		t := Kernel.Time();
+		FOR i := from TO from + n - 1 DO
+			Strings.IntToString(i, d);
+			cap := nb.name + "|r-" + d + "|00000000000000000000000000000000";
+			last := ActorNet.Import(na, cap)
+		END;
+		RETURN Kernel.Time() - t
+	END ImportMany;
+
+	PROCEDURE TestManyRemoteAddressesStayCheapAndSingle*;
+	(* Узел, которому пишут десятки тысяч адресов, ищет адрес отправителя на
+	   каждый кадр. Со списком адресов без корзин 3000 новых адресов при 60000
+	   известных стоили в десятки раз больше, чем первые 3000. Адрес пары
+	   (узел, имя) остаётся один и после роста таблицы. *)
+		CONST part = 3000; all = 60000;
+		VAR first, again, x: ActorCore.Ref; small, large, t: LONGINT; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		Pair(3, TRUE);
+		small := ImportMany(0, part, x);
+		cap := nb.name + "|r-0|00000000000000000000000000000000";
+		first := ActorNet.Import(na, cap);
+		t := ImportMany(part, all - part, x);
+		large := ImportMany(all, part, x);
+		again := ActorNet.Import(na, cap);
+		UnitAssert.True(first # NIL, "address parsed");
+		UnitAssert.Same(first, again, "one address for a node and a name after the table grew");
+		UnitAssert.True(x # first, "another name is another address");
+		UnitAssert.True(large <= 3 * small + 20, "a new address does not cost more with 60000 known")
+	END TestManyRemoteAddressesStayCheapAndSingle;
+
+	(* --- одно имя на двух узлах ------------------------------------------------ *)
+
+	PROCEDURE Trio;
+	(* Узлы na, nb, nc на сети с пулом; target — эхо под корнем nb. Локальный
+	   актор один на имя, поэтому «актор с тем же именем на другом узле» здесь —
+	   тот же актор, достижимый через второй узел: пропуск nc даёт адрес
+	   (nc, имя), пропуск nb — (nb, имя). *)
+		VAR s: Name;
+	BEGIN
+		Pair(3, TRUE); WaitTarget;
+		NodeName("C", s); nc := ActorNet.New(s, net, 303); ActorNetMem.Add(net, nc);
+		pong12 := 0; pong22 := 0; pongOther := 0; termB := 0; termC := 0; termOther := 0
+	END Trio;
+
+	PROCEDURE AskToBody;
+		VAR reply: Msg;
+	BEGIN
+		lastPong := 0;
+		askRes := ActorCore.Ask(askTo, NewPing(41), askMs, reply);
+		IF (reply # NIL) & (reply IS Pong) THEN lastPong := reply(Pong).n END
+	END AskToBody;
+
+	PROCEDURE TestSameNameOnTwoNodesIsTwoAddresses*;
+	(* Адреса (nb, имя) и (nc, имя) — разные Remote узла na и остаются теми же
+	   после роста таблицы; письмо по каждому идёт своему узлу. Таблица,
+	   которая сравнивает только имя, отдала бы один Remote на оба узла. *)
+		VAR rB, rC, x: ActorCore.Ref; t, recvB, recvC: LONGINT; i, wrong: INTEGER;
+			d: ARRAY 16 OF CHAR; node: Name; cap: ARRAY 256 OF CHAR;
+	BEGIN
+		Trio;
+		ActorNet.Export(nb, target, capB); ActorNet.Export(nc, target, capC);
+		rB := ActorNet.Import(na, capB); rC := ActorNet.Import(na, capC);
+		UnitAssert.True((rB # NIL) & (rC # NIL), "both parsed");
+		UnitAssert.True(rB # rC, "one name on two nodes gives two addresses");
+		UnitAssert.True(rB.node = nb.name, "the first address is on node B");
+		UnitAssert.True(rC.node = nc.name, "the second address is on node C");
+		UnitAssert.True(rB.name = rC.name, "the names are equal");
+		t := ImportMany(0, 2000, x);	(* таблица растёт: 256, 512, 1024 корзины *)
+		UnitAssert.Same(rB, ActorNet.Import(na, capB), "the address on B survives the growth");
+		UnitAssert.Same(rC, ActorNet.Import(na, capC), "the address on C survives the growth");
+		(* одно имя на 2000 узлов: в каждой корзине несколько таких адресов *)
+		wrong := 0;
+		FOR i := 0 TO 1999 DO
+			Strings.IntToString(i, d); node := "Z" + d;
+			cap := node + "|same|00000000000000000000000000000000";
+			x := ActorNet.Import(na, cap);
+			IF (x = NIL) OR (x.node # node) OR (x.name # "same") THEN INC(wrong) END
+		END;
+		UnitAssert.EqualInt(0, wrong, "the address of a name on a node is on that node");
+		askMs := 2000; recvB := nb.received; recvC := nc.received;
+		askTo := rB;
+		UnitAssert.True(Drive(AskToBody, 3000), "ask through B finished");
+		UnitAssert.EqualInt(42, lastPong, "answered through B");
+		UnitAssert.True(nb.received > recvB, "the letter went to node B");
+		UnitAssert.True(nc.received = recvC, "and not to node C");
+		Idle(50);	(* Ask снимает наблюдение за адресатом отдельным кадром: дождаться его *)
+		recvB := nb.received; askTo := rC;
+		UnitAssert.True(Drive(AskToBody, 3000), "ask through C finished");
+		UnitAssert.EqualInt(42, lastPong, "answered through C");
+		Idle(50);
+		UnitAssert.True(nc.received > recvC, "the letter went to node C");
+		UnitAssert.True(nb.received = recvB, "and not to node B");
+		UnitAssert.True((na.refused = 0) & (nb.refused = 0) & (nc.refused = 0), "nothing refused")
+	END TestSameNameOnTwoNodesIsTwoAddresses;
+
+	PROCEDURE TestReplyGoesToTheNodeOfTheSender*;
+	(* Один актор пишет эху на nb через узел na и через узел nc: эхо видит двух
+	   отправителей с одним именем на разных узлах. Ответ каждому уходит на его
+	   узел с его меткой; склеенные адреса дали бы отказ метки и один ответ. *)
+		VAR p, viaA, viaC: ActorCore.Ref; s: Send; pg: Ping; recvA, recvC: LONGINT;
+	BEGIN
+		Trio;
+		ActorNet.Export(nb, target, capB);
+		viaA := ActorNet.Import(na, capB); viaC := ActorNet.Import(nc, capB);
+		p := ActorCore.Spawn(NIL, ActorCore.NewProps(NewPinger), "");
+		recvA := na.received; recvC := nc.received;
+		NEW(s); s.to := viaA; pg := NewPing(11); s.m := pg; ActorCore.Tell(p, s);
+		NEW(s); s.to := viaC; pg := NewPing(21); s.m := pg; ActorCore.Tell(p, s);
+		UnitAssert.True(UntilInt(pong12, 1, 3000), "the reply to the sender on A came");
+		UnitAssert.True(UntilInt(pong22, 1, 3000), "the reply to the sender on C came");
+		Idle(50);
+		UnitAssert.EqualInt(1, pong12, "once"); UnitAssert.EqualInt(1, pong22, "once");
+		UnitAssert.EqualInt(0, pongOther, "no other reply");
+		UnitAssert.True(na.received = recvA + 1, "one reply frame reached node A");
+		UnitAssert.True(nc.received = recvC + 1, "one reply frame reached node C");
+		UnitAssert.True((na.refused = 0) & (nb.refused = 0) & (nc.refused = 0), "nothing refused");
+		ActorCore.StopActor(p)
+	END TestReplyGoesToTheNodeOfTheSender;
+
+	PROCEDURE ManyNodes;
+	(* Пост: many — manyNodes узлов "M<i>g<gen>" на сети; счётчики обнулены. *)
+		VAR i: INTEGER; d, g: ARRAY 16 OF CHAR; s: Name;
+	BEGIN
+		Strings.IntToString(gen, g);
+		FOR i := 0 TO manyNodes - 1 DO
+			Strings.IntToString(i, d); s := "M" + d + "g" + g;
+			many[i] := ActorNet.New(s, net, 1000 + i); ActorNetMem.Add(net, many[i]);
+			manySeen[i] := 0
+		END;
+		manyTerms := 0; manyPongs := 0
+	END ManyNodes;
+
+	PROCEDURE TestRepliesReachSendersOfOneNameOnManyNodes*;
+	(* Один актор пишет эху на nb через 300 узлов: эхо видит 300 отправителей с
+	   одним именем на разных узлах, и в корзинах таблицы адресов узла nb их по
+	   нескольку. Каждый ответ уходит на узел своего отправителя с его меткой.
+	   Таблица, которая сравнивает в корзине только имя, склеила бы отправителей
+	   одной корзины: ответ ушёл бы чужому узлу с чужой меткой и был бы отвергнут. *)
+		VAR p, via: ActorCore.Ref; s: Send; pg: Ping; i, wrong: INTEGER; refused: LONGINT;
+	BEGIN
+		Pair(3, TRUE); WaitTarget; ManyNodes;
+		ActorNet.Export(nb, target, capB);
+		p := ActorCore.Spawn(NIL, ActorCore.NewProps(NewPinger), "");
+		FOR i := 0 TO manyNodes - 1 DO
+			via := ActorNet.Import(many[i], capB);
+			NEW(s); s.to := via; pg := NewPing(100 + i); s.m := pg; ActorCore.Tell(p, s)
+		END;
+		UnitAssert.True(UntilInt(manyPongs, manyNodes, 20000), "a reply for every sender");
+		Idle(100);
+		UnitAssert.EqualInt(manyNodes, manyPongs, "one reply for every sender");
+		wrong := 0; refused := nb.refused;
+		FOR i := 0 TO manyNodes - 1 DO
+			IF many[i].received # 1 THEN INC(wrong) END;
+			refused := refused + many[i].refused
+		END;
+		UnitAssert.EqualInt(0, wrong, "one reply frame reached the node of each sender");
+		UnitAssert.True(refused = 0, "nothing refused");
+		ActorCore.StopActor(p)
+	END TestRepliesReachSendersOfOneNameOnManyNodes;
+
+	PROCEDURE ManyWatch (drop: BOOLEAN);
+	(* Наблюдатель на na следит за адресами эха на 300 узлах; drop — затем
+	   снимает наблюдение за чётными. Эхо остановлено. *)
+		VAR i: INTEGER; w, echo: ActorCore.Ref; cap: ARRAY 256 OF CHAR; t: Tick; wrong, want: INTEGER;
+	BEGIN
+		Pair(3, TRUE); WaitTarget; ManyNodes; echo := target;
+		wrong := 0;
+		FOR i := 0 TO manyNodes - 1 DO
+			ActorNet.Export(many[i], echo, cap); manyRefs[i] := ActorNet.Import(na, cap);
+			IF (manyRefs[i] = NIL) OR (manyRefs[i].node # many[i].name) THEN INC(wrong) END
+		END;
+		UnitAssert.EqualInt(0, wrong, "the address through a node is on that node");
+		w := ActorCore.Spawn(NIL, ActorCore.NewProps(NewManyWatcher), "");
+		Idle(200);
+		want := manyNodes;
+		IF drop THEN NEW(t); ActorCore.Tell(w, t); Idle(200); want := manyNodes DIV 2 END;
+		ActorCore.StopActor(echo);
+		UnitAssert.True(UntilInt(manyTerms, want, 20000), "a Terminated for every watched address");
+		Idle(200);
+		wrong := 0;
+		FOR i := 0 TO manyNodes - 1 DO
+			IF drop & ~ODD(i) THEN
+				IF manySeen[i] # 0 THEN INC(wrong) END
+			ELSIF manySeen[i] # 1 THEN INC(wrong)
+			END
+		END;
+		UnitAssert.EqualInt(0, wrong, "the term of a node ends the address on that node, once");
+		UnitAssert.EqualInt(want, manyTerms, "no other Terminated");
+		UnitAssert.True(na.refused = 0, "no term refused");
+		ActorCore.StopActor(w)
+	END ManyWatch;
+
+	PROCEDURE TestTermOfEachOfManyNodesEndsItsOwnAddress*;
+	(* Один актор достижим через 300 узлов; его остановка даёт наблюдателю по
+	   одному Terminated на адрес каждого узла. *)
+	BEGIN
+		ManyWatch(FALSE)
+	END TestTermOfEachOfManyNodesEndsItsOwnAddress;
+
+	PROCEDURE TestTermOfANodeLeavesUnwatchedAddressesOfTheName*;
+	(* Наблюдение за адресами чётных узлов снято: концы приходят только от
+	   нечётных и завершают только их адреса, хотя имя у всех одно. *)
+	BEGIN
+		ManyWatch(TRUE)
+	END TestTermOfANodeLeavesUnwatchedAddressesOfTheName;
+
+	PROCEDURE TwoWatch (drop: BOOLEAN; OUT w: ActorCore.Ref);
+	(* Наблюдатель на na следит за адресами эха на nb и на nc. *)
+		VAR t: Tick;
+	BEGIN
+		Trio;
+		ActorNet.Export(nb, target, capB); ActorNet.Export(nc, target, capC);
+		watchB := ActorNet.Import(na, capB); watchC := ActorNet.Import(na, capC);
+		w := ActorCore.Spawn(NIL, ActorCore.NewProps(NewTwoWatcher), "");
+		Idle(100);
+		IF drop THEN NEW(t); ActorCore.Tell(w, t); Idle(100) END
+	END TwoWatch;
+
+	PROCEDURE TestTermOfEachNodeEndsItsOwnAddress*;
+	(* Остановка эха: узел nb шлёт конец адреса (nb, имя), узел nc — (nc, имя);
+	   наблюдатель получает по одному Terminated на каждый адрес. *)
+		VAR w, echo: ActorCore.Ref;
+	BEGIN
+		TwoWatch(FALSE, w); echo := target;
+		UnitAssert.EqualInt(0, termB + termC, "alive");
+		ActorCore.StopActor(echo);
+		UnitAssert.True(UntilInt(termB, 1, 3000), "the address on B ended");
+		UnitAssert.True(UntilInt(termC, 1, 3000), "the address on C ended");
+		Idle(50);
+		UnitAssert.EqualInt(1, termB, "once"); UnitAssert.EqualInt(1, termC, "once");
+		UnitAssert.EqualInt(0, termOther, "no other Terminated");
+		UnitAssert.True(na.refused = 0, "no term refused");
+		ActorCore.StopActor(w)
+	END TestTermOfEachNodeEndsItsOwnAddress;
+
+	PROCEDURE TermOfOne (b: BOOLEAN);
+	(* Наблюдение за одним из двух адресов снято: конец приходит только от
+	   другого узла и завершает только его адрес. *)
+		VAR w, echo: ActorCore.Ref;
+	BEGIN
+		dropB := b; TwoWatch(TRUE, w); echo := target;
+		ActorCore.StopActor(echo);
+		IF b THEN
+			UnitAssert.True(UntilInt(termC, 1, 3000), "the term from C ended the address on C");
+			Idle(100);
+			UnitAssert.EqualInt(0, termB, "and not the address on B")
+		ELSE
+			UnitAssert.True(UntilInt(termB, 1, 3000), "the term from B ended the address on B");
+			Idle(100);
+			UnitAssert.EqualInt(0, termC, "and not the address on C")
+		END;
+		UnitAssert.EqualInt(1, termB + termC, "one Terminated");
+		UnitAssert.EqualInt(0, termOther, "no other Terminated");
+		UnitAssert.True(na.refused = 0, "no term refused");
+		ActorCore.StopActor(w)
+	END TermOfOne;
+
+	PROCEDURE TestTermFromCLeavesAddressOnB*;
+	BEGIN
+		TermOfOne(TRUE)
+	END TestTermFromCLeavesAddressOnB;
+
+	PROCEDURE TestTermFromBLeavesAddressOnC*;
+	BEGIN
+		TermOfOne(FALSE)
+	END TestTermFromBLeavesAddressOnC;
+
+	PROCEDURE TestNodeDownForgetsRemoteAddresses*;
+	(* Узел с выросшей таблицей удалённых адресов падает и поднимается: память
+	   об адресах стёрта, прежний Remote не возвращается, таблица растёт заново,
+	   и письмо по новому адресу доходит. *)
+		VAR before, after, x: ActorCore.Ref; t: LONGINT;
+	BEGIN
+		Pair(3, TRUE); WaitTarget; ActorNet.Export(nb, target, capB);
+		before := ActorNet.Import(na, capB);
+		t := ImportMany(0, 600, x);	(* больше двух на корзину при 256 корзинах: таблица удвоена *)
+		UnitAssert.Same(before, ActorNet.Import(na, capB), "known before the fall");
+		ActorNet.Down(na); ActorNet.Up(na);
+		after := ActorNet.Import(na, capB);
+		UnitAssert.True((after # NIL) & (after # before), "the node forgot the address when it fell");
+		t := ImportMany(0, 600, x);
+		UnitAssert.Same(after, ActorNet.Import(na, capB), "one address again after the table grew anew");
+		askMs := 2000; askTo := after;
+		UnitAssert.True(Drive(AskToBody, 3000), "ask finished");
+		UnitAssert.EqualInt(ActorCore.ok, askRes, "ask through the new address");
+		UnitAssert.EqualInt(42, lastPong, "answered")
+	END TestNodeDownForgetsRemoteAddresses;
 
 	(* --- Ask через узел ------------------------------------------------------- *)
 

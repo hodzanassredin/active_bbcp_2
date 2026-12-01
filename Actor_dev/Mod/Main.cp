@@ -34,6 +34,11 @@ MODULE Actor_devMain;
 		Sup = POINTER TO RECORD (ActorCore.Actor) END;
 		Top = POINTER TO RECORD (ActorCore.Actor) END;
 		Watcher = POINTER TO RECORD (ActorCore.Actor) END;
+		CrowdWatcher = POINTER TO RECORD (ActorCore.Actor) END;
+		Fan = POINTER TO RECORD (ActorCore.Actor) i: INTEGER END;	(* один из многих наблюдателей fanTarget *)
+		Rewatch = POINTER TO RECORD (Msg) END;
+		Drop = POINTER TO RECORD (Msg) END;
+		Cut = POINTER TO RECORD (Msg) END;
 		SelfAsker = POINTER TO RECORD (ActorCore.Actor) END;
 		TestStrategy = POINTER TO RECORD (ActorCore.Strategy)
 			napMs, d42, dOther: INTEGER
@@ -61,6 +66,13 @@ MODULE Actor_devMain;
 		factoryTrap: BOOLEAN;	(* фабрика в задаче трапует 43 *)
 		watchTwice, unwatch: BOOLEAN;	(* режим наблюдателя *)
 		terms: INTEGER;	(* сколько Terminated получил наблюдатель *)
+		crowd: POINTER TO ARRAY OF ActorCore.Ref;	(* за кем следит наблюдатель многих *)
+		crowdSeen: POINTER TO ARRAY OF INTEGER;	(* сколько Terminated пришло от crowd[i] *)
+		crowdTerms: INTEGER;
+		crowdCut: BOOLEAN;	(* наблюдатель многих обработал Cut *)
+		fanTarget: ActorCore.Ref;
+		fanSeen: POINTER TO ARRAY OF INTEGER;	(* сколько Terminated получил наблюдатель i *)
+		fanNext, fanStarted, fanDone: INTEGER;
 		napTask: Tasks.Task;	(* задача, исполнявшая последний Nap *)
 		midProps: ActorCore.Props;
 		behA: BehA; behB: BehB;
@@ -640,6 +652,44 @@ MODULE Actor_devMain;
 		UnitAssert.Same(NIL, ActorCore.dir.Lookup(ActorCore.node, "lookup-me"), "stopped actor leaves the directory")
 	END TestLookupLocalName;
 
+	PROCEDURE DirName (i: INTEGER; OUT name: ActorCore.Name);
+		VAR d: ARRAY 16 OF CHAR;
+	BEGIN
+		Strings.IntToString(i, d); name := "dir-" + d
+	END DirName;
+
+	PROCEDURE TestDirectoryGrowsAndKeepsNames*;
+	(* 20000 имён — больше двух на корзину начального каталога (4096 корзин):
+	   каталог растёт дважды. Каждое имя находится и после роста, остановленное
+	   уходит из выросшего каталога, остальные остаются. *)
+		CONST n = 20000;
+		VAR refs: POINTER TO ARRAY OF ActorCore.Ref; p: ActorCore.Props; i, wrong, left, lost: INTEGER;
+			name: ActorCore.Name;
+	BEGIN
+		NEW(refs, n); p := ActorCore.NewProps(NewSilent);
+		FOR i := 0 TO n - 1 DO DirName(i, name); refs[i] := ActorCore.Spawn(NIL, p, name) END;
+		wrong := 0;
+		FOR i := 0 TO n - 1 DO
+			DirName(i, name);
+			IF ActorCore.dir.Lookup(ActorCore.node, name) # refs[i] THEN INC(wrong) END
+		END;
+		UnitAssert.EqualInt(0, wrong, "every name is found after the directory grew");
+		UnitAssert.Same(NIL, ActorCore.dir.Lookup(ActorCore.node, "dir-20000"), "unknown name is not found");
+		FOR i := 0 TO n - 1 BY 2 DO ActorCore.StopActor(refs[i]) END;
+		UnitAssert.True(UntilStopped(refs[n - 2], 20000), "stopped");
+		Idle(50);
+		left := 0; lost := 0;
+		FOR i := 0 TO n - 1 DO
+			DirName(i, name);
+			IF ODD(i) THEN
+				IF ActorCore.dir.Lookup(ActorCore.node, name) # refs[i] THEN INC(lost) END
+			ELSIF ActorCore.dir.Lookup(ActorCore.node, name) # NIL THEN INC(left)
+			END
+		END;
+		UnitAssert.EqualInt(0, left, "stopped actors leave the grown directory");
+		UnitAssert.EqualInt(0, lost, "the others stay")
+	END TestDirectoryGrowsAndKeepsNames;
+
 	(* --- отмена исполнителя в шагах жизненного цикла и надзора ------------ *)
 
 	PROCEDURE RestartPool;
@@ -759,6 +809,176 @@ MODULE Actor_devMain;
 		Idle(30);
 		UnitAssert.EqualInt(1, terms, "one Terminated for two Watch")
 	END TestWatchTwiceGivesOneTerminated;
+
+	PROCEDURE (w: CrowdWatcher) Receive (c: ActorCore.Context; m: Msg);
+		VAR i, res: INTEGER; d: ARRAY 16 OF CHAR;
+	BEGIN
+		WITH m: ActorCore.Started DO
+			FOR i := 0 TO LEN(crowd^) - 1 DO c.Watch(crowd[i]) END;
+			FOR i := 0 TO LEN(crowd^) - 1 DO c.Watch(crowd[i]) END;
+			FOR i := 0 TO LEN(crowd^) - 1 BY 10 DO c.Unwatch(crowd[i]) END
+		| m: ActorCore.Terminated DO
+			Strings.Extract(m.who.name, 3, 12, d); Strings.StringToInt(d, i, res);
+			IF (res = 0) & (i >= 0) & (i < LEN(crowd^)) & (crowd[i] = m.who) THEN INC(crowdSeen[i]) END;
+			INC(crowdTerms)
+		| m: Cut DO
+			(* каждый четвёртый остановлен, и его Terminated уже ждёт в ящике; затем наблюдение снято *)
+			FOR i := 0 TO LEN(crowd^) - 1 BY 4 DO ActorCore.StopActor(crowd[i]) END;
+			FOR i := 0 TO LEN(crowd^) - 1 BY 4 DO
+				res := 0; WHILE ~Stopped(crowd[i]) & (res < 5000) DO Tasks.Sleep(1); INC(res) END
+			END;
+			Tasks.Sleep(20);
+			FOR i := 0 TO LEN(crowd^) - 1 BY 4 DO c.Unwatch(crowd[i]) END;
+			FOR i := 1 TO LEN(crowd^) - 1 BY 4 DO c.Unwatch(crowd[i]); c.Watch(crowd[i]) END;
+			crowdCut := TRUE
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewCrowdWatcher (): ActorCore.Actor;
+		VAR w: CrowdWatcher;
+	BEGIN
+		NEW(w); RETURN w
+	END NewCrowdWatcher;
+
+	PROCEDURE TestWatcherOfManyGetsEachTerminatedOnce*;
+	(* Наблюдатель следит за 3000 акторами — больше, чем держит список набора
+	   наблюдения, и набор несколько раз растёт. Каждый Watch повторён, каждый
+	   десятый актор снят Unwatch. После остановки всех наблюдатель получает по
+	   одному Terminated от каждого оставшегося и ни одного от снятых. *)
+		CONST n = 3000;
+		VAR p: ActorCore.Props; i, once, wrong: INTEGER; name: ActorCore.Name; d: ARRAY 16 OF CHAR;
+			w: ActorCore.Ref;
+	BEGIN
+		NEW(crowd, n); NEW(crowdSeen, n); crowdTerms := 0; p := ActorCore.NewProps(NewSilent);
+		FOR i := 0 TO n - 1 DO
+			Strings.IntToString(i, d); name := "cw-" + d; crowd[i] := ActorCore.Spawn(NIL, p, name)
+		END;
+		w := ActorCore.Spawn(NIL, ActorCore.NewProps(NewCrowdWatcher), "");
+		Idle(50);
+		FOR i := 0 TO n - 1 DO ActorCore.StopActor(crowd[i]) END;
+		UnitAssert.True(UntilInt(crowdTerms, n - n DIV 10, 20000), "a Terminated from every watched actor");
+		Idle(50);
+		once := 0; wrong := 0;
+		FOR i := 0 TO n - 1 DO
+			IF i MOD 10 = 0 THEN
+				IF crowdSeen[i] # 0 THEN INC(wrong) END
+			ELSIF crowdSeen[i] = 1 THEN INC(once)
+			ELSE INC(wrong)
+			END
+		END;
+		UnitAssert.EqualInt(n - n DIV 10, once, "one Terminated for each watched actor");
+		UnitAssert.EqualInt(0, wrong, "none after Unwatch and none twice");
+		UnitAssert.EqualInt(n - n DIV 10, crowdTerms, "no other Terminated");
+		ActorCore.StopActor(w)
+	END TestWatcherOfManyGetsEachTerminatedOnce;
+
+	PROCEDURE SpawnCrowd (n: INTEGER);
+	(* Пост: crowd — n акторов "cw-0" .. "cw-(n-1)", счётчики наблюдателя многих обнулены. *)
+		VAR p: ActorCore.Props; i: INTEGER; name: ActorCore.Name; d: ARRAY 16 OF CHAR;
+	BEGIN
+		NEW(crowd, n); NEW(crowdSeen, n); crowdTerms := 0; crowdCut := FALSE; p := ActorCore.NewProps(NewSilent);
+		FOR i := 0 TO n - 1 DO
+			Strings.IntToString(i, d); name := "cw-" + d; crowd[i] := ActorCore.Spawn(NIL, p, name)
+		END
+	END SpawnCrowd;
+
+	PROCEDURE TestUnwatchOfManyDropsTerminatedAlreadySent*;
+	(* Наблюдатель следит за 250 акторами: набор наблюдения лежит в корзинах, в
+	   корзине по несколько записей. Каждый четвёртый остановлен, его Terminated
+	   уже в ящике наблюдателя, и только потом наблюдение снято: обработчик его
+	   не получает. Каждый четвёртый со сдвигом снят и взят под наблюдение снова:
+	   его Terminated приходит один раз. Запись, оставшаяся в корзине после
+	   снятия, дала бы и то Terminated, которое снято. *)
+		CONST n = 250;
+		VAR i, wrong, once, want: INTEGER; w: ActorCore.Ref; cut: Cut;
+	BEGIN
+		SpawnCrowd(n);
+		want := 0;	(* наблюдатель сам снимает каждого десятого в Started *)
+		FOR i := 0 TO n - 1 DO IF (i MOD 4 # 0) & (i MOD 10 # 0) THEN INC(want) END END;
+		w := ActorCore.Spawn(NIL, ActorCore.NewProps(NewCrowdWatcher), "");
+		Idle(50);
+		NEW(cut); ActorCore.Tell(w, cut);
+		UnitAssert.True(Until(crowdCut, 20000), "the watcher stopped and unwatched every fourth actor");
+		Idle(100);
+		UnitAssert.EqualInt(0, crowdTerms, "no Terminated from an actor unwatched after it stopped");
+		FOR i := 0 TO n - 1 DO ActorCore.StopActor(crowd[i]) END;
+		UnitAssert.True(UntilInt(crowdTerms, want, 20000), "a Terminated from every actor still watched");
+		Idle(100);
+		wrong := 0; once := 0;
+		FOR i := 0 TO n - 1 DO
+			IF (i MOD 4 = 0) OR (i MOD 10 = 0) THEN	(* снят *)
+				IF crowdSeen[i] # 0 THEN INC(wrong) END
+			ELSIF crowdSeen[i] = 1 THEN INC(once)
+			ELSE INC(wrong)
+			END
+		END;
+		UnitAssert.EqualInt(0, wrong, "none from the unwatched, one from each watched again or still");
+		UnitAssert.EqualInt(want, once, "one Terminated for each actor still watched");
+		UnitAssert.EqualInt(want, crowdTerms, "no other Terminated");
+		ActorCore.StopActor(w)
+	END TestUnwatchOfManyDropsTerminatedAlreadySent;
+
+	PROCEDURE (f: Fan) Receive (c: ActorCore.Context; m: Msg);
+	BEGIN
+		WITH m: ActorCore.Started DO c.Watch(fanTarget); INC(fanStarted)
+		| m: Rewatch DO c.Unwatch(fanTarget); c.Watch(fanTarget); INC(fanDone)
+		| m: Drop DO c.Unwatch(fanTarget); INC(fanDone)
+		| m: ActorCore.Terminated DO IF m.who = fanTarget THEN INC(fanSeen[f.i]) END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE NewFan (): ActorCore.Actor;
+		VAR f: Fan;
+	BEGIN
+		NEW(f); f.i := fanNext; INC(fanNext); RETURN f
+	END NewFan;
+
+	PROCEDURE FanAsks;
+	(* 30 вопросов без ответа: каждый добавляет и снимает наблюдателя fanTarget. *)
+		VAR i: INTEGER; r: Msg;
+	BEGIN
+		FOR i := 1 TO 30 DO IF ActorCore.Ask(fanTarget, get, 2, r) = ActorCore.ok THEN END END
+	END FanAsks;
+
+	PROCEDURE TestManyWatchersUnwatchAndWatchAgain*;
+	(* За одним актором следят 250 наблюдателей: его набор наблюдателей лежит в
+	   корзинах. Треть снимает наблюдение и берёт снова, треть только снимает,
+	   между ними идут Ask, которые добавляют и снимают свой адрес ответа. После
+	   остановки актора Terminated получают по одному разу все, кроме снявших.
+	   Запись, оставшаяся в корзине после снятия, не дала бы взять наблюдение
+	   снова: Watch нашёл бы её и счёл, что наблюдатель уже записан. *)
+		CONST n = 250;
+		VAR fans: POINTER TO ARRAY OF ActorCore.Ref; p: ActorCore.Props; i, wrong: INTEGER;
+			rw: Rewatch; dr: Drop;
+	BEGIN
+		fanTarget := ActorCore.Spawn(NIL, ActorCore.NewProps(NewSilent), "");
+		NEW(fans, n); NEW(fanSeen, n); fanNext := 0; fanStarted := 0; fanDone := 0;
+		p := ActorCore.NewProps(NewFan);
+		FOR i := 0 TO n - 1 DO fans[i] := ActorCore.Spawn(NIL, p, "") END;
+		UnitAssert.True(UntilInt(fanStarted, n, 20000), "every watcher started");
+		Idle(50);
+		NEW(rw); NEW(dr);
+		FOR i := 0 TO n - 1 BY 3 DO ActorCore.Tell(fans[i], rw) END;
+		UnitAssert.True(Drive(FanAsks, 10000), "asks finished");
+		FOR i := 1 TO n - 1 BY 3 DO ActorCore.Tell(fans[i], dr) END;
+		UnitAssert.True(UntilInt(fanDone, (n + 2) DIV 3 + (n + 1) DIV 3, 20000), "watchers changed their watch");
+		UnitAssert.True(Drive(FanAsks, 10000), "asks finished");
+		Idle(50);
+		ActorCore.StopActor(fanTarget);
+		UnitAssert.True(UntilStopped(fanTarget, 5000), "the watched actor stopped");
+		Idle(200);
+		wrong := 0;
+		FOR i := 0 TO n - 1 DO
+			IF i MOD 3 = 1 THEN
+				IF fanSeen[i] # 0 THEN INC(wrong) END
+			ELSIF fanSeen[i] # 1 THEN INC(wrong)
+			END
+		END;
+		UnitAssert.EqualInt(0, wrong, "one Terminated for each watcher, none for those that unwatched");
+		FOR i := 0 TO n - 1 DO ActorCore.StopActor(fans[i]) END
+	END TestManyWatchersUnwatchAndWatchAgain;
 
 	PROCEDURE TestUnwatchGivesNoTerminated*;
 	BEGIN
