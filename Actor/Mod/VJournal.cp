@@ -175,6 +175,14 @@ MODULE ActorVJournal;
 		IF a # 0 THEN r := Libc.munmap(a, bytes) END
 	END Unmap;
 
+	PROCEDURE Off (i, unit: INTEGER): S.ADDRESS;
+	(* i * unit в разрядности адреса: в INTEGER произведение переполняется у
+	   таблиц больше 2 ГБ (трап 203 у 67 млн ключей, найден tools/stress-vants.sh) *)
+		VAR a: S.ADDRESS;
+	BEGIN
+		a := i; RETURN a * unit
+	END Off;
+
 	PROCEDURE Pages (n, unit: INTEGER): S.ADDRESS;
 		VAR b: S.ADDRESS;
 	BEGIN
@@ -227,7 +235,7 @@ MODULE ActorVJournal;
 
 	PROCEDURE FAt (st: FileStore; p: INTEGER): FE;
 	BEGIN
-		RETURN S.VAL(FE, st.tab + p * SIZE(FRec))
+		RETURN S.VAL(FE, st.tab + Off(p, SIZE(FRec)))
 	END FAt;
 
 	PROCEDURE Find (st: FileStore; kind: INTEGER; key: LONGINT; OUT p: INTEGER): BOOLEAN;
@@ -251,7 +259,7 @@ MODULE ActorVJournal;
 		IF t = 0 THEN st.cap := ocap; RETURN FALSE END;
 		st.tab := t;
 		FOR i := 0 TO ocap - 1 DO
-			e := S.VAL(FE, old + i * SIZE(FRec));
+			e := S.VAL(FE, old + Off(i, SIZE(FRec)));
 			IF e.kind # 0 THEN IF Find(st, e.kind, e.key, p) THEN END; FAt(st, p)^ := e^ END
 		END;
 		Unmap(old, Pages(ocap, SIZE(FRec)));
@@ -260,11 +268,14 @@ MODULE ActorVJournal;
 
 	PROCEDURE Remember (st: FileStore; kind: INTEGER; key, off: LONGINT; len: INTEGER): BOOLEAN;
 	(* указатель: (kind, key) -> off, len; len < 0 — удалить *)
-		VAR p, j, h: INTEGER; e, f: FE; i: INTEGER;
+		VAR p, j, h, ol: INTEGER; e, f: FE; i: INTEGER;
 	BEGIN
 		IF (2 * (st.count + 1) > st.cap) & ~GrowTab(st) THEN RETURN FALSE END;
 		IF Find(st, kind, key, p) THEN
-			e := FAt(st, p); DEC(st.bytes, e.len); INC(st.garbage, head + Pad(e.len));
+			(* len — последнее поле записи: параметром или в LONGINT компилятор amd64
+			   читает его 8 байтами, у последней записи таблицы — за краем отображения
+			   (трап 203, найден tools/stress-vants.sh); поэтому через локальную *)
+			e := FAt(st, p); ol := e.len; DEC(st.bytes, ol); INC(st.garbage, head + Pad(ol));
 			IF len < 0 THEN	(* удаление сдвигом назад *)
 				INC(st.garbage, head); DEC(st.count);
 				i := p; j := p;
@@ -396,7 +407,7 @@ MODULE ActorVJournal;
 	(** Перепись живых записей в новый файл (путь + ".new"), fsync, rename
 		поверх старого, если брошенных байт не меньше minGarbage и не меньше
 		живых (иначе ничего). Пост: FALSE — ошибка ввода-вывода, прежний файл цел. *)
-		VAR tmp: POINTER TO ARRAY OF CHAR; fd, p, i: INTEGER; e: FE; offs: S.ADDRESS; off, x: LONGINT;
+		VAR tmp: POINTER TO ARRAY OF CHAR; fd, p, i, el, ek: INTEGER; e: FE; offs: S.ADDRESS; off, x: LONGINT;
 			s: ARRAY 512 OF CHAR; data: Bytes; okc: BOOLEAN;
 	BEGIN
 		ASSERT(st.fd >= 0, 20);
@@ -415,10 +426,11 @@ MODULE ActorVJournal;
 		WHILE okc & (p < st.cap) DO
 			e := FAt(st, p);
 			IF e.kind # 0 THEN
-				Grow(data, MAX(e.len, 1)); x := e.off;
-				okc := (e.len = 0) OR (ReadAt(st.fd, x + head, S.ADR(data[0]), e.len) = e.len);
-				okc := okc & Record(st, fd, off, e.kind, e.key, S.ADR(data[0]), e.len);
-				S.PUT(offs + p * 8, off); INC(off, head + Pad(e.len))
+				el := e.len; ek := e.kind; x := e.off;	(* в локальные: см. Remember *)
+				Grow(data, MAX(el, 1));
+				okc := (el = 0) OR (ReadAt(st.fd, x + head, S.ADR(data[0]), el) = el);
+				okc := okc & Record(st, fd, off, ek, e.key, S.ADR(data[0]), el);
+				S.PUT(offs + Off(p, 8), off); INC(off, head + Pad(el))
 			END;
 			INC(p)
 		END;
@@ -427,7 +439,7 @@ MODULE ActorVJournal;
 		IF okc & Rename(tmp, st.path) THEN
 			SyncDir(st.path);
 			Close(st.fd); st.fd := OpenFile(st.path, FALSE);
-			FOR p := 0 TO st.cap - 1 DO e := FAt(st, p); IF e.kind # 0 THEN S.GET(offs + p * 8, x); e.off := x END END;
+			FOR p := 0 TO st.cap - 1 DO e := FAt(st, p); IF e.kind # 0 THEN S.GET(offs + Off(p, 8), x); e.off := x END END;
 			st.size := off; st.garbage := 0
 		ELSE okc := FALSE; Remove(tmp)
 		END;

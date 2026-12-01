@@ -329,6 +329,14 @@ MODULE ActorVGrain;
 		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
 	END Unmap;
 
+	PROCEDURE Off (i, unit: INTEGER): S.ADDRESS;
+	(* i * unit в разрядности адреса: в INTEGER произведение переполняется у
+	   таблиц больше 2 ГБ (трап 203 у 67 млн ключей, найден tools/stress-vants.sh) *)
+		VAR a: S.ADDRESS;
+	BEGIN
+		a := i; RETURN a * unit
+	END Off;
+
 	PROCEDURE Pages (n, unit: INTEGER): S.ADDRESS;
 		VAR b: S.ADDRESS;
 	BEGIN
@@ -410,7 +418,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE StAt (st: MemStore; p: INTEGER): SE;
 	BEGIN
-		RETURN S.VAL(SE, st.tab + p * SIZE(StRec))
+		RETURN S.VAL(SE, st.tab + Off(p, SIZE(StRec)))
 	END StAt;
 
 	PROCEDURE StFind (st: MemStore; kind: INTEGER; key: LONGINT; OUT p: INTEGER): BOOLEAN;
@@ -434,7 +442,7 @@ MODULE ActorVGrain;
 		IF t = 0 THEN st.cap := ocap; RETURN FALSE END;
 		st.tab := t;
 		FOR i := 0 TO ocap - 1 DO
-			e := S.VAL(SE, old + i * SIZE(StRec));
+			e := S.VAL(SE, old + Off(i, SIZE(StRec)));
 			IF e.type # 0 THEN
 				IF StFind(st, e.type, e.key, p) THEN END;
 				f := StAt(st, p); f^ := e^
@@ -596,7 +604,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE TAt (k: Kind; p: INTEGER): TE;
 	BEGIN
-		RETURN S.VAL(TE, k.tab + p * SIZE(TabRec))
+		RETURN S.VAL(TE, k.tab + Off(p, SIZE(TabRec)))
 	END TAt;
 
 	PROCEDURE ^ RefOf (k: Kind; i, gen: INTEGER; OUT r: ActorV.Ref);
@@ -633,7 +641,7 @@ MODULE ActorVGrain;
 		IF t = 0 THEN k.cap := ocap; RETURN FALSE END;
 		k.tab := t;
 		FOR i := 0 TO ocap - 1 DO
-			e := S.VAL(TE, old + i * SIZE(TabRec));
+			e := S.VAL(TE, old + Off(i, SIZE(TabRec)));
 			IF e.gen # 0 THEN
 				IF TFind(k, e.key, p) THEN END;
 				TAt(k, p)^ := e^
