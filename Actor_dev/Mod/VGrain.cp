@@ -39,7 +39,7 @@ MODULE Actor_devVGrain;
 		nextKey: LONGINT;
 		inAsk, afterAsk: BOOLEAN;
 
-	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 		VAR i: Info; a: Ans; q: Q; ok: BOOLEAN; x: Ans; id: INTEGER;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
@@ -58,13 +58,13 @@ MODULE Actor_devVGrain;
 		END
 	END Handle;
 
-	PROCEDURE (VAR s: OldAcc) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: OldAcc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	END Handle;
 
-	PROCEDURE (VAR s: PtrSt) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: PtrSt) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	END Handle;
 
-	PROCEDURE (VAR s: BadSt) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: BadSt) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	END Handle;
 
 	PROCEDURE (u: Up) Convert (IN old: VG.State; VAR s: VG.State): BOOLEAN;

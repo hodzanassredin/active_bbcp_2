@@ -53,7 +53,7 @@ MODULE Actor_devV;
 		m.x := x; RETURN ActorV.Tell(to, m)
 	END SendNum;
 
-	PROCEDURE (VAR s: Echo) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Echo) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR a: Ans; nm: Num; id, i: INTEGER; ok: BOOLEAN; b: BYTE; none: ActorV.Ref;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
@@ -110,7 +110,7 @@ MODULE Actor_devV;
 		s.obj := obj(Obj)
 	END Init;
 
-	PROCEDURE (VAR s: HeapSt) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: HeapSt) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
 		| m: Num DO INC(s.n, m.x); IF m.x = 13 THEN HALT(78) END

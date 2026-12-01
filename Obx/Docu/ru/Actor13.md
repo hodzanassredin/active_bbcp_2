@@ -26,7 +26,7 @@ MODULE ObxActor13;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Total;
 	BEGIN
 		WITH m: ActorV.Started DO Console.WriteStr("started"); Console.WriteLn

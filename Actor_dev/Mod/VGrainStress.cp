@@ -41,7 +41,7 @@ MODULE Actor_devVGrainStress;
 		RETURN (LONG(i) + 1) * 2862933555777941757 + 3037000493
 	END Key;
 
-	PROCEDURE (VAR s: Ant) Handle (IN self: VG.Id; VAR t: VG.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR s: Ant) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 		VAR b: Ball; id: VG.Id; ok: BOOLEAN;
 	BEGIN
 		WITH m: Tick DO INC(s.food); INC(food)

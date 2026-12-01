@@ -2802,7 +2802,7 @@ waiting and timers, and the hot path creates no heap object.
 
 - A *letter* extends `ActorV.Msg` and has no pointers. `Tell(to, m)` copies the bytes of the
   record into a *block* from a pool outside the heap (classes of 64 … 4096 bytes); `Receive` gets
-  `VAR m: Msg` right in the block and recognises the type with `WITH`. The letter type is checked
+  `IN m: Msg` right in the block and recognises the type with `WITH`. The letter type is checked
   at the first letter (or in advance with `RegisterMsg`): a pointer — `hasPointers`; the layout on
   i386 and amd64 differs — `notPortable`; larger than `maxMsg` — `tooBig`. A field of 8 bytes or
   more (`LONGINT`, `REAL`, `Ref`, a string of 8 bytes or more) must sit at an offset that is a
@@ -2849,7 +2849,7 @@ MODULE ObxActor13;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Total;
 	BEGIN
 		WITH m: ActorV.Started DO Console.WriteStr("started"); Console.WriteLn
@@ -2941,7 +2941,7 @@ MODULE ObxActor14;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; IN m: ActorV.Msg);
 		VAR ans: Answer;
 	BEGIN
 		WITH m: ActorV.Started DO Say("up, sum = ", a.sum)

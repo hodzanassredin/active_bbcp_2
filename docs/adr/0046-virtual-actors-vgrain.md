@@ -123,3 +123,5 @@
 `Actor_devVGrain` (20 тестов, порчи — `docs/current-tasks.md`); `Actor_devVGrainStress`,
 `tools/stress-vgrain.sh`; `docs/measurements.md`, раздел 24; `System/Mod/Stores.cp`
 (`ReadVersion`, `TurnIntoAlien`).
+
+Изменено 01.12.2026 (решение владельца): письмо в `Handle` — `IN m: ActorV.Msg` (только чтение), а не `VAR`.

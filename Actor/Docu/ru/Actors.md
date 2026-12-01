@@ -2721,7 +2721,7 @@ END ActorDense.
 на горячем пути нет ни одного объекта кучи.
 
 - *Письмо* — расширение `ActorV.Msg` без указателей. `Tell(to, m)` копирует байты записи в *блок*
-  из пула вне кучи (классы 64 … 4096 байт); `Receive` получает `VAR m: Msg` прямо в блоке, тип
+  из пула вне кучи (классы 64 … 4096 байт); `Receive` получает `IN m: Msg` прямо в блоке, тип
   узнаётся охраной `WITH`. Тип письма проверяется при первом письме (или заранее `RegisterMsg`):
   указатель — `hasPointers`; раскладка на i386 и amd64 расходится — `notPortable`; больше
   `maxMsg` — `tooBig`. Поле от 8 байт (`LONGINT`, `REAL`, `Ref`, строка от 8 байт) должно стоять на
@@ -2766,7 +2766,7 @@ MODULE ObxActor13;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
+	PROCEDURE (VAR c: Counter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Total;
 	BEGIN
 		WITH m: ActorV.Started DO Console.WriteStr("started"); Console.WriteLn
@@ -2854,7 +2854,7 @@ MODULE ObxActor14;
 		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
 	END Say;
 
-	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; IN m: ActorV.Msg);
 		VAR ans: Answer;
 	BEGIN
 		WITH m: ActorV.Started DO Say("up, sum = ", a.sum)

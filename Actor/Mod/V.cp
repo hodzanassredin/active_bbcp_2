@@ -203,7 +203,7 @@ MODULE ActorV;
 
 		runner: Runner; scheduled: BOOLEAN;
 
-	PROCEDURE (VAR s: State) Receive* (IN self: Ref; VAR m: Msg), NEW, ABSTRACT;
+	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма; m лежит в блоке и действует до возврата. Из
 		Receive можно звать всё, кроме Run (трап 22). *)
 
@@ -1388,7 +1388,7 @@ MODULE ActorV;
 
 	(* --- исполнитель ----------------------------------------------------------------- *)
 
-	PROCEDURE Deliver (VAR s: State; IN self: Ref; VAR m: Msg);
+	PROCEDURE Deliver (VAR s: State; IN self: Ref; IN m: Msg);
 	BEGIN
 		s.Receive(self, m)
 	END Deliver;
