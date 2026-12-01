@@ -2799,3 +2799,96 @@ END ObxActor13.
 ```
 
 Вывод — как на странице [ObxActor13](../../../Obx/Docu/ru/Actor13.md).
+
+## 18. Виртуальные акторы без выделений (опытное)
+
+Модуль `ActorVGrain` опытный: интерфейс не согласован с владельцем и может измениться (план —
+`docs/vactors-plan.md`, шаг 3; решение — ADR 0046; замеры — `docs/measurements.md`, раздел 24).
+
+`ActorVGrain` — виртуальные акторы поверх `ActorV` (раздел 17) на одном процессе: адрес — вид и
+ключ, актора нет, пока ему не написали, простаивающий выгружается снимком и поднимается следующим
+письмом.
+
+- *Адрес* `Id` — вид и ключ `LONGINT`, 16 байт; его можно класть в письма. `IdOf(k, key, id)`;
+  строку в ключ превращает `KeyOf` (FNV-1a 64; разные строки могут совпасть, вероятность
+  ~n²/2⁶⁵).
+- *Состояние* — две записи без указателей. Сохраняемая — расширение `ActorVGrain.State` с методом
+  `Handle(self, t, m)`; она уходит в снимок копией байтов. Временная — расширение `Temp` (или
+  `NoTemp`): в снимок не идёт, после каждого подъёма — нули. Указатель в любой из них или
+  раскладка, разная на i386 и amd64, — отказ `RegisterKind`.
+- *Подъём*: `Tell(id, m)` неподнятому ключу читает снимок из хранилища, занимает ячейку `ActorV` и
+  кладёт письмо; первым придёт `ActorV.Started` — состояние уже поднято.
+- *Выгрузка*: `SetIdle(k, n)`; `Tick(k, max)` — проход по ячейкам вида: актор без писем в ящике,
+  не получавший писем `n` проходов, пишет снимок и останавливается (`Stopping` придёт ему
+  последним; изменения в нём в снимок не попадают). `Passivate(id)` — сразу. Вид с
+  `store = NIL` — «без журнала»: выгрузка его просто забывает.
+- *Снимок* — заголовок (номер имени типа по словарю хранилища, версия `SetVersion`, длина) и байты.
+  Версия другая — перевод `AddConverter(k, версия, образец старого типа, Converter)`; перевода нет
+  или имя типа чужое — актор «чужой»: письмо отвергается (`lastRes = alien`), байты в хранилище
+  остаются. Хранилище — абстрактный `Store`; `NewMemStore()` держит снимки в памяти процесса вне
+  кучи.
+- *Перезапуск* после трапа (стратегия корня `ActorV`) поднимает последний снимок.
+- *Запросы*: из обработчика — `Request(id, m, ms, rid)`, ответ — `ActorV.Reply`, тайм-аут —
+  `ActorV.Timeout`. `Ask(id, q, ms, answer)` ждёт ответа только вне `Run`; из обработчика — трап
+  `askInHandler`.
+- *Исполнитель* — тот же `ActorV.Run`.
+
+```
+MODULE ObxActor14;
+	IMPORT Console, Strings, ActorV, ActorVGrain;
+
+	TYPE
+		Deposit = RECORD (ActorV.Msg) sum: INTEGER END;
+		Balance = RECORD (ActorV.Msg) END;
+		Answer = RECORD (ActorV.Msg) sum, seen: INTEGER END;
+
+		Account = RECORD (ActorVGrain.State) sum, deposits: INTEGER END;
+		Cache = RECORD (ActorVGrain.Temp) seen: INTEGER END;
+
+	VAR
+		accounts: ActorVGrain.Kind;
+
+	PROCEDURE Say (IN s: ARRAY OF CHAR; n: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
+	END Say;
+
+	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+		VAR ans: Answer;
+	BEGIN
+		WITH m: ActorV.Started DO Say("up, sum = ", a.sum)
+		| m: Deposit DO INC(a.sum, m.sum); INC(a.deposits); INC(t(Cache).seen)
+		| m: Balance DO ans.sum := a.sum; ans.seen := t(Cache).seen; IF ActorV.Reply(ans) THEN END
+		| m: ActorV.Stopping DO Say("down, sum = ", a.sum)
+		ELSE
+		END
+	END Handle;
+
+	PROCEDURE Show (IN who: ActorVGrain.Id);
+		VAR q: Balance; ans: Answer;
+	BEGIN
+		ASSERT(ActorVGrain.Ask(who, q, 1000, ans), 100);
+		Say("balance = ", ans.sum); Say("deposits since up = ", ans.seen)
+	END Show;
+
+	PROCEDURE Do*;
+		VAR sample: Account; cache: Cache; alice: ActorVGrain.Id; d: Deposit; res, n, k: INTEGER;
+	BEGIN
+		ActorVGrain.RegisterKind("account", sample, cache, ActorVGrain.NewMemStore(), accounts, res);
+		ActorVGrain.SetIdle(accounts, 1);
+		ActorVGrain.IdOf(accounts, ActorVGrain.KeyOf("alice"), alice);
+		d.sum := 10; ASSERT(ActorVGrain.Tell(alice, d), 101);
+		d.sum := 5; ASSERT(ActorVGrain.Tell(alice, d), 102);
+		n := ActorV.Run(-1);
+		Show(alice);
+		k := ActorVGrain.Tick(accounts, -1);
+		n := ActorV.Run(-1);
+		Say("passivated: ", k);
+		Show(alice)
+	END Do;
+
+END ObxActor14.
+```
+
+Вывод — как на странице [ObxActor14](../../../Obx/Docu/ru/Actor14.md).

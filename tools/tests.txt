@@ -60,6 +60,8 @@ Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec
 Actor_devDense|proc|300|ActorDense
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
 Actor_devV|proc|300|ActorV
+# Виртуальные акторы ActorVGrain поверх ActorV (опытный модуль): подъём, выгрузка, снимок с версией, «чужие».
+Actor_devVGrain|proc|300|ActorV ActorVGrain
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.

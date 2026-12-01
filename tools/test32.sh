@@ -69,7 +69,7 @@ Async_devEvents
 Actor_devMain Actor_devRouter Actor_devEvent Actor_devPersist Actor_devNet Actor_devGrain
 Actor_devReliable Actor_devBounded Actor_devTls Raft_devSim Raft_devNode Raft_devMembership Raft_devGrain
 Raft_devGrainJournal Raft_devJournal Raft_devPersist
-Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV'
+Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVGrain'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {

@@ -553,6 +553,18 @@ MODULE ActorV;
 		res := ok
 	END Check;
 
+	PROCEDURE CheckRecord* (IN sample: ANYREC; OUT res: INTEGER);
+	(** Проверка записи, которая хранится или ходит байтами (состояние
+		виртуального актора, ActorVGrain): нет указателей и процедур,
+		раскладка i386 = amd64 и равна настоящей. Размер не ограничен.
+		Пост: res = ok, hasPointers или notPortable (подсказка — hint). *)
+		VAR t: Kernel.Type;
+	BEGIN
+		t := Kernel.TypeOf(sample);
+		Check(t, res);
+		IF res = tooBig THEN res := ok END
+	END CheckRecord;
+
 	PROCEDURE Learn (t: Kernel.Type; OUT res: INTEGER): INTEGER;
 	(* Пост: номер типа (новый или прежний) или 0 и res — причина отказа. *)
 		VAR n, i, g: INTEGER; mt: MsgType; nt: MsgTypes; map: POINTER TO ARRAY OF BOOLEAN;
@@ -1496,6 +1508,12 @@ MODULE ActorV;
 		running := FALSE;
 		RETURN runN
 	END Run;
+
+	PROCEDURE Running* (): BOOLEAN;
+	(** Пост: идёт Run (вызов из Receive или из посетителя внутри него). *)
+	BEGIN
+		RETURN running
+	END Running;
 
 	PROCEDURE Ready* (): INTEGER;
 	(** Пост: актором в очереди готовых. *)

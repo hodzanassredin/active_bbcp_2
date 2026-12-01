@@ -2882,3 +2882,100 @@ END ObxActor13.
 ```
 
 The output is on the page [ObxActor13](../../Obx/Docu/Actor13.md).
+
+## 18. Virtual actors without allocations (experimental)
+
+The module `ActorVGrain` is experimental: its interface is not agreed with the owner and may change
+(plan — `docs/vactors-plan.md`, step 3; decision — ADR 0046; measurements —
+`docs/measurements.md`, section 24).
+
+`ActorVGrain` gives virtual actors on top of `ActorV` (section 17) in one process: the address is a
+kind and a key, an actor does not exist until somebody writes to it, an idle one is passivated
+into a snapshot and activated again by the next letter.
+
+- The *address* `Id` is a kind and a `LONGINT` key, 16 bytes; it may be put into letters.
+  `IdOf(k, key, id)`; `KeyOf` turns a string into a key (FNV-1a 64; two strings may collide, with a
+  probability of about n²/2⁶⁵).
+- The *state* is two records without pointers. The kept part extends `ActorVGrain.State` and has
+  the method `Handle(self, t, m)`; it goes into the snapshot as a copy of its bytes. The transient
+  part extends `Temp` (or is `NoTemp`): it is not in the snapshot and is zero after each
+  activation. A pointer in either of them, or a layout that differs on i386 and amd64, is refused
+  by `RegisterKind`.
+- *Activation*: `Tell(id, m)` to a key that is not up reads the snapshot from the store, takes an
+  `ActorV` cell and queues the letter; the first letter is `ActorV.Started`, with the state
+  already loaded.
+- *Passivation*: `SetIdle(k, n)`; `Tick(k, max)` walks the cells of the kind: an actor with an
+  empty mailbox that got no letters for `n` passes writes its snapshot and stops (`Stopping` comes
+  last; changes made in it do not reach the snapshot). `Passivate(id)` does it at once. A kind with
+  `store = NIL` has no journal: passivation simply forgets the actor.
+- The *snapshot* is a header (the number of the type name in the store's dictionary, the version
+  `SetVersion`, the length) and the bytes. Another version is converted by
+  `AddConverter(k, version, a sample of the old type, Converter)`; without a converter, or with a
+  foreign type name, the actor is an *alien*: the letter is refused (`lastRes = alien`), the bytes
+  stay in the store. The store is the abstract `Store`; `NewMemStore()` keeps snapshots in process
+  memory outside the heap.
+- A *restart* after a trap (the root strategy of `ActorV`) loads the last snapshot again.
+- *Requests*: from a handler — `Request(id, m, ms, rid)`, the answer is `ActorV.Reply`, the timeout
+  is `ActorV.Timeout`. `Ask(id, q, ms, answer)` waits for the answer only outside `Run`; from a
+  handler it traps with `askInHandler`.
+- The *executor* is the same `ActorV.Run`.
+
+```
+MODULE ObxActor14;
+	IMPORT Console, Strings, ActorV, ActorVGrain;
+
+	TYPE
+		Deposit = RECORD (ActorV.Msg) sum: INTEGER END;
+		Balance = RECORD (ActorV.Msg) END;
+		Answer = RECORD (ActorV.Msg) sum, seen: INTEGER END;
+
+		Account = RECORD (ActorVGrain.State) sum, deposits: INTEGER END;
+		Cache = RECORD (ActorVGrain.Temp) seen: INTEGER END;
+
+	VAR
+		accounts: ActorVGrain.Kind;
+
+	PROCEDURE Say (IN s: ARRAY OF CHAR; n: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		Console.WriteStr(s); Strings.IntToString(n, d); Console.WriteStr(d); Console.WriteLn
+	END Say;
+
+	PROCEDURE (VAR a: Account) Handle (IN self: ActorVGrain.Id; VAR t: ActorVGrain.Temp; VAR m: ActorV.Msg);
+		VAR ans: Answer;
+	BEGIN
+		WITH m: ActorV.Started DO Say("up, sum = ", a.sum)
+		| m: Deposit DO INC(a.sum, m.sum); INC(a.deposits); INC(t(Cache).seen)
+		| m: Balance DO ans.sum := a.sum; ans.seen := t(Cache).seen; IF ActorV.Reply(ans) THEN END
+		| m: ActorV.Stopping DO Say("down, sum = ", a.sum)
+		ELSE
+		END
+	END Handle;
+
+	PROCEDURE Show (IN who: ActorVGrain.Id);
+		VAR q: Balance; ans: Answer;
+	BEGIN
+		ASSERT(ActorVGrain.Ask(who, q, 1000, ans), 100);
+		Say("balance = ", ans.sum); Say("deposits since up = ", ans.seen)
+	END Show;
+
+	PROCEDURE Do*;
+		VAR sample: Account; cache: Cache; alice: ActorVGrain.Id; d: Deposit; res, n, k: INTEGER;
+	BEGIN
+		ActorVGrain.RegisterKind("account", sample, cache, ActorVGrain.NewMemStore(), accounts, res);
+		ActorVGrain.SetIdle(accounts, 1);
+		ActorVGrain.IdOf(accounts, ActorVGrain.KeyOf("alice"), alice);
+		d.sum := 10; ASSERT(ActorVGrain.Tell(alice, d), 101);
+		d.sum := 5; ASSERT(ActorVGrain.Tell(alice, d), 102);
+		n := ActorV.Run(-1);
+		Show(alice);
+		k := ActorVGrain.Tick(accounts, -1);
+		n := ActorV.Run(-1);
+		Say("passivated: ", k);
+		Show(alice)
+	END Do;
+
+END ObxActor14.
+```
+
+The output is on the page [ObxActor14](../../Obx/Docu/Actor14.md).
