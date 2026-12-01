@@ -66,6 +66,8 @@ Actor_devV|proc|300|ActorV
 Actor_devVGrain|proc|300|ActorV ActorVGrain
 # Журнал пачками виртуальных акторов: подъём из журнала, файловые хранилище и журнал, порчи VGRAIN_MUT/VJ_MUT.
 Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal
+# Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
+Actor_devVNet|proc|300|ActorV ActorVGrain ActorVNet
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
