@@ -605,6 +605,8 @@ MODULE ActorV;
 		n := Learn(Kernel.TypeOf(sample), res)
 	END RegisterMsg;
 
+	PROCEDURE ^ UsedLen (IN m: Msg; mt: MsgType): INTEGER;
+
 	PROCEDURE Layout* (t: Kernel.Type): INTEGER;
 	(** Отпечаток раскладки записи t: смещения и виды полей и размер; у
 		переносимой записи одинаков на i386 и amd64 (сеть: рукопожатие и
