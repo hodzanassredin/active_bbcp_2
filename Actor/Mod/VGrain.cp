@@ -41,7 +41,11 @@ MODULE ActorVGrain;
 
 	Исполнение — ActorV.Run. Трап в обработчике решает стратегия корня
 	ActorV (SetRootStrategy); перезапуск снова поднимает состояние из
-	снимка (изменения после подъёма теряются). Запрос без ожидания —
+	снимка, у журнального вида затем проигрывает хвост журнала — письма
+	ключа после снимка из записей журнала и из несброшенной пачки
+	(ActorV.Replay; Tell и Request молчат); у вида без журнала изменения
+	после снимка теряются. Письмо, на котором случился трап, в журнал не
+	попало и не повторяется. Запрос без ожидания —
 	Request, ответ — ActorV.Reply; актор с запросом в пути не выгружается,
 	пока не прошёл его срок. Ask (с ожиданием) — только вне Run; из
 	любого обработчика — трап askInHandler. Passivate(self) из обработчика
@@ -93,6 +97,7 @@ MODULE ActorVGrain;
 		mutCompactStale* = 19;	(** MemStore.Compact не переносит адреса записей *)
 		mutKeepMoved* = 20;	(** TakeOut не удаляет снимок ушедшего ключа *)
 		mutAfterDirect* = 21;	(** After ставит таймер прямо на ячейку: после выгрузки письмо мёртвое *)
+		mutNoTail* = 22;	(** перезапуск журнального актора — только снимок, без хвоста журнала *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
@@ -213,7 +218,9 @@ MODULE ActorVGrain;
 		DE = POINTER [untagged] TO DueRec;
 		Replayer = POINTER TO RECORD (LogReader)
 			kinds: ARRAY 256 OF Kind;
-			types: ARRAY maxBt + 1 OF Kernel.Type
+			types: ARRAY maxBt + 1 OF Kernel.Type;
+			tail: BOOLEAN;	(* хвост одного ключа при перезапуске: письма — ActorV.Replay *)
+			tk: Kind; tkey, tsnap: LONGINT; tself: ActorV.Ref
 		END;
 		AskSet = RECORD (ActorV.Visitor) to: ActorV.Ref; ms: INTEGER END;
 
@@ -243,12 +250,13 @@ MODULE ActorVGrain;
 		lastSeq-: LONGINT;	(** номер последней стойкой записи *)
 		batches-, records-, logBytes-: LONGINT;	(** записей (пачек), писем в них, байт *)
 		replayed-, skipped-, lost-, muted-: LONGINT;	(** проигрыш: писем в ящики; старше снимка; не поднято (вид, тип, чужой); не ушло писем *)
+		tails-, tailed-, tailFailures-: LONGINT;	(** перезапуск журнального актора: проигрышей хвоста; писем в них; журнал не прочитан *)
 		logFailures-: LONGINT;	(** отказов журнала *)
 		batchLimit-: INTEGER;	(** пачка больше — пишется сразу *)
 		bb: POINTER TO ARRAY OF BYTE; bn, bcount, bno, nbk, nbt: INTEGER;
 		btypes: ARRAY maxBt OF S.ADDRESS; lastT: S.ADDRESS; lastTi: INTEGER;
 		due: S.ADDRESS; dueCap, nDue: INTEGER;
-		replaying: BOOLEAN; replayer: Replayer; rscr: S.ADDRESS;
+		replaying: BOOLEAN; replayer, tailer: Replayer; rscr: S.ADDRESS;
 		msgBase: Kernel.Type;
 
 		router: Router;
@@ -919,7 +927,7 @@ MODULE ActorVGrain;
 	(* Письмо разобрано: в пачку, срок снимка, отложенная выгрузка. *)
 		VAR p, cnt: INTEGER; okp: BOOLEAN;
 	BEGIN
-		IF Journaled(k) & ~replaying & ~(mutNoJournal IN mutations) THEN
+		IF Journaled(k) & ~replaying & ~ActorV.Replaying() & ~(mutNoJournal IN mutations) THEN
 			Journal(k, sd.key, m);
 			INC(sd.cnt); cnt := sd.cnt;
 			IF (k.snapEvery > 0) & (cnt >= k.snapEvery) THEN AddDue(k, self.i, sd, fSnap) END
@@ -933,20 +941,24 @@ MODULE ActorVGrain;
 		END
 	END AfterLetter;
 
+	PROCEDURE ^ ReplayTail (k: Kind; IN self: ActorV.Ref; sd: Side);
+
 	PROCEDURE (VAR s: State) Receive* (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. *)
-		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got: BOOLEAN; pk: Kind; pi: INTEGER;
+		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got, tail: BOOLEAN; pk: Kind; pi: INTEGER;
 	BEGIN
-		k := byV[self.kind]; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
+		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		IF m IS ActorV.Started THEN
 			IF fUp IN BITS(sd.flags) THEN	(* перезапуск: ActorV обнулил состояние *)
 				Zero(ta, k.tsize);
 				Read(k, sd.key, got, len);
 				IF got THEN
-					IF FillFrom(k, len, s) # ok THEN INC(k.aliens); IF ActorV.Stop(self) THEN END
+					IF FillFrom(k, len, s) # ok THEN INC(k.aliens); IF ActorV.Stop(self) THEN END; got := FALSE
 					ELSE sd.snap := fillSeq
 					END
-				END
+				ELSE got := TRUE	(* снимка нет: хвост с начала журнала (sd.snap) *)
+				END;
+				tail := got & Journaled(k) & ~replaying & ~(mutNoTail IN mutations)
 			ELSE sd.flags := ORD(BITS(sd.flags) + {fUp})
 			END
 		END;
@@ -955,6 +967,7 @@ MODULE ActorVGrain;
 		pk := curK; pi := curI; curK := k; curI := self.i;
 		Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
 		curK := pk; curI := pi;
+		IF tail & (sd.gen = self.gen) & ActorV.Alive(self) THEN ReplayTail(k, self, sd) END;	(* после Started, как при подъёме *)
 		IF m IS ActorV.Stopping THEN Forget(k, self, sd)
 		ELSIF ~(m IS ActorV.Started) & (sd.gen = self.gen) THEN AfterLetter(k, self, sd, m)
 		END
@@ -1113,7 +1126,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; r: ActorV.Ref;
 	BEGIN
 		k := KindOf(to); ASSERT(k # NIL, 20);
-		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF (replaying OR ActorV.Replaying()) & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF (router # NIL) & ~router.Here(to) THEN RETURN router.Forward(to, m) END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Tell(r, m) THEN lastRes := refused; RETURN FALSE END;
@@ -1132,7 +1145,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; r: ActorV.Ref; sd: Side; until: LONGINT;
 	BEGIN
 		rid := 0; k := KindOf(to); ASSERT(k # NIL, 20);
-		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF (replaying OR ActorV.Replaying()) & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF (router # NIL) & ~router.Here(to) THEN lastRes := remote; RETURN FALSE END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Request(r, m, timeoutMs, rid) THEN lastRes := refused; RETURN FALSE END;
@@ -1288,10 +1301,11 @@ MODULE ActorVGrain;
 	END Pending;
 
 	PROCEDURE Replaying* (): BOOLEAN;
-	(** Пост: идёт Recover — обработчик получает письмо из журнала; Tell и
-		Request этого модуля молчат. *)
+	(** Пост: идёт Recover или проигрыш хвоста журнала при перезапуске
+		(ActorV.Replaying) — обработчик получает письмо из журнала; Tell,
+		Request и After этого модуля молчат. *)
 	BEGIN
-		RETURN replaying
+		RETURN replaying OR ActorV.Replaying()
 	END Replaying;
 
 	PROCEDURE Flush* (): BOOLEAN;
@@ -1376,6 +1390,15 @@ MODULE ActorVGrain;
 					IF (kt = opKind) & (key > 0) & (key < LEN(r.kinds)) THEN r.kinds[key] := FindKind(full)
 					ELSIF (kt = opType) & (key > 0) & (key < LEN(r.types)) THEN r.types[key] := FindType(full)
 					END
+				ELSIF r.tail THEN
+					IF (ki < LEN(r.kinds)) & (ti < LEN(r.types)) & (r.kinds[ki] = r.tk) & (key = r.tkey) & (seq > r.tsnap) THEN
+						t := r.types[ti];
+						IF (t = NIL) OR (n > t.size) THEN INC(lost)
+						ELSE
+							Zero(rscr, t.size); IF n > 0 THEN S.MOVE(a + pos + recHead, rscr, n) END;
+							ActorV.Replay(r.tself, S.THISRECORD(rscr, S.VAL(S.ADDRESS, t))); INC(tailed)
+						END
+					END
 				ELSE
 					IF (ki < LEN(r.kinds)) & (ti < LEN(r.types)) THEN k := r.kinds[ki]; t := r.types[ti] ELSE k := NIL; t := NIL END;
 					IF (k = NIL) OR (t = NIL) OR (n > t.size) OR ~Locate(k, key, ref) THEN INC(lost)
@@ -1391,10 +1414,29 @@ MODULE ActorVGrain;
 				pos := pos + recHead + (n + 3) DIV 4 * 4
 			END
 		END;
-		IF seq > lastSeq THEN lastSeq := seq END;
-		cnt := ActorV.Run(-1);
+		IF ~r.tail THEN
+			IF seq > lastSeq THEN lastSeq := seq END;
+			cnt := ActorV.Run(-1)
+		END;
 		RETURN TRUE
 	END Batch;
+
+	PROCEDURE ReplayTail (k: Kind; IN self: ActorV.Ref; sd: Side);
+	(* Перезапуск журнального актора: после снимка — его письма из журнала с
+	   номером записи больше номера снимка, затем из несброшенной пачки, по
+	   порядку, прямо в обработчик (ActorV.Replay: Tell и Request молчат,
+	   в пачку не пишется). Журнал читается целиком (после Trim) — цена
+	   перезапуска; Checkpoint её ограничивает. *)
+	BEGIN
+		IF tailer = NIL THEN NEW(tailer); tailer.tail := TRUE END;
+		tailer.tk := k; tailer.tkey := sd.key; tailer.tsnap := sd.snap; tailer.tself := self;
+		INC(tails);
+		IF ~log.Read(tailer) THEN INC(tailFailures); lastRes := logFailed END;
+		IF (bn > bHead) & (sd.gen = self.gen) THEN
+			S.PUT(S.ADR(bb[0]), batchMagic); S.PUT(S.ADR(bb[4]), bcount);
+			IF tailer.Batch(lastSeq + 1, bb^, bn) THEN END
+		END
+	END ReplayTail;
 
 	PROCEDURE Recover* (OUT res: INTEGER);
 	(** Подъём после падения процесса: записи журнала по порядку; письмо
@@ -1612,7 +1654,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; r, none: ActorV.Ref; len: INTEGER; t: Kernel.Type;
 	BEGIN
 		tid := 0; k := KindOf(to); ASSERT(k # NIL, 20);
-		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF (replaying OR ActorV.Replaying()) & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF mutAfterDirect IN mutations THEN
 			IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 			IF ~ActorV.After(r, ms, m, tid) THEN lastRes := refused; RETURN FALSE END;

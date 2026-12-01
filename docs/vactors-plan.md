@@ -148,6 +148,13 @@
       посреднику, в срок `Tell` поднимает актора; перезапуск процесса таймер не переживает — для
       этого напоминания.*
    Надзор между узлами остаётся в шаге 5.
+   *Сделано 02.12.2026 (ветка `superv`, ADR 0052): 1 — `ActorVGrain` проигрывает хвост журнала и
+   несброшенной пачки при перезапуске (`ActorV.Replay`); 2 — `Stop` ждёт `Stopping` детей с
+   пределом `SetStopWait`; 3 — `oneForAll`, `restForOne`; 4 — `SetBackoff`/`SetRootBackoff` на
+   таймерах `ActorV`; 5 — `SetDeadLetters` и письмо `DeadLetter` с пределом частоты, `TypeName`,
+   `Undelivered`; 6 — `ActorV.Failed` и опыт `Actor_devVWorkers` (`tools/vworkers-probe.sh`).
+   Открыто по 6: исполнитель `ActorV` на рабочих нитях (актор целиком на нити), `remoteLost` из
+   `ActorVNet`.*
 7. **Пример**: муравьи — каждый муравей виртуальный актор нового ядра, кластер, миллионы. — *сделано
    02.12.2026 в ветке `vact` для одного процесса (`Actor_devVAnts`, `tools/stress-vants.sh`,
    `measurements.md` §28): под 24 ГБ — 134 млн муравьёв в памяти, 260 млн с выгрузкой в `FileStore`;

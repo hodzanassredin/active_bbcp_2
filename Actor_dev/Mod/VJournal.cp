@@ -21,6 +21,7 @@ MODULE Actor_devVJournal;
 		PassMe = RECORD (ActorV.Msg) END;
 		ReqTo = RECORD (ActorV.Msg) ms, pad: INTEGER; to: VG.Id END;
 		Q = RECORD (ActorV.Msg) x: INTEGER END;
+		Boom = RECORD (ActorV.Msg) END;
 
 		Get = RECORD (ActorV.Visitor) a: Acc END;
 
@@ -42,6 +43,7 @@ MODULE Actor_devVJournal;
 		| m: PassMe DO INC(s.n); ok := VG.Passivate(self); INC(s.sum, 100)
 		| m: ReqTo DO q.x := 1; ok := VG.Request(m.to, q, m.ms, id)
 		| m: ActorV.Timeout DO s.got := -1
+		| m: Boom DO INC(s.n); HALT(79)
 		ELSE
 		END
 	END Handle;
@@ -206,6 +208,37 @@ MODULE Actor_devVJournal;
 		UnitAssert.EqualInt(0, SHORT(VG.lost - l0), "ничего не потеряно");
 		UnitAssert.True(VG.muted > m0, "Tell на проигрыше промолчал")
 	END TestReplayDoesNotResend;
+
+	PROCEDURE TestRestartReplaysJournalTail*;
+	(* трап в обработчике журнального актора: перезапуск — снимок и хвост
+	   журнала (записи после снимка и несброшенная пачка); Tell на хвосте
+	   молчит; письмо трапа не повторяется; хвост не пишется второй раз *)
+		VAR a, b: VG.Id; s: Acc; bm: Boom; fw: Fwd; t0, d0: LONGINT;
+	BEGIN
+		NewId(jr, a); NewId(jr, b);
+		Send(a, 1); Send(a, 2); Drain; UnitAssert.True(VG.Flush(), "Flush");
+		Send(a, 4); Drain;	(* в несброшенной пачке *)
+		t0 := VG.tails; d0 := VG.tailed;
+		UnitAssert.True(VG.Tell(a, bm), "Boom"); Drain;
+		UnitAssert.EqualInt(1, SHORT(VG.tails - t0), "один проигрыш хвоста");
+		UnitAssert.EqualInt(3, SHORT(VG.tailed - d0), "три письма хвоста");
+		State(a, s);
+		UnitAssert.EqualInt(7, s.sum, "без снимка: всё из журнала и пачки");
+		UnitAssert.EqualInt(3, s.n, "письмо трапа не повторено");
+		UnitAssert.True(VG.Passivate(a), "снимок"); Drain;
+		Send(a, 8); fw.to := b; UnitAssert.True(VG.Tell(a, fw), "Fwd"); Drain; UnitAssert.True(VG.Flush(), "Flush");
+		Send(a, 16); Drain;
+		UnitAssert.True(VG.Tell(a, bm), "Boom"); Drain;
+		State(a, s);
+		UnitAssert.EqualInt(31, s.sum, "снимок + хвост");
+		UnitAssert.EqualInt(6, s.n, "3 в снимке + 3 письма хвоста");
+		State(b, s);
+		UnitAssert.EqualInt(1, s.sum, "Fwd на хвосте не послан второй раз");
+		UnitAssert.True(VG.Flush(), "Flush");
+		Crash;
+		State(a, s);
+		UnitAssert.EqualInt(31, s.sum, "после падения то же: хвост в журнал второй раз не попал")
+	END TestRestartReplaysJournalTail;
 
 	PROCEDURE TestCheckpointTrimsAndKeepsState*;
 		VAR a: VG.Id; s: Acc; c: Collect; r0: LONGINT;
