@@ -322,6 +322,28 @@ MODULE Actor_devVRemind;
 		UnitAssert.EqualInt(0, SHORT(a1 - a0), "регистрация, снятие и письма без выделений")
 	END TestNoAllocationsOnHotPath;
 
+	PROCEDURE TestLimitPerActor*;
+	(* 64 принимаются, 65-е — отказ full; отмена освобождает место; соседний ключ цел *)
+		VAR id, nb: VG.Id; i: INTEGER; due, per: LONGINT;
+	BEGIN
+		NewId(id); NewId(nb);
+		UnitAssert.True(VR.Register(nb, 7, 777, 0), "сосед");
+		FOR i := 1 TO VR.maxPerActor DO UnitAssert.True(VR.Register(id, i, 1000 + i, 0), "в пределе") END;
+		UnitAssert.EqualInt(VR.maxPerActor, VR.Count(id), "64");
+		UnitAssert.True(~VR.Register(id, VR.maxPerActor + 1, 5000, 0), "65-е — отказ");
+		UnitAssert.EqualInt(VR.full, VR.lastRes, "full");
+		UnitAssert.EqualInt(VR.maxPerActor, VR.Count(id), "по-прежнему 64");
+		UnitAssert.True(VR.Register(id, 3, 2000, 0), "тот же номер — замена в пределе");
+		UnitAssert.True(VR.Cancel(id, 5), "отмена");
+		UnitAssert.True(VR.Register(id, VR.maxPerActor + 1, 5000, 0), "место освободилось");
+		UnitAssert.EqualInt(VR.maxPerActor, VR.Count(id), "снова 64");
+		UnitAssert.EqualInt(1, VR.Count(nb), "сосед — одно");
+		UnitAssert.True(VR.Get(nb, 7, due, per) & (due = t0 + 777) & (per = 0), "сосед не испорчен");
+		FOR i := 1 TO VR.maxPerActor DO
+			IF i # 5 THEN UnitAssert.True(VR.Get(id, i, due, per), "есть") END
+		END
+	END TestLimitPerActor;
+
 	(* --- кластер ---------------------------------------------------------------------- *)
 
 	PROCEDURE KeyOn (IN node: ARRAY OF CHAR; from: LONGINT): LONGINT;
