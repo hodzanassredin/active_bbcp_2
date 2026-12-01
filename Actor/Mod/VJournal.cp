@@ -268,14 +268,11 @@ MODULE ActorVJournal;
 
 	PROCEDURE Remember (st: FileStore; kind: INTEGER; key, off: LONGINT; len: INTEGER): BOOLEAN;
 	(* указатель: (kind, key) -> off, len; len < 0 — удалить *)
-		VAR p, j, h, ol: INTEGER; e, f: FE; i: INTEGER;
+		VAR p, j, h: INTEGER; e, f: FE; i: INTEGER;
 	BEGIN
 		IF (2 * (st.count + 1) > st.cap) & ~GrowTab(st) THEN RETURN FALSE END;
 		IF Find(st, kind, key, p) THEN
-			(* len — последнее поле записи: параметром или в LONGINT компилятор amd64
-			   читает его 8 байтами, у последней записи таблицы — за краем отображения
-			   (трап 203, найден tools/stress-vants.sh); поэтому через локальную *)
-			e := FAt(st, p); ol := e.len; DEC(st.bytes, ol); INC(st.garbage, head + Pad(ol));
+			e := FAt(st, p); DEC(st.bytes, e.len); INC(st.garbage, head + Pad(e.len));
 			IF len < 0 THEN	(* удаление сдвигом назад *)
 				INC(st.garbage, head); DEC(st.count);
 				i := p; j := p;

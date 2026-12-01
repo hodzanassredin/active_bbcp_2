@@ -610,14 +610,9 @@ MODULE ActorVGrain;
 	PROCEDURE ^ RefOf (k: Kind; i, gen: INTEGER; OUT r: ActorV.Ref);
 
 	PROCEDURE EntryRef (k: Kind; p: INTEGER; OUT r: ActorV.Ref);
-	(* Поля записи — через локальные: компилятор amd64 кладёт INTEGER-поле
-	   параметром командой push m64 и читает 4 байта за полем; у последней
-	   записи таблицы это байты за концом отображения (трап 203, найдено
-	   стресс-тестом 01.12.2026). *)
-		VAR e: TE; i, gen: INTEGER;
+		VAR e: TE;
 	BEGIN
-		e := TAt(k, p); i := e.i; gen := e.gen;
-		RefOf(k, i, gen, r)
+		e := TAt(k, p); RefOf(k, e.i, e.gen, r)
 	END EntryRef;
 
 	PROCEDURE TFind (k: Kind; key: LONGINT; OUT p: INTEGER): BOOLEAN;

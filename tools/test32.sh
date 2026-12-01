@@ -43,6 +43,8 @@ Lin_devFiles|proc slow|600
 System_devTasks|proc slow|900
 Dev_devOpenArr||180
 Dev_devPtrInit|proc|180
+Dev_devPushInt||180
+Dev_devCCallVar||180
 System_devCoTests|proc|300
 System_devUnloadGuard|proc|300
 Async_devStm|proc|300
@@ -135,7 +137,7 @@ compile_dev32() {
 			System_devSupport System_devCRaw System_devCo \
 			System_devBasic System_devGcStack System_devTrapStack \
 			System_devCoTests System_devTasks \
-			Lin_devFiles Dev_devOpenArr Dev_devPtrInit \
+			Lin_devFiles Dev_devOpenArr Dev_devPtrInit Dev_devPushInt Dev_devCCallVar \
 			System_devUnloadGuardCode System_devUnloadGuard \
 			AsyncProto AsyncSelect AsyncChan Async_devStm \
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \

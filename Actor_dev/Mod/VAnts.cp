@@ -166,8 +166,6 @@ MODULE Actor_devVAnts;
 	END Born;
 
 	PROCEDURE Step (VAR s: Ant; key: LONGINT);
-	(* поля состояния — в локальные: параметр-поле записи на краю отображения
-	   компилятор amd64 читает 8 байтами (current-tasks, шаг 3) *)
 		VAR x, y, tx, ty, dx, dy, d, r, seed, i: INTEGER; fl: SET;
 	BEGIN
 		IF s.flags = 0 THEN Born(s, key) END;
