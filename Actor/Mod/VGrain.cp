@@ -24,16 +24,34 @@ MODULE ActorVGrain;
 	типа на байтах снимка и Converter.Convert; иначе актор «чужой»: письмо
 	отвергается (alien), байты в хранилище не трогаются.
 
+	Журнал пачками (шаг 4, ADR 0048). Вид с хранилищем при заданном
+	журнале (SetLog) — журнальный: каждое разобранное письмо его акторов
+	(кроме Started и Stopping) дописывается байтами в общую пачку узла
+	(ключ, номер вида и типа письма в словаре пачки, длина, байты); Flush
+	пишет пачку одной записью журнала (Log.Append: на носитель) и затем
+	редкие снимки (SetSnapEvery) с номером этой записи. Порядок «сначала
+	данные, потом состояние»: снимок с номером записи N кладётся в
+	хранилище только после того, как запись N стала стойкой; выгрузка и
+	SaveAll сначала сбрасывают пачку. Подъём после падения — Recover:
+	записи журнала по порядку, письмо ключа с номером записи больше номера
+	его снимка снова кладётся в ящик (актор поднимается из снимка), письма
+	с номером не больше — пропускаются. На проигрыше Replaying() = TRUE:
+	Tell и Request этого модуля молчат. Checkpoint — снимки всех поднятых,
+	Sync хранилищ, Trim журнала. Вид без хранилища в журнал не пишет.
+
 	Исполнение — ActorV.Run. Трап в обработчике решает стратегия корня
 	ActorV (SetRootStrategy); перезапуск снова поднимает состояние из
 	снимка (изменения после подъёма теряются). Запрос без ожидания —
-	Request, ответ — ActorV.Reply. Ask (с ожиданием) — только вне Run;
-	из любого обработчика — трап askInHandler.
+	Request, ответ — ActorV.Reply; актор с запросом в пути не выгружается,
+	пока не прошёл его срок. Ask (с ожиданием) — только вне Run; из
+	любого обработчика — трап askInHandler. Passivate(self) из обработчика
+	откладывается до конца разбора письма и пустого ящика (у журнального
+	вида — до Flush): снимок включает это письмо.
 
 	Небезопасный код (SYSTEM) — в этом модуле и в ActorV; модуль
 	пользователя SYSTEM не импортирует. Только Linux (LinLibc.mmap). *)
 
-	IMPORT S := SYSTEM, Kernel, Libc := LinLibc, ActorV;
+	IMPORT S := SYSTEM, Kernel, Services, Libc := LinLibc, ActorV;
 
 	CONST
 		(** результаты: res у RegisterKind/AddConverter, lastRes после отказа *)
@@ -47,6 +65,7 @@ MODULE ActorVGrain;
 		wrongAnswer* = 10;	(** Ask: ответ другого типа *)
 		refused* = 11;	(** ActorV отказал (причина — ActorV.lastRes) *)
 		badVersion* = 12;	(** AddConverter: версия равна текущей или вне 0..255 *)
+		logFailed* = 13;	(** журнал не принял пачку или не прочитан *)
 
 		askInHandler* = 24;	(** трап: Ask из обработчика письма *)
 
@@ -61,14 +80,37 @@ MODULE ActorVGrain;
 		mutNoAskTrap* = 7;	(** Ask из обработчика не трап *)
 		mutSaveTemp* = 8;	(** в снимок идёт временная часть вместо сохраняемой *)
 		mutNoTypeCheck* = 9;	(** имя типа в заголовке снимка не сверяется *)
+		mutNoJournal* = 10;	(** письма журнального вида в пачку не пишутся *)
+		mutReplayAll* = 11;	(** проигрыш не сверяет номер записи с номером снимка *)
+		mutSnapBeforeLog* = 12;	(** снимок пишется, не сбросив пачку *)
+		mutNoReplayMute* = 13;	(** на проигрыше Tell и Request уходят *)
+		mutKeepBatchDict* = 14;	(** словарь пачки не сбрасывается после записи *)
+		mutTrimEarly* = 15;	(** Checkpoint режет журнал, не записав снимков *)
+		mutPassNow* = 16;	(** Passivate(self) выгружает сразу, посреди обработчика *)
+		mutIgnoreRequest* = 17;	(** выгружается и актор с запросом в пути *)
+		mutJournalAll* = 18;	(** в журнал пишет и вид без хранилища *)
+		mutCompactStale* = 19;	(** MemStore.Compact не переносит адреса записей *)
 
-		snapHead = 16;
+		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
-		sideBytes = 24;
+		sideBytes = 40;
 		page = 4096;
 		arenaBytes = 100000H;
 
 		fUp = 0;	(* ячейка получила Started: следующий Started — перезапуск *)
+		fDue = 1;	(* ячейка в списке дел Flush *)
+		fPass = 2;	(* просили выгрузить (Passivate из своего обработчика) *)
+		fSnap = 3;	(* пора снимка (SetSnapEvery) *)
+
+		(* пачка журнала: заголовок (магия, число писем), записи по 16 байт
+		   заголовка (ключ 8, вид * 65536 + тип, длина) и байты до кратного 4;
+		   вид 0 — запись словаря: ключ — номер, тип — opKind или opType,
+		   байты — имя по два байта на знак *)
+		bHead = 8; recHead = 16;
+		batchMagic = 56474231H;	(* "VGB1" *)
+		opKind = 1; opType = 2;
+		maxBt = 250;	(* типов писем в словаре пачки *)
+		dueBytes = 16;
 
 	TYPE
 		(** Адрес виртуального актора: вид и ключ. 16 байт, одинаково на i386
@@ -92,13 +134,23 @@ MODULE ActorVGrain;
 			имён — словарь хранилища: то же имя — тот же номер. *)
 		Store* = POINTER TO ABSTRACT RECORD END;
 
+		Addrs = POINTER TO ARRAY OF S.ADDRESS;
+
 		MemStore* = POINTER TO LIMITED RECORD (Store)
 			count-: INTEGER;	(** записей *)
-			bytes-, garbage-: LONGINT;	(** байт в записях; байт, брошенных при росте записи *)
+			bytes-, garbage-: LONGINT;	(** байт в записях; байт, брошенных при росте и удалении записей (до Compact) *)
 			tab: S.ADDRESS; cap: INTEGER;
 			arena: S.ADDRESS; used: INTEGER;
+			arenas: Addrs; nAr: INTEGER;	(* все участки: Compact возвращает их системе *)
 			names: POINTER TO ARRAY OF POINTER TO ARRAY OF CHAR; nNames: INTEGER
 		END;
+
+		(** Журнал пачек узла: записи — байты пачки, номера записей растут с 1
+			без пропусков. *)
+		Log* = POINTER TO ABSTRACT RECORD END;
+
+		(** Приёмник записей Log.Read. *)
+		LogReader* = POINTER TO ABSTRACT RECORD END;
 
 		Conv = POINTER TO RECORD
 			version: INTEGER;
@@ -107,8 +159,6 @@ MODULE ActorVGrain;
 			next: Conv
 		END;
 
-		Addrs = POINTER TO ARRAY OF S.ADDRESS;
-
 		Kind* = POINTER TO LIMITED RECORD
 			id-: INTEGER;	(** номер вида, с 1; он же Id.kind *)
 			version-: INTEGER;	(** версия снимка, 0..255 *)
@@ -116,6 +166,9 @@ MODULE ActorVGrain;
 			clock-: INTEGER;	(** проходов Tick *)
 			active-: INTEGER;	(** поднятых сейчас *)
 			activations-, passivations-, loads-, saves-, converted-, aliens-: LONGINT;
+			noJournal-: BOOLEAN;	(** вид с хранилищем не пишет журнал (SetJournal) *)
+			snapEvery-: INTEGER;	(** журнальный вид: снимок актора после стольких писем; 0 — только при выгрузке *)
+			journaled-: LONGINT;	(** писем записано в пачки *)
 			store-: Store;	(** NIL — вид без журнала *)
 			name: POINTER TO ARRAY OF CHAR;
 			vk: ActorV.Kind;
@@ -125,10 +178,14 @@ MODULE ActorVGrain;
 			convs: Conv;
 			side: Addrs; nside: INTEGER;
 			tab: S.ADDRESS; cap: INTEGER;
-			cursor: INTEGER
+			cursor: INTEGER;
+			bstamp, bidx: INTEGER	(* номер пачки и номер вида в её словаре *)
 		END;
 
-		SideRec = RECORD key: LONGINT; gen, last, flags, pad: INTEGER END;
+		(* боковая запись ячейки: ключ, номер записи журнала снимка, срок
+		   запроса в пути (Services.Ticks), поколение, проход последнего
+		   письма, флаги, писем с последнего снимка; затем временная часть *)
+		SideRec = RECORD key, snap, until: LONGINT; gen, last, flags, cnt: INTEGER END;
 		Side = POINTER [untagged] TO SideRec;
 		TabRec = RECORD key: LONGINT; i, gen: INTEGER END;
 		TE = POINTER [untagged] TO TabRec;
@@ -145,6 +202,12 @@ MODULE ActorVGrain;
 
 		Loader = RECORD (ActorV.Visitor) k: Kind; res: INTEGER END;
 		Saver = RECORD (ActorV.Visitor) k: Kind END;
+		DueRec = RECORD kid, i, gen, pad: INTEGER END;
+		DE = POINTER [untagged] TO DueRec;
+		Replayer = POINTER TO RECORD (LogReader)
+			kinds: ARRAY 256 OF Kind;
+			types: ARRAY maxBt + 1 OF Kernel.Type
+		END;
 		AskSet = RECORD (ActorV.Visitor) to: ActorV.Ref; ms: INTEGER END;
 		AskGet = RECORD (ActorV.Visitor) phase, timedOut, len: INTEGER; typ, dst: S.ADDRESS END;
 
@@ -157,8 +220,22 @@ MODULE ActorVGrain;
 		buf: POINTER TO ARRAY OF BYTE;	(* снимок: заголовок и байты *)
 		scr: S.ADDRESS; scrBytes: INTEGER;	(* выровненная копия старого снимка для перевода *)
 		curK: Kind; curI: INTEGER;	(* чей обработчик идёт *)
+		fillSeq: LONGINT;	(* номер записи журнала последнего прочитанного снимка *)
 
-		askKind: ActorV.Kind; asker: ActorV.Ref; askSample: AskBox;
+		(** журнал пачек *)
+		log-: Log;	(** NIL — журнала нет *)
+		lastSeq-: LONGINT;	(** номер последней стойкой записи *)
+		batches-, records-, logBytes-: LONGINT;	(** записей (пачек), писем в них, байт *)
+		replayed-, skipped-, lost-, muted-: LONGINT;	(** проигрыш: писем в ящики; старше снимка; не поднято (вид, тип, чужой); не ушло писем *)
+		logFailures-: LONGINT;	(** отказов журнала *)
+		batchLimit-: INTEGER;	(** пачка больше — пишется сразу *)
+		bb: POINTER TO ARRAY OF BYTE; bn, bcount, bno, nbk, nbt: INTEGER;
+		btypes: ARRAY maxBt OF S.ADDRESS; lastT: S.ADDRESS; lastTi: INTEGER;
+		due: S.ADDRESS; dueCap, nDue: INTEGER;
+		replaying: BOOLEAN; replayer: Replayer; rscr: S.ADDRESS;
+		msgBase: Kernel.Type;
+
+		askKind: ActorV.Kind; asker: ActorV.Ref; askSample: AskBox; startedSample: ActorV.Started;
 
 	(* --- методы, которые пишет пользователь ------------------------------------------- *)
 
@@ -182,6 +259,34 @@ MODULE ActorVGrain;
 	(** Пост: TRUE — запись есть, len — её длина, в b — первые MIN(len, LEN(b)) байт. *)
 
 	PROCEDURE (s: Store) Delete* (kind: INTEGER; key: LONGINT), NEW, ABSTRACT;
+
+	PROCEDURE (s: Store) Sync* (): BOOLEAN, NEW, EXTENSIBLE;
+	(** Пост: TRUE — всё записанное на носителе. По умолчанию TRUE (память). *)
+	BEGIN
+		RETURN TRUE
+	END Sync;
+
+	PROCEDURE (s: Store) Compact* (): BOOLEAN, NEW, EXTENSIBLE;
+	(** Уборка байтов, брошенных при переписывании и удалении записей.
+		Пост: TRUE — убрано (или убирать нечего). *)
+	BEGIN
+		RETURN TRUE
+	END Compact;
+
+	PROCEDURE (l: Log) Append* (IN b: ARRAY OF BYTE; len: INTEGER; OUT seq: LONGINT): BOOLEAN, NEW, ABSTRACT;
+	(** Пред: 0 < len <= LEN(b).
+		Пост: TRUE — b[0 .. len-1] записаны следующей записью seq и стойки
+		(на носителе или большинстве узлов); FALSE — не записаны или неизвестно. *)
+
+	PROCEDURE (l: Log) Read* (r: LogReader): BOOLEAN, NEW, ABSTRACT;
+	(** Пост: r.Batch получил все записи после последнего Trim по порядку,
+		пока не вернул FALSE; FALSE — ошибка чтения. *)
+
+	PROCEDURE (l: Log) Trim* (upto: LONGINT): BOOLEAN, NEW, ABSTRACT;
+	(** Пост: TRUE — записи с номером <= upto больше не читаются (Read). *)
+
+	PROCEDURE (r: LogReader) Batch* (seq: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN, NEW, ABSTRACT;
+	(** Запись seq: байты b[0 .. len-1]. FALSE — читать дальше не нужно. *)
 
 	(* --- память вне кучи ------------------------------------------------------------ *)
 
@@ -315,17 +420,70 @@ MODULE ActorVGrain;
 	END StGrow;
 
 	PROCEDURE StSpace (st: MemStore; n: INTEGER): S.ADDRESS;
-	(* Пост: место под n байт (n кратно 8) или 0. *)
-		VAR a: S.ADDRESS;
+	(* Пост: место под n байт (n кратно 8) или 0. Запись больше четверти
+	   участка — своё отображение (Unmap при замене и удалении). *)
+		VAR a: S.ADDRESS; na: Addrs; j: INTEGER;
 	BEGIN
 		IF n > arenaBytes DIV 4 THEN RETURN Map(Pages(n, 1)) END;
 		IF (st.arena = 0) OR (st.used + n > arenaBytes) THEN
 			a := Map(arenaBytes); IF a = 0 THEN RETURN 0 END;
+			IF st.nAr = LEN(st.arenas) THEN
+				NEW(na, 2 * st.nAr); FOR j := 0 TO st.nAr - 1 DO na[j] := st.arenas[j] END; st.arenas := na
+			END;
+			st.arenas[st.nAr] := a; INC(st.nAr);
 			st.arena := a; st.used := 0
 		END;
 		a := st.arena + st.used; INC(st.used, n);
 		RETURN a
 	END StSpace;
+
+	PROCEDURE StDrop (st: MemStore; e: SE);
+	(* место записи e брошено: своё отображение — системе, участок — в garbage *)
+		VAR c: INTEGER; a: S.ADDRESS;
+	BEGIN
+		c := e.cap; a := e.adr;
+		IF c > arenaBytes DIV 4 THEN Unmap(a, Pages(c, 1)) ELSE INC(st.garbage, c) END
+	END StDrop;
+
+	PROCEDURE (st: MemStore) Compact* (): BOOLEAN;
+	(** Записи из участков переносятся в новые участки подряд, старые
+		участки возвращаются системе; garbage = 0. Пост: FALSE — нет памяти
+		(ничего не изменилось). *)
+		VAR na: Addrs; need, used, p, c, j: INTEGER; e: SE;
+	BEGIN
+		IF st.garbage = 0 THEN RETURN TRUE END;
+		need := 0; used := arenaBytes;	(* сколько участков нужно при той же укладке *)
+		FOR p := 0 TO st.cap - 1 DO
+			e := StAt(st, p); c := e.cap;
+			IF (e.type # 0) & (c <= arenaBytes DIV 4) THEN
+				IF used + c > arenaBytes THEN INC(need); used := 0 END;
+				INC(used, c)
+			END
+		END;
+		NEW(na, MAX(need, 4));
+		FOR j := 0 TO need - 1 DO
+			na[j] := Map(arenaBytes);
+			IF na[j] = 0 THEN
+				FOR c := 0 TO j - 1 DO Unmap(na[c], arenaBytes) END;
+				RETURN FALSE
+			END
+		END;
+		j := -1; used := arenaBytes;
+		FOR p := 0 TO st.cap - 1 DO
+			e := StAt(st, p); c := e.cap;
+			IF (e.type # 0) & (c <= arenaBytes DIV 4) THEN
+				IF used + c > arenaBytes THEN INC(j); used := 0 END;
+				IF e.len > 0 THEN S.MOVE(e.adr, na[j] + used, e.len) END;
+				IF ~(mutCompactStale IN mutations) THEN e.adr := na[j] + used END;
+				INC(used, c)
+			END
+		END;
+		FOR p := 0 TO st.nAr - 1 DO Unmap(st.arenas[p], arenaBytes) END;
+		st.arenas := na; st.nAr := need;
+		IF need > 0 THEN st.arena := na[need - 1]; st.used := used ELSE st.arena := 0; st.used := 0 END;
+		st.garbage := 0;
+		RETURN TRUE
+	END Compact;
 
 	PROCEDURE (st: MemStore) TypeNo* (IN name: ARRAY OF CHAR): INTEGER;
 		VAR i: INTEGER; nn: POINTER TO ARRAY OF POINTER TO ARRAY OF CHAR;
@@ -349,7 +507,7 @@ MODULE ActorVGrain;
 				IF len > 0 THEN S.MOVE(S.ADR(b[0]), e.adr, len) END;
 				INC(st.bytes, len - e.len); e.len := len; RETURN TRUE
 			END;
-			INC(st.garbage, e.cap)
+			StDrop(st, e)
 		END;
 		cap := (len + 7) DIV 8 * 8; IF cap = 0 THEN cap := 8 END;
 		a := StSpace(st, cap); IF a = 0 THEN RETURN FALSE END;
@@ -376,7 +534,7 @@ MODULE ActorVGrain;
 		VAR i, j, h: INTEGER; e, f: SE;
 	BEGIN
 		IF (st.cap = 0) OR ~StFind(st, kind, key, i) THEN RETURN END;
-		e := StAt(st, i); DEC(st.bytes, e.len); INC(st.garbage, e.cap); DEC(st.count);
+		e := StAt(st, i); DEC(st.bytes, e.len); StDrop(st, e); DEC(st.count);
 		j := i;
 		LOOP	(* сдвиг назад: цепочка без дыр *)
 			j := (j + 1) MOD st.cap; f := StAt(st, j);
@@ -394,7 +552,7 @@ MODULE ActorVGrain;
 		процесс. Запись растёт — новое место, старое брошено (garbage). *)
 		VAR st: MemStore;
 	BEGIN
-		NEW(st); NEW(st.names, 8);
+		NEW(st); NEW(st.names, 8); NEW(st.arenas, 4);
 		RETURN st
 	END NewMemStore;
 
@@ -495,17 +653,120 @@ MODULE ActorVGrain;
 
 	(* --- снимок ---------------------------------------------------------------------- *)
 
-	PROCEDURE HeadPut (typeNo, version, len: INTEGER);
+	PROCEDURE HeadPut (typeNo, version, len: INTEGER; seq: LONGINT);
 	BEGIN
 		S.PUT(S.ADR(buf[0]), typeNo); S.PUT(S.ADR(buf[0]) + 4, version);
-		S.PUT(S.ADR(buf[0]) + 8, len); S.PUT(S.ADR(buf[0]) + 12, 0)
+		S.PUT(S.ADR(buf[0]) + 8, len); S.PUT(S.ADR(buf[0]) + 12, 0); S.PUT(S.ADR(buf[0]) + 16, seq)
 	END HeadPut;
 
+	PROCEDURE Journaled (k: Kind): BOOLEAN;
+	BEGIN
+		RETURN (log # NIL) & ~k.noJournal & ((k.store # NIL) OR (mutJournalAll IN mutations))
+	END Journaled;
+
+	(* --- пачка журнала --------------------------------------------------------------- *)
+
+	PROCEDURE FlushLog (): BOOLEAN;
+	(* Пачка — одной записью журнала. Пост: TRUE — пачка стойкая (или пуста). *)
+		VAR seq: LONGINT;
+	BEGIN
+		IF bn <= bHead THEN RETURN TRUE END;
+		IF log = NIL THEN bn := bHead; bcount := 0; RETURN TRUE END;
+		S.PUT(S.ADR(bb[0]), batchMagic); S.PUT(S.ADR(bb[4]), bcount);
+		IF ~log.Append(bb^, bn, seq) THEN INC(logFailures); lastRes := logFailed; RETURN FALSE END;
+		lastSeq := seq; INC(batches); INC(logBytes, bn);
+		bn := bHead; bcount := 0;
+		IF ~(mutKeepBatchDict IN mutations) THEN INC(bno); nbk := 0; nbt := 0; lastT := 0 END;
+		RETURN TRUE
+	END FlushLog;
+
+	PROCEDURE Room (need: INTEGER);
+	(* Пост: в bb место под need байт; пачка сверх предела — сброшена (при
+	   отказе журнала пачка растёт дальше и уйдёт следующим Flush). *)
+		VAR nb: POINTER TO ARRAY OF BYTE; okw: BOOLEAN;
+	BEGIN
+		IF (bn > bHead) & (bn + need > batchLimit) THEN okw := FlushLog() END;
+		IF bn + need > LEN(bb) THEN
+			NEW(nb, 2 * (bn + need)); S.MOVE(S.ADR(bb[0]), S.ADR(nb[0]), bn); bb := nb
+		END
+	END Room;
+
+	PROCEDURE PutRec (key: LONGINT; kt, len: INTEGER; src: S.ADDRESS);
+		VAR a: S.ADDRESS;
+	BEGIN
+		a := S.ADR(bb[bn]);
+		S.PUT(a, key); S.PUT(a + 8, kt); S.PUT(a + 12, len);
+		IF len > 0 THEN S.MOVE(src, a + recHead, len) END;
+		INC(bn, recHead + (len + 3) DIV 4 * 4)
+	END PutRec;
+
+	PROCEDURE PutName (no, op: INTEGER; IN s: ARRAY OF CHAR);
+	BEGIN
+		PutRec(no, op, 2 * LEN(s$), S.ADR(s[0]))
+	END PutName;
+
+	PROCEDURE TypeName (t: Kernel.Type; OUT full: ARRAY OF CHAR);
+		VAR mn, tn: Kernel.Name; i, j: INTEGER;
+	BEGIN
+		Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
+		j := 0; i := 0; WHILE mn[i] # 0X DO full[j] := mn[i]; INC(i); INC(j) END;
+		full[j] := "."; INC(j); i := 0; WHILE tn[i] # 0X DO full[j] := tn[i]; INC(i); INC(j) END; full[j] := 0X
+	END TypeName;
+
+	PROCEDURE TypeIdx (t: Kernel.Type): INTEGER;
+		VAR a: S.ADDRESS; i: INTEGER; full: ARRAY 2 * Kernel.nameLen OF CHAR;
+	BEGIN
+		a := S.VAL(S.ADDRESS, t);
+		IF a = lastT THEN RETURN lastTi END;
+		i := 0; WHILE (i < nbt) & (btypes[i] # a) DO INC(i) END;
+		IF i = nbt THEN
+			TypeName(t, full); btypes[nbt] := a; INC(nbt); PutName(nbt, opType, full)
+		END;
+		lastT := a; lastTi := i + 1;
+		RETURN lastTi
+	END TypeIdx;
+
+	PROCEDURE Journal (k: Kind; key: LONGINT; VAR m: ActorV.Msg);
+	(* Письмо m актора key в пачку: без выделений, кроме роста bb. *)
+		VAR len, ki, ti: INTEGER; t: Kernel.Type;
+	BEGIN
+		t := Kernel.TypeOf(m); len := ActorV.Length(m);
+		IF (nbt = maxBt) & ~FlushLog() THEN	(* словарь полон, журнал отказал *)
+			ti := 0; WHILE (ti < nbt) & (btypes[ti] # S.VAL(S.ADDRESS, t)) DO INC(ti) END;
+			IF ti = nbt THEN INC(lost); RETURN END
+		END;
+		Room(recHead + len + 2 * (recHead + 4 * Kernel.nameLen));
+		IF k.bstamp # bno THEN INC(nbk); k.bstamp := bno; k.bidx := nbk; PutName(nbk, opKind, k.name^) END;
+		ki := k.bidx; ti := TypeIdx(t);
+		PutRec(key, ki * 65536 + ti, len, S.ADR(m));
+		INC(bcount); INC(records); INC(k.journaled)
+	END Journal;
+
+	PROCEDURE AddDue (k: Kind; i: INTEGER; sd: Side; flag: INTEGER);
+	(* Ячейка — в список дел Flush с флагом flag. *)
+		VAR a: S.ADDRESS; d: DE; gen, nc: INTEGER;
+	BEGIN
+		sd.flags := ORD(BITS(sd.flags) + {flag});
+		IF fDue IN BITS(sd.flags) THEN RETURN END;
+		IF nDue = dueCap THEN
+			IF dueCap = 0 THEN nc := 1024 ELSE nc := 2 * dueCap END;
+			a := Map(Pages(nc, dueBytes)); IF a = 0 THEN RETURN END;	(* без памяти — снимок при выгрузке *)
+			IF due # 0 THEN S.MOVE(due, a, nDue * dueBytes); Unmap(due, Pages(dueCap, dueBytes)) END;
+			due := a; dueCap := nc
+		END;
+		gen := sd.gen;
+		d := S.VAL(DE, due + nDue * dueBytes); d.kid := k.id; d.i := i; d.gen := gen; d.pad := 0;
+		INC(nDue); sd.flags := ORD(BITS(sd.flags) + {fDue})
+	END AddDue;
+
+	(* --- снимок ---------------------------------------------------------------------- *)
+
 	PROCEDURE (VAR v: Saver) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
-		VAR k: Kind;
+		VAR k: Kind; seq: LONGINT;
 	BEGIN
 		k := v.k;
-		HeadPut(k.typeNo, k.version, k.size);
+		IF Journaled(k) THEN seq := lastSeq ELSE seq := 0 END;
+		HeadPut(k.typeNo, k.version, k.size, seq);
 		IF mutSaveTemp IN mutations THEN
 			S.MOVE(S.VAL(S.ADDRESS, SideOf(k, self.i)) + sideBytes, S.ADR(buf[snapHead]), MIN(k.size, k.tsize))
 		ELSIF k.size > 0 THEN S.MOVE(S.ADR(s), S.ADR(buf[snapHead]), k.size)
@@ -513,12 +774,16 @@ MODULE ActorVGrain;
 	END Do;
 
 	PROCEDURE Save (k: Kind; key: LONGINT; IN r: ActorV.Ref): BOOLEAN;
-		VAR sv: Saver;
+	(* Журнальный вид: сначала пачка (данные), потом снимок (состояние) с
+	   номером последней стойкой записи. *)
+		VAR sv: Saver; sd: Side;
 	BEGIN
 		IF (k.store = NIL) OR (mutNoSave IN mutations) THEN RETURN TRUE END;
+		IF Journaled(k) & ~(mutSnapBeforeLog IN mutations) & ~FlushLog() THEN RETURN FALSE END;
 		sv.k := k;
 		IF ~ActorV.With(r, sv) THEN RETURN FALSE END;
 		IF ~k.store.Put(k.kindNo, key, buf^, snapHead + k.size) THEN lastRes := storeFailed; RETURN FALSE END;
+		sd := SideOf(k, r.i); S.GET(S.ADR(buf[16]), sd.snap); sd.cnt := 0;
 		INC(k.saves);
 		RETURN TRUE
 	END Save;
@@ -529,12 +794,15 @@ MODULE ActorVGrain;
 	END ConvertOld;
 
 	PROCEDURE FillFrom (k: Kind; len: INTEGER; VAR s: State): INTEGER;
-	(* buf — снимок длины len. Пост: ok — s поднято (копия или перевод), alien — нет. *)
+	(* buf — снимок длины len. Пост: ok — s поднято (копия или перевод),
+	   fillSeq — номер записи журнала снимка; alien — нет. *)
 		VAR typeNo, version, size: INTEGER; c: Conv;
 	BEGIN
+		fillSeq := 0;
 		IF len < snapHead THEN RETURN alien END;
 		S.GET(S.ADR(buf[0]), typeNo); S.GET(S.ADR(buf[0]) + 4, version); S.GET(S.ADR(buf[0]) + 8, size);
 		IF (typeNo # k.typeNo) & ~(mutNoTypeCheck IN mutations) OR (size # len - snapHead) THEN RETURN alien END;
+		S.GET(S.ADR(buf[0]) + 16, fillSeq);
 		IF (version = k.version) & (size = k.size) OR (mutNoVersionCheck IN mutations) & (size = k.size) THEN
 			IF size > 0 THEN S.MOVE(S.ADR(buf[snapHead]), S.ADR(s), size) END;
 			RETURN ok
@@ -558,11 +826,14 @@ MODULE ActorVGrain;
 	END Read;
 
 	PROCEDURE (VAR v: Loader) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
-		VAR len: INTEGER; got: BOOLEAN; k: Kind;
+		VAR len: INTEGER; got: BOOLEAN; k: Kind; sd: Side;
 	BEGIN
-		k := v.k; v.res := ok;
-		Read(k, SideOf(k, self.i).key, got, len);
-		IF got THEN v.res := FillFrom(k, len, s(State)); IF v.res = ok THEN INC(k.loads) END END
+		k := v.k; v.res := ok; sd := SideOf(k, self.i);
+		Read(k, sd.key, got, len);
+		IF got THEN
+			v.res := FillFrom(k, len, s(State));
+			IF v.res = ok THEN INC(k.loads); sd.snap := fillSeq END
+		END
 	END Do;
 
 	(* --- обработчик ячейки ---------------------------------------------------------- *)
@@ -585,6 +856,26 @@ MODULE ActorVGrain;
 		END
 	END Forget;
 
+	PROCEDURE ^ PassivateAt (k: Kind; p: INTEGER): BOOLEAN;
+
+	PROCEDURE AfterLetter (k: Kind; IN self: ActorV.Ref; sd: Side; VAR m: ActorV.Msg);
+	(* Письмо разобрано: в пачку, срок снимка, отложенная выгрузка. *)
+		VAR p, cnt: INTEGER; okp: BOOLEAN;
+	BEGIN
+		IF Journaled(k) & ~replaying & ~(mutNoJournal IN mutations) THEN
+			Journal(k, sd.key, m);
+			INC(sd.cnt); cnt := sd.cnt;
+			IF (k.snapEvery > 0) & (cnt >= k.snapEvery) THEN AddDue(k, self.i, sd, fSnap) END
+		END;
+		IF (fPass IN BITS(sd.flags)) & (ActorV.Mailbox(self) = 0) THEN
+			IF Journaled(k) THEN AddDue(k, self.i, sd, fPass)
+			ELSE
+				sd.flags := ORD(BITS(sd.flags) - {fPass});
+				IF TFind(k, sd.key, p) & (TAt(k, p).i = self.i) THEN okp := PassivateAt(k, p) END
+			END
+		END
+	END AfterLetter;
+
 	PROCEDURE (VAR s: State) Receive* (IN self: ActorV.Ref; VAR m: ActorV.Msg);
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. *)
 		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got: BOOLEAN; pk: Kind; pi: INTEGER;
@@ -594,7 +885,11 @@ MODULE ActorVGrain;
 			IF fUp IN BITS(sd.flags) THEN	(* перезапуск: ActorV обнулил состояние *)
 				Zero(ta, k.tsize);
 				Read(k, sd.key, got, len);
-				IF got & (FillFrom(k, len, s) # ok) THEN INC(k.aliens); IF ActorV.Stop(self) THEN END END
+				IF got THEN
+					IF FillFrom(k, len, s) # ok THEN INC(k.aliens); IF ActorV.Stop(self) THEN END
+					ELSE sd.snap := fillSeq
+					END
+				END
 			ELSE sd.flags := ORD(BITS(sd.flags) + {fUp})
 			END
 		END;
@@ -603,7 +898,9 @@ MODULE ActorVGrain;
 		pk := curK; pi := curI; curK := k; curI := self.i;
 		Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
 		curK := pk; curI := pi;
-		IF m IS ActorV.Stopping THEN Forget(k, self, sd) END
+		IF m IS ActorV.Stopping THEN Forget(k, self, sd)
+		ELSIF ~(m IS ActorV.Started) & (sd.gen = self.gen) THEN AfterLetter(k, self, sd, m)
+		END
 	END Receive;
 
 	(* --- виды ------------------------------------------------------------------------- *)
@@ -631,7 +928,7 @@ MODULE ActorVGrain;
 		IF res # ActorV.ok THEN k := NIL; res := refused; RETURN END;
 		k.typ := t; k.ttyp := tt; k.size := t.size; k.tsize := tt.size;
 		k.stride := sideBytes + (tt.size + 7) DIV 8 * 8;
-		k.store := store;
+		k.store := store; k.bstamp := -1;
 		IF store # NIL THEN
 			Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
 			j := 0; i := 0; WHILE mn[i] # 0X DO full[j] := mn[i]; INC(i); INC(j) END;
@@ -724,6 +1021,7 @@ MODULE ActorVGrain;
 		IF ~EnsureSide(k, r.i) THEN IF ActorV.Stop(r) THEN END; lastRes := noMemory; RETURN FALSE END;
 		sd := SideOf(k, r.i);
 		sd.key := key; sd.gen := r.gen; sd.last := k.clock; sd.flags := 0;
+		sd.snap := 0; sd.until := 0; sd.cnt := 0;
 		IF ~(mutNoTempZero IN mutations) THEN Zero(S.VAL(S.ADDRESS, sd) + sideBytes, k.tsize) END;
 		IF got THEN
 			ld.k := k;
@@ -758,6 +1056,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; r: ActorV.Ref;
 	BEGIN
 		k := KindOf(to); ASSERT(k # NIL, 20);
+		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Tell(r, m) THEN lastRes := refused; RETURN FALSE END;
 		RETURN TRUE
@@ -769,12 +1068,19 @@ MODULE ActorVGrain;
 		ответа за timeoutMs — ActorV.Timeout(rid).
 		Пред: to — адрес зарегистрированного вида — 20; вызов из
 		обработчика — ActorV 20.
-		Пост: как Tell; FALSE — rid = 0. *)
-		VAR k: Kind; r: ActorV.Ref;
+		Пост: как Tell; FALSE — rid = 0. На проигрыше (Replaying) запрос не
+		уходит: TRUE, rid = 0. Запрос из обработчика виртуального актора
+		держит его от выгрузки до срока timeoutMs. *)
+		VAR k: Kind; r: ActorV.Ref; sd: Side; until: LONGINT;
 	BEGIN
 		rid := 0; k := KindOf(to); ASSERT(k # NIL, 20);
+		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Request(r, m, timeoutMs, rid) THEN lastRes := refused; RETURN FALSE END;
+		IF curK # NIL THEN	(* ответ после выгрузки был бы мёртвым письмом *)
+			sd := SideOf(curK, curI); until := Services.Ticks() + MAX(timeoutMs, 0) + 1;
+			IF until > sd.until THEN sd.until := until END
+		END;
 		RETURN TRUE
 	END Request;
 
@@ -816,15 +1122,21 @@ MODULE ActorVGrain;
 	END PassivateAt;
 
 	PROCEDURE Passivate* (IN id: Id): BOOLEAN;
-	(** Выгрузка сейчас: снимок (вид с хранилищем) и остановка ячейки;
-		письма, пришедшие после, поднимут актора снова. Из обработчика
-		самого актора — его изменения после вызова теряются.
-		Пост: TRUE — выгружен; FALSE — не поднят или хранилище отказало
-		(lastRes = storeFailed). *)
-		VAR k: Kind; p: INTEGER;
+	(** Выгрузка: снимок (вид с хранилищем) и остановка ячейки; письма,
+		пришедшие после, поднимут актора снова. Из обработчика самого актора
+		(Passivate(self)) — откладывается: после разбора текущего письма, когда
+		ящик пуст (журнальный вид — на ближайшем Flush); снимок включает
+		изменения обработчика.
+		Пост: TRUE — выгружен или выгрузка отложена; FALSE — не поднят или
+		хранилище отказало (lastRes = storeFailed). *)
+		VAR k: Kind; p: INTEGER; sd: Side;
 	BEGIN
 		k := KindOf(id);
 		IF (k = NIL) OR (k.cap = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
+		IF (curK = k) & (TAt(k, p).i = curI) & ~(mutPassNow IN mutations) THEN
+			sd := SideOf(k, curI); sd.flags := ORD(BITS(sd.flags) + {fPass});
+			RETURN TRUE
+		END;
 		RETURN PassivateAt(k, p)
 	END Passivate;
 
@@ -843,7 +1155,11 @@ MODULE ActorVGrain;
 		i := k.cursor;
 		WHILE (i < hi) & (max # 0) DO
 			sd := SideOf(k, i);
-			IF (sd.gen # 0) & (k.idle > 0) & (k.clock - sd.last >= k.idle) & ((curK # k) OR (curI # i)) THEN
+			IF (sd.gen # 0) & (sd.until # 0) & ~(mutIgnoreRequest IN mutations) THEN
+				(* запрос в пути: держится до срока, затем idle проходов заново *)
+				IF Services.Ticks() >= sd.until THEN sd.until := 0 END;
+				sd.last := k.clock
+			ELSIF (sd.gen # 0) & (k.idle > 0) & (k.clock - sd.last >= k.idle) & ((curK # k) OR (curI # i)) THEN
 				RefOf(k, i, sd.gen, r);
 				IF ActorV.Alive(r) & ((ActorV.Mailbox(r) = 0) OR (mutIgnoreMailbox IN mutations))
 					& TFind(k, sd.key, p) THEN
@@ -870,6 +1186,219 @@ MODULE ActorVGrain;
 		END;
 		RETURN n
 	END SaveAll;
+
+	(* --- журнал пачками ---------------------------------------------------------------- *)
+
+	PROCEDURE SetLog* (l: Log);
+	(** Журнал узла для всех видов с хранилищем; NIL — без журнала (снимок
+		только при выгрузке). Несброшенная пачка прежнего журнала пишется в него. *)
+		VAR okf: BOOLEAN;
+	BEGIN
+		okf := FlushLog(); log := l
+	END SetLog;
+
+	PROCEDURE SetJournal* (k: Kind; on: BOOLEAN);
+	(** Вид с хранилищем: on = FALSE — в журнал не пишет, снимок только при
+		выгрузке (как без SetLog). По умолчанию TRUE. Пред: k # NIL — 20. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		k.noJournal := ~on
+	END SetJournal;
+
+	PROCEDURE SetSnapEvery* (k: Kind; n: INTEGER);
+	(** Журнальный вид: снимок актора на Flush после n его писем (журнал
+		короче, подъём быстрее); 0 — снимок только при выгрузке и Checkpoint.
+		Пред: k # NIL — 20; n >= 0 — 21. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT(n >= 0, 21);
+		k.snapEvery := n
+	END SetSnapEvery;
+
+	PROCEDURE SetBatchLimit* (bytes: INTEGER);
+	(** Пачка, выросшая больше bytes, пишется сразу, не дожидаясь Flush.
+		Пред: bytes >= 4096 — 20. *)
+	BEGIN
+		ASSERT(bytes >= 4096, 20);
+		batchLimit := bytes
+	END SetBatchLimit;
+
+	PROCEDURE Pending* (): INTEGER;
+	(** Пост: писем в несброшенной пачке. *)
+	BEGIN
+		RETURN bcount
+	END Pending;
+
+	PROCEDURE Replaying* (): BOOLEAN;
+	(** Пост: идёт Recover — обработчик получает письмо из журнала; Tell и
+		Request этого модуля молчат. *)
+	BEGIN
+		RETURN replaying
+	END Replaying;
+
+	PROCEDURE Flush* (): BOOLEAN;
+	(** Конец прохода: пачка — одной записью журнала (стойкой), затем снимки
+		актором, которым пора (SetSnapEvery), и отложенные выгрузки
+		(Passivate(self)) — с номером этой записи. Звать после ActorV.Run.
+		Пред: не из обработчика — 20.
+		Пост: TRUE — письма, разобранные до вызова, переживут падение
+		процесса; FALSE — журнал или хранилище отказали (lastRes), пачка
+		остаётся и уйдёт следующим Flush. *)
+		VAR j, kid, i, gen, p: INTEGER; d: DE; k: Kind; sd: Side; r: ActorV.Ref; fl: SET; okf: BOOLEAN;
+	BEGIN
+		ASSERT(~ActorV.Running(), 20);
+		IF ~FlushLog() THEN RETURN FALSE END;
+		okf := TRUE;
+		FOR j := 0 TO nDue - 1 DO
+			d := S.VAL(DE, due + j * dueBytes); kid := d.kid; i := d.i; gen := d.gen;
+			k := kinds[kid]; sd := SideOf(k, i);
+			IF sd.gen = gen THEN
+				fl := BITS(sd.flags); sd.flags := ORD(fl - {fDue, fSnap, fPass});
+				RefOf(k, i, gen, r);
+				IF ActorV.Alive(r) THEN
+					IF (fPass IN fl) & (ActorV.Mailbox(r) = 0) THEN
+						IF TFind(k, sd.key, p) & (TAt(k, p).i = i) & ~PassivateAt(k, p) THEN okf := FALSE END
+					ELSE
+						IF fPass IN fl THEN sd.flags := ORD(BITS(sd.flags) + {fPass}) END;	(* ящик не пуст: после письма *)
+						IF (fSnap IN fl) & ~Save(k, sd.key, r) THEN okf := FALSE END
+					END
+				END
+			END
+		END;
+		nDue := 0;
+		RETURN okf
+	END Flush;
+
+	PROCEDURE FindKind (IN name: ARRAY OF CHAR): Kind;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO IF kinds[i].name^ = name THEN RETURN kinds[i] END END;
+		RETURN NIL
+	END FindKind;
+
+	PROCEDURE FindType (IN full: ARRAY OF CHAR): Kernel.Type;
+	(* "Модуль.Тип" -> описатель письма или NIL *)
+		VAR mn, tn: Kernel.Name; i, j, dot: INTEGER; m: Kernel.Module; t: Kernel.Type;
+	BEGIN
+		dot := -1; i := 0; WHILE full[i] # 0X DO IF full[i] = "." THEN dot := i END; INC(i) END;
+		IF (dot <= 0) OR (dot >= LEN(mn)) OR (i - dot >= LEN(tn)) THEN RETURN NIL END;
+		FOR j := 0 TO dot - 1 DO mn[j] := full[j] END; mn[dot] := 0X;
+		j := 0; i := dot + 1; WHILE full[i] # 0X DO tn[j] := full[i]; INC(i); INC(j) END; tn[j] := 0X;
+		m := Kernel.ThisMod(mn); IF m = NIL THEN RETURN NIL END;
+		t := Kernel.ThisType(m, tn);
+		IF (t = NIL) OR (Kernel.LevelOf(t) < 1) OR (t.base[0] # msgBase) OR (t.size > ActorV.maxMsg) THEN RETURN NIL END;
+		RETURN t
+	END FindType;
+
+	PROCEDURE GetName (a: S.ADDRESS; n: INTEGER; OUT s: ARRAY OF CHAR);
+		VAR i: INTEGER; c: CHAR;
+	BEGIN
+		i := 0;
+		WHILE (i < n DIV 2) & (i < LEN(s) - 1) DO S.GET(a + 2 * i, c); s[i] := c; INC(i) END;
+		s[i] := 0X
+	END GetName;
+
+	PROCEDURE (r: Replayer) Batch (seq: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+		VAR pos, kt, n, ki, ti, cnt: INTEGER; key: LONGINT; a: S.ADDRESS; k: Kind; t: Kernel.Type;
+			ref: ActorV.Ref; sd: Side; full: ARRAY 2 * Kernel.nameLen OF CHAR; snap: LONGINT; magic: INTEGER;
+	BEGIN
+		IF len < bHead THEN INC(lost); RETURN TRUE END;
+		a := S.ADR(b[0]); S.GET(a, magic);
+		IF magic # batchMagic THEN INC(lost); RETURN TRUE END;
+		FOR ki := 0 TO LEN(r.kinds) - 1 DO r.kinds[ki] := NIL END;
+		FOR ti := 0 TO LEN(r.types) - 1 DO r.types[ti] := NIL END;
+		pos := bHead;
+		WHILE pos + recHead <= len DO
+			S.GET(a + pos, key); S.GET(a + pos + 8, kt); S.GET(a + pos + 12, n);
+			IF (n < 0) OR (pos + recHead + n > len) THEN INC(lost); pos := len	(* испорчена: остаток пачки *)
+			ELSE
+				ki := kt DIV 65536; ti := kt MOD 65536;
+				IF ki = 0 THEN
+					GetName(a + pos + recHead, n, full);
+					IF (kt = opKind) & (key > 0) & (key < LEN(r.kinds)) THEN r.kinds[key] := FindKind(full)
+					ELSIF (kt = opType) & (key > 0) & (key < LEN(r.types)) THEN r.types[key] := FindType(full)
+					END
+				ELSE
+					IF (ki < LEN(r.kinds)) & (ti < LEN(r.types)) THEN k := r.kinds[ki]; t := r.types[ti] ELSE k := NIL; t := NIL END;
+					IF (k = NIL) OR (t = NIL) OR (n > t.size) OR ~Locate(k, key, ref) THEN INC(lost)
+					ELSE
+						sd := SideOf(k, ref.i); snap := sd.snap;
+						IF (seq <= snap) & ~(mutReplayAll IN mutations) THEN INC(skipped)
+						ELSE
+							Zero(rscr, t.size); IF n > 0 THEN S.MOVE(a + pos + recHead, rscr, n) END;
+							IF ActorV.Tell(ref, S.THISRECORD(rscr, S.VAL(S.ADDRESS, t))) THEN INC(replayed) ELSE INC(lost) END
+						END
+					END
+				END;
+				pos := pos + recHead + (n + 3) DIV 4 * 4
+			END
+		END;
+		IF seq > lastSeq THEN lastSeq := seq END;
+		cnt := ActorV.Run(-1);
+		RETURN TRUE
+	END Batch;
+
+	PROCEDURE Recover* (OUT res: INTEGER);
+	(** Подъём после падения процесса: записи журнала по порядку; письмо
+		ключа из записи новее его снимка снова кладётся в ящик (актор
+		поднимается из снимка), остальные пропускаются; после каждой записи
+		— ActorV.Run. Пред: журнал задан — 20; не из обработчика — 21; пачка
+		пуста — 22. Пост: res = ok или logFailed; счётчики replayed, skipped,
+		lost; lastSeq — последняя запись. *)
+	BEGIN
+		ASSERT(log # NIL, 20); ASSERT(~ActorV.Running(), 21); ASSERT(bn <= bHead, 22);
+		IF replayer = NIL THEN NEW(replayer) END;
+		replaying := TRUE;
+		IF log.Read(replayer) THEN res := ok ELSE res := logFailed; lastRes := logFailed END;
+		replaying := FALSE
+	END Recover;
+
+	PROCEDURE Checkpoint* (): BOOLEAN;
+	(** Flush, снимки всех поднятых акторов журнальных видов, Sync и
+		Compact их хранилищ (Compact решает сам, есть ли что убирать), затем Trim журнала до последней записи: подъём больше не
+		читает старых записей. Пред: не из обработчика — 20.
+		Пост: TRUE — всё сделано; FALSE — что-то отказало, журнал не тронут. *)
+		VAR i, n, want, p: INTEGER; k: Kind; e: TE;
+	BEGIN
+		ASSERT(~ActorV.Running(), 20);
+		IF ~Flush() THEN RETURN FALSE END;
+		IF mutTrimEarly IN mutations THEN RETURN log.Trim(lastSeq) END;
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF Journaled(k) & (k.store # NIL) THEN
+				want := 0; FOR p := 0 TO k.cap - 1 DO e := TAt(k, p); IF e.gen # 0 THEN INC(want) END END;
+				n := SaveAll(k);
+				IF (n < want) OR ~k.store.Sync() THEN RETURN FALSE END;
+				IF ~k.store.Compact() THEN RETURN FALSE END
+			END
+		END;
+		RETURN log.Trim(lastSeq)
+	END Checkpoint;
+
+	PROCEDURE Abandon*;
+	(** Как после падения процесса, без снимков: несброшенная пачка и
+		отложенные снимки теряются, поднятые акторы журнальных видов
+		останавливаются и забываются. Для проверки подъёма (Recover).
+		Пред: не из обработчика — 20. *)
+		VAR i, j, p, gen, cnt: INTEGER; k: Kind; sd: Side; r: ActorV.Ref;
+	BEGIN
+		ASSERT(~ActorV.Running(), 20);
+		bn := bHead; bcount := 0; INC(bno); nbk := 0; nbt := 0; lastT := 0; nDue := 0;
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF Journaled(k) THEN
+				FOR j := 0 TO MIN(k.vk.hi, k.nside * chunkCells) - 1 DO
+					sd := SideOf(k, j); gen := sd.gen;
+					IF gen # 0 THEN
+						RefOf(k, j, gen, r);
+						IF TFind(k, sd.key, p) & (TAt(k, p).i = j) THEN TRemove(k, p) END;
+						sd.gen := 0; sd.flags := 0;
+						IF ActorV.Stop(r) THEN END
+					END
+				END
+			END
+		END;
+		cnt := ActorV.Run(-1)
+	END Abandon;
 
 	(* --- Ask: ожидание ответа вне Run ------------------------------------------------- *)
 
@@ -939,6 +1468,9 @@ MODULE ActorVGrain;
 		VAR res: INTEGER;
 	BEGIN
 		NEW(kinds, 8); nKinds := 1; NEW(byV, 16);
+		NEW(bb, 65536); bn := bHead; batchLimit := 100000H;
+		msgBase := Kernel.TypeOf(startedSample).base[0];
+		rscr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(rscr # 0, 101);
 		ActorV.RegisterKind(askSample, askKind, res); ASSERT(res = ActorV.ok, 100)
 	END Init;
 
