@@ -238,6 +238,7 @@ tools/test-cluster.sh         # ActorNet and Raft in separate processes, TCP
 tools/test-ants.sh            # ObxAnts: herds of ants move between node processes (--million, --tls)
 tools/test-ants-gui.sh        # ObxAntsView window commands on gtk4-broadwayd
 tools/stress-actors.sh        # how many actors fit: ladders under a memory limit (--quick, --mode)
+tools/stress-dense.sh         # dense actors (ActorDense, experimental): 1, 10, 100 million (--quick, --ladder)
 tools/test-resolver.sh        # resolver without network, optional
 tools/test-robust.sh          # RobustParallel facade, optional
 tools/gui-world.sh            # .odc texts for Help -> Examples

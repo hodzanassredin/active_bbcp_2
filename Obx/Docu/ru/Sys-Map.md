@@ -49,6 +49,7 @@
 [ObxActor9](Actor9.md)  [docu](Actor9.md)/[sources](../../Mod64/Actor9.cp)		групповые стратегии: все за одного и остальные за одного
 [ObxActor10](Actor10.md)  [docu](Actor10.md)/[sources](../../Mod64/Actor10.cp)		маршрутизаторы: по кругу, всем, рандеву-хеш
 [ObxActor11](Actor11.md)  [docu](Actor11.md)/[sources](../../Mod64/Actor11.cp)		поток событий: подписки, предикат, мёртвые письма
+[ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../../Mod64/Actor12.cp)		плотные акторы (опытное): муравьи в пуле вне кучи, устаревший адрес
 [ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../../Mod64/Raft0.cp)		Raft: три узла в памяти, выборы, запись, чтение, гибель лидера
 [ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../../Mod64/Raft1.cp)		стойкий счётчик на журнале Raft переживает гибель своего узла
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../../Mod64/Cluster.cp)		счета в кластере: виртуальные акторы, сага перевода, потеря узла

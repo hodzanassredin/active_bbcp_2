@@ -300,6 +300,8 @@ tools/iso.sh tools/test-ants.sh --million           # миллион мурав�
 tools/iso.sh tools/test-ants-gui.sh [муравьёв стад] # команды окна ObxAntsView на gtk4-broadwayd
 tools/iso.sh tools/stress-actors.sh --quick         # стресс-тест акторов: малая лестница за секунды
 tools/iso.sh tools/stress-actors.sh --mode plain    # полная лестница режима; без --mode — все режимы
+tools/iso.sh tools/stress-dense.sh --quick          # плотные акторы ActorDense: 100 тысяч и миллион за секунды
+tools/iso.sh tools/stress-dense.sh                  # 1, 10 и 100 миллионов, три повтора ступени
 ```
 
 Нужна собранная установка: `tools/build64.sh --no-help`. Сценарий компилирует
