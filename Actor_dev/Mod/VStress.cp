@@ -47,10 +47,9 @@ MODULE Actor_devVStress;
 		refs: POINTER TO ARRAY OF ActorV.Ref;
 		n, rounds, gcRounds, rallyMs, balls: INTEGER;
 		rallying: BOOLEAN;
-		hops, answers, rings: LONGINT;
+		hops, answers, rings, printAllocs: LONGINT;
 		ticks: LONGINT;
 		good, ptr: BOOLEAN;
-		leaf: Leaf;
 
 	PROCEDURE Handle (IN self: ActorV.Ref; VAR m: ActorV.Msg; VAR food, hp, asked, answered, rg: INTEGER);
 		VAR b: Ball; a: Ans; q: Ask; id: INTEGER; ok: BOOLEAN;
@@ -74,7 +73,7 @@ MODULE Actor_devVStress;
 
 	PROCEDURE (VAR s: PAnt) Receive (IN self: ActorV.Ref; VAR m: ActorV.Msg);
 	BEGIN
-		IF m IS ActorV.Started THEN s.p := leaf END;	(* указатель у каждого на общий лист *)
+		IF m IS ActorV.Started THEN NEW(s.p); s.p.a := 1 END;	(* у каждого свой маленький объект кучи *)
 		Handle(self, m, s.food, s.hops, s.asked, s.answered, s.rings)
 	END Receive;
 
@@ -88,14 +87,22 @@ MODULE Actor_devVStress;
 	END Do;
 
 	PROCEDURE W (IN s: ARRAY OF CHAR);
+		VAR a: LONGINT;
 	BEGIN
-		Console.WriteStr(s)
+		a := Kernel.AllocCount(); Console.WriteStr(s); INC(printAllocs, Kernel.AllocCount() - a)
 	END W;
 
-	PROCEDURE P (IN key: ARRAY OF CHAR; x: LONGINT);
-		VAR s: ARRAY 32 OF CHAR;
+	PROCEDURE Ln;
+		VAR a: LONGINT;
 	BEGIN
-		Strings.IntToString(x, s); W(" "); W(key); W("="); W(s)
+		a := Kernel.AllocCount(); Console.WriteLn; INC(printAllocs, Kernel.AllocCount() - a)
+	END Ln;
+
+	PROCEDURE P (IN key: ARRAY OF CHAR; x: LONGINT);
+		VAR s: ARRAY 32 OF CHAR; a: LONGINT;
+	BEGIN
+		a := Kernel.AllocCount(); Strings.IntToString(x, s); INC(printAllocs, Kernel.AllocCount() - a);
+		W(" "); W(key); W("="); W(s)
 	END P;
 
 	PROCEDURE Head (IN phase: ARRAY OF CHAR);
@@ -127,7 +134,7 @@ MODULE Actor_devVStress;
 		FOR r := 1 TO gcRounds DO
 			t := Stress.Now(); Kernel.FastCollect; fast := Stress.Now() - t;
 			t := Stress.Now(); Kernel.Collect; full := Stress.Now() - t;
-			Head(phase); P("fastUs", fast DIV 1000); P("fullUs", full DIV 1000); P("fullNs", full); Console.WriteLn
+			Head(phase); P("fastUs", fast DIV 1000); P("fullUs", full DIV 1000); P("fullNs", full); Ln
 		END
 	END Collect;
 
@@ -142,14 +149,14 @@ MODULE Actor_devVStress;
 		ns := Stress.Now() - t0;
 		Head("create"); P("created", ants.live); P("ms", ns DIV 1000000); P("nsPerActor", ns DIV MAX(1, ants.live));
 		IF ants.live < n THEN W(" stop=memory"); good := FALSE END;
-		Console.WriteLn;
+		Ln;
 		i := ActorV.Run(-1);	(* Started каждому *)
 		IF i # n THEN good := FALSE END;
 		rss1 := Stress.RssKb();
 		Head("mem"); P("rssMb", rss1 DIV 1024); P("rssBeforeMb", rss0 DIV 1024);
 		P("bytesPerActor", (rss1 - rss0) * 1024 DIV MAX(1, ants.live) - 16);
 		P("heapUsedMb", Kernel.Used() DIV 1048576); P("heapGrowMb", (Kernel.Used() - heap0) DIV 1048576);
-		Console.WriteLn
+		Ln
 	END Create;
 
 	PROCEDURE TellRange (from, to: INTEGER);
@@ -169,7 +176,7 @@ MODULE Actor_devVStress;
 			INC(ticks); IF k # n THEN good := FALSE END;
 			Head("tick"); P("tellMs", tn DIV 1000000); P("runMs", rn DIV 1000000);
 			P("nsPerLetter", (tn + rn) DIV n); P("lettersPerSec", PerSec(n, tn + rn)); P("rssMb", Stress.RssKb() DIV 1024);
-			Console.WriteLn
+			Ln
 		END
 	END TickAll;
 
@@ -181,7 +188,7 @@ MODULE Actor_devVStress;
 			WHILE i < n DO k := MIN(batch, n - i); TellRange(i, i + k); INC(i, k); INC(got, ActorV.Run(-1)) END;
 			ns := Stress.Now() - t0;
 			INC(ticks); IF got # n THEN good := FALSE END;
-			Head("tickb"); P("nsPerLetter", ns DIV n); P("lettersPerSec", PerSec(n, ns)); Console.WriteLn
+			Head("tickb"); P("nsPerLetter", ns DIV n); P("lettersPerSec", PerSec(n, ns)); Ln
 		END
 	END TickBatched;
 
@@ -197,7 +204,7 @@ MODULE Actor_devVStress;
 			ns := Stress.Now() - t0;
 			rallying := FALSE; i := ActorV.Run(-1);
 			Head("rally"); P("balls", k); P("letters", hops - h0);
-			P("nsPerLetter", ns DIV MAX(1, hops - h0)); P("lettersPerSec", PerSec(hops - h0, ns)); Console.WriteLn
+			P("nsPerLetter", ns DIV MAX(1, hops - h0)); P("lettersPerSec", PerSec(hops - h0, ns)); Ln
 		END
 	END Rally;
 
@@ -215,7 +222,7 @@ MODULE Actor_devVStress;
 			ns := Stress.Now() - t0;
 			IF answers - a0 # 100 * k THEN good := FALSE END;
 			Head("ask"); P("pairs", answers - a0); P("nsPerPair", ns DIV MAX(1, answers - a0));
-			P("pairsPerSec", PerSec(answers - a0, ns)); P("timers", ActorV.Timers()); Console.WriteLn
+			P("pairsPerSec", PerSec(answers - a0, ns)); P("timers", ActorV.Timers()); Ln
 		END
 	END Asks;
 
@@ -230,7 +237,7 @@ MODULE Actor_devVStress;
 			REPEAT i := ActorV.Run(-1) UNTIL (rings - r0 = k) OR (Stress.Now() - t0 > 10000000000);
 			IF rings - r0 # k THEN good := FALSE END;
 			Head("timer"); P("timers", k); P("afterNs", ns DIV k); P("totalMs", (Stress.Now() - t0) DIV 1000000);
-			Console.WriteLn
+			Ln
 		END
 	END Timers;
 
@@ -241,18 +248,25 @@ MODULE Actor_devVStress;
 		FOR i := 0 TO n - 1 DO ok := ActorV.With(refs[i], s) END;
 		IF (s.n # n) OR (s.food # ticks * n) OR (s.hops # hops) OR (s.answered # answers) OR (s.rings # rings) THEN
 			good := FALSE; Head("check"); W(" at="); W(phase); P("actors", s.n); P("food", s.food);
-			P("wantFood", ticks * n); Console.WriteLn
+			P("wantFood", ticks * n); Ln
 		END
 	END Check;
 
+	PROCEDURE PreRegister;
+		VAR b: Ball; q: Ask; g: Go; a: Ans; r: Ring; res: INTEGER;
+	BEGIN
+		ActorV.RegisterMsg(b, res); ActorV.RegisterMsg(q, res); ActorV.RegisterMsg(g, res);
+		ActorV.RegisterMsg(a, res); ActorV.RegisterMsg(r, res)
+	END PreRegister;
+
 	PROCEDURE Run*;
-		VAR res: INTEGER; a0: LONGINT;
+		VAR res: INTEGER; a0, a1, p0, p1: LONGINT;
 	BEGIN
 		n := GetInt("N", 100000); ASSERT(n > 0, 20);
 		ptr := GetInt("PTR", 0) # 0;
 		rounds := GetInt("ROUNDS", 3); gcRounds := GetInt("GCROUNDS", 10);
 		rallyMs := GetInt("RALLYMS", 1000); balls := GetInt("BALLS", 1000);
-		NEW(leaf); good := TRUE; ticks := 0; hops := 0; answers := 0; rings := 0;
+		good := TRUE; ticks := 0; hops := 0; answers := 0; rings := 0;
 		Stress.SetSeed(20261201);
 		Collect("gc0");
 		IF ptr THEN ActorV.RegisterKind(psample, ants, res) ELSE ActorV.RegisterKind(sample, ants, res) END;
@@ -261,18 +275,20 @@ MODULE Actor_devVStress;
 		IF ants.live = n THEN
 			Collect("gc");
 			IF GetInt("TICK", 1) # 0 THEN TickAll; Check("tick") END;
-			a0 := Kernel.AllocCount();
+			PreRegister;	(* регистрация типа письма — 3 объекта кучи на тип, один раз *)
+			a0 := Kernel.AllocCount(); p0 := printAllocs;
 			TickBatched; Check("tickb");
 			Rally; Check("rally");
 			Asks; Check("ask");
 			Timers; Check("timer");
-			Head("allocs"); P("objects", Kernel.AllocCount() - a0); Console.WriteLn;
+			a1 := Kernel.AllocCount(); p1 := printAllocs;
+			Head("allocs"); P("objects", a1 - a0 - (p1 - p0)); P("printObjects", p1 - p0); Ln;
 			Collect("gc");
 			Head("done"); IF good THEN P("ok", 1) ELSE P("ok", 0) END;
 			P("delivered", ants.delivered); P("failed", ants.failed); P("dead", ActorV.dead); P("refused", ActorV.refused);
 			P("blocks", ActorV.blocksUsed); P("slabs", ActorV.slabs);
 			P("rssMb", Stress.RssKb() DIV 1024); P("heapUsedMb", Kernel.Used() DIV 1048576);
-			Console.WriteLn
+			Ln
 		END;
 		Kernel.Quit(0)
 	END Run;
