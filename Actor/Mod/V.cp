@@ -1126,6 +1126,13 @@ MODULE ActorV;
 		RETURN CurHead(m).rid
 	END RequestId;
 
+	PROCEDURE Length* (IN m: Msg): INTEGER;
+	(** Пред: как Sender — 20. Пост: использованная длина письма в байтах
+		(сколько байт записи лежит в блоке; см. Msg.Used). *)
+	BEGIN
+		RETURN CurHead(m).len
+	END Length;
+
 	PROCEDURE Stash* (IN m: Msg);
 	(** Откладывает текущее письмо: оно вернётся в ящик (в начало) по Unstash.
 		Пред: m — текущее письмо — 20. *)

@@ -121,8 +121,8 @@ MODULE Actor_devVGrain;
 	BEGIN
 		FOR i := 0 TO LEN(b) - 1 DO b[i] := 0 END;
 		SYSTEM.PUT(SYSTEM.ADR(b[0]), st.TypeNo(typeName)); SYSTEM.PUT(SYSTEM.ADR(b[4]), version);
-		SYSTEM.PUT(SYSTEM.ADR(b[8]), len); SYSTEM.PUT(SYSTEM.ADR(b[16]), n); SYSTEM.PUT(SYSTEM.ADR(b[20]), sum);
-		UnitAssert.True(st.Put(st.TypeNo("acc"), key, b, 16 + len), "снимок положен")
+		SYSTEM.PUT(SYSTEM.ADR(b[8]), len); SYSTEM.PUT(SYSTEM.ADR(b[24]), n); SYSTEM.PUT(SYSTEM.ADR(b[28]), sum);
+		UnitAssert.True(st.Put(st.TypeNo("acc"), key, b, 24 + len), "снимок положен")
 	END PutSnap;
 
 	PROCEDURE EnvMut (): SET;
@@ -288,12 +288,12 @@ MODULE Actor_devVGrain;
 		NewId(acc, id); Send(id, 3); Send(id, 4); Drain;
 		UnitAssert.True(VG.Passivate(id), "выгружен");
 		UnitAssert.True(st.Get(st.TypeNo("acc"), id.key, b, len), "снимок в хранилище");
-		UnitAssert.EqualInt(16 + SIZE(Acc), len, "заголовок 16 байт и запись");
+		UnitAssert.EqualInt(24 + SIZE(Acc), len, "заголовок 24 байта и запись");
 		SYSTEM.GET(SYSTEM.ADR(b[0]), typeNo); SYSTEM.GET(SYSTEM.ADR(b[4]), ver);
 		UnitAssert.EqualInt(st.TypeNo("Actor_devVGrain.Acc"), typeNo, "номер имени типа по словарю");
 		UnitAssert.EqualInt(1, ver, "версия вида");
-		SYSTEM.GET(SYSTEM.ADR(b[16 + 4]), x); UnitAssert.EqualInt(7, x, "сумма в байтах снимка");
-		SYSTEM.GET(SYSTEM.ADR(b[16 + 24]), l); UnitAssert.True(l = 7, "LONGINT в байтах снимка")
+		SYSTEM.GET(SYSTEM.ADR(b[24 + 4]), x); UnitAssert.EqualInt(7, x, "сумма в байтах снимка");
+		SYSTEM.GET(SYSTEM.ADR(b[24 + 24]), l); UnitAssert.True(l = 7, "LONGINT в байтах снимка")
 	END TestPassivateWritesSnapshotBytes;
 
 	PROCEDURE TestRestartReloadsSnapshot*;
@@ -335,7 +335,7 @@ MODULE Actor_devVGrain;
 		UnitAssert.EqualInt(1, SHORT(acc.aliens - a0), "чужой посчитан");
 		UnitAssert.True(st.Get(st.TypeNo("acc"), id.key, b, len), "байты на месте");
 		SYSTEM.GET(SYSTEM.ADR(b[4]), x); UnitAssert.EqualInt(7, x, "версия в хранилище та же");
-		UnitAssert.EqualInt(16 + SIZE(Acc), len, "длина та же");
+		UnitAssert.EqualInt(24 + SIZE(Acc), len, "длина та же");
 		NewId(acc, other); Send(other, 2); Drain;
 		UnitAssert.True(VG.Active(other), "остальные акторы работают")
 	END TestUnknownVersionIsAlien;
