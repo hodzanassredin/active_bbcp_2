@@ -44,7 +44,7 @@ MODULE Actor_devStress;
 		plain = 0; state = 1; own = 2;
 		slicePool = 4096;	(* писем-тиков: одно на пачку *)
 		histN = 256;
-		replyBytes = 96;	(* куча на актор за круг вопросов без сборки мусора; замер на 10 млн — 61 *)
+		replyBytes = 200;	(* куча на актор за первый круг вопросов без сборки мусора; замер на 5 млн — 183 *)
 		sweepBatch = 256;	(* столько ящиков пул из четырёх исполнителей обходит между уступками *)
 
 	TYPE
@@ -412,14 +412,14 @@ MODULE Actor_devStress;
 	END Rally;
 
 	PROCEDURE Scatter;
-	(* Один актор шлёт вопрос всем и собирает ответы. Ответ — новое письмо на
-	   актор; без сборки мусора круг растит кучу, и за budget он не начинается. *)
+	(* Один актор шлёт вопрос всем и собирает ответы. Первый круг растит
+	   очереди ящиков; без сборки мусора за budget он не начинается. *)
 		VAR r: INTEGER; t0, ns: LONGINT;
 	BEGIN
 		collector := ActorCore.Spawn(NIL, ActorCore.NewProps(NewCollector), "collector");
 		r := 1;
 		WHILE (r <= rounds) & ~short DO
-			IF Kernel.Used() + LONG(count) * replyBytes > budget THEN
+			IF ~gc & (r = 1) & (Kernel.Used() + LONG(count) * replyBytes > budget) THEN
 				short := TRUE; Head("scatter"); W(" stop=budget"); P("usedMb", Kernel.Used() DIV 1048576);
 				Console.WriteLn
 			ELSE

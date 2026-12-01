@@ -169,13 +169,17 @@ stop_all() { local i; for i in "${!PIDS[@]}"; do killpid "${PIDS[$i]}"; done; PI
 # --- один процесс: plain, state, own, grain -----------------------------------------
 
 # Оценка байт на актор: по ней считаются предел памяти ступени и выбор --GC=0.
-bytes_of() { case "$1" in plain) echo 1000;; state) echo 1150;; own) echo 6500;; grain) echo 3600;; esac; }
+bytes_of() { case "$1" in plain) echo 1000;; state) echo 1150;; own) echo 6500;; grain) echo 4500;; esac; }
 
 # single РЕЖИМ N ПОВТОР СБОРКА ПРЕДЕЛ_ВРЕМЕНИ — одна ступень в одном процессе; RESULT — done, budget, fail, timeout, rss, skip.
 single() {
 	local mode=$1 n=$2 run=$3 gc=$4 tmo=$5 heap mem ulim log cmd t0 r rc
 	heap=$(( n * $(bytes_of "$mode") / 1048576 ))
 	mem=$(( heap * 115 / 100 + 500 ))
+	if [ "$gc" = 0 ]; then	# без сборки мусор всех фаз остаётся в куче: ещё 250 байт на актор, но не выше предела
+		mem=$(( mem + n * 250 / 1048576 ))
+		[ "$mem" -gt "$LIMIT" ] && [ $(( heap + 500 )) -le "$LIMIT" ] && mem=$LIMIT
+	fi
 	if ! mem_ok "$mem"; then
 		emit "STRESS mode=$mode n=$n phase=verdict result=skip needMb=$mem availMb=$(avail_mb) limitMb=$LIMIT run=$run gc=$gc"
 		RESULT=skip; return 0
@@ -254,7 +258,7 @@ wait_files() {
 
 nodes_step() {
 	local p=$1 n=$2 via=$3 run=$4 dir mem i rc t0
-	mem=$(( n * 1100 / 1048576 * 115 / 100 + 500 ))
+	mem=$(( n * 2200 / 1048576 * 115 / 100 + 500 ))	# на узел: куча акторов и столько же мусора до первой сборки
 	if ! mem_ok $((mem * p)); then
 		emit "STRESS mode=nodes n=$n procs=$p via=$via phase=verdict result=skip needMb=$((mem * p)) availMb=$(avail_mb) run=$run gc=1"
 		RESULT=skip; return 0

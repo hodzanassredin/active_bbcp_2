@@ -1031,6 +1031,41 @@ grows with the stream length; the passivation snapshot makes the activation cost
 finds the activation in a hash table: at 1000 keys a letter costs 4 µs and at 100000 keys 5–10 µs,
 while a scan of the list cost 1.1–1.5 ms at 100000 (`docs/measurements.md`, section 15).
 
+### How Many Actors Fit
+
+The question arises when every entity of a task is to become an actor: every user, every account,
+every ant. The stress test `tools/stress-actors.sh` creates actors in a ladder and at each step
+checks whether the system is alive: a letter reaches the handler in less than 100 ms in 99 cases
+out of 100, the garbage collector stops the actors for no longer than 200 ms, a letter to every
+actor once a second fits into the second. Measured on 01.12.2026, Linux x86-64, the machine busy
+with foreign load, three runs per step; the tables are in `docs/measurements.md`, section 21.
+
+A plain actor takes 970 bytes, and 20 million of them are created in one process — beyond that the
+measurement runs into its own memory limit of 24 GB. Letters stay fast at any number: the exchange
+of random pairs runs at 2.0–2.7 million letters per second from a hundred thousand actors to twenty
+million, and a letter to each of four million once a second arrives in 0.5–0.8 ms. The number of
+live actors is limited by the garbage collector: it stops all actors of the process for
+0.6–0.75 µs per live actor. With 300 thousand the pause is 165–229 ms, with a million it is
+0.57–0.75 s, with four million it is 2.4–3.0 s. Hence the boundary of a live system — about
+300 thousand plain actors per process, and if the program tolerates a stop of a second — about
+1.3 million. Beyond four million (a heap of 4 GB) the collection does not finish at all, and such a
+process lives only with the collection switched off.
+
+An actor with state and a behaviour stack costs a hundred bytes more, its boundaries are the same.
+An actor with its own task (`Props.dedicated`) takes 5.3 KB, the collector scans its stack, and
+about 30 thousand of such actors are live; the system does not create more than 524 thousand — the
+address ranges of the process run out. A virtual actor on one node takes 3.2 KB; a node holds
+700 thousand quiet incarnations, about 50 thousand of them live. Actors can be spread over
+processes: every process has its own heap and its own pause, eight processes of a million actors
+each exchange letters over TCP at 87–118 thousand exchanges per second. In a cluster on
+`RaftJournal` the boundary is set by the journal: 30 thousand incarnations hold without losses, but
+130–150 records per second pass for the whole cluster.
+
+What to do when more actors are needed. Entities that live together are led by one actor: the herd
+of the example `ObxAnts` holds a million ants in a hundred actors. Several processes are started.
+Actors are given short names: an address keeps the node name and the actor name of 128 characters
+each, which is 512 bytes out of 970.
+
 ## 13. Limitations
 
 - One OS thread: actors run in turn, and computation in one actor delays the others until the next
