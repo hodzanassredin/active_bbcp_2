@@ -115,10 +115,11 @@ MODULE Actor_devStress;
 
 	PROCEDURE Now* (): LONGINT;
 	(** Пост: монотонные часы машины в наносекундах; одни для всех процессов. *)
-		VAR ts: Libc.timespec_t;
+		VAR ts: Libc.timespec_t; sec: LONGINT;
 	BEGIN
 		IF Libc.clock_gettime(Libc.CLOCK_MONOTONIC, ts) # 0 THEN RETURN Kernel.Time() * 1000000 END;
-		RETURN ts.tv_sec * 1000000000 + ts.tv_nsec
+		sec := ts.tv_sec;	(* i386: time_t — INTEGER, tv_sec * 10^9 переполнял INTEGER *)
+		RETURN sec * 1000000000 + ts.tv_nsec
 	END Now;
 
 	PROCEDURE RssKb* (): LONGINT;
