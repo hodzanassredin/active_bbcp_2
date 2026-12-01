@@ -120,7 +120,7 @@ MODULE ActorV;
 			live-: INTEGER;	(** акторов живо (вместе с останавливающимися) *)
 			hi-: INTEGER;	(** номера ячеек меньше hi *)
 			delivered-, failed-, restarts-: LONGINT;
-			strategy-, maxFailures-: INTEGER;	(** надзор за детьми акторов этого вида *)
+			strategy-, maxFailures-, withinMs-: INTEGER;	(** надзор за детьми акторов этого вида *)
 			typ: Kernel.Type;
 			size, sstride: INTEGER;
 			hdr, sts: Addrs;	(* куски заголовков и состояний (адреса первых элементов) *)
@@ -149,7 +149,7 @@ MODULE ActorV;
 		Cell = POINTER [untagged] TO CellRec;
 
 		ExtRec = RECORD
-			pk, pi, pg, cap, fails, wh, ch, ab, xh, xt: INTEGER
+			pk, pi, pg, cap, fails, wh, ch, ab, xh, xt, wfails, since: INTEGER	(* 48 байт: блок 64 *)
 		END;
 		Ext = POINTER [untagged] TO ExtRec;
 
@@ -172,6 +172,7 @@ MODULE ActorV;
 	VAR
 		(** счётчики *)
 		lastRes-: INTEGER;	(** причина последнего отказа Tell/Request/After/Spawn *)
+		hint-: ARRAY 160 OF CHAR;	(** подсказка к последнему отказу notPortable: поле и сколько заполнителя вставить *)
 		dead-: LONGINT;	(** писем не доставлено: адресат не жив *)
 		full-: LONGINT;	(** отказов Tell: ящик полон *)
 		late-: LONGINT;	(** ответов, пришедших после тайм-аута *)
@@ -194,7 +195,7 @@ MODULE ActorV;
 
 		names: ARRAY 256 OF Name;
 
-		rootStrategy, rootMax: INTEGER;
+		rootStrategy, rootMax, rootWithin: INTEGER;
 
 		running: BOOLEAN; runMax, runN: INTEGER; runDone: BOOLEAN;
 		curK: Kind; curI, curBlk: INTEGER; curStashed: BOOLEAN; curRef: Ref;
@@ -488,6 +489,54 @@ MODULE ActorV;
 		ov := NIL
 	END PutHash;
 
+	PROCEDURE AddNum (VAR s: ARRAY OF CHAR; x: INTEGER);
+		VAR d: ARRAY 12 OF CHAR; i, j: INTEGER;
+	BEGIN
+		i := 0; REPEAT d[i] := CHR(ORD("0") + x MOD 10); x := x DIV 10; INC(i) UNTIL x = 0;
+		j := LEN(s$);
+		WHILE (i > 0) & (j < LEN(s) - 1) DO DEC(i); s[j] := d[i]; INC(j) END;
+		s[j] := 0X
+	END AddNum;
+
+	PROCEDURE AddStr (VAR s: ARRAY OF CHAR; IN x: ARRAY OF CHAR);
+		VAR i, j: INTEGER;
+	BEGIN
+		j := LEN(s$); i := 0;
+		WHILE (x[i] # 0X) & (j < LEN(s) - 1) DO s[j] := x[i]; INC(i); INC(j) END;
+		s[j] := 0X
+	END AddStr;
+
+	PROCEDURE Explain (t: Kernel.Type);
+	(* hint := первое поле, смещение которого на i386 и amd64 расходится, и
+	   сколько байт заполнителя поставить перед ним; иначе — хвост записи. *)
+		VAR lev, k, i, o4, o8, a4, a8, f4, f8, fp, al: INTEGER; b: Kernel.Type; ok: BOOLEAN; name: ARRAY 64 OF CHAR; tn: Kernel.Name;
+	BEGIN
+		lev := t.id DIV 16 MOD 16; o4 := 0; o8 := 0; a4 := 1; a8 := 1; ok := TRUE;
+		FOR k := 0 TO lev DO
+			b := t.base[k];
+			FOR i := 0 TO b.fields.num - 1 DO
+				CalcStruct(b.fields.obj[i].struct, 4, f4, fp, ok); CalcStruct(b.fields.obj[i].struct, 8, f8, fp, ok);
+				IF f4 >= 8 THEN al := 4 ELSIF f4 >= 4 THEN al := 4 ELSIF f4 >= 2 THEN al := 2 ELSE al := 1 END;
+				INC(o4, (-o4) MOD al); IF al > a4 THEN a4 := al END;
+				IF f8 >= 8 THEN al := 8 ELSIF f8 >= 4 THEN al := 4 ELSIF f8 >= 2 THEN al := 2 ELSE al := 1 END;
+				INC(o8, (-o8) MOD al); IF al > a8 THEN a8 := al END;
+				IF o4 # o8 THEN
+					Kernel.GetModName(b.mod, tn); hint := ""; k := 0; WHILE tn[k] # 0X DO name[k] := tn[k]; INC(k) END; name[k] := 0X; AddStr(hint, name); AddStr(hint, ".");
+					Kernel.GetTypeName(b, tn); k := 0; WHILE tn[k] # 0X DO name[k] := tn[k]; INC(k) END; name[k] := 0X; AddStr(hint, name); AddStr(hint, ".");
+					k := b.fields.obj[i].id DIV 256; al := 0;
+					WHILE (b.mod.names[k] # 0X) & (al < LEN(name) - 1) DO name[al] := b.mod.names[k]; INC(al); INC(k) END;
+					name[al] := 0X; AddStr(hint, name);
+					AddStr(hint, ": поле от 8 байт на смещении "); AddNum(hint, o4);
+					AddStr(hint, ", перед ним вставьте "); AddNum(hint, o8 - o4);
+					AddStr(hint, " байт заполнителя (смещение должно быть кратно 8)");
+					RETURN
+				END;
+				INC(o4, f4); INC(o8, f8)
+			END
+		END;
+		hint := "размер записи не кратен 8: в конце добавьте "; AddNum(hint, (-o4) MOD 8); AddStr(hint, " байт заполнителя")
+	END Explain;
+
 	PROCEDURE Check (t: Kernel.Type; OUT res: INTEGER);
 	(* Проверка типа письма: нет указателей, раскладка i386 = amd64 и равна
 	   настоящей, помещается в блок. *)
@@ -497,6 +546,7 @@ MODULE ActorV;
 		okk := TRUE;
 		CalcRec(t, 4, s32, a32, f32, okk); CalcRec(t, 8, s64, a64, f64, okk);
 		IF ~okk OR (s32 # s64) OR (f32 # f64) OR (t.size # s32) & (SIZE(S.ADDRESS) = 4) OR (t.size # s64) & (SIZE(S.ADDRESS) = 8) THEN
+			IF okk THEN Explain(t) ELSE hint := "в записи указатель или процедура" END;
 			res := notPortable; RETURN
 		END;
 		IF t.size > maxMsg THEN res := tooBig; RETURN END;
@@ -600,6 +650,22 @@ MODULE ActorV;
 		ASSERT(k # NIL, 20); ASSERT((strategy >= resume) & (strategy <= escalate), 21);
 		k.strategy := strategy; k.maxFailures := maxFailures
 	END SetStrategy;
+
+	PROCEDURE SetWindow* (k: Kind; withinMs: INTEGER);
+	(** Окно отказов детей акторов вида k: предел maxFailures считается по
+		отказам за последние withinMs мс (как ActorCore.Stats.since); 0 — за
+		всю жизнь актора. Отказ позже окна начинает счёт заново.
+		Пред: k # NIL — 20; withinMs >= 0 — 21. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT(withinMs >= 0, 21);
+		k.withinMs := withinMs
+	END SetWindow;
+
+	PROCEDURE SetRootWindow* (withinMs: INTEGER);
+	(** То же для акторов без родителя. Пред: withinMs >= 0 — 21. *)
+	BEGIN
+		ASSERT(withinMs >= 0, 21); rootWithin := withinMs
+	END SetRootWindow;
 
 	PROCEDURE SetRootStrategy* (strategy, maxFailures: INTEGER);
 	(** Надзор за акторами без родителя (по умолчанию restart, 3).
@@ -1276,7 +1342,7 @@ MODULE ActorV;
 
 	PROCEDURE Fail (k: Kind; i: INTEGER);
 	(* Актор ячейки i вида k отказал (трап в Receive). *)
-		VAR c, pc: Cell; e: Ext; pk: Kind; pr, me: Ref; st, max: INTEGER;
+		VAR c, pc: Cell; e: Ext; pk: Kind; pr, me: Ref; st, max, within, now: INTEGER;
 	BEGIN
 		c := CellOf(k, i); INC(k.failed);
 		IF ~ODD(c.gen) OR (fStopping IN BITS(c.flags)) THEN RETURN END;
@@ -1285,10 +1351,14 @@ MODULE ActorV;
 		IF e = NIL THEN IF Stop(me) THEN END; RETURN END;
 		INC(e.fails);
 		pr.node := 0; pr.kind := e.pk; pr.i := e.pi; pr.gen := e.pg;
-		IF (e.pk # 0) & Occupied(pr, pk, pc) & ~(fStopping IN BITS(pc.flags)) THEN st := pk.strategy; max := pk.maxFailures
-		ELSE st := rootStrategy; max := rootMax; e.pk := 0
+		IF (e.pk # 0) & Occupied(pr, pk, pc) & ~(fStopping IN BITS(pc.flags)) THEN
+			st := pk.strategy; max := pk.maxFailures; within := pk.withinMs
+		ELSE st := rootStrategy; max := rootMax; within := rootWithin; e.pk := 0
 		END;
-		IF e.fails > max THEN st := stop END;
+		now := SHORT(Services.Ticks() MOD 40000000H);	(* мс по модулю 2^30: разность верна в окне до 12 суток *)
+		IF (within > 0) & ((e.wfails = 0) OR ((now - e.since) MOD 40000000H > within)) THEN e.wfails := 0; e.since := now END;
+		INC(e.wfails);
+		IF e.wfails > max THEN st := stop END;
 		CASE st OF
 		| resume:
 		| restart: Restart(k, i, c)

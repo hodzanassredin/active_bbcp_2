@@ -281,6 +281,7 @@ MODULE Actor_devV;
 		ActorV.RegisterMsg(np, res); UnitAssert.EqualInt(ActorV.notPortable, res, "раскладка i386/amd64 расходится — отказ");
 		ActorV.RegisterMsg(h, res); UnitAssert.EqualInt(ActorV.tooBig, res, "больше блока — отказ");
 		ActorV.RegisterMsg(rl, res); UnitAssert.EqualInt(ActorV.notPortable, res, "Ref после INTEGER — отказ");
+		UnitAssert.EqualStr("Actor_devV.RefLate.r: поле от 8 байт на смещении 4, перед ним вставьте 4 байт заполнителя (смещение должно быть кратно 8)", ActorV.hint, "подсказка");
 		ActorV.RegisterMsg(sl, res); UnitAssert.EqualInt(ActorV.notPortable, res, "строка 16 байт после INTEGER — отказ");
 		ActorV.RegisterMsg(n, res); UnitAssert.EqualInt(ActorV.ok, res, "простое письмо");
 		New(r);
@@ -434,6 +435,20 @@ MODULE Actor_devV;
 		Do(c, boom, 0, 0, none); Drain;
 		UnitAssert.True(~ActorV.Alive(c), "третий — остановлен")
 	END TestTooManyFailuresStop;
+
+	PROCEDURE TestFailureWindowRestartsCount*;
+		VAR p, c, none: ActorV.Ref;
+	BEGIN
+		Child(ActorV.restart, p, c); ActorV.Clear(none);
+		ActorV.SetStrategy(parents, ActorV.restart, 1); ActorV.SetWindow(parents, 30);
+		Do(c, boom, 0, 0, none); Drain;
+		WaitMs(60);
+		Do(c, boom, 0, 0, none); Drain;
+		UnitAssert.True(ActorV.Alive(c), "отказ после окна — счёт заново");
+		Do(c, boom, 0, 0, none); Drain;
+		UnitAssert.True(~ActorV.Alive(c), "второй отказ в окне — остановлен");
+		ActorV.SetWindow(parents, 0)
+	END TestFailureWindowRestartsCount;
 
 	PROCEDURE TestWatchGetsTerminated*;
 		VAR w, t, t2, none: ActorV.Ref; e: Echo;
