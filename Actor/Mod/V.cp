@@ -352,7 +352,7 @@ MODULE ActorV;
 		VAR id, n: INTEGER;
 	BEGIN
 		IF S.VAL(S.ADDRESS, t) DIV 256 = 0 THEN
-			id := SHORT(S.VAL(S.ADDRESS, t) MOD 256);
+			id := Lo(S.VAL(S.ADDRESS, t) MOD 256);
 			CASE id OF
 			| 1, 2, 4: RETURN 1
 			| 3, 5: RETURN 2
@@ -376,7 +376,7 @@ MODULE ActorV;
 		VAR align, efp, esize: INTEGER;
 	BEGIN
 		IF S.VAL(S.ADDRESS, t) DIV 256 = 0 THEN
-			size := StructSize(t); fp := SHORT(S.VAL(S.ADDRESS, t) MOD 256);
+			size := StructSize(t); fp := Lo(S.VAL(S.ADDRESS, t) MOD 256);
 			IF size < 0 THEN ok := FALSE; size := 0 END
 		ELSIF t.id MOD 4 = 1 THEN CalcRec(t, wide, size, align, fp, ok)
 		ELSIF t.id MOD 4 = 2 THEN
@@ -450,7 +450,7 @@ MODULE ActorV;
 					IF (S.VAL(S.ADDRESS, f) DIV 256 # 0) & (f.id MOD 4 = 2) THEN
 						id := S.VAL(S.ADDRESS, f.base[0]);
 						IF (id = 2) OR (id = 3) THEN
-							mt.tail := best; mt.tailLen := f.size; mt.tailCh := SHORT(id) - 1
+							mt.tail := best; mt.tailLen := f.size; mt.tailCh := Lo(id) - 1
 						END
 					END
 				END
@@ -460,7 +460,7 @@ MODULE ActorV;
 
 	PROCEDURE Hash (a: S.ADDRESS; cap: INTEGER): INTEGER;
 	BEGIN
-		RETURN SHORT(a DIV 8 MOD cap)
+		RETURN Lo(a DIV 8 MOD cap)
 	END Hash;
 
 	PROCEDURE TypeNo (t: Kernel.Type): INTEGER;
@@ -756,7 +756,7 @@ MODULE ActorV;
 			IF rqCount > 0 THEN
 				n := MIN(rqCount, rqCap - rqHead);
 				first := rqHead; first := rq + first * 8; len := n; len := len * 8;
-				S.MOVE(first, b, SHORT(len));
+				S.MOVE(first, b, Lo(len));	(* SHORT на i386 дал бы SHORTINT *)
 				IF n < rqCount THEN S.MOVE(rq, b + len, (rqCount - n) * 8) END
 			END;
 			IF rq # 0 THEN Unmap(rq, Pages(rqCap, 8)) END;
