@@ -125,6 +125,7 @@ Events
 [ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../Mod64/Actor12.cp)		dense actors (experimental): ants in a pool outside the heap, a stale address
 [ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../Mod64/Actor13.cp)		local actors without allocations (ActorV, experimental): letters as records outside the heap
 [ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../Mod64/Actor14.cp)		virtual actors without allocations (ActorVGrain, experimental): activation, passivation into a snapshot
+[ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../Mod64/Actor15.cp)		an order as a virtual actor with a state machine in a record: request with timeout, retry, passivation
 [ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../Mod64/Raft0.cp)		Raft: three in-memory nodes, elections, write, read, leader failure
 [ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../Mod64/Raft1.cp)		a durable counter on the Raft journal survives its node's failure
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../Mod64/Cluster.cp)		accounts in a cluster: virtual actors, a transfer saga, a lost node
