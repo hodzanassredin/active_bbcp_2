@@ -10,7 +10,7 @@
 #   tools/stress-v.sh --ptr-ladder "1000000 10000000"   # ступени вида с указателями
 #   tools/stress-v.sh --repeats 1 --limit-mb 24000 --reserve-mb 20000 --out файл --keep
 #
-# Оценка памяти ступени: 140 байт на актор и 500 МБ (40 заголовок ячейки,
+# Оценка памяти ступени: 200 байт на актор и 500 МБ (40 заголовок ячейки,
 # 16 состояние, 64 блок письма при «письме каждому», 16 таблица адресов
 # теста). Строки: "STRESS mode=v|vptr n=… phase=… ключ=значение …" в --out
 # (иначе .work/stress/v.txt); в конце сводка по повторам. Код 0 — все
@@ -76,7 +76,7 @@ trap 'stop_step' EXIT INT TERM
 # step N ПОВТОР PTR — одна ступень в одном процессе; RESULT — done, fail, timeout, rss, skip.
 step() {
 	local n=$1 run=$2 ptr=$3 mem log cmd t0 r peak rc mode per
-	mode=v; per=140; [ "$ptr" = 1 ] && { mode=vptr; per=200; }
+	mode=v; per=200; [ "$ptr" = 1 ] && { mode=vptr; per=200; }
 	mem=$(( n * per / 1048576 + 500 ))
 	if [ "$mem" -gt "$LIMIT" ] || [ $(( $(avail_mb) - mem )) -lt "$RESERVE" ]; then
 		emit "STRESS mode=$mode n=$n phase=verdict result=skip needMb=$mem availMb=$(avail_mb) limitMb=$LIMIT run=$run gc=1"
