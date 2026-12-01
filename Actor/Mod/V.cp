@@ -1,0 +1,1545 @@
+MODULE ActorV;
+(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС НЕ СОГЛАСОВАН С ВЛАДЕЛЬЦЕМ.
+
+	Ядро местных акторов без выделений на горячем пути (docs/vactors-plan.md,
+	шаг 2). Письмо — запись пользователя без указателей (расширение Msg);
+	Tell копирует её байты в блок из пула по классам размеров вне кучи
+	(mmap), Receive получает письмо VAR-параметром прямо в блоке
+	(SYSTEM.THISRECORD), тип узнаётся охраной WITH. Адрес (Ref) — четыре
+	числа. Состояние актора — запись пользователя (расширение State); вид
+	(Kind) хранит состояния без указателей вне кучи, с указателями — в
+	массивах кучи того же типа (выбор по описателю типа, ptroffs). Весь
+	небезопасный код подсистемы — в этом модуле: модуль пользователя SYSTEM
+	не импортирует.
+
+	Нить одна, вытеснения нет: исполнитель — тот, кто зовёт Run (или
+	действие Services после Attach). Только Linux (LinLibc.mmap).
+
+	Память:
+	- блок = заголовок (BlockHead, 32 байта: связь, номер типа письма,
+	  использованная длина, номер запроса, отправитель) + запись письма;
+	  классы 64 .. 4096 байт, блоки режутся из участков по 1 МБ, номер блока
+	  = участок * 16384 + место; номер 0 — «нет блока»; свободные блоки
+	  каждого класса связаны списком; участки системе не возвращаются;
+	- ячейки актора лежат кусками по 4096: заголовок ячейки (Cell, 40 байт)
+	  в куске заголовков вне кучи, состояние — в куске состояний (вне кучи
+	  или массив кучи). Куски не переезжают никогда: адрес состояния,
+	  отданный в Receive, действует, пока ячейка не освобождена;
+	- редкие поля актора (родитель, предел ящика, отказы, наблюдатели,
+	  дети, аргумент создания, отложенные письма) — в блоке расширения
+	  (ext, 64 байта), он берётся при первой нужде.
+
+	Инварианты:
+	- ячейка i < hi занята <=> её gen нечётно; Ref хранит gen; освобождение
+	  прибавляет к gen единицу, поэтому старый адрес не совпадает с новым
+	  жильцом;
+	- занятая ячейка со stopping в flags ещё не освобождена, но письма ей
+	  не принимаются (Alive = FALSE); освобождает её только исполнитель,
+	  после письма Stopping;
+	- hold ячейки — число её выдач наружу (Receive, With); освобождённая
+	  ячейка с hold > 0 в список свободных не входит, её кладёт туда Release
+	  (тот же приём, что в ActorDense 2bdb3e60);
+	- в очереди готовых ячейка не больше одного раза (флаг fReady); ячейка
+	  с письмами либо в очереди готовых, либо её разбирает исполнитель;
+	- count = числу блоков в цепочке писем mh .. mt; служебная цепочка
+	  sh .. st разбирается раньше писем;
+	- блок принадлежит ровно одному владельцу: свободный список, цепочка
+	  писем, служебная, отложенных, таймер, аргумент или текущее письмо.
+
+	Сборщик: поля, смотрящие вне кучи, — числа и S.ADDRESS; таблицы кусков
+	(Addrs) — массивы чисел. Сборщик обходит только массивы состояний видов
+	с указателями. *)
+
+	IMPORT S := SYSTEM, Kernel, Services, Libc := LinLibc;
+
+	CONST
+		(** результаты: res у RegisterMsg, RegisterKind, lastRes после отказа *)
+		ok* = 0;
+		hasPointers* = 1;	(** в типе письма указатель *)
+		notPortable* = 2;	(** раскладка i386 и amd64 расходится или в записи процедура *)
+		tooBig* = 3;	(** письмо больше наибольшего блока *)
+		noMemory* = 4;	(** система не дала памяти *)
+		deadActor* = 5;	(** адресат не жив или останавливается *)
+		mailboxFull* = 6;	(** ящик адресата полон (capacity) *)
+
+		(** стратегии надзора: что делать с ребёнком после трапа в Receive *)
+		resume* = 1;	(** письмо потеряно, состояние как было *)
+		restart* = 2;	(** состояние обнуляется, снова Started и аргумент создания *)
+		stop* = 3;	(** актор останавливается *)
+		escalate* = 4;	(** ребёнок останавливается, отказ переходит к родителю *)
+
+		quantum* = 32;	(** писем одному актору подряд, потом очередь следующего *)
+		maxMsg* = 4096 - 32;	(** наибольшая запись письма, байт *)
+
+		headBytes = 32;
+		nClasses = 7;	(* 64 .. 4096 *)
+		slabBytes = 100000H;
+		slabPlaces = 16384;
+		chunkCells = 4096;
+		cellBytes = 40;
+		page = 4096;
+		cancelTrap = 127;
+
+		(* флаги ячейки *)
+		fReady = 0; fRunning = 1; fStopping = 2;
+
+		(* виды слотов таймера *)
+		sFree = 0; sTimer = 1; sRequest = 2;
+
+	TYPE
+		(** Адрес актора: узел (0 — этот процесс), вид, ячейка, поколение.
+			Запись из нулей не адресует никого. *)
+		Ref* = RECORD
+			node-, kind-, i-, gen-: INTEGER
+		END;
+
+		(** Письмо. Расширение — запись без указателей, раскладка которой
+			одинакова на i386 и amd64. *)
+		Msg* = ABSTRACT RECORD END;
+
+		(** Служебные письма: приходят в Receive как обычные. *)
+		Started* = RECORD (Msg) END;	(** первое письмо актора и после перезапуска *)
+		Stopping* = RECORD (Msg) END;	(** последнее письмо: после него ячейка освобождается *)
+		Terminated* = RECORD (Msg) who-: Ref END;	(** наблюдаемый актор кончился *)
+		Timeout* = RECORD (Msg) id-: INTEGER END;	(** запрос id остался без ответа в срок *)
+
+		(** Состояние актора. Новое состояние заполнено нулями. *)
+		State* = ABSTRACT RECORD END;
+
+		Visitor* = ABSTRACT RECORD END;
+
+		Addrs = POINTER TO ARRAY OF S.ADDRESS;
+		Ints = POINTER TO ARRAY OF INTEGER;
+		Anys = POINTER TO ARRAY OF ANYPTR;
+		ObjTab = POINTER TO ARRAY OF Anys;
+
+		(** Вид акторов: один тип состояния. *)
+		Kind* = POINTER TO LIMITED RECORD
+			id-: INTEGER;	(** номер вида, с 1; он же Ref.kind *)
+			heap-: BOOLEAN;	(** состояния в куче: в типе есть указатели *)
+			live-: INTEGER;	(** акторов живо (вместе с останавливающимися) *)
+			hi-: INTEGER;	(** номера ячеек меньше hi *)
+			delivered-, failed-, restarts-: LONGINT;
+			strategy-, maxFailures-: INTEGER;	(** надзор за детьми акторов этого вида *)
+			typ: Kernel.Type;
+			size, sstride: INTEGER;
+			hdr, sts: Addrs;	(* куски заголовков и состояний (адреса первых элементов) *)
+			hsts: Anys;	(* вид с указателями: массивы состояний *)
+			objs: ObjTab;	(* вид с указателями: объекты владельца *)
+			nch: INTEGER;
+			free: INTEGER	(* первая свободная ячейка, -1 — нет *)
+		END;
+
+		MsgType = POINTER TO RECORD
+			typ: Kernel.Type;
+			size, cls, tail, tailLen, tailCh: INTEGER;	(* tail < 0 — нет строки в конце *)
+			gaps: Ints	(* пары (смещение, длина) заполнителей *)
+		END;
+		MsgTypes = POINTER TO ARRAY OF MsgType;
+
+		BlockHead = RECORD
+			next, mtype, len, rid: INTEGER;
+			from: Ref
+		END;
+		BH = POINTER [untagged] TO BlockHead;
+
+		CellRec = RECORD
+			gen, next, flags, mh, mt, sh, st, count, ext, hold: INTEGER
+		END;
+		Cell = POINTER [untagged] TO CellRec;
+
+		ExtRec = RECORD
+			pk, pi, pg, cap, fails, wh, ch, ab, xh, xt: INTEGER
+		END;
+		Ext = POINTER [untagged] TO ExtRec;
+
+		LinkRec = RECORD next: INTEGER; r: Ref END;
+		Link = POINTER [untagged] TO LinkRec;
+
+		TEntry = RECORD dl: LONGINT; slot, pad: INTEGER END;
+		TE = POINTER [untagged] TO TEntry;
+		TSlot = RECORD gen, pos, what, blk: INTEGER; to: Ref END;
+		TS = POINTER [untagged] TO TSlot;
+
+		Name = POINTER TO RECORD
+			next: Name;
+			s: POINTER TO ARRAY OF CHAR;
+			r: Ref
+		END;
+
+		Runner = POINTER TO RECORD (Services.Action) END;
+
+	VAR
+		(** счётчики *)
+		lastRes-: INTEGER;	(** причина последнего отказа Tell/Request/After/Spawn *)
+		dead-: LONGINT;	(** писем не доставлено: адресат не жив *)
+		full-: LONGINT;	(** отказов Tell: ящик полон *)
+		late-: LONGINT;	(** ответов, пришедших после тайм-аута *)
+		refused-: LONGINT;	(** отказов: нет памяти, тип письма *)
+		blocksUsed-: INTEGER;	(** блоков занято *)
+		slabs-: INTEGER;	(** участков по 1 МБ взято *)
+
+		kinds: POINTER TO ARRAY OF Kind; nKinds: INTEGER;
+		types: MsgTypes; nTypes: INTEGER;
+		hkeys: Addrs; hvals: Ints; hcount: INTEGER;
+		tStarted, tStopping, tTerminated, tTimeout: INTEGER;
+
+		slabBase: Addrs; slabCls: Ints;
+		freeBlk: ARRAY nClasses OF INTEGER;
+
+		rq: S.ADDRESS; rqCap, rqHead, rqCount: INTEGER;	(* кольцо готовых: (вид, ячейка) *)
+
+		th: S.ADDRESS; thCap, thCount: INTEGER;	(* куча сроков *)
+		ts: S.ADDRESS; tsCap, tsHi, tsFree: INTEGER;	(* слоты таймеров *)
+
+		names: ARRAY 256 OF Name;
+
+		rootStrategy, rootMax: INTEGER;
+
+		running: BOOLEAN; runMax, runN: INTEGER; runDone: BOOLEAN;
+		curK: Kind; curI, curBlk: INTEGER; curStashed: BOOLEAN; curRef: Ref;
+		lastFire: INTEGER;
+
+		runner: Runner; scheduled: BOOLEAN;
+
+	PROCEDURE (VAR s: State) Receive* (IN self: Ref; VAR m: Msg), NEW, ABSTRACT;
+	(** Обработчик письма; m лежит в блоке и действует до возврата. Из
+		Receive можно звать всё, кроме Run (трап 22). *)
+
+	PROCEDURE (VAR s: State) Init* (IN self: Ref; obj: ANYPTR), NEW, EMPTY;
+	(** Вид с указателями: объект владельца, переданный в SpawnWith; зовётся
+		перед письмом Started (и после перезапуска). *)
+
+	PROCEDURE (IN m: Msg) Used* (): INTEGER, NEW, EXTENSIBLE;
+	(** Использованная длина записи в байтах: переменная часть — последнее
+		поле. -1 — считает библиотека: строка ARRAY OF CHAR последним полем
+		до 0X включительно, иначе вся запись. *)
+	BEGIN
+		RETURN -1
+	END Used;
+
+	PROCEDURE (VAR v: Visitor) Do* (IN self: Ref; VAR s: State), NEW, ABSTRACT;
+
+	(* --- память вне кучи ------------------------------------------------------ *)
+
+	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
+		VAR a: S.ADDRESS;
+	BEGIN
+		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
+		IF a = Libc.MAP_FAILED THEN a := 0 END;
+		RETURN a
+	END Map;
+
+	PROCEDURE Unmap (a, bytes: S.ADDRESS);
+		VAR res: INTEGER;
+	BEGIN
+		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
+	END Unmap;
+
+	PROCEDURE Pages (n, unit: INTEGER): S.ADDRESS;
+		VAR b: S.ADDRESS;
+	BEGIN
+		b := n; b := b * unit;
+		RETURN (b + (page - 1)) DIV page * page
+	END Pages;
+
+	PROCEDURE Zero (a: S.ADDRESS; n: INTEGER);
+	(* n байт нулей с адреса a. *)
+		VAR z: BYTE;
+	BEGIN
+		z := 0;
+		WHILE (n > 0) & (a MOD 4 # 0) DO S.PUT(a, z); INC(a); DEC(n) END;
+		WHILE n >= 4 DO S.PUT(a, 0); INC(a, 4); DEC(n, 4) END;
+		WHILE n > 0 DO S.PUT(a, z); INC(a); DEC(n) END
+	END Zero;
+
+	PROCEDURE Lo (a: S.ADDRESS): INTEGER;
+	(* Младшие 4 байта адреса (описатели типов лежат ниже 4 ГБ, как в Kernel.NewArr). *)
+		VAR x: INTEGER;
+	BEGIN
+		S.GET(S.ADR(a), x); RETURN x
+	END Lo;
+
+	(* --- блоки ------------------------------------------------------------------ *)
+
+	PROCEDURE NextAt (a: S.ADDRESS): INTEGER;
+		VAR x: INTEGER;
+	BEGIN
+		S.GET(a, x); RETURN x
+	END NextAt;
+
+	PROCEDURE SetNext (a: S.ADDRESS; x: INTEGER);
+	BEGIN
+		S.PUT(a, x)
+	END SetNext;
+
+	PROCEDURE MTypeAt (a: S.ADDRESS): INTEGER;
+		VAR x: INTEGER;
+	BEGIN
+		S.GET(a + 4, x); RETURN x
+	END MTypeAt;
+
+	PROCEDURE BlockAdr (n: INTEGER): S.ADDRESS;
+		VAR s: INTEGER;
+	BEGIN
+		s := n DIV slabPlaces;
+		RETURN slabBase[s] + ASH(n MOD slabPlaces, 6 + slabCls[s])
+	END BlockAdr;
+
+	PROCEDURE NewSlab (c: INTEGER): BOOLEAN;
+	(* Пост: TRUE — в свободном списке класса c новые блоки. *)
+		VAR a: S.ADDRESS; nb: Addrs; nc: Ints; i, n, s, first: INTEGER;
+	BEGIN
+		IF slabs = MAX(INTEGER) DIV slabPlaces THEN RETURN FALSE END;
+		a := Map(slabBytes);
+		IF a = 0 THEN RETURN FALSE END;
+		IF slabs = LEN(slabBase) THEN
+			NEW(nb, 2 * slabs); NEW(nc, 2 * slabs);
+			FOR i := 0 TO slabs - 1 DO nb[i] := slabBase[i]; nc[i] := slabCls[i] END;
+			slabBase := nb; slabCls := nc
+		END;
+		s := slabs; slabBase[s] := a; slabCls[s] := c; INC(slabs);
+		n := slabBytes DIV ASH(64, c);
+		first := 0; IF s = 0 THEN first := 1 END;	(* номер 0 — «нет блока» *)
+		FOR i := n - 1 TO first BY -1 DO
+			SetNext(a + ASH(i, 6 + c), freeBlk[c]);
+			freeBlk[c] := s * slabPlaces + i
+		END;
+		RETURN TRUE
+	END NewSlab;
+
+	PROCEDURE ClassOf (bytes: INTEGER): INTEGER;
+		VAR c: INTEGER;
+	BEGIN
+		c := 0; WHILE ASH(64, c) < bytes DO INC(c) END;
+		RETURN c
+	END ClassOf;
+
+	PROCEDURE Alloc (c: INTEGER): INTEGER;
+	(* Пост: номер свободного блока класса c, снятого со списка; 0 — нет памяти. *)
+		VAR n: INTEGER;
+	BEGIN
+		IF (freeBlk[c] = 0) & ~NewSlab(c) THEN RETURN 0 END;
+		n := freeBlk[c]; freeBlk[c] := NextAt(BlockAdr(n));
+		INC(blocksUsed);
+		RETURN n
+	END Alloc;
+
+	PROCEDURE Free (n: INTEGER);
+		VAR s: INTEGER;
+	BEGIN
+		IF n # 0 THEN
+			s := n DIV slabPlaces;
+			SetNext(BlockAdr(n), freeBlk[slabCls[s]]); freeBlk[slabCls[s]] := n;
+			DEC(blocksUsed)
+		END
+	END Free;
+
+	PROCEDURE FreeChain (n: INTEGER): INTEGER;
+	(* Пост: блоки цепочки свободны; результат — сколько их было. *)
+		VAR nx, k: INTEGER;
+	BEGIN
+		k := 0;
+		WHILE n # 0 DO nx := NextAt(BlockAdr(n)); Free(n); INC(k); n := nx END;
+		RETURN k
+	END FreeChain;
+
+	(* --- типы писем -------------------------------------------------------------- *)
+
+	PROCEDURE StructSize (t: Kernel.Type): INTEGER;
+	(* Размер поля по описателю; -1 — указатель или процедура. *)
+		VAR id, n: INTEGER;
+	BEGIN
+		IF S.VAL(S.ADDRESS, t) DIV 256 = 0 THEN
+			id := SHORT(S.VAL(S.ADDRESS, t) MOD 256);
+			CASE id OF
+			| 1, 2, 4: RETURN 1
+			| 3, 5: RETURN 2
+			| 6, 7, 9: RETURN 4
+			| 8, 10: RETURN 8
+			ELSE RETURN -1
+			END
+		ELSIF t.id MOD 4 = 1 THEN RETURN t.size
+		ELSIF t.id MOD 4 = 2 THEN
+			n := StructSize(t.base[0]);
+			IF n < 0 THEN RETURN -1 ELSE RETURN t.size * n END
+		ELSE RETURN -1
+		END
+	END StructSize;
+
+	PROCEDURE ^ CalcRec (t: Kernel.Type; wide: INTEGER; VAR size, align, fp: INTEGER; VAR ok: BOOLEAN);
+
+	PROCEDURE CalcStruct (t: Kernel.Type; wide: INTEGER; VAR size, fp: INTEGER; VAR ok: BOOLEAN);
+	(* Раскладка по правилам компилятора (DevCPV486/DevCPVamd64.GTypeSize);
+	   тот же расчёт, что Actor_devLayoutProbe.CalcStruct. *)
+		VAR align, efp, esize: INTEGER;
+	BEGIN
+		IF S.VAL(S.ADDRESS, t) DIV 256 = 0 THEN
+			size := StructSize(t); fp := SHORT(S.VAL(S.ADDRESS, t) MOD 256);
+			IF size < 0 THEN ok := FALSE; size := 0 END
+		ELSIF t.id MOD 4 = 1 THEN CalcRec(t, wide, size, align, fp, ok)
+		ELSIF t.id MOD 4 = 2 THEN
+			CalcStruct(t.base[0], wide, esize, efp, ok);
+			size := t.size * esize; fp := (efp * 31 + t.size) MOD 1000003
+		ELSE ok := FALSE; size := 0; fp := 0
+		END
+	END CalcStruct;
+
+	PROCEDURE CalcRec (t: Kernel.Type; wide: INTEGER; VAR size, align, fp: INTEGER; VAR ok: BOOLEAN);
+		VAR lev, i, offs, fsize, falign, ffp: INTEGER;
+	BEGIN
+		lev := t.id DIV 16 MOD 16;
+		IF lev > 0 THEN CalcRec(t.base[lev - 1], wide, offs, align, fp, ok)
+		ELSE offs := 0; align := 1; fp := 7
+		END;
+		FOR i := 0 TO t.fields.num - 1 DO
+			CalcStruct(t.fields.obj[i].struct, wide, fsize, ffp, ok);
+			IF fsize >= 8 THEN falign := wide
+			ELSIF fsize >= 4 THEN falign := 4
+			ELSIF fsize >= 2 THEN falign := 2
+			ELSE falign := 1
+			END;
+			INC(offs, (-offs) MOD falign);
+			fp := ((fp * 31 + offs) MOD 1000003 * 31 + ffp) MOD 1000003;
+			INC(offs, fsize);
+			IF falign > align THEN align := falign END
+		END;
+		IF align < 4 THEN align := 4 END;
+		IF offs > 2 THEN INC(offs, (-offs) MOD align) END;
+		size := offs; fp := (fp * 31 + size) MOD 1000003
+	END CalcRec;
+
+	PROCEDURE ^ MarkRec (t: Kernel.Type; at: INTEGER; VAR map: ARRAY OF BOOLEAN);
+
+	PROCEDURE MarkStruct (t: Kernel.Type; at: INTEGER; VAR map: ARRAY OF BOOLEAN);
+	(* Пост: байты поля типа t с смещения at отмечены в map. *)
+		VAR j, n, e: INTEGER;
+	BEGIN
+		IF (S.VAL(S.ADDRESS, t) DIV 256 = 0) OR (t.id MOD 4 = 2) & (S.VAL(S.ADDRESS, t.base[0]) DIV 256 = 0) THEN
+			n := StructSize(t); FOR j := at TO at + n - 1 DO map[j] := TRUE END
+		ELSIF t.id MOD 4 = 1 THEN MarkRec(t, at, map)
+		ELSIF t.id MOD 4 = 2 THEN
+			e := StructSize(t.base[0]);
+			FOR j := 0 TO t.size - 1 DO MarkStruct(t.base[0], at + j * e, map) END
+		END
+	END MarkStruct;
+
+	PROCEDURE MarkRec (t: Kernel.Type; at: INTEGER; VAR map: ARRAY OF BOOLEAN);
+		VAR lev, k, i: INTEGER; b: Kernel.Type;
+	BEGIN
+		lev := t.id DIV 16 MOD 16;
+		FOR k := 0 TO lev DO
+			b := t.base[k];
+			FOR i := 0 TO b.fields.num - 1 DO MarkStruct(b.fields.obj[i].struct, at + b.fields.obj[i].offs, map) END
+		END
+	END MarkRec;
+
+	PROCEDURE FindTail (t: Kernel.Type; mt: MsgType);
+	(* Последнее поле записи — ARRAY n OF CHAR/SHORTCHAR: строка с 0X. *)
+		VAR lev, k, i, best: INTEGER; b, f: Kernel.Type; id: S.ADDRESS;
+	BEGIN
+		mt.tail := -1; best := -1;
+		lev := t.id DIV 16 MOD 16;
+		FOR k := 0 TO lev DO
+			b := t.base[k];
+			FOR i := 0 TO b.fields.num - 1 DO
+				IF b.fields.obj[i].offs > best THEN
+					best := b.fields.obj[i].offs; f := b.fields.obj[i].struct;
+					mt.tail := -1;
+					IF (S.VAL(S.ADDRESS, f) DIV 256 # 0) & (f.id MOD 4 = 2) THEN
+						id := S.VAL(S.ADDRESS, f.base[0]);
+						IF (id = 2) OR (id = 3) THEN
+							mt.tail := best; mt.tailLen := f.size; mt.tailCh := SHORT(id) - 1
+						END
+					END
+				END
+			END
+		END
+	END FindTail;
+
+	PROCEDURE Hash (a: S.ADDRESS; cap: INTEGER): INTEGER;
+	BEGIN
+		RETURN SHORT(a DIV 8 MOD cap)
+	END Hash;
+
+	PROCEDURE TypeNo (t: Kernel.Type): INTEGER;
+	(* Пост: номер зарегистрированного типа или 0. *)
+		VAR a: S.ADDRESS; h: INTEGER;
+	BEGIN
+		a := S.VAL(S.ADDRESS, t); h := Hash(a, LEN(hkeys));
+		WHILE hkeys[h] # 0 DO
+			IF hkeys[h] = a THEN RETURN hvals[h] END;
+			h := (h + 1) MOD LEN(hkeys)
+		END;
+		RETURN 0
+	END TypeNo;
+
+	PROCEDURE PutHash (a: S.ADDRESS; v: INTEGER);
+		VAR h, i: INTEGER; ok, ov: Addrs; vv: Ints;
+	BEGIN
+		IF 2 * (hcount + 1) > LEN(hkeys) THEN
+			ok := hkeys; vv := hvals;
+			NEW(hkeys, 2 * LEN(ok)); NEW(hvals, 2 * LEN(ok)); hcount := 0;
+			FOR i := 0 TO LEN(ok) - 1 DO IF ok[i] # 0 THEN PutHash(ok[i], vv[i]) END END
+		END;
+		h := Hash(a, LEN(hkeys));
+		WHILE hkeys[h] # 0 DO h := (h + 1) MOD LEN(hkeys) END;
+		hkeys[h] := a; hvals[h] := v; INC(hcount);
+		ov := NIL
+	END PutHash;
+
+	PROCEDURE Check (t: Kernel.Type; OUT res: INTEGER);
+	(* Проверка типа письма: нет указателей, раскладка i386 = amd64 и равна
+	   настоящей, помещается в блок. *)
+		VAR s32, a32, f32, s64, a64, f64: INTEGER; okk: BOOLEAN;
+	BEGIN
+		IF (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0) THEN res := hasPointers; RETURN END;
+		okk := TRUE;
+		CalcRec(t, 4, s32, a32, f32, okk); CalcRec(t, 8, s64, a64, f64, okk);
+		IF ~okk OR (s32 # s64) OR (f32 # f64) OR (t.size # s32) THEN res := notPortable; RETURN END;
+		IF t.size > maxMsg THEN res := tooBig; RETURN END;
+		res := ok
+	END Check;
+
+	PROCEDURE Learn (t: Kernel.Type; OUT res: INTEGER): INTEGER;
+	(* Пост: номер типа (новый или прежний) или 0 и res — причина отказа. *)
+		VAR n, i, g: INTEGER; mt: MsgType; nt: MsgTypes; map: POINTER TO ARRAY OF BOOLEAN;
+	BEGIN
+		n := TypeNo(t);
+		IF n # 0 THEN res := ok; RETURN n END;
+		Check(t, res);
+		IF res # ok THEN RETURN 0 END;
+		NEW(mt); mt.typ := t; mt.size := t.size; mt.cls := ClassOf(headBytes + t.size);
+		FindTail(t, mt);
+		NEW(map, t.size + 1); MarkRec(t, 0, map^);
+		g := 0; i := 0;
+		WHILE i < t.size DO
+			IF ~map[i] THEN INC(g); WHILE (i < t.size) & ~map[i] DO INC(i) END ELSE INC(i) END
+		END;
+		NEW(mt.gaps, 2 * g); g := 0; i := 0;
+		WHILE i < t.size DO
+			IF ~map[i] THEN
+				mt.gaps[g] := i; WHILE (i < t.size) & ~map[i] DO INC(i) END;
+				mt.gaps[g + 1] := i - mt.gaps[g]; INC(g, 2)
+			ELSE INC(i)
+			END
+		END;
+		IF nTypes = LEN(types) THEN
+			NEW(nt, 2 * nTypes); FOR i := 0 TO nTypes - 1 DO nt[i] := types[i] END; types := nt
+		END;
+		n := nTypes; types[n] := mt; INC(nTypes);
+		PutHash(S.VAL(S.ADDRESS, t), n);
+		RETURN n
+	END Learn;
+
+	PROCEDURE RegisterMsg* (IN sample: Msg; OUT res: INTEGER);
+	(** Регистрирует тип письма sample (значение не используется). Tell
+		регистрирует сам при первом письме; RegisterMsg — проверить заранее.
+		Пост: res = ok, или hasPointers, notPortable, tooBig. *)
+		VAR n: INTEGER;
+	BEGIN
+		n := Learn(Kernel.TypeOf(sample), res)
+	END RegisterMsg;
+
+	PROCEDURE Gaps* (IN sample: Msg): INTEGER;
+	(** Пост: число заполнителей в типе письма (для проверки); -1 — тип отвергнут. *)
+		VAR n, res: INTEGER;
+	BEGIN
+		n := Learn(Kernel.TypeOf(sample), res);
+		IF n = 0 THEN RETURN -1 END;
+		RETURN LEN(types[n].gaps) DIV 2
+	END Gaps;
+
+	(* --- виды и ячейки ----------------------------------------------------------- *)
+
+	PROCEDURE CellOf (k: Kind; i: INTEGER): Cell;
+	BEGIN
+		RETURN S.VAL(Cell, k.hdr[i DIV chunkCells] + (i MOD chunkCells) * cellBytes)
+	END CellOf;
+
+	PROCEDURE StateAdr (k: Kind; i: INTEGER): S.ADDRESS;
+	BEGIN
+		RETURN k.sts[i DIV chunkCells] + (i MOD chunkCells) * k.sstride
+	END StateAdr;
+
+	PROCEDURE Find (id: INTEGER): Kind;
+	BEGIN
+		IF (id > 0) & (id < nKinds) THEN RETURN kinds[id] END;
+		RETURN NIL
+	END Find;
+
+	PROCEDURE RegisterKind* (IN sample: State; OUT k: Kind; OUT res: INTEGER);
+	(** Новый вид акторов с состоянием типа sample. Тип без указателей —
+		состояния вне кучи, с указателями — в массивах кучи (heap = TRUE).
+		Пост: res = ok, k — пустой вид; стратегия надзора за детьми —
+		restart, предел отказов 3. *)
+		VAR t: Kernel.Type; nk: POINTER TO ARRAY OF Kind; i: INTEGER;
+	BEGIN
+		t := Kernel.TypeOf(sample);
+		NEW(k); k.typ := t; k.size := t.size;
+		k.heap := (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0);
+		k.sstride := (t.size + 7) DIV 8 * 8;
+		IF k.heap THEN k.sstride := t.size; NEW(k.hsts, 16); NEW(k.objs, 16) END;
+		IF k.sstride = 0 THEN k.sstride := 8 END;
+		NEW(k.hdr, 16); NEW(k.sts, 16); k.nch := 0; k.free := -1;
+		k.strategy := restart; k.maxFailures := 3;
+		IF nKinds = LEN(kinds) THEN
+			NEW(nk, 2 * nKinds); FOR i := 0 TO nKinds - 1 DO nk[i] := kinds[i] END; kinds := nk
+		END;
+		k.id := nKinds; kinds[nKinds] := k; INC(nKinds);
+		res := ok
+	END RegisterKind;
+
+	PROCEDURE SetStrategy* (k: Kind; strategy, maxFailures: INTEGER);
+	(** Надзор за детьми акторов вида k: стратегия и предел отказов ребёнка,
+		после которого он останавливается.
+		Пред: k # NIL — 20; resume <= strategy <= escalate — 21. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT((strategy >= resume) & (strategy <= escalate), 21);
+		k.strategy := strategy; k.maxFailures := maxFailures
+	END SetStrategy;
+
+	PROCEDURE SetRootStrategy* (strategy, maxFailures: INTEGER);
+	(** Надзор за акторами без родителя (по умолчанию restart, 3).
+		Пред: resume <= strategy <= stop — 21. *)
+	BEGIN
+		ASSERT((strategy >= resume) & (strategy <= stop), 21);
+		rootStrategy := strategy; rootMax := maxFailures
+	END SetRootStrategy;
+
+	PROCEDURE AddChunk (k: Kind): BOOLEAN;
+		VAR h, s, adr: S.ADDRESS; na, ns: Addrs; nh: Anys; no: ObjTab; i: INTEGER; arr: ANYPTR; objs: Anys;
+	BEGIN
+		h := Map(Pages(chunkCells, cellBytes));
+		IF h = 0 THEN RETURN FALSE END;
+		IF k.heap THEN
+			adr := Kernel.NewArr(Lo(S.VAL(S.ADDRESS, k.typ)), chunkCells, 1);
+			IF adr = 0 THEN Unmap(h, Pages(chunkCells, cellBytes)); RETURN FALSE END;
+			arr := S.VAL(ANYPTR, adr);
+			S.GET(adr + 2 * SIZE(S.ADDRESS), s);	(* Kernel.Block.first: первый элемент *)
+			NEW(objs, chunkCells)
+		ELSE
+			s := Map(Pages(chunkCells, k.sstride));
+			IF s = 0 THEN Unmap(h, Pages(chunkCells, cellBytes)); RETURN FALSE END
+		END;
+		IF k.nch = LEN(k.hdr) THEN
+			NEW(na, 2 * k.nch); NEW(ns, 2 * k.nch);
+			FOR i := 0 TO k.nch - 1 DO na[i] := k.hdr[i]; ns[i] := k.sts[i] END;
+			k.hdr := na; k.sts := ns;
+			IF k.heap THEN
+				NEW(nh, 2 * k.nch); NEW(no, 2 * k.nch);
+				FOR i := 0 TO k.nch - 1 DO nh[i] := k.hsts[i]; no[i] := k.objs[i] END;
+				k.hsts := nh; k.objs := no
+			END
+		END;
+		k.hdr[k.nch] := h; k.sts[k.nch] := s;
+		IF k.heap THEN k.hsts[k.nch] := arr; k.objs[k.nch] := objs END;
+		INC(k.nch);
+		RETURN TRUE
+	END AddChunk;
+
+	PROCEDURE Clear* (OUT r: Ref);
+	(** Пост: r не адресует никого. *)
+	BEGIN
+		r.node := 0; r.kind := 0; r.i := 0; r.gen := 0
+	END Clear;
+
+	PROCEDURE Same* (IN a, b: Ref): BOOLEAN;
+	BEGIN
+		RETURN (a.node = b.node) & (a.kind = b.kind) & (a.i = b.i) & (a.gen = b.gen)
+	END Same;
+
+	PROCEDURE Occupied (IN r: Ref; OUT k: Kind; OUT c: Cell): BOOLEAN;
+	(* Пост: TRUE — ячейка r занята тем же жильцом (может останавливаться). *)
+	BEGIN
+		k := NIL; c := NIL;
+		IF r.node # 0 THEN RETURN FALSE END;
+		k := Find(r.kind);
+		IF (k = NIL) OR (r.i < 0) OR (r.i >= k.hi) THEN RETURN FALSE END;
+		c := CellOf(k, r.i);
+		RETURN (c.gen = r.gen) & ODD(r.gen)
+	END Occupied;
+
+	PROCEDURE Alive* (IN r: Ref): BOOLEAN;
+	(** Пост: r адресует живой актор, который не останавливается. *)
+		VAR k: Kind; c: Cell;
+	BEGIN
+		RETURN Occupied(r, k, c) & ~(fStopping IN BITS(c.flags))
+	END Alive;
+
+	PROCEDURE ExtOf (c: Cell; create: BOOLEAN): Ext;
+	(* Пост: расширение ячейки или NIL (нет и create = FALSE, или нет памяти). *)
+		VAR n: INTEGER; a: S.ADDRESS;
+	BEGIN
+		IF c.ext = 0 THEN
+			IF ~create THEN RETURN NIL END;
+			n := Alloc(0); IF n = 0 THEN RETURN NIL END;
+			a := BlockAdr(n); Zero(a, 64); c.ext := n
+		END;
+		RETURN S.VAL(Ext, BlockAdr(c.ext))
+	END ExtOf;
+
+	PROCEDURE PushReady (kid, i: INTEGER);
+		VAR b, first, len: S.ADDRESS; cells, n, t: INTEGER;
+	BEGIN
+		IF rqCount = rqCap THEN
+			IF rqCap = 0 THEN cells := 1024 ELSE cells := rqCap * 2 END;
+			b := Map(Pages(cells, 8)); ASSERT(b # 0, 103);
+			IF rqCount > 0 THEN
+				n := MIN(rqCount, rqCap - rqHead);
+				first := rqHead; first := rq + first * 8; len := n; len := len * 8;
+				S.MOVE(first, b, SHORT(len));
+				IF n < rqCount THEN S.MOVE(rq, b + len, (rqCount - n) * 8) END
+			END;
+			IF rq # 0 THEN Unmap(rq, Pages(rqCap, 8)) END;
+			rq := b; rqCap := cells; rqHead := 0
+		END;
+		t := rqHead + rqCount; IF t >= rqCap THEN DEC(t, rqCap) END;
+		S.PUT(rq + t * 8, kid); S.PUT(rq + t * 8 + 4, i);
+		INC(rqCount)
+	END PushReady;
+
+	PROCEDURE Wake;
+	BEGIN
+		IF (runner # NIL) & ~scheduled & ~running THEN
+			scheduled := TRUE; Services.DoLater(runner, Services.now)
+		END
+	END Wake;
+
+	PROCEDURE MakeReady (k: Kind; i: INTEGER; c: Cell);
+	BEGIN
+		IF BITS(c.flags) * {fReady, fRunning} = {} THEN
+			c.flags := ORD(BITS(c.flags) + {fReady}); PushReady(k.id, i); Wake
+		END
+	END MakeReady;
+
+	PROCEDURE AppendMail (c: Cell; n: INTEGER);
+	BEGIN
+		SetNext(BlockAdr(n), 0);
+		IF c.mt = 0 THEN c.mh := n ELSE SetNext(BlockAdr(c.mt), n) END;
+		c.mt := n; INC(c.count)
+	END AppendMail;
+
+	PROCEDURE AppendSys (c: Cell; n: INTEGER);
+	BEGIN
+		SetNext(BlockAdr(n), 0);
+		IF c.st = 0 THEN c.sh := n ELSE SetNext(BlockAdr(c.st), n) END;
+		c.st := n
+	END AppendSys;
+
+	PROCEDURE MakeBlock (mtype: INTEGER; src: S.ADDRESS; used: INTEGER; IN from: Ref; rid: INTEGER): INTEGER;
+	(* Пост: номер блока с копией used байт записи типа mtype (остаток и
+	   заполнители — нули) или 0 — нет памяти. *)
+		VAR mt: MsgType; n, g: INTEGER; a, p: S.ADDRESS; b: BH;
+	BEGIN
+		mt := types[mtype];
+		n := Alloc(mt.cls);
+		IF n = 0 THEN RETURN 0 END;
+		a := BlockAdr(n); b := S.VAL(BH, a);
+		b.mtype := mtype; b.len := used; b.rid := rid; b.from := from;
+		p := a + headBytes;
+		IF used > 0 THEN S.MOVE(src, p, used) END;
+		IF used < mt.size THEN Zero(p + used, mt.size - used) END;
+		g := 0;
+		WHILE g < LEN(mt.gaps) DO
+			IF mt.gaps[g] < used THEN Zero(p + mt.gaps[g], mt.gaps[g + 1]) END;
+			INC(g, 2)
+		END;
+		RETURN n
+	END MakeBlock;
+
+	PROCEDURE UsedLen (IN m: Msg; mt: MsgType): INTEGER;
+		VAR n, j: INTEGER; a: S.ADDRESS; ch: SHORTINT; sc: BYTE;
+	BEGIN
+		n := m.Used();
+		IF n < 0 THEN
+			IF mt.tail >= 0 THEN
+				a := S.ADR(m) + mt.tail; j := 0;
+				IF mt.tailCh = 2 THEN
+					LOOP IF j = mt.tailLen THEN EXIT END; S.GET(a + 2 * j, ch); IF ch = 0 THEN INC(j); EXIT END; INC(j) END
+				ELSE
+					LOOP IF j = mt.tailLen THEN EXIT END; S.GET(a + j, sc); IF sc = 0 THEN INC(j); EXIT END; INC(j) END
+				END;
+				n := mt.tail + j * mt.tailCh
+			ELSE n := mt.size
+			END
+		END;
+		IF n > mt.size THEN n := mt.size END;
+		RETURN n
+	END UsedLen;
+
+	PROCEDURE Self (OUT r: Ref);
+	(* Пост: адрес актора, чьё письмо разбирается, или пустой. *)
+	BEGIN
+		IF curK # NIL THEN r := curRef ELSE Clear(r) END
+	END Self;
+
+	PROCEDURE Send (IN to: Ref; IN m: Msg; rid: INTEGER; IN from: Ref): BOOLEAN;
+		VAR k: Kind; c: Cell; e: Ext; t: Kernel.Type; no, n, res: INTEGER;
+	BEGIN
+		t := Kernel.TypeOf(m); no := TypeNo(t);
+		IF no = 0 THEN
+			no := Learn(t, res);
+			IF no = 0 THEN lastRes := res; INC(refused); RETURN FALSE END
+		END;
+		IF ~Occupied(to, k, c) OR (fStopping IN BITS(c.flags)) THEN lastRes := deadActor; INC(dead); RETURN FALSE END;
+		IF c.ext # 0 THEN
+			e := S.VAL(Ext, BlockAdr(c.ext));
+			IF (e.cap > 0) & (c.count >= e.cap) THEN lastRes := mailboxFull; INC(full); RETURN FALSE END
+		END;
+		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), from, rid);
+		IF n = 0 THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
+		AppendMail(c, n); MakeReady(k, to.i, c);
+		RETURN TRUE
+	END Send;
+
+	PROCEDURE Tell* (IN to: Ref; IN m: Msg): BOOLEAN;
+	(** Кладёт копию письма в ящик адресата; отправитель — актор, чьё письмо
+		сейчас разбирается (вне Receive — никто). Письма одному адресату от
+		одного отправителя приходят в порядке Tell.
+		Пост: TRUE — письмо в ящике; FALSE — отказ, причина в lastRes:
+		deadActor (dead), mailboxFull (full), hasPointers/notPortable/
+		tooBig/noMemory (refused). *)
+		VAR me: Ref;
+	BEGIN
+		Self(me);
+		RETURN Send(to, m, 0, me)
+	END Tell;
+
+	PROCEDURE Sys (k: Kind; i: INTEGER; c: Cell; mtype: INTEGER; src: S.ADDRESS; size: INTEGER);
+	(* Служебное письмо в служебную цепочку; без памяти — теряется (refused). *)
+		VAR n: INTEGER; none: Ref;
+	BEGIN
+		Clear(none);
+		n := MakeBlock(mtype, src, size, none, 0);
+		IF n = 0 THEN INC(refused) ELSE AppendSys(c, n); MakeReady(k, i, c) END
+	END Sys;
+
+	PROCEDURE NewCell (k: Kind; OUT i: INTEGER): BOOLEAN;
+		VAR c: Cell;
+	BEGIN
+		IF k.free >= 0 THEN
+			i := k.free; c := CellOf(k, i); k.free := c.next
+		ELSE
+			IF (k.hi = k.nch * chunkCells) & ~AddChunk(k) THEN RETURN FALSE END;
+			i := k.hi; INC(k.hi); c := CellOf(k, i)
+		END;
+		c.next := 0; c.flags := 0; c.mh := 0; c.mt := 0; c.sh := 0; c.st := 0; c.count := 0; c.ext := 0; c.hold := 0;
+		Zero(StateAdr(k, i), k.size);
+		IF k.heap THEN k.objs[i DIV chunkCells][i MOD chunkCells] := NIL END;
+		INC(c.gen); INC(k.live);
+		RETURN TRUE
+	END NewCell;
+
+	PROCEDURE ^ Stop* (IN r: Ref): BOOLEAN;
+
+	PROCEDURE SpawnX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; OUT r: Ref): BOOLEAN;
+		VAR i, ano, an, res: INTEGER; c, pc: Cell; e, pe: Ext; pk: Kind; ln: Link; none: Ref;
+	BEGIN
+		Clear(r); Clear(none); an := 0;
+		IF argTyp # NIL THEN
+			ano := Learn(argTyp, res);
+			IF ano = 0 THEN lastRes := res; INC(refused); RETURN FALSE END
+		END;
+		IF ~NewCell(k, i) THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
+		c := CellOf(k, i);
+		r.node := 0; r.kind := k.id; r.i := i; r.gen := c.gen;
+		IF k.heap THEN k.objs[i DIV chunkCells][i MOD chunkCells] := obj END;
+		IF argTyp # NIL THEN
+			an := MakeBlock(ano, argSrc, types[ano].size, none, 0);
+			e := ExtOf(c, TRUE);
+			IF (an = 0) OR (e = NIL) THEN Free(an); lastRes := noMemory; INC(refused); IF Stop(r) THEN END; RETURN FALSE END;
+			e.ab := an
+		END;
+		IF Occupied(parent, pk, pc) THEN
+			e := ExtOf(c, TRUE); pe := ExtOf(pc, TRUE); an := Alloc(0);
+			IF (e = NIL) OR (pe = NIL) OR (an = 0) THEN Free(an); lastRes := noMemory; INC(refused); IF Stop(r) THEN END; RETURN FALSE END;
+			e.pk := parent.kind; e.pi := parent.i; e.pg := parent.gen;
+			ln := S.VAL(Link, BlockAdr(an)); ln.r := r; ln.next := pe.ch; pe.ch := an
+		END;
+		Sys(k, i, c, tStarted, 0, 0);
+		IF argTyp # NIL THEN
+			e := ExtOf(c, FALSE);
+			an := Alloc(types[ano].cls);
+			IF an # 0 THEN S.MOVE(BlockAdr(e.ab), BlockAdr(an), headBytes + types[ano].size); AppendSys(c, an) END
+		END;
+		RETURN TRUE
+	END SpawnX;
+
+	PROCEDURE Spawn* (k: Kind; IN parent: Ref; OUT r: Ref): BOOLEAN;
+	(** Новый актор вида k; parent — родитель (пустой — без родителя). Первым
+		письмом актор получает Started.
+		Пред: k # NIL — 20.
+		Пост: TRUE — r адресует новый актор; FALSE — нет памяти (lastRes). *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		RETURN SpawnX(k, parent, 0, NIL, NIL, r)
+	END Spawn;
+
+	PROCEDURE SpawnWith* (k: Kind; IN parent: Ref; IN arg: Msg; obj: ANYPTR; OUT r: Ref): BOOLEAN;
+	(** То же с параметрами создания: arg — запись без указателей, приходит
+		письмом сразу после Started (и после каждого перезапуска); obj —
+		объект владельца, отдаётся в State.Init (только вид с указателями).
+		Пред: k # NIL — 20; obj = NIL или k.heap — 21. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT((obj = NIL) OR k.heap, 21);
+		RETURN SpawnX(k, parent, S.ADR(arg), Kernel.TypeOf(arg), obj, r)
+	END SpawnWith;
+
+	PROCEDURE Stop* (IN r: Ref): BOOLEAN;
+	(** Останавливает актор: письма ему больше не принимаются, он получает
+		Stopping (раньше своих писем, но после текущего), затем ячейка
+		освобождается: оставшиеся письма — в dead, наблюдатели получают
+		Terminated, дети останавливаются.
+		Пост: TRUE — актор был жив и останавливается; FALSE — уже нет. *)
+		VAR k: Kind; c: Cell;
+	BEGIN
+		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
+		c.flags := ORD(BITS(c.flags) + {fStopping});
+		Sys(k, r.i, c, tStopping, 0, 0);
+		RETURN TRUE
+	END Stop;
+
+	PROCEDURE Unlink (VAR head: INTEGER; IN r: Ref);
+	(* Убирает из цепочки связей первую с адресом r. *)
+		VAR n, prev, nx: INTEGER; ln: Link;
+	BEGIN
+		n := head; prev := 0;
+		WHILE n # 0 DO
+			ln := S.VAL(Link, BlockAdr(n)); nx := ln.next;
+			IF Same(ln.r, r) THEN
+				IF prev = 0 THEN head := nx ELSE SetNext(BlockAdr(prev), nx) END;
+				Free(n); RETURN
+			END;
+			prev := n; n := nx
+		END
+	END Unlink;
+
+	PROCEDURE Finish (k: Kind; i: INTEGER);
+	(* Освобождает ячейку остановленного актора. *)
+		VAR c, wc: Cell; e, pe: Ext; me, pr: Ref; n, nx: INTEGER; ln: Link; wk, pk: Kind; term: Terminated;
+	BEGIN
+		c := CellOf(k, i);
+		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
+		INC(dead, FreeChain(c.mh)); c.mh := 0; c.mt := 0; c.count := 0;
+		n := FreeChain(c.sh); c.sh := 0; c.st := 0;
+		IF c.ext # 0 THEN
+			e := S.VAL(Ext, BlockAdr(c.ext));
+			INC(dead, FreeChain(e.xh)); Free(e.ab);
+			term.who := me;
+			n := e.wh;
+			WHILE n # 0 DO
+				ln := S.VAL(Link, BlockAdr(n)); nx := ln.next;
+				IF Occupied(ln.r, wk, wc) & ~(fStopping IN BITS(wc.flags)) THEN
+					Sys(wk, ln.r.i, wc, tTerminated, S.ADR(term) , SIZE(Terminated))
+				END;
+				Free(n); n := nx
+			END;
+			n := e.ch;
+			WHILE n # 0 DO
+				ln := S.VAL(Link, BlockAdr(n)); nx := ln.next;
+				IF Stop(ln.r) THEN END;
+				Free(n); n := nx
+			END;
+			pr.node := 0; pr.kind := e.pk; pr.i := e.pi; pr.gen := e.pg;
+			IF (e.pk # 0) & Occupied(pr, pk, wc) & (wc.ext # 0) THEN
+				pe := S.VAL(Ext, BlockAdr(wc.ext)); Unlink(pe.ch, me)
+			END;
+			Free(c.ext); c.ext := 0
+		END;
+		IF k.heap THEN k.objs[i DIV chunkCells][i MOD chunkCells] := NIL END;
+		INC(c.gen); c.flags := 0; DEC(k.live);
+		IF c.hold = 0 THEN c.next := k.free; k.free := i END
+	END Finish;
+
+	PROCEDURE Hold (k: Kind; i: INTEGER);
+		VAR c: Cell;
+	BEGIN
+		c := CellOf(k, i); INC(c.hold)
+	END Hold;
+
+	PROCEDURE Release (k: Kind; i: INTEGER);
+	(* Пред: Hold(k, i) был. Пост: ячейка, освобождённая во время выдачи, — в
+	   списке свободных. *)
+		VAR c: Cell;
+	BEGIN
+		c := CellOf(k, i); DEC(c.hold);
+		IF (c.hold = 0) & ~ODD(c.gen) THEN c.next := k.free; k.free := i END
+	END Release;
+
+	PROCEDURE SetCapacity* (IN r: Ref; n: INTEGER): BOOLEAN;
+	(** Предел ящика: Tell отказывает, когда в ящике n писем; 0 — без предела.
+		Пост: TRUE — актор жив, предел поставлен. *)
+		VAR k: Kind; c: Cell; e: Ext;
+	BEGIN
+		IF ~Alive(r) THEN RETURN FALSE END;
+		IF Occupied(r, k, c) THEN END;
+		e := ExtOf(c, TRUE); IF e = NIL THEN RETURN FALSE END;
+		e.cap := n;
+		RETURN TRUE
+	END SetCapacity;
+
+	PROCEDURE Mailbox* (IN r: Ref): INTEGER;
+	(** Пост: писем в ящике живого актора, иначе -1. *)
+		VAR k: Kind; c: Cell;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN -1 END;
+		RETURN c.count
+	END Mailbox;
+
+	PROCEDURE Failures* (IN r: Ref): INTEGER;
+	(** Пост: отказов актора r за его жизнь (перезапуск не обнуляет); -1 — не жив. *)
+		VAR k: Kind; c: Cell; e: Ext;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN -1 END;
+		e := ExtOf(c, FALSE); IF e = NIL THEN RETURN 0 END;
+		RETURN e.fails
+	END Failures;
+
+	(* --- наблюдение ---------------------------------------------------------------- *)
+
+	PROCEDURE Watch* (IN self, target: Ref): BOOLEAN;
+	(** self получит Terminated(target), когда target кончится; target уже
+		не жив — Terminated приходит сразу.
+		Пост: TRUE — подписка есть или письмо послано; FALSE — self не жив
+		или нет памяти. *)
+		VAR k, tk: Kind; c, tc: Cell; e: Ext; n: INTEGER; ln: Link; term: Terminated;
+	BEGIN
+		IF ~Alive(self) OR ~Occupied(self, k, c) THEN RETURN FALSE END;
+		IF ~Alive(target) THEN
+			term.who := target; Sys(k, self.i, c, tTerminated, S.ADR(term), SIZE(Terminated)); RETURN TRUE
+		END;
+		IF Occupied(target, tk, tc) THEN END;
+		e := ExtOf(tc, TRUE); n := Alloc(0);
+		IF (e = NIL) OR (n = 0) THEN Free(n); RETURN FALSE END;
+		ln := S.VAL(Link, BlockAdr(n)); ln.r := self; ln.next := e.wh; e.wh := n;
+		RETURN TRUE
+	END Watch;
+
+	PROCEDURE Unwatch* (IN self, target: Ref);
+	(** Снимает подписку self на target. *)
+		VAR tk: Kind; tc: Cell; e: Ext;
+	BEGIN
+		IF Occupied(target, tk, tc) & (tc.ext # 0) THEN
+			e := S.VAL(Ext, BlockAdr(tc.ext)); Unlink(e.wh, self)
+		END
+	END Unwatch;
+
+	(* --- письмо, которое разбирается ------------------------------------------------- *)
+
+	PROCEDURE CurHead (IN m: Msg): BH;
+	BEGIN
+		ASSERT((curK # NIL) & (curBlk # 0) & (S.ADR(m) = BlockAdr(curBlk) + headBytes), 20);
+		RETURN S.VAL(BH, BlockAdr(curBlk))
+	END CurHead;
+
+	PROCEDURE Sender* (IN m: Msg; OUT r: Ref);
+	(** Пред: m — письмо, которое сейчас в Receive — 20. Пост: отправитель (пустой — не актор). *)
+	BEGIN
+		r := CurHead(m).from
+	END Sender;
+
+	PROCEDURE RequestId* (IN m: Msg): INTEGER;
+	(** Пред: как Sender — 20. Пост: номер запроса письма-запроса или
+		письма-ответа; 0 — обычное письмо. *)
+	BEGIN
+		RETURN CurHead(m).rid
+	END RequestId;
+
+	PROCEDURE Stash* (IN m: Msg);
+	(** Откладывает текущее письмо: оно вернётся в ящик (в начало) по Unstash.
+		Пред: m — текущее письмо — 20. *)
+		VAR b: BH;
+	BEGIN
+		b := CurHead(m); curStashed := TRUE
+	END Stash;
+
+	PROCEDURE Unstash* (IN self: Ref);
+	(** Отложенные письма — в начало ящика в порядке откладывания. *)
+		VAR k: Kind; c: Cell; e: Ext; n, cnt: INTEGER;
+	BEGIN
+		IF ~Occupied(self, k, c) OR (c.ext = 0) THEN RETURN END;
+		e := S.VAL(Ext, BlockAdr(c.ext));
+		IF e.xh = 0 THEN RETURN END;
+		n := e.xh; cnt := 0; WHILE n # 0 DO INC(cnt); n := NextAt(BlockAdr(n)) END;
+		SetNext(BlockAdr(e.xt), c.mh); c.mh := e.xh;
+		IF c.mt = 0 THEN c.mt := e.xt END;
+		INC(c.count, cnt); e.xh := 0; e.xt := 0;
+		MakeReady(k, self.i, c)
+	END Unstash;
+
+	(* --- таймеры и запросы ---------------------------------------------------------- *)
+
+	PROCEDURE TEAt (p: INTEGER): TE;
+	BEGIN
+		RETURN S.VAL(TE, th + p * SIZE(TEntry))
+	END TEAt;
+
+	PROCEDURE TSAt (s: INTEGER): TS;
+	BEGIN
+		RETURN S.VAL(TS, ts + s * SIZE(TSlot))
+	END TSAt;
+
+	PROCEDURE Swap (p, q: INTEGER);
+		VAR a, b: TEntry;
+	BEGIN
+		S.MOVE(S.VAL(S.ADDRESS, TEAt(p)), S.ADR(a), SIZE(TEntry)); S.MOVE(S.VAL(S.ADDRESS, TEAt(q)), S.ADR(b), SIZE(TEntry));
+		S.MOVE(S.ADR(b), S.VAL(S.ADDRESS, TEAt(p)), SIZE(TEntry)); S.MOVE(S.ADR(a), S.VAL(S.ADDRESS, TEAt(q)), SIZE(TEntry));
+		TSAt(b.slot).pos := p; TSAt(a.slot).pos := q
+	END Swap;
+
+	PROCEDURE Up (p: INTEGER);
+	BEGIN
+		WHILE (p > 0) & (TEAt((p - 1) DIV 2).dl > TEAt(p).dl) DO Swap(p, (p - 1) DIV 2); p := (p - 1) DIV 2 END
+	END Up;
+
+	PROCEDURE Down (p: INTEGER);
+		VAR l, m: INTEGER;
+	BEGIN
+		LOOP
+			l := 2 * p + 1; m := p;
+			IF (l < thCount) & (TEAt(l).dl < TEAt(m).dl) THEN m := l END;
+			IF (l + 1 < thCount) & (TEAt(l + 1).dl < TEAt(m).dl) THEN m := l + 1 END;
+			IF m = p THEN EXIT END;
+			Swap(p, m); p := m
+		END
+	END Down;
+
+	PROCEDURE GrowArea (VAR a: S.ADDRESS; VAR cap: INTEGER; unit: INTEGER): BOOLEAN;
+		VAR b: S.ADDRESS; n: INTEGER;
+	BEGIN
+		IF cap = 0 THEN n := 1024 ELSE n := 2 * cap END;
+		b := Map(Pages(n, unit)); IF b = 0 THEN RETURN FALSE END;
+		IF a # 0 THEN S.MOVE(a, b, cap * unit); Unmap(a, Pages(cap, unit)) END;
+		a := b; cap := n;
+		RETURN TRUE
+	END GrowArea;
+
+	PROCEDURE NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
+		VAR s: INTEGER; p: TS; e: TE;
+	BEGIN
+		IF tsFree >= 0 THEN s := tsFree; tsFree := TSAt(s).pos
+		ELSE
+			IF (tsHi = tsCap) & ~GrowArea(ts, tsCap, SIZE(TSlot)) THEN RETURN FALSE END;
+			IF tsHi >= 800000H THEN RETURN FALSE END;
+			s := tsHi; INC(tsHi); TSAt(s).gen := 0
+		END;
+		IF (thCount = thCap) & ~GrowArea(th, thCap, SIZE(TEntry)) THEN TSAt(s).pos := tsFree; tsFree := s; RETURN FALSE END;
+		p := TSAt(s); p.gen := p.gen MOD 255 + 1; p.what := what; p.blk := blk; p.to := to;
+		e := TEAt(thCount); e.dl := Services.Ticks() + ms; e.slot := s; p.pos := thCount; INC(thCount);
+		Up(thCount - 1);
+		id := s * 256 + p.gen;
+		RETURN TRUE
+	END NewTimer;
+
+	PROCEDURE SlotOf (id: INTEGER): INTEGER;
+	(* Пост: слот живого таймера id или -1. *)
+		VAR s: INTEGER; p: TS;
+	BEGIN
+		IF id <= 0 THEN RETURN -1 END;
+		s := id DIV 256;
+		IF s >= tsHi THEN RETURN -1 END;
+		p := TSAt(s);
+		IF (p.what = sFree) OR (p.gen # id MOD 256) THEN RETURN -1 END;
+		RETURN s
+	END SlotOf;
+
+	PROCEDURE DropSlot (s: INTEGER);
+	(* Слот s — из кучи сроков и в свободные. *)
+		VAR p, q: INTEGER;
+	BEGIN
+		p := TSAt(s).pos; q := thCount - 1;
+		IF p # q THEN Swap(p, q) END;
+		DEC(thCount);
+		IF p < thCount THEN Down(p); Up(p) END;
+		TSAt(s).what := sFree; TSAt(s).pos := tsFree; tsFree := s
+	END DropSlot;
+
+	PROCEDURE After* (IN to: Ref; ms: INTEGER; IN m: Msg; OUT id: INTEGER): BOOLEAN;
+	(** Через ms мс копия m придёт актору to (отправитель — тот же, что у
+		Tell). Пост: TRUE — таймер id > 0 заведён; FALSE — to не жив, тип
+		отвергнут или нет памяти (lastRes), id = 0. *)
+		VAR t: Kernel.Type; no, n, res: INTEGER; me: Ref;
+	BEGIN
+		id := 0; Self(me);
+		IF ~Alive(to) THEN lastRes := deadActor; INC(dead); RETURN FALSE END;
+		t := Kernel.TypeOf(m); no := TypeNo(t);
+		IF no = 0 THEN no := Learn(t, res); IF no = 0 THEN lastRes := res; INC(refused); RETURN FALSE END END;
+		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), me, 0);
+		IF n = 0 THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
+		IF ~NewTimer(sTimer, n, to, ms, id) THEN Free(n); lastRes := noMemory; INC(refused); RETURN FALSE END;
+		Wake;
+		RETURN TRUE
+	END After;
+
+	PROCEDURE Cancel* (id: INTEGER): BOOLEAN;
+	(** Пост: TRUE — таймер или ожидание ответа id снято до срока. *)
+		VAR s: INTEGER;
+	BEGIN
+		s := SlotOf(id);
+		IF s < 0 THEN RETURN FALSE END;
+		Free(TSAt(s).blk); DropSlot(s);
+		RETURN TRUE
+	END Cancel;
+
+	PROCEDURE Request* (IN to: Ref; IN m: Msg; timeoutMs: INTEGER; OUT id: INTEGER): BOOLEAN;
+	(** Запрос без ожидания из Receive: письмо m с номером id; ответ (Reply)
+		придёт обычным письмом с RequestId = id, а не пришёл за timeoutMs —
+		письмо Timeout(id). Ответ после тайм-аута теряется (late).
+		Пред: вызов из Receive — 20.
+		Пост: TRUE — запрос послан; FALSE — отказ (lastRes), id = 0. *)
+		VAR me: Ref; s: INTEGER;
+	BEGIN
+		ASSERT(curK # NIL, 20);
+		Self(me);
+		IF ~NewTimer(sRequest, 0, me, timeoutMs, id) THEN id := 0; lastRes := noMemory; INC(refused); RETURN FALSE END;
+		IF ~Send(to, m, id, me) THEN s := SlotOf(id); DropSlot(s); id := 0; RETURN FALSE END;
+		Wake;
+		RETURN TRUE
+	END Request;
+
+	PROCEDURE Reply* (IN answer: Msg): BOOLEAN;
+	(** Ответ отправителю текущего письма с его номером запроса.
+		Пред: вызов из Receive — 20.
+		Пост: TRUE — ответ в ящике; FALSE — отправителя нет, он не жив, или
+		ответ опоздал (late). *)
+		VAR b: BH; s: INTEGER; me: Ref;
+	BEGIN
+		ASSERT((curK # NIL) & (curBlk # 0), 20);
+		b := S.VAL(BH, BlockAdr(curBlk));
+		IF b.rid # 0 THEN
+			s := SlotOf(b.rid);
+			IF s < 0 THEN INC(late); RETURN FALSE END;
+			DropSlot(s)
+		END;
+		Self(me);
+		RETURN Send(b.from, answer, b.rid, me)
+	END Reply;
+
+	PROCEDURE FireTimers;
+		VAR now: LONGINT; s, n: INTEGER; p: TS; k: Kind; c: Cell; to: Ref; t: Timeout; none: Ref;
+	BEGIN
+		IF thCount = 0 THEN RETURN END;
+		now := Services.Ticks();
+		WHILE (thCount > 0) & (TEAt(0).dl <= now) DO
+			s := TEAt(0).slot; p := TSAt(s); to := p.to;
+			IF p.what = sTimer THEN
+				n := p.blk;
+				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN AppendMail(c, n); MakeReady(k, to.i, c)
+				ELSE Free(n); INC(dead)
+				END
+			ELSE
+				t.id := s * 256 + p.gen; Clear(none);
+				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN
+					n := MakeBlock(tTimeout, S.ADR(t), SIZE(Timeout), none, t.id);
+					IF n # 0 THEN AppendMail(c, n); MakeReady(k, to.i, c) ELSE INC(refused) END
+				ELSE INC(dead)
+				END
+			END;
+			p.blk := 0; DropSlot(s)
+		END
+	END FireTimers;
+
+	PROCEDURE NextDeadline* (): LONGINT;
+	(** Пост: срок ближайшего таймера по Services.Ticks; -1 — таймеров нет. *)
+	BEGIN
+		IF thCount = 0 THEN RETURN -1 END;
+		RETURN TEAt(0).dl
+	END NextDeadline;
+
+	(* --- надзор ---------------------------------------------------------------------- *)
+
+	PROCEDURE Restart (k: Kind; i: INTEGER; c: Cell);
+		VAR e: Ext; n, a, chain: INTEGER; none: Ref; mt: MsgType;
+	BEGIN
+		Zero(StateAdr(k, i), k.size); INC(k.restarts);
+		Clear(none);
+		chain := MakeBlock(tStarted, 0, 0, none, 0);
+		IF chain = 0 THEN INC(refused); RETURN END;
+		e := ExtOf(c, FALSE);
+		IF (e # NIL) & (e.ab # 0) THEN
+			mt := types[MTypeAt(BlockAdr(e.ab))];
+			a := Alloc(mt.cls);
+			IF a # 0 THEN
+				S.MOVE(BlockAdr(e.ab), BlockAdr(a), headBytes + mt.size);
+				SetNext(BlockAdr(a), c.sh); SetNext(BlockAdr(chain), a);
+				IF c.st = 0 THEN c.st := a END
+			END
+		ELSE
+			SetNext(BlockAdr(chain), c.sh);
+			IF c.st = 0 THEN c.st := chain END
+		END;
+		n := chain; c.sh := n
+	END Restart;
+
+	PROCEDURE Fail (k: Kind; i: INTEGER);
+	(* Актор ячейки i вида k отказал (трап в Receive). *)
+		VAR c, pc: Cell; e: Ext; pk: Kind; pr, me: Ref; st, max: INTEGER;
+	BEGIN
+		c := CellOf(k, i); INC(k.failed);
+		IF ~ODD(c.gen) OR (fStopping IN BITS(c.flags)) THEN RETURN END;
+		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
+		e := ExtOf(c, TRUE);
+		IF e = NIL THEN IF Stop(me) THEN END; RETURN END;
+		INC(e.fails);
+		pr.node := 0; pr.kind := e.pk; pr.i := e.pi; pr.gen := e.pg;
+		IF (e.pk # 0) & Occupied(pr, pk, pc) & ~(fStopping IN BITS(pc.flags)) THEN st := pk.strategy; max := pk.maxFailures
+		ELSE st := rootStrategy; max := rootMax; e.pk := 0
+		END;
+		IF e.fails > max THEN st := stop END;
+		CASE st OF
+		| resume:
+		| restart: Restart(k, i, c)
+		| stop: IF Stop(me) THEN END
+		| escalate: IF Stop(me) THEN END; IF e.pk # 0 THEN Fail(pk, pr.i) END
+		END
+	END Fail;
+
+	(* --- исполнитель ----------------------------------------------------------------- *)
+
+	PROCEDURE Deliver (VAR s: State; IN self: Ref; VAR m: Msg);
+	BEGIN
+		s.Receive(self, m)
+	END Deliver;
+
+	PROCEDURE InitState (VAR s: State; IN self: Ref; obj: ANYPTR);
+	BEGIN
+		s.Init(self, obj)
+	END InitState;
+
+	PROCEDURE PutBack (k: Kind; i: INTEGER);
+	(* После разбора: письма остались — ячейка снова в очереди готовых. *)
+		VAR c: Cell;
+	BEGIN
+		c := CellOf(k, i);
+		c.flags := ORD(BITS(c.flags) - {fRunning});
+		IF ODD(c.gen) & ((c.sh # 0) OR (c.mh # 0)) THEN MakeReady(k, i, c) END
+	END PutBack;
+
+	PROCEDURE Done (stopped: BOOLEAN);
+	(* Текущее письмо разобрано (или трап): блок — в отложенные или свободен. *)
+		VAR c: Cell; e: Ext; n: INTEGER;
+	BEGIN
+		n := curBlk; curBlk := 0;
+		IF n # 0 THEN
+			c := CellOf(curK, curI);
+			IF curStashed & ODD(c.gen) & ~stopped THEN
+				e := ExtOf(c, TRUE);
+				IF e = NIL THEN Free(n); INC(refused)
+				ELSE
+					SetNext(BlockAdr(n), 0);
+					IF e.xt = 0 THEN e.xh := n ELSE SetNext(BlockAdr(e.xt), n) END;
+					e.xt := n
+				END
+			ELSE Free(n)
+			END
+		END;
+		curStashed := FALSE
+	END Done;
+
+	PROCEDURE Process (k: Kind; i: INTEGER; budget: INTEGER);
+		VAR c: Cell; n, q: INTEGER; b: BH; sa: S.ADDRESS; stopping: BOOLEAN; obj: ANYPTR;
+	BEGIN
+		c := CellOf(k, i);
+		c.flags := ORD(BITS(c.flags) - {fReady} + {fRunning});
+		curK := k; curI := i; curRef.node := 0; curRef.kind := k.id; curRef.i := i; curRef.gen := c.gen;
+		Hold(k, i);
+		q := 0;
+		WHILE (q < budget) & ODD(c.gen) & (c.gen = curRef.gen) DO
+			IF c.sh # 0 THEN n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
+			ELSIF c.mh # 0 THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; DEC(c.count)
+			ELSE q := budget; n := 0
+			END;
+			IF n # 0 THEN
+				curBlk := n; curStashed := FALSE;
+				b := S.VAL(BH, BlockAdr(n)); stopping := b.mtype = tStopping;
+				sa := StateAdr(k, i);
+				IF (b.mtype = tStarted) & k.heap THEN
+					obj := k.objs[i DIV chunkCells][i MOD chunkCells];
+					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef, obj) END
+				END;
+				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
+					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				INC(k.delivered); INC(runN); INC(q);
+				Done(stopping);
+				IF stopping THEN Finish(k, i) END
+			END
+		END;
+		Release(k, i);
+		curK := NIL;
+		PutBack(k, i)
+	END Process;
+
+	PROCEDURE RunBody (a, b, c: S.ADDRESS);
+		VAR kid, i, budget: INTEGER; k: Kind;
+	BEGIN
+		LOOP
+			IF (runMax >= 0) & (runN >= runMax) THEN EXIT END;
+			IF (rqCount = 0) OR (runN - lastFire >= 1024) THEN FireTimers; lastFire := runN END;
+			IF rqCount = 0 THEN EXIT END;
+			S.GET(rq + rqHead * 8, kid); S.GET(rq + rqHead * 8 + 4, i);
+			INC(rqHead); IF rqHead = rqCap THEN rqHead := 0 END; DEC(rqCount);
+			k := Find(kid);
+			IF (k # NIL) & (i < k.hi) THEN
+				budget := quantum;
+				IF (runMax >= 0) & (runMax - runN < budget) THEN budget := runMax - runN END;
+				Process(k, i, budget)
+			END
+		END;
+		runDone := TRUE
+	END RunBody;
+
+	PROCEDURE Recover;
+	(* После трапа в Receive: письмо потеряно, актор отказал. *)
+		VAR k: Kind; i: INTEGER; c: Cell; stopping: BOOLEAN;
+	BEGIN
+		k := curK; i := curI;
+		IF k = NIL THEN RETURN END;
+		c := CellOf(k, i);
+		stopping := (curBlk # 0) & (MTypeAt(BlockAdr(curBlk)) = tStopping);
+		Done(stopping);
+		Release(k, i); curK := NIL;
+		IF stopping THEN INC(k.failed); Finish(k, i) ELSE Fail(k, i) END;
+		PutBack(k, i)
+	END Recover;
+
+	PROCEDURE Run* (max: INTEGER): INTEGER;
+	(** Разбирает письма готовых акторов по очереди, каждому не больше
+		quantum подряд; срабатывают таймеры. Трап в Receive: письмо
+		потеряно, отказ решает стратегия родителя (SetStrategy) или корня;
+		трап 127 (отмена задачи) выходит к вызвавшему.
+		Пред: Run не идёт — 22.
+		Пост: результат — писем доставлено; max < 0 — пока есть готовые. *)
+	BEGIN
+		ASSERT(~running, 22);
+		running := TRUE; runMax := max; runN := 0; lastFire := -100000;
+		REPEAT
+			runDone := FALSE;
+			Kernel.Try(S.VAL(Kernel.TryHandler, S.ADR(RunBody)), 0, 0, 0);
+			IF ~runDone THEN
+				Recover;
+				IF Kernel.err = cancelTrap THEN running := FALSE; HALT(cancelTrap) END
+			END
+		UNTIL runDone;
+		running := FALSE;
+		RETURN runN
+	END Run;
+
+	PROCEDURE Ready* (): INTEGER;
+	(** Пост: актором в очереди готовых. *)
+	BEGIN
+		RETURN rqCount
+	END Ready;
+
+	PROCEDURE Timers* (): INTEGER;
+	(** Пост: таймеров и ожиданий ответа заведено. *)
+	BEGIN
+		RETURN thCount
+	END Timers;
+
+	PROCEDURE (r: Runner) Do;
+		VAR n: INTEGER; dl: LONGINT;
+	BEGIN
+		scheduled := FALSE;
+		n := Run(10000);
+		IF rqCount > 0 THEN scheduled := TRUE; Services.DoLater(runner, Services.now)
+		ELSE
+			dl := NextDeadline();
+			IF dl >= 0 THEN scheduled := TRUE; Services.DoLater(runner, dl) END
+		END
+	END Do;
+
+	PROCEDURE Attach*;
+	(** Исполнитель — действие Services: письма разбираются в главном цикле ББ. *)
+	BEGIN
+		IF runner = NIL THEN NEW(runner) END;
+		scheduled := FALSE; Wake
+	END Attach;
+
+	PROCEDURE Detach*;
+	(** Снимает действие Services. *)
+	BEGIN
+		IF runner # NIL THEN Services.RemoveAction(runner); runner := NIL; scheduled := FALSE END
+	END Detach;
+
+	(* --- посетитель и каталог ---------------------------------------------------------- *)
+
+	PROCEDURE Visit (VAR v: Visitor; IN self: Ref; VAR s: State);
+	BEGIN
+		v.Do(self, s)
+	END Visit;
+
+	PROCEDURE With* (IN r: Ref; VAR v: Visitor): BOOLEAN;
+	(** v.Do получает состояние живого актора r без копии.
+		Пост: TRUE — Do вызван; FALSE — r не адресует актор. *)
+		VAR k: Kind; c: Cell;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN FALSE END;
+		Hold(k, r.i);
+		Visit(v, r, S.THISRECORD(StateAdr(k, r.i), S.VAL(S.ADDRESS, k.typ)));
+		Release(k, r.i);
+		RETURN TRUE
+	END With;
+
+	PROCEDURE NameHash (IN s: ARRAY OF CHAR): INTEGER;
+		VAR h, i: INTEGER;
+	BEGIN
+		h := 0; i := 0;
+		WHILE (i < LEN(s)) & (s[i] # 0X) DO h := (h * 31 + ORD(s[i])) MOD 65536; INC(i) END;
+		RETURN h MOD LEN(names)
+	END NameHash;
+
+	PROCEDURE Register* (IN name: ARRAY OF CHAR; IN r: Ref): BOOLEAN;
+	(** Имя в местном каталоге. Пост: TRUE — имя свободно (или его актор
+		кончился) и теперь называет r. *)
+		VAR h: INTEGER; p: Name;
+	BEGIN
+		h := NameHash(name); p := names[h];
+		WHILE (p # NIL) & (p.s^ # name) DO p := p.next END;
+		IF p = NIL THEN
+			NEW(p); NEW(p.s, LEN(name$) + 1); p.s^ := name$; p.next := names[h]; names[h] := p
+		ELSIF Alive(p.r) THEN RETURN FALSE
+		END;
+		p.r := r;
+		RETURN TRUE
+	END Register;
+
+	PROCEDURE Lookup* (IN name: ARRAY OF CHAR; OUT r: Ref): BOOLEAN;
+	(** Пост: TRUE — имя называет живой актор r. *)
+		VAR p: Name;
+	BEGIN
+		p := names[NameHash(name)];
+		WHILE (p # NIL) & (p.s^ # name) DO p := p.next END;
+		IF (p # NIL) & Alive(p.r) THEN r := p.r; RETURN TRUE END;
+		Clear(r);
+		RETURN FALSE
+	END Lookup;
+
+	PROCEDURE Unregister* (IN name: ARRAY OF CHAR);
+		VAR h: INTEGER; p, q: Name;
+	BEGIN
+		h := NameHash(name); p := names[h]; q := NIL;
+		WHILE (p # NIL) & (p.s^ # name) DO q := p; p := p.next END;
+		IF p # NIL THEN IF q = NIL THEN names[h] := p.next ELSE q.next := p.next END END
+	END Unregister;
+
+	PROCEDURE Init;
+		VAR st: Started; sp: Stopping; tm: Terminated; to: Timeout; res: INTEGER;
+	BEGIN
+		NEW(kinds, 16); nKinds := 1;
+		NEW(types, 16); nTypes := 1;
+		NEW(hkeys, 64); NEW(hvals, 64);
+		NEW(slabBase, 64); NEW(slabCls, 64);
+		tsFree := -1;
+		rootStrategy := restart; rootMax := 3;
+		tStarted := Learn(Kernel.TypeOf(st), res); ASSERT(res = ok, 100);
+		tStopping := Learn(Kernel.TypeOf(sp), res); ASSERT(res = ok, 100);
+		tTerminated := Learn(Kernel.TypeOf(tm), res); ASSERT(res = ok, 100);
+		tTimeout := Learn(Kernel.TypeOf(to), res); ASSERT(res = ok, 100)
+	END Init;
+
+BEGIN
+	Init
+CLOSE
+	Detach
+END ActorV.
