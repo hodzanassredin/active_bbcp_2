@@ -66,6 +66,7 @@ MODULE ActorVGrain;
 		refused* = 11;	(** ActorV отказал (причина — ActorV.lastRes) *)
 		badVersion* = 12;	(** AddConverter: версия равна текущей или вне 0..255 *)
 		logFailed* = 13;	(** журнал не принял пачку или не прочитан *)
+		remote* = 14;	(** Request и Ask: ключ живёт на другом узле (SetRouter) — запросы между узлами не сделаны *)
 
 		askInHandler* = 24;	(** трап: Ask из обработчика письма *)
 
@@ -90,6 +91,7 @@ MODULE ActorVGrain;
 		mutIgnoreRequest* = 17;	(** выгружается и актор с запросом в пути *)
 		mutJournalAll* = 18;	(** в журнал пишет и вид без хранилища *)
 		mutCompactStale* = 19;	(** MemStore.Compact не переносит адреса записей *)
+		mutKeepMoved* = 20;	(** TakeOut не удаляет снимок ушедшего ключа *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
@@ -144,6 +146,10 @@ MODULE ActorVGrain;
 			arenas: Addrs; nAr: INTEGER;	(* все участки: Compact возвращает их системе *)
 			names: POINTER TO ARRAY OF POINTER TO ARRAY OF CHAR; nNames: INTEGER
 		END;
+
+		(** Маршрутизатор кластера (ActorVNet, шаг 5): решает, на каком узле
+			живёт ключ, и уносит письма чужих ключей. *)
+		Router* = POINTER TO ABSTRACT RECORD END;
 
 		(** Журнал пачек узла: записи — байты пачки, номера записей растут с 1
 			без пропусков. *)
@@ -235,6 +241,8 @@ MODULE ActorVGrain;
 		replaying: BOOLEAN; replayer: Replayer; rscr: S.ADDRESS;
 		msgBase: Kernel.Type;
 
+		router: Router;
+
 		askKind: ActorV.Kind; asker: ActorV.Ref; askSample: AskBox; startedSample: ActorV.Started;
 
 	(* --- методы, которые пишет пользователь ------------------------------------------- *)
@@ -272,6 +280,23 @@ MODULE ActorVGrain;
 	BEGIN
 		RETURN TRUE
 	END Compact;
+
+	PROCEDURE (r: Router) Here* (IN to: Id): BOOLEAN, NEW, ABSTRACT;
+	(** Пост: ключ to живёт на этом узле. Зовётся на каждое письмо: без
+		выделений. *)
+
+	PROCEDURE (r: Router) Forward* (IN to: Id; IN m: ActorV.Msg): BOOLEAN, NEW, ABSTRACT;
+	(** Письмо чужому ключу: байты m уходят на узел-владелец (пачкой).
+		Пост: TRUE — письмо принято к отправке. *)
+
+	PROCEDURE (s: Store) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN, NEW, EXTENSIBLE;
+	(** Обход ключей вида kind (номер в словаре хранилища): начать с pos = 0.
+		Пост: TRUE — key — следующий ключ, pos сдвинут; FALSE — ключей больше
+		нет. По умолчанию хранилище не обходится (FALSE): ключи такого
+		хранилища переезжают, только пока их акторы подняты. *)
+	BEGIN
+		key := 0; RETURN FALSE
+	END Next;
 
 	PROCEDURE (l: Log) Append* (IN b: ARRAY OF BYTE; len: INTEGER; OUT seq: LONGINT): BOOLEAN, NEW, ABSTRACT;
 	(** Пред: 0 < len <= LEN(b).
@@ -529,6 +554,17 @@ MODULE ActorVGrain;
 		IF n > 0 THEN S.MOVE(e.adr, S.ADR(b[0]), n) END;
 		RETURN TRUE
 	END Get;
+
+	PROCEDURE (st: MemStore) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+		VAR e: SE;
+	BEGIN
+		key := 0;
+		WHILE pos < st.cap DO
+			e := StAt(st, pos); INC(pos);
+			IF e.type = kind THEN key := e.key; RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Next;
 
 	PROCEDURE (st: MemStore) Delete* (kind: INTEGER; key: LONGINT);
 		VAR i, j, h: INTEGER; e, f: SE;
@@ -1057,6 +1093,7 @@ MODULE ActorVGrain;
 	BEGIN
 		k := KindOf(to); ASSERT(k # NIL, 20);
 		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF (router # NIL) & ~router.Here(to) THEN RETURN router.Forward(to, m) END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Tell(r, m) THEN lastRes := refused; RETURN FALSE END;
 		RETURN TRUE
@@ -1075,6 +1112,7 @@ MODULE ActorVGrain;
 	BEGIN
 		rid := 0; k := KindOf(to); ASSERT(k # NIL, 20);
 		IF replaying & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
+		IF (router # NIL) & ~router.Here(to) THEN lastRes := remote; RETURN FALSE END;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Request(r, m, timeoutMs, rid) THEN lastRes := refused; RETURN FALSE END;
 		IF curK # NIL THEN	(* ответ после выгрузки был бы мёртвым письмом *)
@@ -1400,6 +1438,121 @@ MODULE ActorVGrain;
 		cnt := ActorV.Run(-1)
 	END Abandon;
 
+	(* --- сеть: маршрутизатор, виды по имени, переезд (шаг 5, ADR 0049) ------------- *)
+
+	PROCEDURE SetRouter* (r: Router);
+	(** Маршрутизатор узла кластера; NIL — один узел (все ключи здесь).
+		Tell чужому ключу уходит r.Forward; Request и Ask чужому ключу —
+		отказ remote. Проигрыш журнала (Recover) маршрутизатор не спрашивает. *)
+	BEGIN
+		router := r
+	END SetRouter;
+
+	PROCEDURE KindCount* (): INTEGER;
+	(** Пост: видов зарегистрировано; номера видов — 1 .. KindCount(). *)
+	BEGIN
+		RETURN nKinds - 1
+	END KindCount;
+
+	PROCEDURE KindAt* (no: INTEGER): Kind;
+	(** Пост: вид с номером no (Id.kind) или NIL. *)
+	BEGIN
+		IF (no > 0) & (no < nKinds) THEN RETURN kinds[no] END;
+		RETURN NIL
+	END KindAt;
+
+	PROCEDURE KindName* (k: Kind; OUT name: ARRAY OF CHAR);
+	(** Пред: k # NIL — 20. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		name := k.name$
+	END KindName;
+
+	PROCEDURE ThisKind* (IN name: ARRAY OF CHAR): Kind;
+	(** Пост: вид с именем name или NIL. *)
+	BEGIN
+		RETURN FindKind(name)
+	END ThisKind;
+
+	PROCEDURE StateLayout* (k: Kind): INTEGER;
+	(** Пост: отпечаток раскладки сохраняемой части (ActorV.Layout) — узлы
+		сверяют его в рукопожатии. Пред: k # NIL — 20. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		RETURN ActorV.Layout(k.typ)
+	END StateLayout;
+
+	PROCEDURE NextActive* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Обход поднятых ключей вида (начать с pos = 0). Пока идёт обход,
+		подъём и выгрузка его ломают: ключи сначала собирают, потом
+		переносят. Пред: k # NIL — 20. *)
+		VAR e: TE;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		key := 0;
+		WHILE pos < k.cap DO
+			e := TAt(k, pos); INC(pos);
+			IF e.gen # 0 THEN key := e.key; RETURN TRUE END
+		END;
+		RETURN FALSE
+	END NextActive;
+
+	PROCEDURE NextStored* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Обход ключей вида со снимком в хранилище (Store.Next); вид без
+		хранилища — FALSE. Пред: k # NIL — 20. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		key := 0;
+		IF k.store = NIL THEN RETURN FALSE END;
+		RETURN k.store.Next(k.kindNo, pos, key)
+	END NextStored;
+
+	PROCEDURE TakeOut* (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
+	(** Переезд: ключ уходит с узла. Поднятый актор выгружается (снимок,
+		журнальный вид — после пачки), байты снимка (без заголовка)
+		копируются в b, запись хранилища удаляется.
+		Пред: k # NIL — 20; не из обработчика — 21.
+		Пост: TRUE — len байт состояния версии version в b; FALSE — снимка
+		нет (вид без хранилища: актор просто забыт; ключ не поднимался),
+		снимок чужой или b мало (lastRes): ключ остаётся как был. *)
+		VAR p: INTEGER; got: BOOLEAN; n, typeNo, size: INTEGER;
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT(~ActorV.Running(), 21);
+		len := 0; version := 0;
+		IF (k.cap > 0) & TFind(k, key, p) & ~PassivateAt(k, p) & (k.store # NIL) THEN RETURN FALSE END;
+		Read(k, key, got, n);
+		IF ~got THEN RETURN FALSE END;
+		IF n < snapHead THEN lastRes := alien; RETURN FALSE END;
+		S.GET(S.ADR(buf[0]), typeNo); S.GET(S.ADR(buf[0]) + 4, version); S.GET(S.ADR(buf[0]) + 8, size);
+		IF (typeNo # k.typeNo) OR (size # n - snapHead) THEN lastRes := alien; RETURN FALSE END;
+		IF size > LEN(b) THEN lastRes := noMemory; RETURN FALSE END;
+		IF size > 0 THEN S.MOVE(S.ADR(buf[snapHead]), S.ADR(b[0]), size) END;
+		len := size;
+		IF ~(mutKeepMoved IN mutations) THEN k.store.Delete(k.kindNo, key) END;
+		RETURN TRUE
+	END TakeOut;
+
+	PROCEDURE PutIn* (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
+	(** Переезд: снимок ключа, пришедший с другого узла, — в хранилище;
+		следующее письмо поднимет актора из него. Номер записи журнала в
+		заголовке — последний стойкий (lastSeq): прежние записи этого ключа в
+		журнале узла при проигрыше не повторяются.
+		Пред: k # NIL — 20; 0 <= len <= LEN(b) — 21; не из обработчика — 22.
+		Пост: TRUE — снимок записан (поднятый здесь актор с тем же ключом
+		сначала выгружен и заменён); FALSE — нет хранилища (вид без журнала)
+		или хранилище отказало (lastRes). *)
+		VAR p: INTEGER;
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21); ASSERT(~ActorV.Running(), 22);
+		IF k.store = NIL THEN lastRes := storeFailed; RETURN FALSE END;
+		IF (k.cap > 0) & TFind(k, key, p) & ~PassivateAt(k, p) THEN RETURN FALSE END;
+		IF snapHead + len > LEN(buf) THEN lastRes := alien; RETURN FALSE END;
+		HeadPut(k.typeNo, version, len, lastSeq);
+		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(buf[snapHead]), len) END;
+		IF ~k.store.Put(k.kindNo, key, buf^, snapHead + len) THEN lastRes := storeFailed; RETURN FALSE END;
+		RETURN TRUE
+	END PutIn;
+
 	(* --- Ask: ожидание ответа вне Run ------------------------------------------------- *)
 
 	PROCEDURE (VAR s: AskBox) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
@@ -1446,6 +1599,7 @@ MODULE ActorVGrain;
 		IF ActorV.Running() & ~(mutNoAskTrap IN mutations) THEN HALT(askInHandler) END;
 		IF ActorV.Running() THEN lastRes := refused; RETURN FALSE END;
 		k := KindOf(to); ASSERT(k # NIL, 20);
+		IF (router # NIL) & ~router.Here(to) THEN lastRes := remote; RETURN FALSE END;
 		IF ~ActorV.Alive(asker) THEN
 			ActorV.Clear(none);
 			IF ~ActorV.Spawn(askKind, none, asker) THEN lastRes := refused; RETURN FALSE END
