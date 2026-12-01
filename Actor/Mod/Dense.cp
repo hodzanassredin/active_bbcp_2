@@ -25,13 +25,27 @@ MODULE ActorDense;
 	состояние отдано наружу (идёт Receive или посетитель, lent > 0), участок
 	ячеек не переезжает: VAR-параметр смотрит прямо в него.
 
+	Ячейка, отданная наружу, не занимается повторно. Поле next занятой
+	ячейки — счётчик её выдач (Receive, With, текущая ячейка ForEach). Stop
+	ячейки со счётчиком 0 сразу кладёт её в список свободных; иначе ячейка
+	ждёт: её кладёт в список возврат последнего обработчика или посетителя
+	(Release; при трапе — Run и Lend). Так запись в s после Stop(self) и
+	Spawn не попадает в состояние нового жильца. Выделений нет.
+
+	Разрешённые вложения: из Receive и Do — Post, Spawn, Stop, Alive, RefAt,
+	Pending, Trim, With, ForEach (любой глубины, в том числе того же
+	актора), Run другого вида; запрещены (трап 22) Run, Close, Load, Save,
+	Reserve вида, чьё состояние отдано наружу.
+
 	Инвариант вида (открытого, base # 0):
 	- 0 <= live <= hi <= cap; cap и qcap — степени двойки или 0 (qcap);
 	- ячейка i < hi занята <=> её gen нечётно; Ref ячейки хранит её gen;
+	- у занятой ячейки next — число её выдач наружу (0, если не отдана);
+	  освобождённая ячейка с next > 0 (ждущая) в список свободных не входит;
 	  Stop и Spawn прибавляют к gen единицу, поэтому адрес остановленного
 	  актора не совпадает ни с ячейкой, ни с её следующим жильцом;
 	- свободные ячейки i < hi связаны списком free -> next -> ... -> -1,
-	  их ровно hi - live;
+	  их ровно hi - live - ждущие; при lent = 0 ждущих нет;
 	- 0 <= qcount <= qcap; письма лежат в кольце с qhead, qcount подряд;
 	- lent > 0 => участок ячеек не переезжает и не возвращается системе;
 	- kinds[id] = этот вид; номера видов не используются повторно.
@@ -113,6 +127,7 @@ MODULE ActorDense;
 			q: S.ADDRESS;	(* участок очереди; 0 — очереди ещё нет *)
 			qcap, qhead, qcount: INTEGER;
 			lent: INTEGER;	(* состояний отдано наружу *)
+			cur: INTEGER;	(* ячейка, отданная в Receive; -1 — нет *)
 			running: BOOLEAN;	(* идёт Run *)
 			runMax, runN: INTEGER; runDone: BOOLEAN	(* вызов под Kernel.Try *)
 		END;
@@ -127,6 +142,7 @@ MODULE ActorDense;
 			k: Kind;
 			vadr, vtyp: S.ADDRESS;	(* посетитель: адрес и описатель типа *)
 			ref: Ref;	(* With: чьё состояние *)
+			cell: INTEGER;	(* отданная ячейка; -1 — нет *)
 			done: BOOLEAN
 		END;
 		CallPtr = POINTER [untagged] TO Call;
@@ -140,8 +156,9 @@ MODULE ActorDense;
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма. self — адрес этого актора. Из Receive можно звать
-		Post, Spawn, Stop, With для других акторов; Run, Close, Load, Reserve
-		своего вида — нельзя (22). После Stop(self) состояние не трогать. *)
+		Post, Spawn, Stop, With для других акторов; Run, Close, Load, Save, Reserve
+		своего вида — нельзя (22). После Stop(self) s остаётся ячейкой
+		остановленного актора до возврата из Receive: её не займёт Spawn. *)
 
 	PROCEDURE (VAR v: Visitor) Do* (IN self: Ref; VAR s: State), NEW, ABSTRACT;
 	(** Работа с состоянием актора self; s действует до возврата из Do. *)
@@ -237,7 +254,7 @@ MODULE ActorDense;
 		k.typ := t; k.size := t.size; k.stride := headSize + (t.size + 3) DIV 4 * 4;
 		k.hash := TypeHash(t);
 		k.base := b; k.cap := minCells; k.hi := 0; k.live := 0; k.free := -1;
-		k.q := 0; k.qcap := 0; k.qhead := 0; k.qcount := 0;
+		k.q := 0; k.qcap := 0; k.qhead := 0; k.qcount := 0; k.cur := -1;
 		res := ok
 	END Register;
 
@@ -327,7 +344,7 @@ MODULE ActorDense;
 		ASSERT(k # NIL, 20); ASSERT(k.base # 0, 21);
 		IF k.free >= 0 THEN
 			i := k.free; a := i; a := k.base + a * k.stride;
-			h := S.VAL(Head, a); k.free := h.next;
+			h := S.VAL(Head, a); k.free := h.next; h.next := 0;
 			Zero(a + headSize, k.stride - headSize)
 		ELSE
 			IF (k.hi = k.cap) & ((k.lent > 0) OR ~Grow(k, k.cap * 2)) THEN
@@ -350,9 +367,26 @@ MODULE ActorDense;
 	BEGIN
 		IF ~Live(ref, k, a) THEN RETURN FALSE END;
 		h := S.VAL(Head, a);
-		INC(h.gen); h.next := k.free; k.free := ref.i; DEC(k.live);
+		INC(h.gen); DEC(k.live);
+		IF h.next = 0 THEN h.next := k.free; k.free := ref.i END;	(* иначе ячейку освободит Release *)
 		RETURN TRUE
 	END Stop;
+
+	PROCEDURE Hold (k: Kind; i: INTEGER);
+	(* Пред: ячейка i занята. Пост: её счётчик выдач больше на 1. *)
+		VAR a: S.ADDRESS; h: Head;
+	BEGIN
+		a := i; a := k.base + a * k.stride; h := S.VAL(Head, a); INC(h.next)
+	END Hold;
+
+	PROCEDURE Release (k: Kind; i: INTEGER);
+	(* Пред: Hold(k, i) был. Пост: счётчик меньше на 1; ячейка остановлена и
+	   больше не отдана — она в списке свободных. *)
+		VAR a: S.ADDRESS; h: Head;
+	BEGIN
+		a := i; a := k.base + a * k.stride; h := S.VAL(Head, a); DEC(h.next);
+		IF (h.next = 0) & ~ODD(h.gen) THEN h.next := k.free; k.free := i END
+	END Release;
 
 	PROCEDURE RefAt* (k: Kind; i: INTEGER; OUT ref: Ref): BOOLEAN;
 	(** Адрес актора по номеру ячейки.
@@ -460,9 +494,9 @@ MODULE ActorDense;
 			adr := e.to.i; adr := k.base + adr * k.stride;
 			h := S.VAL(Head, adr);
 			IF (e.to.i < k.hi) & (h.gen = e.to.gen) & ODD(e.to.gen) THEN
-				INC(k.lent);
+				INC(k.lent); k.cur := e.to.i; Hold(k, k.cur);
 				Deliver(S.THISRECORD(adr + headSize, S.VAL(S.ADDRESS, k.typ)), e.to, e.m);
-				DEC(k.lent);
+				Release(k, k.cur); k.cur := -1; DEC(k.lent);
 				INC(k.delivered)
 			ELSE INC(k.dead)
 			END
@@ -491,6 +525,7 @@ MODULE ActorDense;
 			Kernel.Try(S.VAL(Kernel.TryHandler, S.ADR(RunBody)), S.VAL(S.ADDRESS, k), 0, 0);
 			IF ~k.runDone THEN
 				k.lent := 0;
+				IF k.cur >= 0 THEN Release(k, k.cur); k.cur := -1 END;
 				IF Kernel.err = cancelTrap THEN k.running := FALSE; HALT(cancelTrap) END;
 				INC(k.failed)
 			END
@@ -512,7 +547,9 @@ MODULE ActorDense;
 	BEGIN
 		p := S.VAL(CallPtr, a);
 		adr := p.ref.i; adr := p.k.base + adr * p.k.stride + headSize;
+		p.cell := p.ref.i; Hold(p.k, p.cell);
 		Visit(S.THISRECORD(p.vadr, p.vtyp), p.ref, S.THISRECORD(adr, S.VAL(S.ADDRESS, p.k.typ)));
+		Release(p.k, p.cell); p.cell := -1;
 		p.done := TRUE
 	END WithBody;
 
@@ -526,7 +563,9 @@ MODULE ActorDense;
 			h := S.VAL(Head, adr);
 			IF ODD(h.gen) THEN
 				r.i := i; r.gen := h.gen; r.kind := k.id;
-				Visit(S.THISRECORD(p.vadr, p.vtyp), r, S.THISRECORD(adr + headSize, S.VAL(S.ADDRESS, k.typ)))
+				p.cell := i; Hold(k, i);
+				Visit(S.THISRECORD(p.vadr, p.vtyp), r, S.THISRECORD(adr + headSize, S.VAL(S.ADDRESS, k.typ)));
+				Release(k, i); p.cell := -1
 			END;
 			INC(i)
 		END;
@@ -539,8 +578,9 @@ MODULE ActorDense;
 	   вызвавшему трапом 100 (отмена задачи — трапом 127). *)
 		VAR lent: INTEGER;
 	BEGIN
-		lent := c.k.lent; INC(c.k.lent); c.done := FALSE;
+		lent := c.k.lent; INC(c.k.lent); c.done := FALSE; c.cell := -1;
 		Kernel.Try(S.VAL(Kernel.TryHandler, body), S.ADR(c), 0, 0);
+		IF c.cell >= 0 THEN Release(c.k, c.cell) END;	(* трап посетителя *)
 		c.k.lent := lent;
 		IF ~c.done THEN
 			IF Kernel.err = cancelTrap THEN HALT(cancelTrap) END;
@@ -634,6 +674,10 @@ MODULE ActorDense;
 		b := Map(Bytes(cells, k.stride));	(* новый участок: ячейки от hi нулевые *)
 		IF b = 0 THEN res := noMemory; RETURN END;
 		Copy(a + snapHead, b, len - snapHead);
+		FOR x := 0 TO hi - 1 DO	(* занятая ячейка не отдана: счётчик выдач 0 *)
+			a := x; a := b + a * stride; S.GET(a, cells);
+			IF ODD(cells) THEN S.PUT(a + 4, 0) END
+		END;
 		Unmap(k.base, Bytes(k.cap, k.stride));
 		k.base := b; k.cap := cells; k.hi := hi; k.live := live; k.free := free;
 		res := ok

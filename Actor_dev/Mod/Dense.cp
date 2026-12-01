@@ -15,6 +15,11 @@ MODULE Actor_devDense;
 		die = 7;	(* остановить себя *)
 		boom = 8;	(* трап *)
 		relay = 9;	(* письмо add с a = b актору from *)
+		reborn = 10;	(* food + 100, Stop(self), Spawn в born, food + 100 *)
+		killFrom = 11;	(* Stop(from), Spawn в born *)
+		stopPost = 12;	(* Stop(self), письмо add себе, чтение s в x *)
+		trim = 13;	(* Trim своего вида *)
+		forbid = 14;	(* a: 1 Close, 2 Load, 3 Save, 4 Reserve своего вида — трап 22 *)
 
 	TYPE
 		Ant = RECORD (ActorDense.State) x, y, food: INTEGER END;
@@ -36,6 +41,7 @@ MODULE Actor_devDense;
 		Bad = RECORD (ActorDense.Visitor) END;	(* трап в Do *)
 		Greedy = RECORD (ActorDense.Visitor) made, refusedAt: INTEGER END;	(* Spawn из Do до отказа *)
 		Total = RECORD (ActorDense.Visitor) n: LONGINT END;	(* сумма Counter.n *)
+		Reborn = RECORD (ActorDense.Visitor) done: BOOLEAN END;	(* как письмо reborn, один раз *)
 
 		Obj = POINTER TO RECORD x, y, food: INTEGER END;
 
@@ -44,6 +50,8 @@ MODULE Actor_devDense;
 		sampleAnt: Ant; sampleCounter: Counter; sampleFat: Fat;
 		withPtr: WithPtr; nested: Nested; derived: Derived;
 		bad: Bad;
+		born: ActorDense.Ref;	(* последний актор, созданный reborn / killFrom *)
+		snapBuf: ARRAY 64 OF BYTE;
 
 	(* --- обработчики и посетители -------------------------------------------- *)
 
@@ -68,6 +76,24 @@ MODULE Actor_devDense;
 		| relay:
 			r.what := add; r.a := m.b; r.b := 0; r.c := 0; r.from := self;
 			IF ActorDense.Post(m.from, r) THEN END
+		| reborn:
+			INC(s.food, 100);
+			IF ActorDense.Stop(self) & ActorDense.Spawn(ants, born) THEN END;
+			INC(s.food, 100)
+		| killFrom: IF ActorDense.Stop(m.from) & ActorDense.Spawn(ants, born) THEN END
+		| stopPost:
+			IF ActorDense.Stop(self) THEN END;
+			r.what := add; r.a := 1; r.b := 0; r.c := 0; r.from := self;
+			IF ActorDense.Post(self, r) THEN END;
+			s.x := s.food + 1
+		| trim: ActorDense.Trim(ants)
+		| forbid:
+			CASE m.a OF
+			| 1: ActorDense.Close(ants)
+			| 2: ActorDense.Load(ants, snapBuf, 0, i)
+			| 3: ActorDense.Save(ants, snapBuf, i, i)
+			| 4: IF ActorDense.Reserve(ants, 5000) THEN END
+			END
 		ELSE
 		END
 	END Receive;
@@ -127,6 +153,17 @@ MODULE Actor_devDense;
 	BEGIN
 		WHILE (v.made < 100000) & ActorDense.Spawn(ants, r) DO INC(v.made) END;
 		v.refusedAt := ants.hi
+	END Do;
+
+	PROCEDURE (VAR v: Reborn) Do (IN self: ActorDense.Ref; VAR s: ActorDense.State);
+	BEGIN
+		IF v.done THEN RETURN END;
+		v.done := TRUE;
+		WITH s: Ant DO
+			INC(s.food, 100);
+			IF ActorDense.Stop(self) & ActorDense.Spawn(ants, born) THEN END;
+			INC(s.food, 100)
+		ELSE END
 	END Do;
 
 	PROCEDURE (VAR v: Total) Do (IN self: ActorDense.Ref; VAR s: ActorDense.State);
@@ -556,6 +593,101 @@ MODULE Actor_devDense;
 		Send(a, add, 1);
 		UnitAssert.EqualInt(1, ActorDense.Run(ants, -1), "следующий Run работает")
 	END TestTrapInReceiveIsCountedAndRunGoesOn;
+
+	(* --- ячейка, отданная наружу, не занимается повторно ---------------------- *)
+
+	PROCEDURE TestStopSelfThenSpawnInReceiveKeepsNewStateZero*;
+		VAR a: ActorDense.Ref; n: INTEGER;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		Send(a, reborn, 0);
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.True(~ActorDense.Alive(a), "A мёртв");
+		UnitAssert.True(ActorDense.Alive(born), "B жив");
+		UnitAssert.True(born.i # a.i, "B не занял ячейку, состояние которой отдано в Receive");
+		UnitAssert.EqualInt(0, Food(born), "запись A после Stop не попала в B");
+		UnitAssert.EqualInt(1, ants.live, "живой один");
+		UnitAssert.True(ActorDense.Spawn(ants, a) & (a.i = 0), "после Receive ячейка A свободна");
+		UnitAssert.EqualInt(0, Food(a), "и выдана из нулей")
+	END TestStopSelfThenSpawnInReceiveKeepsNewStateZero;
+
+	PROCEDURE TestStopSelfThenSpawnInWithKeepsNewStateZero*;
+		VAR a: ActorDense.Ref; v: Reborn;
+	BEGIN
+		v.done := FALSE;
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		UnitAssert.True(ActorDense.With(a, v), "посетитель вызван");
+		UnitAssert.True(~ActorDense.Alive(a) & ActorDense.Alive(born), "A мёртв, B жив");
+		UnitAssert.True(born.i # a.i, "B не занял отданную ячейку");
+		UnitAssert.EqualInt(0, Food(born), "запись посетителя после Stop не попала в B");
+		UnitAssert.True(ActorDense.Spawn(ants, a) & (a.i = 0), "после With ячейка свободна")
+	END TestStopSelfThenSpawnInWithKeepsNewStateZero;
+
+	PROCEDURE TestStopSelfThenSpawnInForEachKeepsNewStateZero*;
+		VAR a: ActorDense.Ref; v: Reborn;
+	BEGIN
+		v.done := FALSE;
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		ActorDense.ForEach(ants, v);
+		UnitAssert.True(~ActorDense.Alive(a) & ActorDense.Alive(born), "A мёртв, B жив");
+		UnitAssert.True(born.i # a.i, "B не занял отданную ячейку");
+		UnitAssert.EqualInt(0, Food(born), "запись посетителя после Stop не попала в B");
+		UnitAssert.EqualInt(1, ants.live, "живой один B")
+	END TestStopSelfThenSpawnInForEachKeepsNewStateZero;
+
+	PROCEDURE TestStopOfNotLentNeighbourFreesCellAtOnce*;
+		VAR a, b: ActorDense.Ref; m: ActorDense.Msg; n: INTEGER;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a) & ActorDense.Spawn(ants, b), "созданы");
+		Send(b, add, 7);
+		n := ActorDense.Run(ants, -1);
+		Letter(killFrom, 0, m); m.from := b;
+		UnitAssert.True(ActorDense.Post(a, m), "a остановит b");
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.True(~ActorDense.Alive(b) & ActorDense.Alive(born), "b мёртв, новый жив");
+		UnitAssert.EqualInt(b.i, born.i, "ячейка соседа, не отданная наружу, занята сразу");
+		UnitAssert.EqualInt(0, Food(born), "состояние нового из нулей")
+	END TestStopOfNotLentNeighbourFreesCellAtOnce;
+
+	PROCEDURE TestStopSelfThenPostToSelfIsDead*;
+		VAR a: ActorDense.Ref; n: INTEGER; d: LONGINT;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		d := ants.dead;
+		Send(a, stopPost, 0);
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.EqualInt(2, n, "письмо себе после Stop принято в очередь");
+		UnitAssert.EqualInt(d + 1, ants.dead, "и при разборе мёртвое");
+		UnitAssert.EqualInt(0, ants.failed, "чтение и запись s после Stop(self) не трапят");
+		UnitAssert.True(ActorDense.Spawn(ants, a) & (a.i = 0), "ячейка свободна после Receive");
+		UnitAssert.EqualInt(0, Food(a), "новый жилец из нулей")
+	END TestStopSelfThenPostToSelfIsDead;
+
+	PROCEDURE TestTrimOnLastLetterInReceive*;
+		VAR a: ActorDense.Ref; n: INTEGER;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		Send(a, trim, 0);
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.EqualInt(1, n, "письмо разобрано");
+		UnitAssert.EqualInt(0, ants.failed, "Trim из Receive на последнем письме не трапит");
+		Send(a, add, 3);
+		UnitAssert.EqualInt(1, ActorDense.Run(ants, -1), "очередь заводится снова");
+		UnitAssert.EqualInt(3, Food(a), "письмо дошло")
+	END TestTrimOnLastLetterInReceive;
+
+	PROCEDURE TestKindChangesFromReceiveAreRefused*;
+		VAR a: ActorDense.Ref; n, op: INTEGER;
+	BEGIN
+		UnitAssert.True(ActorDense.Spawn(ants, a), "создан");
+		FOR op := 1 TO 4 DO Send(a, forbid, op) END;
+		Send(a, add, 5);
+		n := ActorDense.Run(ants, -1);
+		UnitAssert.EqualInt(5, n, "все письма сняты");
+		UnitAssert.EqualInt(4, ants.failed, "Close, Load, Save, Reserve из Receive — трап 22");
+		UnitAssert.EqualInt(5, Food(a), "вид цел, следующее письмо дошло");
+		UnitAssert.True(ActorDense.Reserve(ants, 5000), "после трапов участок снова может переезжать")
+	END TestKindChangesFromReceiveAreRefused;
 
 	(* --- снимок ------------------------------------------------------------------ *)
 
