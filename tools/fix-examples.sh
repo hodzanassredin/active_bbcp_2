@@ -10,7 +10,8 @@
 # Шаги: 1) CompileSubs + LinkElfExe через ./dev0Linux (FIXES.md 2.1, 2.4);
 # 2) ссылка Demo/Mod на исходники, DevCompiler(64).CompileThis всех Fix*.cp собранной консолью;
 # 3) каждый DemoFix*.Do отдельным процессом, итог ok/FAIL по строке "ok" в выводе без трапа;
-# 4) А5 (DemoFixTempFile) — в unshare -rm со своим /tmp (FIXES.md 2.3), счётчик odc?????
+# 4) Б10 (DemoFixForeignNew) — ожидается код выхода 3 и строка трапа 124 в stderr.
+# 5) А5 (DemoFixTempFile) — в unshare -rm со своим /tmp (FIXES.md 2.3), счётчик odc?????
 #    должен остаться 100000; без unshare — SKIP. А7 (DemoFixTcpManyFds) — нужен ulimit -n >= 1300,
 #    если поднять нельзя — SKIP.
 # Код выхода 0 только если все примеры ok (SKIP не считается провалом, но печатается).
@@ -115,6 +116,14 @@ for m in $MODS; do
 		fi
 		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
 		res $m "$(judge $m "$o")" "$(tr '\n' ' ' < "$o" | cut -c1-70)"
+		;;
+	DemoFixForeignNew)
+		# Б10: NEW в главной нити — "ok", NEW на pthread-нити — строка трапа 124 в stderr и код выхода 3
+		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 ); rc=$?
+		if [ $rc = 3 ] && grep -q 'main thread NEW: ok' "$o" &&
+			grep -q '^TRAP in non-main OS thread: sig=4 err=124 (NEW or collection outside the main OS thread)' "$o"
+		then st=ok; else st=FAIL; fi
+		res $m $st "код выхода $rc (нужно 3), $(grep -o 'err=[0-9]*' "$o" | head -1)"
 		;;
 	*)
 		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
