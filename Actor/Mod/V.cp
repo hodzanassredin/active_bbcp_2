@@ -605,6 +605,47 @@ MODULE ActorV;
 		n := Learn(Kernel.TypeOf(sample), res)
 	END RegisterMsg;
 
+	PROCEDURE Layout* (t: Kernel.Type): INTEGER;
+	(** Отпечаток раскладки записи t: смещения и виды полей и размер; у
+		переносимой записи одинаков на i386 и amd64 (сеть: рукопожатие и
+		словарь кадра, ActorVNet). Пост: -1 — в записи указатель или
+		процедура, или раскладки i386 и amd64 расходятся. *)
+		VAR s32, a32, f32, s64, a64, f64: INTEGER; okk: BOOLEAN;
+	BEGIN
+		okk := TRUE;
+		CalcRec(t, 4, s32, a32, f32, okk); CalcRec(t, 8, s64, a64, f64, okk);
+		IF ~okk OR (s32 # s64) OR (f32 # f64) OR (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0) THEN RETURN -1 END;
+		RETURN f32
+	END Layout;
+
+	PROCEDURE Pack* (IN m: Msg; VAR b: ARRAY OF BYTE; at: INTEGER; OUT len: INTEGER): BOOLEAN;
+	(** Байты письма m для сети: занятая часть («использованная длина») в
+		b[at ..], заполнители — нули; без выделений, кроме первой встречи
+		типа (регистрация, как Tell).
+		Пред: 0 <= at <= LEN(b) — 20.
+		Пост: TRUE — len байт записаны; FALSE — тип отвергнут (lastRes) или
+		в b нет места (lastRes = tooBig), len = 0. *)
+		VAR t: Kernel.Type; no, res, g: INTEGER; mt: MsgType; p: S.ADDRESS;
+	BEGIN
+		ASSERT((at >= 0) & (at <= LEN(b)), 20);
+		len := 0;
+		t := Kernel.TypeOf(m); no := TypeNo(t);
+		IF no = 0 THEN
+			no := Learn(t, res);
+			IF no = 0 THEN lastRes := res; RETURN FALSE END
+		END;
+		mt := types[no]; g := UsedLen(m, mt);
+		IF at + g > LEN(b) THEN lastRes := tooBig; RETURN FALSE END;
+		p := S.ADR(b[0]) + at;
+		IF g > 0 THEN S.MOVE(S.ADR(m), p, g) END;
+		len := g; g := 0;
+		WHILE g < mt.ngaps DO
+			IF mt.gaps[g] < len THEN Zero(p + mt.gaps[g], MIN(mt.gaps[g + 1], len - mt.gaps[g])) END;
+			INC(g, 2)
+		END;
+		RETURN TRUE
+	END Pack;
+
 	PROCEDURE Gaps* (IN sample: Msg): INTEGER;
 	(** Пост: число заполнителей в типе письма (для проверки); -1 — тип отвергнут. *)
 		VAR n, res: INTEGER;
