@@ -160,7 +160,7 @@ MODULE ActorDense;
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 		VAR res: INTEGER;
 	BEGIN
-		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 100) END
+		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
 	END Unmap;
 
 	PROCEDURE Bytes (n, unit: INTEGER): S.ADDRESS;
@@ -225,6 +225,7 @@ MODULE ActorDense;
 		k := NIL;
 		t := Kernel.TypeOf(sample);
 		IF (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0) THEN res := hasPointers; RETURN END;
+		IF ~Fits(minCells, headSize + (t.size + 3) DIV 4 * 4) THEN res := noMemory; RETURN END;
 		b := Map(Bytes(minCells, headSize + (t.size + 3) DIV 4 * 4));
 		IF b = 0 THEN res := noMemory; RETURN END;
 		IF nKinds = LEN(kinds) THEN
@@ -247,7 +248,7 @@ MODULE ActorDense;
 		VAR b: S.ADDRESS;
 	BEGIN
 		ASSERT(k.lent = 0, 101);
-		IF (cells > maxCells) OR ~Fits(cells, k.stride) THEN RETURN FALSE END;
+		IF (cells <= k.cap) OR (cells > maxCells) OR ~Fits(cells, k.stride) THEN RETURN FALSE END;	(* cells <= cap: 2 * cap вышло за INTEGER *)
 		b := Map(Bytes(cells, k.stride));
 		IF b = 0 THEN RETURN FALSE END;
 		Copy(k.base, b, Bytes(k.hi, k.stride));
@@ -629,6 +630,7 @@ MODULE ActorDense;
 		END;
 		cells := minCells;
 		WHILE cells < hi DO cells := cells * 2 END;
+		IF ~Fits(cells, k.stride) THEN res := noMemory; RETURN END;
 		b := Map(Bytes(cells, k.stride));	(* новый участок: ячейки от hi нулевые *)
 		IF b = 0 THEN res := noMemory; RETURN END;
 		Copy(a + snapHead, b, len - snapHead);
