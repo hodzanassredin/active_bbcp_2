@@ -18,13 +18,11 @@ MODULE Actor_devThreadsProbe;
 	В конце: письма не потерялись (в очередях ровно M), сумма счётчиков
 	акторов равна числу обработанных писем, ActorV доставил все свои.
 
-	Трап в рабочей нити. Обработчик сигналов процесса один на все нити —
-	Kernel (LinKernel.HandleTrap): на рабочей нити он строит отчёт в куче и
-	прыгает siglongjmp в контекст Try главной нити — с чужого стека. Опыт
-	ставит перед ним свой обработчик (Guard): трап на зарегистрированной
-	нити — siglongjmp в её точку восстановления (письмо теряется, нить
-	шлёт себе замену и продолжает), иначе — вызов прежнего обработчика
-	ядра. Ядро не меняется.
+	Трап в рабочей нити. LinKernel.HandleTrap первым делом смотрит нить: не главная —
+	обработчик рабочей нити, поставленный LinKernel.SetWorkerTrap (здесь OnWorkerTrap:
+	siglongjmp в точку восстановления нити, письмо теряется, нить шлёт замену); без
+	обработчика — строка отчёта без кучи и выход с кодом 3. NEW и Kernel.Collect на
+	рабочей нити — трап Kernel.foreignThread до кучи (ADR 0047).
 
 	Параметры (--KEY=значение):
 		THREADS	рабочих нитей (1);
@@ -36,14 +34,15 @@ MODULE Actor_devThreadsProbe;
 		GCMS	период Kernel.Collect, мс (10);
 		TRAP	каждое TRAP-е письмо нити — трап (ASSERT и обращение по
 			адресу 8 по очереди), 0 — нет (0);
-		GUARD	1 — свой обработчик ловит трапы рабочих нитей (1);
+		GUARD	1 — обработчик рабочих нитей поставлен (1); 0 — нет: трап рабочей нити
+			завершает процесс с кодом 3;
 		NEWW	каждое NEWW-е письмо нити делает NEW в рабочей нити (0) —
-			нарушение правила, опыт показывает, ловится ли оно.
+			нарушение правила: ядро даёт трап, письмо теряется.
 
 	Строки: "THREADS phase=… ключ=значение"; последняя — phase=done ok=1|0.
 	Запуск: tools/threads-probe.sh *)
 
-	IMPORT S := SYSTEM, Kernel, Console, Strings, Dialog, Libc := LinLibc, LinThreads,
+	IMPORT S := SYSTEM, Kernel, LinKernel, Console, Strings, Dialog, Libc := LinLibc, LinThreads,
 		At := Actor_devAtomic, Sys := Actor_devThreadsLibc, ActorV;
 
 	CONST
@@ -65,7 +64,7 @@ MODULE Actor_devThreadsProbe;
 
 		WorkerRec = RECORD
 			idx, base, deq, lh, lt, rnd: INTEGER;
-			started, finished, armed, lastSig: INTEGER;
+			started, finished, armed, lastSig, lastErr: INTEGER;
 			processed, remote, traps, news: LONGINT;
 			tid, inbox, local, states: S.ADDRESS
 		END;
@@ -84,9 +83,6 @@ MODULE Actor_devThreadsProbe;
 		guard: BOOLEAN;
 		jb: ARRAY maxW OF Libc.sigjmp_buf;
 		threads: ARRAY maxW OF LinThreads.Thread;
-		sigs: ARRAY 4 OF INTEGER;
-		olds: ARRAY 4 OF Libc.sigaction_t;
-		installed: BOOLEAN;
 		mainTraps: INTEGER;
 		(* главная нить *)
 		hoppers: ActorV.Kind;
@@ -288,47 +284,22 @@ MODULE Actor_devThreadsProbe;
 		RETURN 0
 	END Worker;
 
-	(* --- свой обработчик трапов перед обработчиком ядра --------------------- *)
+	(* --- трап рабочей нити: обработчик ядра LinKernel.SetWorkerTrap ---------- *)
 
-	PROCEDURE [ccall] Guard (sig: INTEGER; info: Libc.Ptrsiginfo_t; ctx: Libc.Ptrucontext_t);
-		VAR self: S.ADDRESS; i, k: INTEGER; w: W; h: Libc.sa_sigaction_t;
+	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
+	(* Зовёт LinKernel.HandleTrap, когда трап не на главной нити. *)
+		VAR self: S.ADDRESS; i: INTEGER; w: W;
 	BEGIN
 		self := Sys.pthread_self();
 		FOR i := 0 TO nW - 1 DO
 			w := WAt(i);
 			IF (w.tid = self) & (w.armed = 1) THEN
-				w.lastSig := sig; w.armed := 0;
+				w.lastSig := sig; w.lastErr := err; w.armed := 0;
 				Libc.siglongjmp(jb[i], 1)
 			END
-		END;
-		k := 0; WHILE (k < LEN(sigs)) & (sigs[k] # sig) DO INC(k) END;
-		IF (k < LEN(sigs)) & (S.VAL(S.ADDRESS, olds[k].sa_sigaction) > 1) THEN
-			INC(mainTraps);
-			h := olds[k].sa_sigaction; h(sig, info, ctx)
 		END
-	END Guard;
-
-	PROCEDURE InstallGuard;
-		VAR sa: Libc.sigaction_t; k, res: INTEGER;
-	BEGIN
-		sigs[0] := Libc.SIGILL; sigs[1] := Libc.SIGSEGV; sigs[2] := Libc.SIGFPE; sigs[3] := Libc.SIGBUS;
-		sa.sa_sigaction := Guard;
-		res := Libc.sigemptyset(S.ADR(sa.sa_mask));
-		sa.sa_flags := Libc.SA_SIGINFO + Libc.SA_NODEFER + Libc.SA_ONSTACK;
-		FOR k := 0 TO LEN(sigs) - 1 DO
-			res := Libc.sigaction(sigs[k], sa, olds[k]); ASSERT(res = 0, 62)
-		END;
-		installed := TRUE
-	END InstallGuard;
-
-	PROCEDURE RemoveGuard;
-		VAR k, res: INTEGER;
-	BEGIN
-		IF installed THEN
-			FOR k := 0 TO LEN(sigs) - 1 DO res := Libc.sigaction(sigs[k], olds[k], NIL) END;
-			installed := FALSE
-		END
-	END RemoveGuard;
+		(* чужая нить: вернуться — ядро напечатает отчёт и завершит процесс *)
+	END OnWorkerTrap;
 
 	PROCEDURE MainTrap (a, b, c: S.ADDRESS);
 	BEGIN
@@ -389,7 +360,7 @@ MODULE Actor_devThreadsProbe;
 		newEvery := GetInt("NEWW", 0);
 		ASSERT(msgs * nW <= cap, 20);
 		counterTyp := S.TYP(Counter);
-		mainTraps := 0;
+		mainTraps := Kernel.trapCount;
 
 		ctl := Map(maxW * wStride + 4096);
 		stopAdr := ctl + maxW * wStride;
@@ -407,7 +378,7 @@ MODULE Actor_devThreadsProbe;
 				PushLocal(w, m)
 			END
 		END;
-		IF guard THEN InstallGuard END;
+		IF guard THEN LinKernel.SetWorkerTrap(OnWorkerTrap) END;
 		SetupV;
 		vDelivered0 := hoppers.delivered; vHops0 := vHops;
 
@@ -439,7 +410,8 @@ MODULE Actor_devThreadsProbe;
 		IF guard & (trapEvery > 0) & (GetInt("MAINTRAP", 1) # 0) THEN	(* обработчик ядра на главной нити жив *)
 			Kernel.Try(MainTrap, 1, 0, 0)
 		END;
-		RemoveGuard;
+		mainTraps := Kernel.trapCount - mainTraps;
+		LinKernel.SetWorkerTrap(NIL);
 
 		processed := 0; remote := 0; traps := 0; news := 0; sumN := 0; inQ := 0;
 		FOR i := 0 TO nW - 1 DO
@@ -462,7 +434,11 @@ MODULE Actor_devThreadsProbe;
 		P("mainActorV", hoppers.delivered - vDelivered0); P("mainHops", vHops - vHops0);
 		Console.WriteLn;
 		ok := ok & (hoppers.delivered - vDelivered0 = vHops - vHops0) & (ActorV.Ready() > 0);
-		ok := ok & ((trapEvery = 0) OR ~guard OR (traps > 0) & (mainTraps = 1));
+		ok := ok & ((trapEvery = 0) & (newEvery = 0) OR ~guard OR (traps > 0));
+		IF guard & (trapEvery > 0) & (GetInt("MAINTRAP", 1) # 0) THEN ok := ok & (mainTraps = 1)
+		ELSE ok := ok & (mainTraps = 0)
+		END;
+		ok := ok & (news = 0);	(* NEW на рабочей нити не проходит: трап ядра *)
 		Head("done"); IF ok THEN Wr(" ok=1") ELSE Wr(" ok=0") END; Console.WriteLn
 	END Run;
 
@@ -480,5 +456,21 @@ MODULE Actor_devThreadsProbe;
 		t := Now(); FOR i := 1 TO n DO x := At.FetchAdd(a, 1, At.seqCst) END; t := Now() - t; P("xaddPs", t * 1000 DIV n);
 		P("v", v); Console.WriteLn
 	END Cost;
+
+	PROCEDURE NewCost*;
+	(** Цена горячего NEW на главной нити: малая запись и массив из 4 элементов,
+		лучшая из 5 попыток по 10 млн, пс на NEW (сборка мусора входит). *)
+		VAR t, best, bestA: LONGINT; i, k, n: INTEGER; o: Obj; a: POINTER TO ARRAY OF INTEGER;
+	BEGIN
+		n := 10000000; best := MAX(LONGINT); bestA := MAX(LONGINT);
+		FOR k := 1 TO 5 DO
+			t := Now(); FOR i := 1 TO n DO NEW(o) END; t := Now() - t;
+			IF t < best THEN best := t END;
+			t := Now(); FOR i := 1 TO n DO NEW(a, 4) END; t := Now() - t;
+			IF t < bestA THEN bestA := t END
+		END;
+		Wr("THREADS phase=newcost"); P("word", SIZE(S.ADDRESS) * 8);
+		P("newRecPs", best * 1000 DIV n); P("newArrPs", bestA * 1000 DIV n); Console.WriteLn
+	END NewCost;
 
 END Actor_devThreadsProbe.
