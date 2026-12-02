@@ -1,20 +1,27 @@
 MODULE ObxLife;
 (** Particle Life на виртуальных акторах: поле режется на клетки сетки,
-	клетка — актор вида "life" (ActorVGrain). Частицы клетки лежат в её
-	состоянии вне кучи, фиксированного размера; не поместившиеся — в общем
-	пуле узла (индексы, не указатели). Шаг идёт письмами: клетка шлёт
+	клетка — актор вида "life" (ActorVGrain). Всё, что нужно клетке, лежит в её
+	состоянии вне кучи — записи без указателей: свои частицы, ореол чужих
+	частиц и письма соседей, пришедшие до своего шага. Частицы — места
+	фиксированной таблицы (до cap = 1024 на клетку), связанные индексами
+	внутри самой клетки: свои, ореол шага t, ореол шага t + 1 и свободные.
+	Поэтому снимок состояния полон: клетку можно выгрузить в хранилище
+	(MemStore, FileStore) между любыми двумя письмами и поднять — итог бит в
+	бит тот же, что без выгрузки. Шаг идёт письмами: клетка шлёт
 	каждому из восьми соседей одно письмо Exch — частицы, которые у
 	соседа попадают в ореол (в радиус действия сил от его границы), и
 	частицы, перешедшие к нему; считает силы, двигает и ждёт восьми писем
 	следующего шага. Общего такта нет: сосед уходит вперёд не больше чем
-	на один шаг, письма одного шага соседа лежат в пуле до своего шага.
+	на один шаг, письма одного шага соседа лежат в клетке до своего шага.
 	Письмо длиннее 80 частиц идёт несколькими (порядок писем одной пары
 	клеток сохраняется). Числа — целые с фиксированной точкой, порядок
 	суммирования на результат не влияет, поэтому прогон с одним зерном
-	при любом порядке доставки даёт одни и те же числа, и они равны
-	прямому счёту всех пар без клеток (Obx_devLife). Выделений на шаге
-	нет. Клетки не выгружаются: пул узла — вне снимка состояния.
-	Интерфейсы ActorV и ActorVGrain не согласованы и могут измениться.
+	при любом порядке доставки и любых выгрузках даёт одни и те же числа,
+	и они равны прямому счёту всех пар без клеток (Obx_devLife). Выделений на
+	шаге нет. Ключ клетки = (номер мира * 10^6 + номер клетки) * 256 + соль:
+	соль подбирает кластер (Place), чтобы клетка жила на нужном узле
+	ActorVNet; без кластера соль 0. Интерфейсы ActorV и ActorVGrain не
+	согласованы и могут измениться.
 
 	Единицы: радиус сил R = 8192, клетка L = 10000 (L больше R на
 	наибольший ход частицы за шаг), поле — g x g клеток, тор. Сила
@@ -28,40 +35,50 @@ MODULE ObxLife;
 	CONST
 		R* = 8192; L* = 10000;	(** радиус сил и сторона клетки *)
 		maxK* = 8; maxSide* = 512;
-		cap = 48;	(* частиц в состоянии клетки; остальные — в пуле *)
+		cap = 1024;	(* мест под частицы в состоянии клетки: свои, ореол двух шагов, свободные *)
 		maxE = 80;	(* частиц в одном письме *)
-		maxScr = 4096;	(* своих и чужих частиц клетки на шаге *)
+		maxScr = cap;	(* своих и чужих частиц клетки на шаге *)
 		bins = 128; binW = 64;	(* таблица силы: 128 отрезков по 64 *)
 		beta = 2458;	(* 0.3 R: граница отталкивания *)
 		vmax* = 1000;	(** наибольший ход по оси за шаг *)
 		friction* = 2867;	(** 0.7 скорости остаётся за шаг, в 4096-х *)
 		gain* = 128;	(** прибавка к скорости = сумма сил / gain *)
-		base = 1000000;	(* ключ клетки = номер мира * base + номер клетки *)
+		base = 1000000;	(* ключ клетки = (номер мира * base + номер клетки) * 256 + соль *)
+		maxSalt = 256;
 
 		(** порчи — только для тестов *)
 		mutDropLeaver* = 0;	(** частица, перешедшая в соседнюю клетку, не отправляется *)
 		mutDropHalo* = 1;	(** ореол соседу не отправляется *)
+		mutNoPoolSave* = 2;	(** выгрузка (Unload) не сохраняет частицы вне ячеек «свои»: ореол и письма вперёд теряются *)
 
 	TYPE
 		Particle = RECORD x, y, vx, vy, id, tag: INTEGER END;	(* tag: вид, плюс 256 — частица уже соседа *)
 
-		(* Письмо соседу: частицы в системе координат получателя; more # 0 —
-		   за письмом идёт ещё одно того же шага. *)
-		Exch = RECORD (ActorV.Msg)
+		(** Письмо соседу: частицы в системе координат получателя; more # 0 —
+			за письмом идёт ещё одно того же шага (тип экспортирован для Declare кластера, поля скрыты). *)
+		Exch* = RECORD (ActorV.Msg)
 			t, n, more, pad: INTEGER;
 			e: ARRAY maxE OF Particle
 		END;
 
-		(* Считать шаги до limit. *)
-		Go = RECORD (ActorV.Msg) limit, pad: INTEGER END;
+		(** Считать шаги до limit. *)
+		Go* = RECORD (ActorV.Msg) limit, pad: INTEGER END;
 
+		(* Состояние клетки: запись без указателей, байты снимка — эти самые байты. Частицы — места e[i - 1],
+		   i = 1..cap, связанные индексами nx (0 — конец): свои (голова oh, их n), ореол по чётности шага
+		   (голова hh, частиц hn, полных писем cnt) и свободные (голова fr; top — сколько мест уже брали). *)
 		Cell = RECORD (VG.State)
-			born, step, limit, ready, sent0, n, on, oh, pad, pad2: INTEGER;	(* свои: n в ячейке, on в пуле, голова oh *)
-			cnt, hh, hn: ARRAY 2 OF INTEGER;	(* по чётности шага: полных писем, голова цепочки в пуле, частиц в ней *)
-			slot: ARRAY cap OF Particle
+			born, step, limit, ready, sent0, n, used, oh, fr, top: INTEGER;
+			cnt, hh, hn: ARRAY 2 OF INTEGER;
+			e: ARRAY cap OF Particle;
+			nx: ARRAY cap OF INTEGER
 		END;
 
 		Look = RECORD (ActorV.Visitor) END;
+		Drop = RECORD (ActorV.Visitor) END;	(* порча mutNoPoolSave *)
+
+		(* Хранилище вида: пропускает всё в хранилище мира (SetStore); to = NIL — снимки выбрасываются (выгрузка прежнего мира). *)
+		Keep = POINTER TO RECORD (VG.Store) to: VG.Store END;
 
 	VAR
 		kind-: VG.Kind;
@@ -70,14 +87,14 @@ MODULE ObxLife;
 		a-: ARRAY maxK, maxK OF INTEGER;	(** притяжение A[a, b]; 4096 = 1.0 *)
 		gen: INTEGER;	(* номер мира в ключах *)
 		ftab, sqt: POINTER TO ARRAY OF INTEGER;	(* сила по видам и отрезку расстояния; корень по r2 DIV 1024 *)
-		pool: POINTER TO ARRAY OF Particle;
-		pnext: POINTER TO ARRAY OF INTEGER;
-		pfree: INTEGER;
-		pused-, ppeak-: INTEGER;	(** занято в пуле; наибольшее занятое *)
+		salt: POINTER TO ARRAY OF INTEGER;	(* соль ключа клетки, 0..255 (Place) *)
+		ppeak-: INTEGER;	(** наибольшее число частиц в одной клетке (места таблицы cap = 1024) *)
+		keep: Keep; store: VG.Store;
 		cellSteps-, pairs-, inRange-, sent-, refused-, handed-: LONGINT;
 			(** шагов клеток; проверенных пар; пар в радиусе сил; писем; отказов Tell; частиц передано соседям *)
 		sx, sy, svx, svy, sid, stg, sdx, sdy, sfx, sfy: ARRAY maxScr OF INTEGER;
 		sample: Cell; noTemp: VG.NoTemp;
+		saveNoPool: BOOLEAN;
 		dnx, dny: ARRAY 8 OF INTEGER;
 		cur: INTEGER;	(* клетка, которую смотрит Look *)
 		(* итог Look: Audit и Snapshot *)
@@ -145,29 +162,78 @@ MODULE ObxLife;
 		END
 	END MakeTables;
 
-	(* --- пул узла ------------------------------------------------------------------- *)
+	(* --- хранилище вида ------------------------------------------------------------- *)
 
-	PROCEDURE PAlloc (): INTEGER;
+	PROCEDURE (s: Keep) TypeNo* (IN name: ARRAY OF CHAR): INTEGER;
+	BEGIN
+		RETURN s.to.TypeNo(name)
+	END TypeNo;
+
+	PROCEDURE (s: Keep) Put* (kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	BEGIN
+		IF s.to = NIL THEN RETURN TRUE ELSE RETURN s.to.Put(kind, key, b, len) END
+	END Put;
+
+	PROCEDURE (s: Keep) Get* (kind: INTEGER; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
+	BEGIN
+		IF s.to = NIL THEN len := 0; RETURN FALSE ELSE RETURN s.to.Get(kind, key, b, len) END
+	END Get;
+
+	PROCEDURE (s: Keep) Delete* (kind: INTEGER; key: LONGINT);
+	BEGIN
+		IF s.to # NIL THEN s.to.Delete(kind, key) END
+	END Delete;
+
+	PROCEDURE (s: Keep) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	BEGIN
+		IF s.to = NIL THEN key := 0; RETURN FALSE ELSE RETURN s.to.Next(kind, pos, key) END
+	END Next;
+
+	PROCEDURE (s: Keep) Sync* (): BOOLEAN;
+	BEGIN
+		IF s.to = NIL THEN RETURN TRUE ELSE RETURN s.to.Sync() END
+	END Sync;
+
+	PROCEDURE (s: Keep) Compact* (): BOOLEAN;
+	BEGIN
+		IF s.to = NIL THEN RETURN TRUE ELSE RETURN s.to.Compact() END
+	END Compact;
+
+	(* --- места частиц в клетке ------------------------------------------------------ *)
+
+	PROCEDURE PAlloc (VAR s: Cell): INTEGER;
+	(* Номер свободного места (1..cap): из списка свободных, иначе новое. *)
 		VAR i: INTEGER;
 	BEGIN
-		i := pfree; ASSERT(i # 0, 60);	(* пул кончился: частиц больше, чем рассчитано в Init *)
-		pfree := pnext[i]; INC(pused);
-		IF pused > ppeak THEN ppeak := pused END;
+		i := s.fr;
+		IF i # 0 THEN s.fr := s.nx[i - 1]
+		ELSE ASSERT(s.top < cap, 60); INC(s.top); i := s.top	(* клетка полна: частиц больше, чем мест в состоянии *)
+		END;
+		INC(s.used);
+		IF s.used > ppeak THEN ppeak := s.used END;
 		RETURN i
 	END PAlloc;
 
-	PROCEDURE PFree (i: INTEGER);
+	PROCEDURE PFree (VAR s: Cell; i: INTEGER);
 	BEGIN
-		pnext[i] := pfree; pfree := i; DEC(pused)
+		s.nx[i - 1] := s.fr; s.fr := i; DEC(s.used)
 	END PFree;
 
 	PROCEDURE AddOwn (VAR s: Cell; IN p: Particle);
 		VAR i: INTEGER;
 	BEGIN
-		IF s.n < cap THEN s.slot[s.n] := p; INC(s.n)
-		ELSE i := PAlloc(); pool[i] := p; pnext[i] := s.oh; s.oh := i; INC(s.on)
-		END
+		i := PAlloc(s); s.e[i - 1] := p; s.nx[i - 1] := s.oh; s.oh := i; INC(s.n)
 	END AddOwn;
+
+	PROCEDURE CellOf (key: LONGINT): INTEGER;
+	BEGIN
+		RETURN SHORT((key DIV maxSalt) MOD base)
+	END CellOf;
+
+	PROCEDURE KeyOf (c: INTEGER): LONGINT;
+	BEGIN
+		RETURN (LONG(gen) * base + c) * maxSalt + salt[c]
+	END KeyOf;
 
 	(* --- клетка --------------------------------------------------------------------- *)
 
@@ -203,10 +269,10 @@ MODULE ObxLife;
 	   (sdx, sdy — куда частица ушла, -1, 0 или 1); письма шага t. *)
 		VAR d, i, cell, cx, cy, ox, oy, k: INTEGER; m: Exch; to: VG.Id; ok: BOOLEAN;
 	BEGIN
-		cell := SHORT(self.key MOD base); cx := cell MOD g; cy := cell DIV g;
+		cell := CellOf(self.key); cx := cell MOD g; cy := cell DIV g;
 		FOR d := 0 TO 7 DO
 			ox := dnx[d]; oy := dny[d];
-			VG.IdOf(kind, LONG(gen) * base + ((cy + oy + g) MOD g) * g + (cx + ox + g) MOD g, to);
+			VG.IdOf(kind, KeyOf(((cy + oy + g) MOD g) * g + (cx + ox + g) MOD g), to);
 			m.t := t; m.n := 0; m.more := 0;
 			FOR i := 0 TO n - 1 DO
 				k := -1;
@@ -242,16 +308,12 @@ MODULE ObxLife;
 	(* Свои частицы клетки — в scratch. *)
 		VAR i: INTEGER;
 	BEGIN
-		FOR i := 0 TO s.n - 1 DO
-			sx[i] := s.slot[i].x; sy[i] := s.slot[i].y; svx[i] := s.slot[i].vx; svy[i] := s.slot[i].vy;
-			sid[i] := s.slot[i].id; stg[i] := s.slot[i].tag; sdx[i] := 0; sdy[i] := 0
-		END;
-		n := s.n; i := s.oh;
+		n := 0; i := s.oh;
 		WHILE i # 0 DO
 			ASSERT(n < maxScr, 61);
-			sx[n] := pool[i].x; sy[n] := pool[i].y; svx[n] := pool[i].vx; svy[n] := pool[i].vy;
-			sid[n] := pool[i].id; stg[n] := pool[i].tag; sdx[n] := 0; sdy[n] := 0;
-			INC(n); i := pnext[i]
+			sx[n] := s.e[i - 1].x; sy[n] := s.e[i - 1].y; svx[n] := s.e[i - 1].vx; svy[n] := s.e[i - 1].vy;
+			sid[n] := s.e[i - 1].id; stg[n] := s.e[i - 1].tag; sdx[n] := 0; sdy[n] := 0;
+			INC(n); i := s.nx[i - 1]
 		END
 	END Gather;
 
@@ -292,11 +354,11 @@ MODULE ObxLife;
 	BEGIN
 		gi := s.step MOD 2; i := s.hh[gi]; head := 0; cnt := 0;
 		WHILE i # 0 DO
-			nx := pnext[i];
-			IF pool[i].tag >= 256 THEN
-				p := pool[i]; p.tag := p.tag MOD 256; PFree(i); AddOwn(s, p)
+			nx := s.nx[i - 1];
+			IF s.e[i - 1].tag >= 256 THEN
+				p := s.e[i - 1]; p.tag := p.tag MOD 256; PFree(s, i); AddOwn(s, p)
 			ELSE
-				pnext[i] := head; head := i; INC(cnt)
+				s.nx[i - 1] := head; head := i; INC(cnt)
 			END;
 			i := nx
 		END;
@@ -311,8 +373,8 @@ MODULE ObxLife;
 		Gather(s, n); total := n; i := s.hh[gi];
 		WHILE i # 0 DO	(* ореол — в хвост scratch, узлы пула — обратно *)
 			ASSERT(total < maxScr, 62);
-			sx[total] := pool[i].x; sy[total] := pool[i].y; stg[total] := pool[i].tag;
-			INC(total); nx := pnext[i]; PFree(i); i := nx
+			sx[total] := s.e[i - 1].x; sy[total] := s.e[i - 1].y; stg[total] := s.e[i - 1].tag;
+			INC(total); nx := s.nx[i - 1]; PFree(s, i); i := nx
 		END;
 		s.hh[gi] := 0; s.hn[gi] := 0; s.cnt[gi] := 0;
 		Forces(n, total);
@@ -327,15 +389,15 @@ MODULE ObxLife;
 		END;
 		SendOut(self, t + 1, n);
 		i := s.oh;	(* свои — только те, что не ушли *)
-		WHILE i # 0 DO nx := pnext[i]; PFree(i); i := nx END;
-		s.oh := 0; s.on := 0; s.n := 0;
+		WHILE i # 0 DO nx := s.nx[i - 1]; PFree(s, i); i := nx END;
+		s.oh := 0; s.n := 0;
 		FOR i := 0 TO n - 1 DO
 			IF (sdx[i] = 0) & (sdy[i] = 0) THEN
 				p.x := sx[i]; p.y := sy[i]; p.vx := svx[i]; p.vy := svy[i]; p.id := sid[i]; p.tag := stg[i];
 				AddOwn(s, p)
 			ELSE	(* ушедшая частица всё ещё в радиусе сил от этой клетки: в её ореоле на следующем шаге *)
-				nx := PAlloc(); pool[nx].x := sx[i]; pool[nx].y := sy[i]; pool[nx].vx := 0; pool[nx].vy := 0;
-				pool[nx].id := sid[i]; pool[nx].tag := stg[i]; pnext[nx] := s.hh[(t + 1) MOD 2]; s.hh[(t + 1) MOD 2] := nx;
+				nx := PAlloc(s); s.e[nx - 1].x := sx[i]; s.e[nx - 1].y := sy[i]; s.e[nx - 1].vx := 0; s.e[nx - 1].vy := 0;
+				s.e[nx - 1].id := sid[i]; s.e[nx - 1].tag := stg[i]; s.nx[nx - 1] := s.hh[(t + 1) MOD 2]; s.hh[(t + 1) MOD 2] := nx;
 				INC(s.hn[(t + 1) MOD 2])
 			END
 		END;
@@ -362,7 +424,7 @@ MODULE ObxLife;
 		gi := m.t MOD 2;
 		ASSERT((m.t = s.step) OR (m.t = s.step + 1), 63);	(* сосед ушёл вперёд больше чем на шаг *)
 		FOR i := 0 TO m.n - 1 DO
-			j := PAlloc(); pool[j] := m.e[i]; pnext[j] := s.hh[gi]; s.hh[gi] := j; INC(s.hn[gi])
+			j := PAlloc(s); s.e[j - 1] := m.e[i]; s.nx[j - 1] := s.hh[gi]; s.hh[gi] := j; INC(s.hn[gi])
 		END;
 		IF m.more = 0 THEN
 			INC(s.cnt[gi]);
@@ -372,7 +434,7 @@ MODULE ObxLife;
 
 	PROCEDURE (VAR s: Cell) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	BEGIN
-		IF s.born = 0 THEN Born(s, SHORT(self.key MOD base)) END;
+		IF s.born = 0 THEN Born(s, CellOf(self.key)) END;
 		WITH m: Exch DO
 			Receive(s, m); Advance(s, self)
 		| m: Go DO
@@ -385,19 +447,31 @@ MODULE ObxLife;
 
 	(* --- мир ------------------------------------------------------------------------ *)
 
-	PROCEDURE Init* (side, k, per, sd, poolSize: INTEGER; OUT res: INTEGER);
-	(** Новый мир: side x side клеток, k видов, per частиц на клетку, зерно sd,
-		пул узла на poolSize частиц (в нём — частицы сверх 48 на клетку и
-		письма, ещё не принятые шагом). Клетки появляются с первым письмом.
-		Прежний мир выгружается.
-		Пред: 3 <= side <= maxSide — 20; 1 <= k <= maxK — 21; 1 <= per < 4096 — 22; poolSize >= 2 — 23.
+	PROCEDURE SetStore* (st: VG.Store);
+	(** Хранилище снимков клеток (MemStore, FileStore): куда уходят выгружаемые клетки (Unload) и откуда
+		поднимаются. Задаётся до первого Init процесса (вид регистрируется один раз); не задано — MemStore.
+		Пред: вид ещё не зарегистрирован — 20. *)
+	BEGIN
+		ASSERT(kind = NIL, 20);
+		store := st
+	END SetStore;
+
+	PROCEDURE Init* (side, k, per, sd: INTEGER; OUT res: INTEGER);
+	(** Новый мир: side x side клеток, k видов, per частиц на клетку, зерно sd. Клетки появляются с
+		первым письмом. Прежний мир выгружается (снимки его клеток выбрасываются, если Unload не
+		вызывали). В клетку помещается до cap = 1024 частиц: свои, ореол двух шагов и свободные
+		места; ореол — около 6 частиц на частицу клетки, поэтому per до сотни.
+		Пред: 3 <= side <= maxSide — 20; 1 <= k <= maxK — 21; 1 <= per < 4096 — 22.
 		Пост: res = ActorVGrain.ok или отказ RegisterKind. *)
 		VAR i, j, r, n: INTEGER; m: Exch; go: Go;
 	BEGIN
 		ASSERT((side >= 3) & (side <= maxSide), 20); ASSERT((k >= 1) & (k <= maxK), 21);
-		ASSERT((per >= 1) & (per < 4096), 22); ASSERT(poolSize >= 2, 23);
+		ASSERT((per >= 1) & (per < 4096), 22);
 		res := VG.ok;
-		IF kind # NIL THEN n := VG.Tick(kind, -1); n := ActorV.Run(-1) END;
+		IF keep = NIL THEN NEW(keep) END;
+		IF kind # NIL THEN keep.to := NIL; n := VG.Tick(kind, -1); n := ActorV.Run(-1) END;	(* снимки прежнего мира не нужны *)
+		IF store = NIL THEN store := VG.NewMemStore() END;
+		keep.to := store;
 		INC(gen); g := side; species := k; perCell := per; seed := sd;
 		r := sd * 1000003 + 17;
 		FOR i := 0 TO maxK - 1 DO FOR j := 0 TO maxK - 1 DO
@@ -406,15 +480,13 @@ MODULE ObxLife;
 		NEW(ftab, k * k * bins);
 		IF sqt = NIL THEN NEW(sqt, 65536) END;
 		MakeTables;
-		NEW(pool, poolSize); NEW(pnext, poolSize);
-		FOR i := 1 TO poolSize - 2 DO pnext[i] := i + 1 END;
-		pnext[poolSize - 1] := 0; pfree := 1; pused := 0; ppeak := 0;
+		NEW(salt, side * side); ppeak := 0;
 		cellSteps := 0; pairs := 0; inRange := 0; sent := 0; refused := 0; handed := 0;
 		NEW(px, side * side * per * 2); NEW(py, side * side * per * 2); NEW(pt, side * side * per * 2);
 		NEW(pid, side * side * per * 2); NEW(pvx, side * side * per * 2); NEW(pvy, side * side * per * 2);
 		snapN := 0;
 		IF kind = NIL THEN
-			VG.RegisterKind("life", sample, noTemp, NIL, kind, res);
+			VG.RegisterKind("life", sample, noTemp, keep, kind, res);
 			IF res = VG.ok THEN
 				VG.SetIdle(kind, 1);
 				ActorV.RegisterMsg(m, r); ActorV.RegisterMsg(go, r)
@@ -422,41 +494,88 @@ MODULE ObxLife;
 		END
 	END Init;
 
+	PROCEDURE Place* (cell, s: INTEGER);
+	(** Соль ключа клетки cell (0..255): кластер подбирает её так, чтобы владелец ключа был нужным узлом.
+		Вызывать до первого письма клеткам мира. Пред: 0 <= cell < g * g, 0 <= s < 256 — 24. *)
+	BEGIN
+		ASSERT((cell >= 0) & (cell < g * g) & (s >= 0) & (s < maxSalt), 24);
+		salt[cell] := s
+	END Place;
+
+	PROCEDURE CellId* (cell, s: INTEGER; OUT id: VG.Id);
+	(** Адрес клетки cell мира при соли s (ключ, который получила бы клетка после Place(cell, s)). *)
+	BEGIN
+		VG.IdOf(kind, (LONG(gen) * base + cell) * maxSalt + s, id)
+	END CellId;
+
+	PROCEDURE Order* (cell, limit: INTEGER): BOOLEAN;
+	(** Клетке cell — считать шаги до номера limit (письмо Go; клетка поднимается и рождается, если её нет).
+		Пост: TRUE — письмо ушло. *)
+		VAR go: Go; id: VG.Id; ok: BOOLEAN;
+	BEGIN
+		go.limit := limit;
+		VG.IdOf(kind, KeyOf(cell), id);
+		ok := VG.Tell(id, go);
+		IF ~ok THEN INC(refused) END;
+		RETURN ok
+	END Order;
+
 	PROCEDURE Run* (limit: INTEGER): INTEGER;
 	(** Все клетки считают шаги до номера limit; возвращает, когда писем нет.
 		Пред: limit не меньше уже достигнутого. Пост: разобрано писем. *)
-		VAR c, k: INTEGER; go: Go; id: VG.Id;
+		VAR c, k: INTEGER; ok: BOOLEAN;
 	BEGIN
-		go.limit := limit; k := 0;
-		FOR c := 0 TO g * g - 1 DO
-			VG.IdOf(kind, LONG(gen) * base + c, id);
-			IF ~VG.Tell(id, go) THEN INC(refused) END
-		END;
+		k := 0;
+		FOR c := 0 TO g * g - 1 DO ok := Order(c, limit) END;
 		WHILE ActorV.Ready() > 0 DO INC(k, ActorV.Run(-1)) END;
 		RETURN k
 	END Run;
 
-	PROCEDURE (VAR v: Look) Do (IN self: ActorV.Ref; VAR st: ActorV.State);
-		VAR c: Cell; i, j, ax, ay, ty, u, w: INTEGER; p: Particle;
+	PROCEDURE Launch* (limit: INTEGER);
+	(** Как Run, но письма Go только кладутся в ящики: разбирает их вызывающий (ActorV.Run). Пост: ничего не разобрано. *)
+		VAR c: INTEGER; ok: BOOLEAN;
 	BEGIN
-		c := st(Cell);
-		IF c.step < auMin THEN auMin := c.step END;
-		IF c.step > auMax THEN auMax := c.step END;
-		FOR i := 0 TO c.n + c.on - 1 DO
-			IF i < c.n THEN p := c.slot[i]
-			ELSE
-				IF i = c.n THEN j := c.oh ELSE j := pnext[j] END;
-				p := pool[j]
-			END;
-			ax := cur MOD g * L + p.x; ay := cur DIV g * L + p.y; ty := p.tag MOD 256;
-			IF (p.x < 0) OR (p.x >= L) OR (p.y < 0) OR (p.y >= L) THEN INC(auOutside) END;
-			INC(auTotal); INC(auType[ty]);
-			u := ((((p.id * (-1640531535) + ax) * 40503 + ay) * 69069 + p.vx) * 1013904223 + p.vy) * 16807 + ty;
-			w := ((((p.id * 1664525 + ay) * 22695477 + ax) * 134775813 + p.vy) * 214013 + p.vx) * 48271 + ty;
-			u := u * 668265263 + u DIV 65536; w := w * 374761393 + w DIV 65536;
-			INC(auH1, u); INC(auH2, w);
-			IF auSnap < LEN(px^) THEN px[auSnap] := ax; py[auSnap] := ay; pt[auSnap] := ty; pid[auSnap] := p.id;
-				pvx[auSnap] := p.vx; pvy[auSnap] := p.vy; INC(auSnap) END
+		FOR c := 0 TO g * g - 1 DO ok := Order(c, limit) END
+	END Launch;
+
+	PROCEDURE (VAR v: Drop) Do (IN self: ActorV.Ref; VAR st: ActorV.State);
+	BEGIN
+		WITH st: Cell DO
+			st.hh[0] := 0; st.hh[1] := 0; st.hn[0] := 0; st.hn[1] := 0	(* ореол и письма вперёд — как будто лежали вне снимка *)
+		END
+	END Do;
+
+	PROCEDURE Unload* (): INTEGER;
+	(** Выгружает в хранилище (SetStore) все клетки без писем в ящике: снимок и остановка; первое же письмо
+		поднимает клетку из снимка. Можно между любыми двумя разборами писем (ActorV.Run с пределом).
+		Пост: сколько клеток выгружено. *)
+		VAR c: INTEGER; v: Drop; id: VG.Id;
+	BEGIN
+		IF mutNoPoolSave IN mutations THEN
+			FOR c := 0 TO g * g - 1 DO VG.IdOf(kind, KeyOf(c), id); IF VG.With(id, v) THEN END END
+		END;
+		RETURN VG.Tick(kind, -1)
+	END Unload;
+
+	PROCEDURE (VAR v: Look) Do (IN self: ActorV.Ref; VAR st: ActorV.State);
+		VAR i, ax, ay, ty, u, w: INTEGER; p: Particle;
+	BEGIN
+		WITH st: Cell DO
+			IF st.step < auMin THEN auMin := st.step END;
+			IF st.step > auMax THEN auMax := st.step END;
+			i := st.oh;
+			WHILE i # 0 DO
+				p := st.e[i - 1]; i := st.nx[i - 1];
+				ax := cur MOD g * L + p.x; ay := cur DIV g * L + p.y; ty := p.tag MOD 256;
+				IF (p.x < 0) OR (p.x >= L) OR (p.y < 0) OR (p.y >= L) THEN INC(auOutside) END;
+				INC(auTotal); INC(auType[ty]);
+				u := ((((p.id * (-1640531535) + ax) * 40503 + ay) * 69069 + p.vx) * 1013904223 + p.vy) * 16807 + ty;
+				w := ((((p.id * 1664525 + ay) * 22695477 + ax) * 134775813 + p.vy) * 214013 + p.vx) * 48271 + ty;
+				u := u * 668265263 + u DIV 65536; w := w * 374761393 + w DIV 65536;
+				INC(auH1, u); INC(auH2, w);
+				IF auSnap < LEN(px^) THEN px[auSnap] := ax; py[auSnap] := ay; pt[auSnap] := ty; pid[auSnap] := p.id;
+					pvx[auSnap] := p.vx; pvy[auSnap] := p.vy; INC(auSnap) END
+			END
 		END
 	END Do;
 
@@ -471,7 +590,7 @@ MODULE ObxLife;
 		auTotal := 0; auH1 := 0; auH2 := 0; auOutside := 0; auMin := MAX(INTEGER); auMax := 0; auSnap := 0;
 		FOR i := 0 TO maxK - 1 DO auType[i] := 0 END;
 		FOR c := 0 TO g * g - 1 DO
-			cur := c; VG.IdOf(kind, LONG(gen) * base + c, id);
+			cur := c; VG.IdOf(kind, KeyOf(c), id);
 			IF VG.With(id, v) THEN END
 		END;
 		total := auTotal; h1 := auH1; h2 := auH2; outside := auOutside; minStep := auMin; maxStep := auMax;
@@ -515,7 +634,7 @@ MODULE ObxLife;
 	PROCEDURE Do*;
 		VAR res, n: INTEGER;
 	BEGIN
-		Init(6, 4, 24, 7, 20000, res); ASSERT(res = VG.ok, 100);
+		Init(6, 4, 24, 7, res); ASSERT(res = VG.ok, 100);
 		n := Run(0); Counts("в начале частиц: ");
 		n := Run(200); Counts("через 200 шагов частиц: ");
 		Say("письма клеток: ", sent); Say("отказов: ", refused);
