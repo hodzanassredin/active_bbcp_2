@@ -21,6 +21,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 			private* : BOOLEAN;
 			size* : AO.SIZE;
 			exponent*, modulus* : Number;
+			pubExp : Number;	(* открытая экспонента закрытого ключа: нужна для ослепления; NIL — ослепление только показателя *)
 			p, q, u : Number;
 			time*, date* : AO.SIGNED32;
 			certificates : Certificate;
@@ -31,6 +32,16 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 	VAR
 		one, two: Number;
 
+	PROCEDURE BlindedExp (d, pm1: Number): Number;
+		(* d mod (p-1) плюс случайное кратное (p-1): тот же результат степени, другой показатель на каждый вызов *)
+		VAR k, t: Number; buf: ARRAY 8 OF SHORTCHAR;
+	BEGIN
+		t := B.Mod(d, pm1);
+		B.RandomBytes(buf, 0, 8);
+		B.AssignBin(k, buf, 0, 8);
+		RETURN B.Add(t, B.Mul(k, pm1))
+	END BlindedExp;
+
 	PROCEDURE ChineseRemainder (msg, d, p, q, u : Number): Number;
 		VAR
 			temp1, temp2, p2, q2: Number;
@@ -39,11 +50,11 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 	BEGIN
 		ASSERT(B.Cmp(p, q) < 0, 100);
 		temp1 := B.Sub(p, one);
-		temp2 := B.Mod(d, temp1);
+		temp2 := BlindedExp(d, temp1);
 		temp1 := B.Mod(msg, p);
 		p2 := B.ModExp(temp1, temp2, p);
 		temp1 := B.Sub(q, one);
-		temp2 := B.Mod(d, temp1);
+		temp2 := BlindedExp(d, temp1);
 		temp1 := B.Mod(msg, q);
 		q2 := B.ModExp(temp1, temp2, q);
 		IF B.Cmp(q2, p2) = 0 THEN
@@ -60,6 +71,36 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 		END
 	END ChineseRemainder;
 
+	PROCEDURE (SELF: Key) Private (msg : Number): Number, NEW;
+		(* закрытая операция с ослеплением (Кохер 1996): msg * r^e, затем деление на r; результат тот же *)
+		VAR r, rinv, rb, m1, s1: Number; buf: ARRAY 1024 OF SHORTCHAR; n, tries: AO.SIZE;
+	BEGIN
+		IF SELF.pubExp # NIL THEN
+			n := SELF.size DIV 8 - 1;
+			IF (n >= 16) & (n <= LEN(buf)) THEN
+				tries := 0;
+				REPEAT
+					B.RandomBytes(buf, 0, n);
+					B.AssignBin(r, buf, 0, n);
+					rinv := B.ModInverse(r, SELF.modulus);
+					INC(tries)
+				UNTIL (~rinv.IsZero()) OR (tries > 8);
+				IF ~rinv.IsZero() THEN
+					rb := B.ModExp(r, SELF.pubExp, SELF.modulus);
+					m1 := B.Mod(B.Mul(B.Mod(msg, SELF.modulus), rb), SELF.modulus);
+					IF chinese THEN s1 := ChineseRemainder(m1, SELF.exponent, SELF.p, SELF.q, SELF.u)
+					ELSE s1 := B.ModExp(m1, SELF.exponent, SELF.modulus) END;
+					RETURN B.Mod(B.Mul(s1, rinv), SELF.modulus)
+				END
+			END
+		END;
+		IF chinese THEN
+			RETURN ChineseRemainder(msg, SELF.exponent, SELF.p, SELF.q, SELF.u)
+		ELSE
+			RETURN B.ModExp(msg, SELF.exponent, SELF.modulus)
+		END
+	END Private;
+
 	PROCEDURE (SELF: Key) Sign* (IN digest : ARRAY OF SHORTCHAR; dlen : AO.SIGNED32): Number, NEW;
 		VAR
 			msg: Number;
@@ -68,11 +109,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 	BEGIN
 		ASSERT(SELF.private);
 		B.AssignBin(msg, digest, 0, dlen);
-		IF chinese THEN
-			RETURN ChineseRemainder(msg, SELF.exponent, SELF.p, SELF.q, SELF.u)
-		ELSE
-			RETURN B.ModExp(msg, SELF.exponent, SELF.modulus)
-		END
+		RETURN SELF.Private(msg)
 	END Sign;
 
 	PROCEDURE l2n (l : AO.UNSIGNED32; VAR buf : Buffer; pos : AO.SIZE);
@@ -120,11 +157,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 	BEGIN
 		ASSERT(SELF.private);
-		IF chinese THEN
-			RETURN ChineseRemainder(msg, SELF.exponent, SELF.p, SELF.q, SELF.u)
-		ELSE
-			RETURN B.ModExp(msg, SELF.exponent, SELF.modulus)
-		END
+		RETURN SELF.Private(msg)
 	END Decrypt;
 
 
@@ -150,6 +183,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 		NEW(priv);
 		priv.modulus := n;
 		priv.exponent := d;
+		B.Copy(e, priv.pubExp);
 		priv.size := n.len * 32;
 		priv.private := TRUE;
 		IF B.Cmp(p, q) < 0 THEN
