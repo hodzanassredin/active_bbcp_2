@@ -18,7 +18,7 @@ MODULE Gl3dTraffic;
 
 	Команды (консольная версия, нужен экран или SDL_VIDEODRIVER=offscreen, главная нить):
 	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин; число — --CARS);
-	  Gl3dTraffic.Snap   — кадры 1280x720 Gl3d/traffic-high.ppm (с высоты) и Gl3d/traffic-low.ppm (над улицей) и traffic-x3.ppm (низко, вертикальный масштаб ×3) после 600 шагов мира;
+	  Gl3dTraffic.Snap   — кадры 1280x720 Gl3d/traffic-high.ppm (с высоты) и Gl3d/traffic-low.ppm (над улицей) и traffic-x3.ppm (низко, вертикальный масштаб ×3), traffic-dawn/-night/-night-high.ppm (утро, вечер, ночь) после 600 шагов мира;
 	  Gl3dTraffic.Bench  — мс на кадр (с glFinish), машин, шагов мира в секунду.
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
 **)
@@ -30,8 +30,8 @@ MODULE Gl3dTraffic;
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
-		MaxCars = 6000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20;
-		DynVerts = MaxCars * 30 + MaxHeat * 6 + MaxLamps * 60;
+		MaxCars = 6000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 30000;
+		DynVerts = MaxCars * 30 + MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
 		DrawDist = 3000.0;
 		Pi = 3.14159265358979;
 		MouseK = 0.0025;
@@ -42,7 +42,7 @@ MODULE Gl3dTraffic;
 			+ "void main() { vec3 p = vec3(aPos.x, aPos.y * uVz, aPos.z); vPos = p; vNrm = aNrm; vCol = aCol; gl_Position = uVP * vec4(p, 1.0); }";
 
 		FS = "#version 330 core" + 0AX
-			+ "in vec3 vPos; in vec3 vNrm; in vec3 vCol; uniform vec3 uLight; uniform vec3 uEye; uniform float uWin; uniform float uTer; uniform float uVz; out vec4 oCol;" + 0AX
+			+ "in vec3 vPos; in vec3 vNrm; in vec3 vCol; uniform vec3 uLight; uniform vec3 uEye; uniform float uWin; uniform float uTer; uniform float uVz; uniform vec3 uAmb; uniform vec3 uSunCol; uniform vec3 uSky; uniform float uNight; out vec4 oCol;" + 0AX
 			+ "uniform sampler2D uLc; uniform vec3 uLcInfo;" + 0AX
 			+ "float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }" + 0AX
 			+ "float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);" + 0AX
@@ -71,13 +71,15 @@ MODULE Gl3dTraffic;
 			+ "  if (uLcInfo.x > 0.5) { vec4 lc = lcBlend(vec2(vPos.x, -vPos.z)); c = lc.rgb;" + 0AX
 			+ "   c = mix(c, vec3(0.45, 0.38, 0.30), smoothstep(0.2, 0.5, 1.0 - n.y) * (1.0 - lc.a));" + 0AX
 			+ "   n = normalize(mix(n, vec3(0.0, 1.0, 0.0), lc.a)); } }" + 0AX
+			+ " float win = 0.0; vec2 wc = vec2(0.0);" + 0AX
 			+ " if (uWin > 0.5 && abs(n.y) < 0.5) {" + 0AX
-			+ "  vec2 w = vec2(fract((vPos.x + vPos.z) * 0.33), fract(vPos.y / uVz * 0.3));" + 0AX
-			+ "  if (w.x > 0.2 && w.x < 0.75 && w.y > 0.3 && w.y < 0.8) c = mix(c, vec3(0.95, 0.85, 0.5), 0.5); }" + 0AX
+			+ "  vec2 q = vec2((vPos.x + vPos.z) * 0.33, vPos.y / uVz * 0.3); vec2 w = fract(q); wc = floor(q);" + 0AX
+			+ "  if (w.x > 0.2 && w.x < 0.75 && w.y > 0.3 && w.y < 0.8) { win = 1.0; c = mix(c, vec3(0.95, 0.85, 0.5), 0.5); } }" + 0AX
 			+ " float d = max(dot(n, normalize(uLight)), 0.0);" + 0AX
-			+ " c *= 0.45 + 0.55 * d;" + 0AX
+			+ " c *= uAmb + uSunCol * d;" + 0AX
+			+ " if (win > 0.5 && hash(wc + floor(vPos.xz * 0.02)) < 0.42) c = mix(c, vec3(1.0, 0.8, 0.4), uNight);" + 0AX
 			+ " float fog = clamp(length(vPos - uEye) / 12000.0, 0.0, 1.0);" + 0AX
-			+ " oCol = vec4(mix(c, vec3(0.62, 0.72, 0.85), fog * fog), 1.0); }";
+			+ " oCol = vec4(mix(c, uSky, fog * fog), 1.0); }";
 
 	TYPE
 		Buf = RECORD vao, vbo, nVerts: INTEGER END;
@@ -92,7 +94,13 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; light, eye: ARRAY 3 OF SHORTREAL;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 32 OF CHAR; fontTab: ARRAY 320 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; locAmb, locSunCol, locSky, locNight: INTEGER;
+		emis: BOOLEAN; hudFirst: INTEGER;
+		extraMin-: REAL;	(* прибавка к часам клавишей T, минуты *)
+		clockMin-: REAL;	(* часы модели: минуты от местной полуночи начального дня *)
+		dayOff-: INTEGER;	(* дней от начальной даты *)
+		elevDeg, azimDeg: REAL;	(* солнце сейчас *)
+		riseMin, setMin: REAL; light, eye: ARRAY 3 OF SHORTREAL;
 		heat-: BOOLEAN;	(* подсветка дорог по скорости потока *)
 		speedLevel-: INTEGER;	(* 1, 2, 3 *)
 		frame: INTEGER;
@@ -103,6 +111,7 @@ MODULE Gl3dTraffic;
 
 	PROCEDURE Vtx (x, y, z, nx, ny, nz, r, g, b: REAL);
 	BEGIN
+		IF emis THEN nx := 0; ny := 0; nz := 0 END;	(* нулевая нормаль — вершина светится, шейдер не затеняет *)
 		vf[wi] := SHORT(x); vf[wi + 1] := SHORT(y); vf[wi + 2] := SHORT(z);
 		vf[wi + 3] := SHORT(nx); vf[wi + 4] := SHORT(ny); vf[wi + 5] := SHORT(nz);
 		vf[wi + 6] := SHORT(r); vf[wi + 7] := SHORT(g); vf[wi + 8] := SHORT(b);
@@ -407,12 +416,172 @@ MODULE Gl3dTraffic;
 		Mem.Free(vmem, bytes); vmem := 0
 	END BuildBuildings;
 
+	(* --- часы, солнце, небо ------------------------------------------------------------------- *)
+
+	PROCEDURE DayNumber (y, m, d: INTEGER): INTEGER;
+	(* Юлианское число дня (полдень) по григорианскому календарю. *)
+		VAR a, b: INTEGER;
+	BEGIN
+		a := (14 - m) DIV 12; b := y + 4800 - a;
+		RETURN d + (153 * (m + 12 * a - 3) + 2) DIV 5 + 365 * b + b DIV 4 - b DIV 100 + b DIV 400 - 32045
+	END DayNumber;
+
+	PROCEDURE FromDayNumber (n: INTEGER; OUT y, m, d: INTEGER);
+		VAR a, b, c, dd, e, mm: INTEGER;
+	BEGIN
+		a := n + 32044; b := (4 * a + 3) DIV 146097; c := a - 146097 * b DIV 4;
+		dd := (4 * c + 3) DIV 1461; e := c - 1461 * dd DIV 4; mm := (5 * e + 2) DIV 153;
+		d := e - (153 * mm + 2) DIV 5 + 1; m := mm + 3 - 12 * (mm DIV 10); y := 100 * b + dd - 4800 + mm DIV 10
+	END FromDayNumber;
+
+	PROCEDURE SunPos (day: INTEGER; minLocal: REAL; OUT elev, azim: REAL);
+	(* ЗАГЛУШКА до ObxSun (расчёт солнца — отдельный агент, алгоритм NOAA): учебная формула склонения и часового угла без уравнения
+		времени, с поправкой на долготу Калуги и пояс UTC+3. Точность около четверти часа; заменить вызовом ObxSun.Position. *)
+		VAR y, m, d, doy: INTEGER; decl, ha, sl, cl, cz, z, az, solarMin: REAL;
+	BEGIN
+		FromDayNumber(day, y, m, d); doy := day - DayNumber(y, 1, 1) + 1;
+		decl := -23.44 * Math.Cos(2 * Pi * (doy + 10) / 365.0) * Pi / 180;
+		solarMin := minLocal - 180 + 36.261 * 4;	(* UTC + долгота * 4 мин *)
+		ha := (solarMin / 4 - 180) * Pi / 180;
+		sl := Math.Sin(54.513 * Pi / 180); cl := Math.Cos(54.513 * Pi / 180);
+		cz := sl * Math.Sin(decl) + cl * Math.Cos(decl) * Math.Cos(ha);
+		IF cz > 1 THEN cz := 1 ELSIF cz < -1 THEN cz := -1 END;
+		z := Math.ArcCos(cz); elev := 90 - z * 180 / Pi;
+		az := Math.ArcCos((sl * cz - Math.Sin(decl)) / (cl * Math.Sin(z) + 1.0E-9));
+		azim := az * 180 / Pi; IF Math.Sin(ha) > 0 THEN azim := 360 - azim END
+	END SunPos;
+
+	PROCEDURE SunRiseSet (day: INTEGER; OUT rise, set: REAL);
+	(* ЗАГЛУШКА до ObxSun: перебор минут по SunPos (высота -0,833 градуса). *)
+		VAR t, e, a, prev: REAL; first: BOOLEAN;
+	BEGIN
+		rise := 0; set := 0; first := TRUE; prev := -90; t := 0;
+		WHILE t < 1440 DO
+			SunPos(day, t, e, a);
+			IF (prev < -0.833) & (e >= -0.833) THEN rise := t END;
+			IF (prev >= -0.833) & (e < -0.833) & ~first THEN set := t END;
+			prev := e; first := FALSE; t := t + 1
+		END
+	END SunRiseSet;
+
+	PROCEDURE Clamp01 (x: REAL): REAL;
+	BEGIN
+		IF x < 0 THEN RETURN 0 ELSIF x > 1 THEN RETURN 1 ELSE RETURN x END
+	END Clamp01;
+
+	PROCEDURE UpdateSky;
+	(* Часы модели, положение солнца, цвет и яркость света и неба по высоте солнца. *)
+		VAR sec: REAL; k, warm, ce, e, a, lx, ly, lz, l: REAL; i: INTEGER; dn, d0: INTEGER; sw: REAL;
+	BEGIN
+		sec := T.tick * 0.25;
+		clockMin := 450 + sec / 60 + extraMin;	(* старт в 07:30 *)
+		dayOff := SHORT(ENTIER(clockMin / 1440)); clockMin := clockMin - 1440 * dayOff;
+		d0 := DayNumber(2026, 12, 2) + dayOff;
+		SunPos(d0, clockMin, elevDeg, azimDeg);
+		SunRiseSet(d0, riseMin, setMin);
+		e := elevDeg; k := Clamp01((e + 6) / 16); k := k * k * (3 - 2 * k);
+		warm := Clamp01(1 - ABS(e - 3) / 9);
+		sw := warm * 0.6;
+		sunCol[0] := SHORT(k * (1.0 - 0.0 * sw)); sunCol[1] := SHORT(k * (0.96 - 0.42 * sw)); sunCol[2] := SHORT(k * (0.88 - 0.58 * sw));
+		sunCol[0] := sunCol[0] + SHORT((1 - k) * 0.05); sunCol[1] := sunCol[1] + SHORT((1 - k) * 0.07); sunCol[2] := sunCol[2] + SHORT((1 - k) * 0.12);	(* луна *)
+		amb[0] := SHORT(0.15 + (0.45 - 0.15) * k + 0.05 * warm); amb[1] := SHORT(0.18 + (0.48 - 0.18) * k + 0.02 * warm);
+		amb[2] := SHORT(0.31 + (0.52 - 0.31) * k);
+		sky[0] := SHORT(0.03 + (0.62 - 0.03) * k + 0.30 * warm * k); sky[1] := SHORT(0.05 + (0.72 - 0.05) * k + 0.10 * warm * k);
+		sky[2] := SHORT(0.12 + (0.85 - 0.12) * k - 0.06 * warm * k);
+		IF sky[0] > 1 THEN sky[0] := 1 END;
+		nightK := SHORT(1 - k);
+		IF e > -3 THEN
+			ce := Math.Cos(e * Pi / 180);
+			lx := Math.Sin(azimDeg * Pi / 180) * ce; ly := Math.Sin(e * Pi / 180); lz := -Math.Cos(azimDeg * Pi / 180) * ce;
+			IF ly < 0.04 THEN ly := 0.04 END
+		ELSE lx := 0.3; ly := 0.8; lz := 0.4	(* ночью — фиксированная «луна» *)
+		END;
+		l := 1 / Math.Sqrt(lx * lx + ly * ly + lz * lz);
+		light[0] := SHORT(lx * l); light[1] := SHORT(ly * l); light[2] := SHORT(lz * l);
+		FOR i := 0 TO 2 DO IF sunCol[i] > 1.2 THEN sunCol[i] := 1.2 END END
+	END UpdateSky;
+
+	PROCEDURE SetClock* (min: REAL);
+	(** Поставить часы модели на минуты от местной полуночи начального дня (для снимков и проверок). *)
+	BEGIN
+		extraMin := min - 450 - T.tick * 0.25 / 60
+	END SetClock;
+
+	(* --- шрифт 5 x 7 для HUD ------------------------------------------------------------------ *)
+
+	PROCEDURE HexVal (c: CHAR): INTEGER;
+	BEGIN
+		IF (c >= "0") & (c <= "9") THEN RETURN ORD(c) - 48 ELSE RETURN ORD(c) - 55 END
+	END HexVal;
+
+	PROCEDURE GlyphRow (ch: CHAR; row: INTEGER): INTEGER;
+	(* Строка row (0..6) символа ch: пять бит, старший — левый столбец; нет символа — 0. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF fontChars[0] = 0X THEN fontChars := "0123456789:.-ВОСХДЗАКТ"; fontTab := "0E11131519110E040C040404040E0E11010204081F1F02040201110E" +
+				"02060A121F02021F101E0101110E0608101E11110E1F010204080808" +
+				"0E11110E11110E0E11110F01020C0004040004040000000000000C0C" +
+				"0000001F0000001E11111E11111E0E11111111110E0E11101010110E" +
+				"11110A040A11110F090909091F110E11010601110E0E11111F111111" +
+				"111214181412111F040404040404" END;
+		i := 0;
+		WHILE (i < LEN(fontChars$)) & (fontChars[i] # ch) DO INC(i) END;
+		IF i >= LEN(fontChars$) THEN RETURN 0 END;
+		RETURN HexVal(fontTab[i * 14 + row * 2]) * 16 + HexVal(fontTab[i * 14 + row * 2 + 1])
+	END GlyphRow;
+
+	PROCEDURE Rect (x0, y0, x1, y1, r, g, b: REAL);
+	(* Прямоугольник в пикселях экрана, светится. *)
+	BEGIN
+		Vtx(x0, y0, 0, 0, 0, 0, r, g, b); Vtx(x1, y0, 0, 0, 0, 0, r, g, b); Vtx(x1, y1, 0, 0, 0, 0, r, g, b);
+		Vtx(x0, y0, 0, 0, 0, 0, r, g, b); Vtx(x1, y1, 0, 0, 0, 0, r, g, b); Vtx(x0, y1, 0, 0, 0, 0, r, g, b)
+	END Rect;
+
+	PROCEDURE Text (x, y, sc: REAL; IN s: ARRAY OF CHAR; r, g, b: REAL);
+	(* Строка s с левым верхним углом (x, y), пиксель шрифта — sc экранных пикселей. *)
+		VAR i, row, col, bits: INTEGER; cx: REAL;
+	BEGIN
+		i := 0; cx := x;
+		WHILE (i < LEN(s)) & (s[i] # 0X) DO
+			FOR row := 0 TO 6 DO
+				bits := GlyphRow(s[i], row);
+				FOR col := 0 TO 4 DO
+					IF ODD(bits DIV ASH(1, 4 - col)) THEN Rect(cx + col * sc, y + row * sc, cx + (col + 1) * sc, y + (row + 1) * sc, r, g, b) END
+				END
+			END;
+			cx := cx + 6 * sc; INC(i)
+		END
+	END Text;
+
+	PROCEDURE Two (VAR s: ARRAY OF CHAR; at, v: INTEGER);
+	BEGIN
+		s[at] := CHR(48 + v DIV 10 MOD 10); s[at + 1] := CHR(48 + v MOD 10)
+	END Two;
+
+	PROCEDURE Hud;
+	(* Часы модели, дата, восход и закат; вершины пикселей экрана идут в конец динамического буфера. *)
+		VAR l1, l2: ARRAY 40 OF CHAR; hh, mm, y, m, d: INTEGER; r1, s1: INTEGER;
+	BEGIN
+		emis := TRUE;
+		FromDayNumber(DayNumber(2026, 12, 2) + dayOff, y, m, d);
+		hh := SHORT(ENTIER(clockMin / 60)); mm := SHORT(ENTIER(clockMin)) MOD 60;
+		l1 := "00:00  00.00.0000";
+		Two(l1, 0, hh); Two(l1, 3, mm); Two(l1, 7, d); Two(l1, 10, m); Two(l1, 13, y DIV 100); Two(l1, 15, y);
+		r1 := SHORT(ENTIER(riseMin)); s1 := SHORT(ENTIER(setMin));
+		l2 := "ВОСХОД 00:00  ЗАКАТ 00:00";
+		Two(l2, 7, r1 DIV 60); Two(l2, 10, r1 MOD 60); Two(l2, 20, s1 DIV 60); Two(l2, 23, s1 MOD 60);
+		Rect(8, 8, 8 + 6 * 3 * 17 + 8, 8 + 7 * 3 + 7 * 2 + 20, 0.03, 0.04, 0.08);
+		Text(14, 12, 3, l1, 1.0, 0.95, 0.7);
+		Text(14, 12 + 7 * 3 + 6, 2, l2, 0.75, 0.85, 1.0);
+		emis := FALSE
+	END Hud;
+
 	(* --- динамика: подсветка, машины, лампы --------------------------------------------- *)
 
 	PROCEDURE FillDynamic;
-		VAR e, i, n, nn: INTEGER; r, g, b, px, py, dx, dy, d2, d, s, ddx, ddz: REAL; q: REAL; lim: REAL; node: INTEGER;
+		VAR e, i, n, nn, nLit: INTEGER; r, g, b, px, py, dx, dy, d2, d, s, ddx, ddz, gy: REAL; q: REAL; lim: REAL; node: INTEGER;
 	BEGIN
-		vf := Mem.AsFloats(dynMem); wi := 0; nCarsDrawn := 0;
+		vf := Mem.AsFloats(dynMem); wi := 0; nCarsDrawn := 0; nLit := 0; emis := FALSE;
 		IF heat THEN
 			n := 0; ribLim := (MaxHeat * 6) * Floats;
 			FOR e := 0 TO Map.ne - 1 DO
@@ -436,6 +605,15 @@ MODULE Gl3dTraffic;
 					lim := Map.espeed[T.cEdge[i]] * 277.0;
 					Ramp(T.cSpd[i] / lim * 1.05, r, g, b);
 					OBox(px, Ground(px, -py) * vz + 0.15 * vz, -py, dx, -dy, 2.25 * s, 0.9 * s, 1.5 * s, r, g, b);
+					IF (nightK > 0.15) & (nLit < MaxLit) & (d2 < 900.0 * 900.0) THEN
+						emis := TRUE; INC(nLit);
+						gy := Ground(px, -py) * vz + 0.55 * vz;
+						OBox(px + dx * 2.2 * s + dy * 0.6 * s, gy, -py - dy * 2.2 * s + dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 1.0, 0.95, 0.7);
+						OBox(px + dx * 2.2 * s - dy * 0.6 * s, gy, -py - dy * 2.2 * s - dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 1.0, 0.95, 0.7);
+						OBox(px - dx * 2.2 * s + dy * 0.6 * s, gy, -py + dy * 2.2 * s + dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 0.9, 0.1, 0.1);
+						OBox(px - dx * 2.2 * s - dy * 0.6 * s, gy, -py + dy * 2.2 * s - dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 0.9, 0.1, 0.1);
+						emis := FALSE
+					END;
 					INC(nCarsDrawn)
 				END
 			END
@@ -456,6 +634,8 @@ MODULE Gl3dTraffic;
 				END
 			END
 		END;
+		hudFirst := wi DIV Floats;
+		Hud;
 		dyn.nVerts := wi DIV Floats;
 		ASSERT(dyn.nVerts <= DynVerts, 102);
 		Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, dyn.vbo);
@@ -518,8 +698,6 @@ MODULE Gl3dTraffic;
 			END
 		END;
 		eye[0] := SHORT(cx); eye[1] := SHORT(cy); eye[2] := SHORT(cz);
-		l := 1 / Math.Sqrt(0.4 * 0.4 + 0.8 * 0.8 + 0.45 * 0.45);
-		light[0] := SHORT(0.4 * l); light[1] := SHORT(0.8 * l); light[2] := SHORT(0.45 * l)
 	END BuildVP;
 
 	(* --- кадр --------------------------------------------------------------------------- *)
@@ -543,9 +721,10 @@ MODULE Gl3dTraffic;
 		locVP := Glx.GetUniformLocation(prog, "uVP");
 		locLight := Glx.GetUniformLocation(prog, "uLight"); locEye := Glx.GetUniformLocation(prog, "uEye"); locWin := Glx.GetUniformLocation(prog, "uWin"); locTer := Glx.GetUniformLocation(prog, "uTer"); locVz := Glx.GetUniformLocation(prog, "uVz");
 		locLc := Glx.GetUniformLocation(prog, "uLc"); locLcInfo := Glx.GetUniformLocation(prog, "uLcInfo");
+		locAmb := Glx.GetUniformLocation(prog, "uAmb"); locSunCol := Glx.GetUniformLocation(prog, "uSunCol");
+		locSky := Glx.GetUniformLocation(prog, "uSky"); locNight := Glx.GetUniformLocation(prog, "uNight");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
-		Glf.ClearColor(0.62, 0.72, 0.85, 1);
-		Win.escExit := FALSE;
+		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
 		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
 		RETURN TRUE
 	END Open;
@@ -591,14 +770,19 @@ MODULE Gl3dTraffic;
 
 	PROCEDURE Draw*;
 	(** Кадр по текущей камере и состоянию мира (без Swap). *)
+		VAR i: INTEGER;
 	BEGIN
+		UpdateSky;
 		FillDynamic;
 		BuildVP;
+		Glf.ClearColor(sky[0], sky[1], sky[2], 1);
 		Gl.Viewport(0, 0, Win.width, Win.height);
 		Gl.Clear(Gl.GL_COLOR_BUFFER_BIT + Gl.GL_DEPTH_BUFFER_BIT);
 		Glx.UseProgram(prog);
 		Glx.UniformMatrix4fv(locVP, 1, FALSE, SYSTEM.ADR(vp));
 		Glx.Uniform3fv(locLight, 1, SYSTEM.ADR(light)); Glx.Uniform3fv(locEye, 1, SYSTEM.ADR(eye));
+		Glx.Uniform3fv(locAmb, 1, SYSTEM.ADR(amb)); Glx.Uniform3fv(locSunCol, 1, SYSTEM.ADR(sunCol)); Glx.Uniform3fv(locSky, 1, SYSTEM.ADR(sky));
+		Glf.Uniform1f(locNight, nightK);
 		Glf.Uniform1f(locVz, SHORT(vz)); Glf.Uniform1f(locTer, 0.0); Glf.Uniform1f(locWin, 0.0);
 		IF hasLc THEN
 			lcInfo[0] := Lc.cols; lcInfo[1] := Lc.rows; lcInfo[2] := Lc.texel;
@@ -615,7 +799,14 @@ MODULE Gl3dTraffic;
 			Glf.Uniform1f(locWin, 0.0)
 		END;
 		Glf.Uniform1f(locVz, 1.0);	(* динамика уже посажена на масштабированную землю на CPU *)
-		Glx.BindVertexArray(dyn.vao); Gl.DrawArrays(Gl.GL_TRIANGLES, 0, dyn.nVerts)
+		Glx.BindVertexArray(dyn.vao); Gl.DrawArrays(Gl.GL_TRIANGLES, 0, hudFirst);
+		(* HUD: пиксели экрана, без глубины *)
+		FOR i := 0 TO 15 DO ortho[i] := 0 END;
+		ortho[0] := SHORT(2.0 / Win.width); ortho[5] := SHORT(-2.0 / Win.height); ortho[10] := 1; ortho[12] := -1; ortho[13] := 1; ortho[15] := 1;
+		Glx.UniformMatrix4fv(locVP, 1, FALSE, SYSTEM.ADR(ortho));
+		Gl.Disable(Gl.GL_DEPTH_TEST);
+		Gl.DrawArrays(Gl.GL_TRIANGLES, hudFirst, dyn.nVerts - hudFirst);
+		Gl.Enable(Gl.GL_DEPTH_TEST)
 	END Draw;
 
 	PROCEDURE Step* (dt: REAL; input, sim: BOOLEAN);
@@ -627,6 +818,7 @@ MODULE Gl3dTraffic;
 			Win.Poll;
 			IF Win.pressed = 30 THEN speedLevel := 1 ELSIF Win.pressed = 31 THEN speedLevel := 2 ELSIF Win.pressed = 32 THEN speedLevel := 3
 			ELSIF Win.pressed = 11 THEN heat := ~heat	(* H *)
+			ELSIF Win.pressed = 23 THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
 			ELSIF Win.pressed = 25 THEN	(* V: вертикальный масштаб 1 <-> 3; камеру пересаживаем так, чтобы высота над землёй осталась *)
 				IF vz < 2 THEN cy := Ground(cx, cz) * 3 + (cy - Ground(cx, cz)); vz := 3 ELSE cy := Ground(cx, cz) + (cy - Ground(cx, cz) * 3); vz := 1 END
 			END;
@@ -683,9 +875,13 @@ MODULE Gl3dTraffic;
 		T.Init(4000, 1, res); ASSERT(res = 0, 100);
 		FOR i := 1 TO 600 DO T.Step END;
 		IF ~Open("Gl3dTraffic", FALSE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
+		SetClock(12 * 60 + 30);
 		SetView(TRUE); Draw; City.SavePPM("traffic-high"); Win.Swap;
 		SetView(FALSE); Draw; City.SavePPM("traffic-low"); Win.Swap;
 		vz := 3; SetView(FALSE); cx := cx - 1500; cz := cz + 600; cy := cy + 120; pitch := -0.2; Draw; City.SavePPM("traffic-x3"); Win.Swap; vz := 1;
+		SetClock(8 * 60 + 55); SetView(FALSE); yaw := 2.25; pitch := -0.08; Draw; City.SavePPM("traffic-dawn"); Win.Swap;
+		SetClock(18 * 60 + 30); SetView(FALSE); Draw; City.SavePPM("traffic-night"); Win.Swap;
+		SetClock(19 * 60); SetView(TRUE); Draw; City.SavePPM("traffic-night-high"); Win.Swap;
 		Log.String("Gl3dTraffic: вершин статических "); Log.Int(sta.nVerts); Log.String(", динамических "); Log.Int(dyn.nVerts);
 		Log.String(", машин нарисовано "); Log.Int(nCarsDrawn); Log.String(", glGetError "); Log.Int(Gl.GetError()); Log.Ln;
 		Close
