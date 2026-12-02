@@ -30,8 +30,8 @@ MODULE Gl3dTraffic;
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
-		MaxCars = 6000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 30000;
-		DynVerts = MaxCars * 30 + MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
+		MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 30000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
+		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
 		DrawDist = 3000.0;
 		Pi = 3.14159265358979;
 		MouseK = 0.0025;
@@ -81,11 +81,33 @@ MODULE Gl3dTraffic;
 			+ " float fog = clamp(length(vPos - uEye) / 12000.0, 0.0, 1.0);" + 0AX
 			+ " oCol = vec4(mix(c, uSky, fog * fog), 1.0); }";
 
+		VSI = "#version 330 core" + 0AX
+			+ "layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm;" + 0AX
+			+ "layout(location=2) in vec3 aIp; layout(location=3) in vec3 aIf; layout(location=4) in vec4 aIc;" + 0AX
+			+ "uniform mat4 uVP; out vec3 vPos; out vec3 vNrm; out vec3 vCol;" + 0AX
+			+ "void main() {" + 0AX
+			+ " vec3 f = vec3(aIf.x, 0.0, aIf.y); vec3 r = vec3(-aIf.y, 0.0, aIf.x); float s = aIf.z;" + 0AX
+			+ " vec3 l = vec3(aPos.x * 2.25 * s, aPos.y * 1.5 * s, aPos.z * 0.9 * s);" + 0AX
+			+ " vec3 p = aIp + f * l.x + r * l.z + vec3(0.0, l.y, 0.0);" + 0AX
+			+ " vPos = p; vNrm = f * aNrm.x + r * aNrm.z + vec3(0.0, aNrm.y, 0.0);" + 0AX
+			+ " vCol = aIc.rgb * (1.0 + 0.15 * aNrm.y - 0.1 * abs(aNrm.z) - 0.2 * max(-aNrm.x, 0.0));" + 0AX
+			+ " gl_Position = uVP * vec4(p, 1.0); }";
+
+		VSP = "#version 330 core" + 0AX
+			+ "layout(location=2) in vec3 aIp; layout(location=4) in vec4 aIc; uniform mat4 uVP; out vec3 vCol;" + 0AX
+			+ "void main() { vec4 q = uVP * vec4(aIp, 1.0); gl_Position = q; gl_PointSize = clamp(1800.0 / max(q.w, 1.0), 2.0, 6.0); vCol = aIc.rgb; }";
+
+		FSP = "#version 330 core" + 0AX
+			+ "in vec3 vCol; uniform float uNight; uniform vec3 uSky; out vec4 oCol;" + 0AX
+			+ "void main() { oCol = vec4(mix(vCol * (0.75 + 0.25 * uNight), uSky, 0.15), 1.0); }";
+
 	TYPE
 		Buf = RECORD vao, vbo, nVerts: INTEGER END;
 
 	VAR
 		sta, dyn, bld, ter: Buf;
+		progI, progP, boxVbo, instVbo, vaoBox, vaoPts: INTEGER; instMem: SYSTEM.ADDRESS; instBytes: LONGINT; nBox, nPts: INTEGER;
+		nPtsDrawn-: INTEGER;
 		cellFirst, cellN, terFirst, terN: POINTER TO ARRAY OF INTEGER; cw, chh, tcw, tch: INTEGER; locWin, locTer, locVz, locLc, locLcInfo, lcTex: INTEGER; hasBld, hasDem, hasLc: BOOLEAN;
 		vz-: REAL;	(* вертикальный масштаб: 1 — как есть, 3 — рельеф и здания втрое выше (клавиша V) *)
 		ribLim: INTEGER;
@@ -108,6 +130,13 @@ MODULE Gl3dTraffic;
 		sx, sz: ARRAY 262 OF REAL;	(* ломаная ребра в мировых координатах *)
 
 	(* --- вершины ----------------------------------------------------------------------- *)
+
+	PROCEDURE Vtx6 (x, y, z, nx, ny, nz: REAL);
+	BEGIN
+		vf[wi] := SHORT(x); vf[wi + 1] := SHORT(y); vf[wi + 2] := SHORT(z);
+		vf[wi + 3] := SHORT(nx); vf[wi + 4] := SHORT(ny); vf[wi + 5] := SHORT(nz);
+		INC(wi, 6)
+	END Vtx6;
 
 	PROCEDURE Vtx (x, y, z, nx, ny, nz, r, g, b: REAL);
 	BEGIN
@@ -578,8 +607,16 @@ MODULE Gl3dTraffic;
 
 	(* --- динамика: подсветка, машины, лампы --------------------------------------------- *)
 
+	PROCEDURE ColorWord (r, g, b: REAL): INTEGER;
+	(* Цвет четырьмя байтами (r, g, b, 0) для атрибута экземпляра. *)
+		VAR ri, gi, bi: INTEGER;
+	BEGIN
+		ri := SHORT(ENTIER(Clamp01(r) * 255)); gi := SHORT(ENTIER(Clamp01(g) * 255)); bi := SHORT(ENTIER(Clamp01(b) * 255));
+		RETURN ri + 256 * gi + 65536 * bi
+	END ColorWord;
+
 	PROCEDURE FillDynamic;
-		VAR e, i, n, nn, nLit: INTEGER; r, g, b, px, py, dx, dy, d2, d, s, ddx, ddz, gy: REAL; q: REAL; lim: REAL; node: INTEGER;
+		VAR e, i, n, nn, nLit, k: INTEGER; iv: Mem.Floats; r, g, b, px, py, dx, dy, d2, d, s, ddx, ddz, gy: REAL; q: REAL; lim: REAL; node: INTEGER;
 	BEGIN
 		vf := Mem.AsFloats(dynMem); wi := 0; nCarsDrawn := 0; nLit := 0; emis := FALSE;
 		IF heat THEN
@@ -595,16 +632,21 @@ MODULE Gl3dTraffic;
 				END
 			END
 		END;
+		iv := Mem.AsFloats(instMem); nBox := 0; nPts := 0; nPtsDrawn := 0;
 		FOR i := 0 TO T.nc - 1 DO
-			IF (T.cEdge[i] >= 0) & (nCarsDrawn < MaxCars) THEN
+			IF T.cEdge[i] >= 0 THEN
 				T.CarPos(i, px, py, dx, dy);
 				ddx := px - cx; ddz := -py - cz;
 				d2 := ddx * ddx + (cy - 0.7) * (cy - 0.7) + ddz * ddz;
-				IF d2 < DrawDist * DrawDist THEN
+				IF (d2 < BoxDist * BoxDist) & (nBox < MaxBoxes) THEN
 					d := Math.Sqrt(d2); s := 1 + d / 200; IF s > 8 THEN s := 8 END;
 					lim := Map.espeed[T.cEdge[i]] * 277.0;
 					Ramp(T.cSpd[i] / lim * 1.05, r, g, b);
-					OBox(px, Ground(px, -py) * vz + 0.15 * vz, -py, dx, -dy, 2.25 * s, 0.9 * s, 1.5 * s, r, g, b);
+					gy := Ground(px, -py) * vz + 0.15 * vz;
+					k := nBox * 8; INC(nBox);
+					iv[k] := SHORT(px); iv[k + 1] := SHORT(gy); iv[k + 2] := SHORT(-py);
+					iv[k + 3] := SHORT(dx); iv[k + 4] := SHORT(-dy); iv[k + 5] := SHORT(s);
+					SYSTEM.PUT(instMem + (k + 6) * 4, ColorWord(r, g, b)); iv[k + 7] := 0;
 					IF (nightK > 0.15) & (nLit < MaxLit) & (d2 < 900.0 * 900.0) THEN
 						emis := TRUE; INC(nLit);
 						gy := Ground(px, -py) * vz + 0.55 * vz;
@@ -613,11 +655,18 @@ MODULE Gl3dTraffic;
 						OBox(px - dx * 2.2 * s + dy * 0.6 * s, gy, -py + dy * 2.2 * s + dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 0.9, 0.1, 0.1);
 						OBox(px - dx * 2.2 * s - dy * 0.6 * s, gy, -py + dy * 2.2 * s - dx * 0.6 * s, dx, -dy, 0.2 * s, 0.22 * s, 0.25 * s, 0.9, 0.1, 0.1);
 						emis := FALSE
-					END;
-					INC(nCarsDrawn)
+					END
+				ELSIF (d2 < PtDist * PtDist) & (nPts < MaxPts) THEN
+					lim := Map.espeed[T.cEdge[i]] * 277.0;
+					Ramp(T.cSpd[i] / lim * 1.05, r, g, b);
+					k := (MaxBoxes + nPts) * 8; INC(nPts);
+					iv[k] := SHORT(px); iv[k + 1] := SHORT(Ground(px, -py) * vz + 1.0); iv[k + 2] := SHORT(-py);
+					iv[k + 3] := 0; iv[k + 4] := 0; iv[k + 5] := 1;
+					SYSTEM.PUT(instMem + (k + 6) * 4, ColorWord(r, g, b)); iv[k + 7] := 0
 				END
 			END
 		END;
+		nCarsDrawn := nBox; nPtsDrawn := nPts;
 		n := 0;
 		FOR node := 0 TO Map.nn - 1 DO
 			IF (Map.sig[node] = 1) & (n < MaxLamps) THEN
@@ -639,7 +688,10 @@ MODULE Gl3dTraffic;
 		dyn.nVerts := wi DIV Floats;
 		ASSERT(dyn.nVerts <= DynVerts, 102);
 		Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, dyn.vbo);
-		Glx.BufferSubData(Glx.GL_ARRAY_BUFFER, 0, LONG(wi) * 4, dynMem)
+		Glx.BufferSubData(Glx.GL_ARRAY_BUFFER, 0, LONG(wi) * 4, dynMem);
+		Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, instVbo);
+		IF nBox > 0 THEN Glx.BufferSubData(Glx.GL_ARRAY_BUFFER, 0, LONG(nBox) * InstStride, instMem) END;
+		IF nPts > 0 THEN Glx.BufferSubData(Glx.GL_ARRAY_BUFFER, LONG(MaxBoxes) * InstStride, LONG(nPts) * InstStride, instMem + LONG(MaxBoxes) * InstStride) END
 	END FillDynamic;
 
 	(* --- камера ------------------------------------------------------------------------- *)
@@ -702,12 +754,53 @@ MODULE Gl3dTraffic;
 
 	(* --- кадр --------------------------------------------------------------------------- *)
 
+	PROCEDURE BuildCars;
+	(* Машины одной партией (instancing): статическая коробка 30 вершин и буфер экземпляров по 32 байта (x, y, z; направление fx, fz,
+		масштаб; цвет четырьмя байтами). Первые MaxBoxes экземпляров — коробки вблизи, дальше MaxPts — точки вдали. *)
+		VAR m: SYSTEM.ADDRESS; bytes: LONGINT; k: INTEGER;
+		PROCEDURE Face (nx, ny, nz: REAL; x0, y0, z0, x1, y1, z1, x2, y2, z2: REAL);
+			VAR x3, y3, z3: REAL;
+		BEGIN
+			x3 := x0 + x2 - x1; y3 := y0 + y2 - y1; z3 := z0 + z2 - z1;
+			Vtx6(x0, y0, z0, nx, ny, nz); Vtx6(x1, y1, z1, nx, ny, nz); Vtx6(x2, y2, z2, nx, ny, nz);
+			Vtx6(x0, y0, z0, nx, ny, nz); Vtx6(x2, y2, z2, nx, ny, nz); Vtx6(x3, y3, z3, nx, ny, nz)
+		END Face;
+	BEGIN
+		bytes := 30 * 24; m := Mem.Alloc(bytes); ASSERT(m # 0, 108);
+		vf := Mem.AsFloats(m); wi := 0;
+		Face(0, 1, 0, -1, 1, 1, 1, 1, 1, 1, 1, -1);	(* крыша *)
+		Face(1, 0, 0, 1, 0, 1, 1, 0, -1, 1, 1, -1);	(* перед *)
+		Face(-1, 0, 0, -1, 0, -1, -1, 0, 1, -1, 1, 1);	(* зад *)
+		Face(0, 0, 1, -1, 0, 1, 1, 0, 1, 1, 1, 1);	(* борт z+ *)
+		Face(0, 0, -1, 1, 0, -1, -1, 0, -1, -1, 1, -1);	(* борт z- *)
+		Glx.GenVertexArrays(1, SYSTEM.ADR(vaoBox)); Glx.BindVertexArray(vaoBox);
+		Glx.GenBuffers(1, SYSTEM.ADR(boxVbo)); Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, boxVbo);
+		Glx.BufferData(Glx.GL_ARRAY_BUFFER, bytes, m, Glx.GL_STATIC_DRAW);
+		Glx.VertexAttribPointer(0, 3, Gl.GL_FLOAT, FALSE, 24, 0); Glx.EnableVertexAttribArray(0);
+		Glx.VertexAttribPointer(1, 3, Gl.GL_FLOAT, FALSE, 24, 12); Glx.EnableVertexAttribArray(1);
+		Mem.Free(m, bytes);
+		instBytes := LONG(MaxBoxes + MaxPts) * InstStride;
+		instMem := Mem.Alloc(instBytes); ASSERT(instMem # 0, 109);
+		Glx.GenBuffers(1, SYSTEM.ADR(instVbo)); Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, instVbo);
+		Glx.BufferData(Glx.GL_ARRAY_BUFFER, instBytes, 0, Glx.GL_DYNAMIC_DRAW);
+		FOR k := 2 TO 4 DO Glx.EnableVertexAttribArray(k); Glx.VertexAttribDivisor(k, 1) END;
+		Glx.VertexAttribPointer(2, 3, Gl.GL_FLOAT, FALSE, InstStride, 0);
+		Glx.VertexAttribPointer(3, 3, Gl.GL_FLOAT, FALSE, InstStride, 12);
+		Glx.VertexAttribPointer(4, 4, Gl.GL_UNSIGNED_BYTE, TRUE, InstStride, 24);
+		Glx.GenVertexArrays(1, SYSTEM.ADR(vaoPts)); Glx.BindVertexArray(vaoPts);
+		Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, instVbo);
+		FOR k := 2 TO 4 DO Glx.EnableVertexAttribArray(k) END;
+		Glx.VertexAttribPointer(2, 3, Gl.GL_FLOAT, FALSE, InstStride, LONG(MaxBoxes) * InstStride);
+		Glx.VertexAttribPointer(3, 3, Gl.GL_FLOAT, FALSE, InstStride, LONG(MaxBoxes) * InstStride + 12);
+		Glx.VertexAttribPointer(4, 4, Gl.GL_UNSIGNED_BYTE, TRUE, InstStride, LONG(MaxBoxes) * InstStride + 24)
+	END BuildCars;
+
 	PROCEDURE Open* (title: ARRAY OF CHAR; vsync: BOOLEAN): BOOLEAN;
 	(** Окно, шейдер, статическая сцена; мир ObxTraffic уже создан (T.Init). FALSE — нет окна или шейдера. *)
 		VAR res: INTEGER;
 	BEGIN
 		IF ~Win.Open(title, W, H, TRUE, vsync) THEN RETURN FALSE END;
-		IF ~Glx.Load() OR ~Glx.BuildProgram(VS, FS, prog) THEN Win.Close; RETURN FALSE END;
+		IF ~Glx.Load() OR ~Glx.BuildProgram(VS, FS, prog) OR ~Glx.BuildProgram(VSI, FS, progI) OR ~Glx.BuildProgram(VSP, FSP, progP) THEN Win.Close; RETURN FALSE END;
 		Dem.Load(Dem.defPath, res); hasDem := res = Dem.ok; vz := 1;
 		IF hasDem THEN BuildTerrain ELSE Log.String("Gl3dTraffic: рельефа нет (Obx/Rsrc/Traffic/kaluga.dem)"); Log.Ln END;
 		BuildStatic;
@@ -715,6 +808,7 @@ MODULE Gl3dTraffic;
 		Bld.Load(Bld.defPath, res);
 		hasBld := res = Bld.ok;
 		IF hasBld THEN BuildBuildings ELSE Log.String("Gl3dTraffic: зданий нет (Obx/Rsrc/Traffic/kaluga.bld)"); Log.Ln END;
+		BuildCars;
 		dynBytes := LONG(DynVerts) * Stride;
 		dynMem := Mem.Alloc(dynBytes); ASSERT(dynMem # 0, 103);
 		Upload(dyn, 0, dynBytes, Glx.GL_DYNAMIC_DRAW);
@@ -736,6 +830,8 @@ MODULE Gl3dTraffic;
 			IF hasLc THEN Gl.DeleteTextures(1, SYSTEM.ADR(lcTex)); hasLc := FALSE END;
 			IF hasDem THEN Glx.DeleteBuffers(1, SYSTEM.ADR(ter.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(ter.vao)) END;
 			Glx.DeleteBuffers(1, SYSTEM.ADR(dyn.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(dyn.vao));
+			Glx.DeleteBuffers(1, SYSTEM.ADR(boxVbo)); Glx.DeleteBuffers(1, SYSTEM.ADR(instVbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(vaoBox)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(vaoPts));
+			Mem.Free(instMem, instBytes); instMem := 0; Glx.DeleteProgram(progI); Glx.DeleteProgram(progP);
 			Glx.DeleteProgram(prog); Mem.Free(dynMem, dynBytes); dynMem := 0; built := FALSE
 		END;
 		Win.Close
@@ -800,6 +896,24 @@ MODULE Gl3dTraffic;
 		END;
 		Glf.Uniform1f(locVz, 1.0);	(* динамика уже посажена на масштабированную землю на CPU *)
 		Glx.BindVertexArray(dyn.vao); Gl.DrawArrays(Gl.GL_TRIANGLES, 0, hudFirst);
+		(* машины: коробки одной партией, вдали точки *)
+		IF nBox > 0 THEN
+			Glx.UseProgram(progI);
+			Glx.UniformMatrix4fv(Glx.GetUniformLocation(progI, "uVP"), 1, FALSE, SYSTEM.ADR(vp));
+			Glx.Uniform3fv(Glx.GetUniformLocation(progI, "uLight"), 1, SYSTEM.ADR(light)); Glx.Uniform3fv(Glx.GetUniformLocation(progI, "uEye"), 1, SYSTEM.ADR(eye));
+			Glx.Uniform3fv(Glx.GetUniformLocation(progI, "uAmb"), 1, SYSTEM.ADR(amb)); Glx.Uniform3fv(Glx.GetUniformLocation(progI, "uSunCol"), 1, SYSTEM.ADR(sunCol));
+			Glx.Uniform3fv(Glx.GetUniformLocation(progI, "uSky"), 1, SYSTEM.ADR(sky)); Glf.Uniform1f(Glx.GetUniformLocation(progI, "uNight"), nightK);
+			Glf.Uniform1f(Glx.GetUniformLocation(progI, "uVz"), 1.0);
+			Glx.BindVertexArray(vaoBox); Glx.DrawArraysInstanced(Gl.GL_TRIANGLES, 0, 30, nBox)
+		END;
+		IF nPts > 0 THEN
+			Gl.Enable(8642H);	(* GL_PROGRAM_POINT_SIZE: размер точки задаёт шейдер *)
+			Glx.UseProgram(progP);
+			Glx.UniformMatrix4fv(Glx.GetUniformLocation(progP, "uVP"), 1, FALSE, SYSTEM.ADR(vp));
+			Glf.Uniform1f(Glx.GetUniformLocation(progP, "uNight"), nightK); Glx.Uniform3fv(Glx.GetUniformLocation(progP, "uSky"), 1, SYSTEM.ADR(sky));
+			Glx.BindVertexArray(vaoPts); Gl.DrawArrays(Gl.GL_POINTS, 0, nPts)
+		END;
+		Glx.UseProgram(prog);
 		(* HUD: пиксели экрана, без глубины *)
 		FOR i := 0 TO 15 DO ortho[i] := 0 END;
 		ortho[0] := SHORT(2.0 / Win.width); ortho[5] := SHORT(-2.0 / Win.height); ortho[10] := 1; ortho[12] := -1; ortho[13] := 1; ortho[15] := 1;
@@ -897,20 +1011,23 @@ MODULE Gl3dTraffic;
 		Gl.Finish; tt := Win.Ticks() - tt; a1 := Kernel.AllocCount();
 		ms := Win.Ms(tt) / Frames; nc := nCarsDrawn;
 		IF high THEN Log.String("  с высоты:") ELSE Log.String("  над улицей:") END;
-		Log.String(" машин нарисовано "); Log.Int(nc); Log.String(", ячеек зданий "); Log.Int(nBldDrawn);
+		Log.String(" машин-коробок "); Log.Int(nc); Log.String(", точек "); Log.Int(nPtsDrawn); Log.String(", ячеек зданий "); Log.Int(nBldDrawn);
 		Log.String(", мс/кадр "); Log.RealForm(ms, 6, 0, -3, " "); Log.String(" ("); Log.Int(ENTIER(1000 / ms));
 		Log.String(" кадр/с), выделений за все кадры "); Log.Int(a1 - a0); Log.String(", glGetError "); Log.Int(Gl.GetError()); Log.Ln
 	END BenchView;
 
-	PROCEDURE Bench*;
+	PROCEDURE BenchN (cars: INTEGER);
 		VAR i, res: INTEGER;
 	BEGIN
-		T.Init(5000, 1, res); ASSERT(res = 0, 100);
+		T.Init(cars, 1, res); ASSERT(res = 0, 100);
 		FOR i := 1 TO 100 DO T.Step END;
 		IF ~Open("Gl3dTraffic", FALSE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
-		Log.String("Gl3dTraffic.Bench: машин на дорогах "); Log.Int(T.onRoad); Log.Ln;
+		Log.String("Gl3dTraffic.Bench: машин задано "); Log.Int(cars); Log.String(", на дорогах "); Log.Int(T.onRoad); Log.Ln;
 		BenchView(FALSE); BenchView(TRUE);
 		Close
-	END Bench;
+	END BenchN;
+
+	PROCEDURE Bench*; BEGIN BenchN(5000) END Bench;
+	PROCEDURE Bench20k*; BEGIN BenchN(20000) END Bench20k;
 
 END Gl3dTraffic.
