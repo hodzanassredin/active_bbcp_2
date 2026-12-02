@@ -1138,7 +1138,7 @@ skip() {
 
 case "$WORLD" in
 	64) ;;
-	32) INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"; INTERP="$INSTALL/blackbox-console";;
+	32) INSTALL="${BB32INSTALL:-$BB32DIR}"; INTERP="$INSTALL/blackbox-console";;
 	*) echo "test-cluster: --world 32 или 64, а не '$WORLD'" >&2; exit 2;;
 esac
 [ -x "$INTERP" ] || { echo "test-cluster: нет $INTERP — соберите tools/build$WORLD.sh" >&2; exit 2; }

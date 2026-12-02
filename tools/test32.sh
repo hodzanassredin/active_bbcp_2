@@ -22,6 +22,7 @@
 #   tools/test32.sh              # build32.sh, затем все модули
 #   tools/test32.sh System_devTasks  # только указанные модули (мир не собирается)
 #   tools/test32.sh --list
+#   tools/test32.sh --kernel active  # на build/BB32LIN-active (ADR 0070); по умолчанию std
 #
 # Каждый модуль — отдельный процесс blackbox-console (i386). Итог берётся
 # из отчёта UnitRunner («failed 0») и кода завершения. В конце
@@ -34,7 +35,7 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
-INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+INSTALL="${BB32INSTALL:-$BB32DIR}"
 INTERP32="$INSTALL/blackbox-console"
 
 # <модуль>|<marks>|<таймаут>
@@ -134,7 +135,7 @@ compile_dev32() {
 	log="${TMPDIR:-/tmp}/compile32-$$.log"
 	{
 		echo 'DevCompiler.InitLogMarks'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 		for m in Unit_devProbe Unit_devBadSetup Unit_devCyr Unit_devMain System_devClock \
 			System_devSupport System_devCRaw System_devCo \
 			System_devBasic System_devGcStack System_devTrapStack \

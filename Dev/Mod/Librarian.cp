@@ -39,6 +39,7 @@ MODULE DevLibrarian;
 
 	PROCEDURE (lib: DevLibrarian) GetSpec (IN mod, cat: ARRAY OF CHAR; OUT loc: Files.Locator; OUT name: Files.Name);
 		VAR head, tail: ARRAY 256 OF CHAR; fi: Files.FileInfo; modLoc: Files.Locator;
+			dir: ARRAY 64 OF CHAR; i, j: INTEGER;
 		
 		PROCEDURE FileExists (filesInfoList: Files.FileInfo; IN name: ARRAY OF CHAR): BOOLEAN;
 			VAR fi: Files.FileInfo;
@@ -56,15 +57,28 @@ MODULE DevLibrarian;
 			loc := loc.This("Code"); name := tail + ".ocf"
 		ELSIF cat = "Mod" THEN
 			loc := lib.from.This(head);
-			modLoc := loc.This(lib.modDirectory);
-			fi := Files.dir.FileList(modLoc);
-			IF FileExists(fi, tail + ".odc") THEN
-				name := tail + ".odc";
-				loc := modLoc;
-			ELSIF FileExists(fi, tail + ".cp") THEN
-				name := tail + ".cp";
-				loc := modLoc;
-			ELSE
+			(* Фильтр — цепочка каталогов-вариантов через ":" ("Mod64Active:Mod64"):
+			   берётся первый, где есть исходник; затем <Sub>/Mod. Фильтр без ":"
+			   работает как раньше. *)
+			name := ""; i := 0;
+			WHILE (name = "") & (lib.modDirectory[i] # 0X) DO
+				j := 0;
+				WHILE (lib.modDirectory[i] # 0X) & (lib.modDirectory[i] # ":") DO
+					dir[j] := lib.modDirectory[i]; INC(i); INC(j)
+				END;
+				dir[j] := 0X;
+				IF lib.modDirectory[i] = ":" THEN INC(i) END;
+				IF dir # "" THEN
+					modLoc := loc.This(dir);
+					fi := Files.dir.FileList(modLoc);
+					IF FileExists(fi, tail + ".odc") THEN
+						name := tail + ".odc"; loc := modLoc
+					ELSIF FileExists(fi, tail + ".cp") THEN
+						name := tail + ".cp"; loc := modLoc
+					END
+				END
+			END;
+			IF name = "" THEN
 				loc := loc.This("Mod");
 				fi := Files.dir.FileList(loc);
 				IF FileExists(fi, tail + ".odc") THEN

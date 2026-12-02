@@ -8,9 +8,48 @@
 # DEV0    — 32-битный bootstrap с компиляторами (dev0Linux).
 
 BB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN}"
-INTERP="$INSTALL/blackbox-console"
 DEV0="$BB/dev0Linux"
+
+# Ядро (ADR 0070): std — оригинальное (апстрим + fixes), active — наше.
+# Выбор: ключ --kernel std|active у tools/build64.sh, build32.sh, test.sh,
+# test32.sh, run64.sh (--active) или переменная BB_KERNEL; по умолчанию std.
+# set_kernel задаёт:
+#   INSTALL      — установка amd64: .work/BB64LIN (std) | .work/BB64LIN-active;
+#   BB32DIR      — установка i386: build/BB32LIN | build/BB32LIN-active;
+#   MOD_FILTER   — цепочка каталогов-вариантов i386 для DevLibrarian.EnableDevLib
+#                  ("Mod" | "ModActive:Mod");
+#   MOD64_FILTER — то же для amd64 ("Mod64" | "Mod64Active:Mod64").
+# BB64INSTALL и BB32INSTALL по-прежнему перекрывают каталоги установки.
+set_kernel() {
+	case "$1" in
+		std) BB_KERNEL=std; MOD_FILTER=Mod; MOD64_FILTER=Mod64
+			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN}"; BB32DIR="$BB/build/BB32LIN";;
+		active) BB_KERNEL=active; MOD_FILTER=ModActive:Mod; MOD64_FILTER=Mod64Active:Mod64
+			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN-active}"; BB32DIR="$BB/build/BB32LIN-active";;
+		*) echo "$(basename "$0"): --kernel: ожидается std или active, получено '$1'" >&2; exit 2;;
+	esac
+	INTERP="$INSTALL/blackbox-console"
+	export BB_KERNEL
+}
+set_kernel "${BB_KERNEL:-std}"
+
+# Ключи выбора ядра: --kernel std|active, --kernel=std|active, --active.
+# env.sh подключают точкой без аргументов, поэтому позиционные параметры —
+# вызывающего скрипта: ключи читаются и вырезаются здесь, и циклы разбора
+# аргументов в скриптах их не видят.
+_kn=$#; _kpend=0
+while [ "$_kn" -gt 0 ]; do
+	_ka="$1"; shift; _kn=$((_kn - 1))
+	if [ "$_kpend" -eq 1 ]; then set_kernel "$_ka"; _kpend=0; continue; fi
+	case "$_ka" in
+		--kernel) _kpend=1;;
+		--kernel=*) set_kernel "${_ka#--kernel=}";;
+		--active) set_kernel active;;
+		*) set -- "$@" "$_ka";;
+	esac
+done
+[ "$_kpend" -eq 0 ] || { echo "$(basename "$0"): --kernel без значения" >&2; exit 2; }
+unset _kn _ka _kpend
 
 # Подсистемы, которые собираются по умолчанию (порядок как у Ивана; Cas —
 # до Obx: её импортируют примеры ObxCas).

@@ -25,12 +25,12 @@ while [ $# -gt 0 ]; do
 done
 MODS="Actor_devAtomic Actor_devThreadsLibc Actor_devThreadsProbe"
 if [ "$WORLD" = 32 ]; then
-	INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+	INSTALL="${BB32INSTALL:-$BB32DIR}"
 	[ -x "$INSTALL/blackbox-console" ] || { echo "threads-probe: нет $INSTALL — tools/build32.sh" >&2; exit 2; }
 	cmd="${TMPDIR:-/tmp}/tp32-$$.cmd"
 	{
 		echo 'DevCompiler.InitLogMarks'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 		for m in $MODS; do echo "DevCompiler.CompileThis $m"; done
 		echo 'DevLibrarian.DisableDevLib'
 	} > "$cmd"

@@ -13,7 +13,7 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
-INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+INSTALL="${BB32INSTALL:-$BB32DIR}"
 MOD64=""
 if [ "${1:-}" = --mod64 ]; then MOD64="${2:-}"; shift 2; fi
 [ -x "$DEV0" ] || { echo "compile32: нет $DEV0" >&2; exit 2; }
@@ -24,7 +24,7 @@ log="${TMPDIR:-/tmp}/compile32-$$.log"
 trap 'rm -f "$log" "$log.cmd"' EXIT
 {
 	echo 'DevCompiler.InitLogMarks'
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	for m in "$@"; do echo "DevCompiler.CompileThis $m"; done
 	echo 'DevLibrarian.DisableDevLib'
 	if [ -n "$MOD64" ]; then
