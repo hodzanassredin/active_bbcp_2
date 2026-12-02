@@ -21,10 +21,11 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 		GL_CONTEXT_PROFILE_CORE* = 1; GL_CONTEXT_PROFILE_COMPATIBILITY* = 2;
 		(* SDL_EventType *)
 		EV_QUIT* = 100H; EV_KEYDOWN* = 300H; EV_KEYUP* = 301H; EV_WHEEL* = 403H;
+		EV_WINDOW* = 200H; EV_MOUSEDOWN* = 401H; EV_MOUSEUP* = 402H; WIN_FOCUS_LOST* = 13;
 		EventSize* = 56;
 		(* SDL_Scancode *)
 		SC_A* = 4; SC_D* = 7; SC_E* = 8; SC_M* = 16; SC_P* = 19; SC_Q* = 20; SC_S* = 22; SC_W* = 26;
-		SC_ESCAPE* = 41; SC_SPACE* = 44; SC_LSHIFT* = 225;
+		SC_ESCAPE* = 41; SC_SPACE* = 44; SC_LSHIFT* = 225; SC_F10* = 67;
 		(* SDL_BUTTON_LMASK, SDL_BUTTON_RMASK *)
 		BUTTON_LMASK* = 1; BUTTON_RMASK* = 4;
 
@@ -39,6 +40,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	PROCEDURE [ccall] GetError* ["SDL_GetError"] (): Text;
 	PROCEDURE [ccall] CreateWindow* ["SDL_CreateWindow"] (IN title: ARRAY [untagged] OF SHORTCHAR;
 		x, y, w, h, flags: INTEGER): Handle;
+	PROCEDURE [ccall] RaiseWindow* ["SDL_RaiseWindow"] (win: Handle);
 	PROCEDURE [ccall] DestroyWindow* ["SDL_DestroyWindow"] (win: Handle);
 	PROCEDURE [ccall] SetWindowTitle* ["SDL_SetWindowTitle"] (win: Handle; IN title: ARRAY [untagged] OF SHORTCHAR);
 	PROCEDURE [ccall] GL_SetAttribute* ["SDL_GL_SetAttribute"] (attr, value: INTEGER): INTEGER;

@@ -36,6 +36,18 @@ residential 40 (в Калуге городской предел 60 по ПДД �
 x = (lon - lon0) * 111320 * cos(lat_c), y = (lat - lat0) * 110574 (как у tools/city-osm-fetch.py).
 Перекрёстки, не лежащие в главной связной компоненте (сильной), отбрасываются: у каждой машины есть путь.
 
+Здания (режим --buildings, файл `Obx/Rsrc/Traffic/<имя>.bld`): плитки 8 x 8, на плитку один запрос `way[building]` с
+`out geom tags` (школы без тега building не берутся: запрос с [!building] медленный), кэш `.work/traffic-osm/bld0-<i>-<j>.json`. Классификация, этажность,
+проекция и центр контура — как у tools/city-osm-fetch.py (карта зданий ADR 0066: тот же вид 0 жилое, 1 работа, 2 школа,
+3 магазин, тот же отбор зданий меньше 10 м2 и гаражей, те же координаты центра в метрах), поэтому запись здания можно
+сопоставить записи карты жителей по (x, y); сверх того в записи — номер пути OSM. Высота: тег height (метры), иначе
+building:levels x 3 м, иначе этажность по виду (apartments 5, residential 3, dormitory 5, house и прочее 2), плюс 1 м на крышу;
+хранится в 0,5 м, не больше 127 м. Контур упрощается (Дуглас-Пекер, допуск 0,6 м), не больше 255 вершин, против часовой.
+Формат .bld (little-endian): заголовок 8 слов: магическое "BLD1" (0x31444C42), версия 1, число зданий nb, число вершин nv,
+ширина и высота карты в метрах, широта и долгота юго-западного угла в 1e-6 градуса; затем nb записей: id пути OSM (uint32),
+x центра (uint16), y центра (uint16), вид (uint8), высота в 0,5 м (uint8), число вершин k (uint8), затем k пар (x, y) uint16 в метрах.
+Здания идут по ячейкам 500 м (по строкам с юга, внутри строки с запада), как в карте жителей.
+
 © OpenStreetMap contributors, ODbL: https://www.openstreetmap.org/copyright
 """
 import argparse
@@ -87,8 +99,11 @@ def fetch_tile(endpoint, kind, bbox, cache, depth=0):
             return json.load(f)
     s, w, n, e = bbox
     b = f"({s:.6f},{w:.6f},{n:.6f},{e:.6f})"
-    q = ("[out:json][timeout:25];way" + b + f'[highway~"{HIGHWAY_RE}"];out body geom;' if kind == "way"
-         else "[out:json][timeout:25];node" + b + "[highway=traffic_signals];out;")
+    if kind not in ("way", "node"):  # шаблон запроса (здания)
+        q = "[out:json][timeout:25];" + kind.format(b=b)
+    else:
+        q = ("[out:json][timeout:25];way" + b + f'[highway~"{HIGHWAY_RE}"];out body geom;' if kind == "way"
+             else "[out:json][timeout:25];node" + b + "[highway=traffic_signals];out;")
     for attempt in range(4):
         t0 = time.time()
         got = post(endpoint, q)
@@ -261,16 +276,186 @@ def build(ways, sig_nodes, out):
     print("© OpenStreetMap contributors, ODbL")
 
 
+# ---------------------------------------------------------------------------------------------------- здания
+
+KIND_RES, KIND_WORK, KIND_SCHOOL, KIND_SHOP = 0, 1, 2, 3
+RES_BUILDINGS = {"apartments", "residential", "house", "detached", "semidetached_house", "terrace",
+                 "dormitory", "bungalow", "static_caravan"}
+WORK_BUILDINGS = {"office", "commercial", "retail", "industrial", "warehouse", "hospital", "university",
+                  "college", "public", "civic", "government", "hotel", "manufacture", "factory"}
+SHOP_AMENITY = {"restaurant", "cafe", "fast_food", "bar", "pharmacy", "marketplace"}
+SHOP_BUILDINGS = {"kiosk", "supermarket"}
+DEFAULT_LEVELS = {"apartments": 5, "house": 2, "yes": 2, "residential": 3, "dormitory": 5}
+BTILES = 8
+CELL = 500
+BLD_PIECES = ["way{b}[building];out geom tags;"]  # школы без тега building (запрос с [!building] медленный, 10 с на плитку) не берём
+
+
+def area_centroid(pts):
+    a2 = cx = cy = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        c = x0 * y1 - x1 * y0
+        a2 += c
+        cx += (x0 + x1) * c
+        cy += (y0 + y1) * c
+    if abs(a2) < 1e-6:
+        return 0.0, sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n, 0.0
+    return abs(a2) / 2, cx / (3 * a2), cy / (3 * a2), a2 / 2
+
+
+def classify(tags, area):
+    b = tags.get("building", "")
+    am = tags.get("amenity", "")
+    if am in ("school", "kindergarten") or b in ("school", "kindergarten"):
+        return KIND_SCHOOL
+    if "shop" in tags or b in SHOP_BUILDINGS or am in SHOP_AMENITY:
+        return KIND_SHOP
+    if "office" in tags or "industrial" in tags or "craft" in tags or b in WORK_BUILDINGS or am:
+        return KIND_WORK
+    if b in RES_BUILDINGS:
+        return KIND_RES
+    if b == "yes" and 50 <= area <= 5000:
+        return KIND_RES
+    if b == "yes" and area > 5000:
+        return KIND_WORK
+    return None
+
+
+def height_m(tags):
+    h = tags.get("height", "").replace(",", ".").split(" ")[0].replace("m", "")
+    try:
+        v = float(h)
+        if 1 <= v < 300:
+            return v
+    except ValueError:
+        pass
+    try:
+        k = float(tags.get("building:levels", "").replace(",", ".").split(";")[0])
+        if 0 < k < 60:
+            return k * 3.0 + 1.0
+    except ValueError:
+        pass
+    return DEFAULT_LEVELS.get(tags.get("building", "yes"), 2) * 3.0 + 1.0
+
+
+def dp(pts, eps):
+    """Дуглас-Пекер для замкнутого контура: делим по самой далёкой от хорды точке."""
+    def seg(a, b):
+        i0, i1 = a, b
+        (x0, y0), (x1, y1) = pts[i0], pts[i1]
+        dx, dy = x1 - x0, y1 - y0
+        ln = math.hypot(dx, dy) or 1e-9
+        best, bi = 0.0, -1
+        for i in range(i0 + 1, i1):
+            d = abs((pts[i][0] - x0) * dy - (pts[i][1] - y0) * dx) / ln
+            if d > best:
+                best, bi = d, i
+        if best > eps:
+            return seg(i0, bi)[:-1] + seg(bi, i1)
+        return [i0, i1]
+    n = len(pts)
+    if n <= 4:
+        return pts
+    half = n // 2
+    idx = seg(0, half)[:-1] + seg(half, n - 1) + [n - 1]
+    keep = sorted(set(idx))
+    out = [pts[i] for i in keep]
+    return out if len(out) >= 3 else pts[:3]
+
+
+def fetch_buildings(endpoint, cachedir, reverse=False):
+    s, w, n, e = BBOX
+    seen, out = set(), []
+    order = range(BTILES - 1, -1, -1) if reverse else range(BTILES)
+    for i in order:
+        for j in order:
+            tb = (s + (n - s) * i / BTILES, w + (e - w) * j / BTILES, s + (n - s) * (i + 1) / BTILES, w + (e - w) * (j + 1) / BTILES)
+            for k, piece in enumerate(BLD_PIECES):
+                cache = os.path.join(cachedir, f"bld{k}-{i}-{j}.json")
+                got = fetch_tile(endpoint, piece, tb, cache)
+                for el in got:
+                    if el["type"] == "way" and el["id"] not in seen:
+                        seen.add(el["id"])
+                        out.append(el)
+    return out
+
+
+def build_buildings(ways, out):
+    s, w, n, e = BBOX
+    kx, ky = 111320.0 * math.cos(math.radians((s + n) / 2)), 110574.0
+    recs, skipped = [], {}
+    for el in ways:
+        g = el.get("geometry")
+        tags = el.get("tags", {})
+        if not g or len(g) < 4:
+            continue
+        pts = [((p["lon"] - w) * kx, (p["lat"] - s) * ky) for p in g]
+        if pts[0] == pts[-1]:
+            pts = pts[:-1]
+        if len(pts) < 3:
+            continue
+        area, cx, cy, signed = area_centroid(pts)
+        kind = classify(tags, area)
+        if kind is None:
+            skipped[tags.get("building", "?")] = skipped.get(tags.get("building", "?"), 0) + 1
+            continue
+        if area < 10 or not (0 <= cx < 65535 and 0 <= cy < 65535):
+            continue
+        if signed < 0:
+            pts.reverse()
+        pts = dp(pts + [pts[0]], 0.6)[:-1] if len(pts) > 4 else pts
+        pts = pts[:255]
+        if len(pts) < 3 or not all(0 <= x < 65535 and 0 <= y < 65535 for x, y in pts):
+            continue
+        h = min(255, max(2, int(round(height_m(tags) * 2))))
+        recs.append((int(cx + 0.5), int(cy + 0.5), el["id"], kind, h, [(int(round(x)), int(round(y))) for x, y in pts]))
+    recs.sort(key=lambda r: (r[1] // CELL, r[0] // CELL, r[1], r[0], r[2]))
+    nv = sum(len(r[5]) for r in recs)
+    W = max(r[0] for r in recs) + 1
+    H = max(r[1] for r in recs) + 1
+    head = struct.pack("<8i", 0x31444C42, 1, len(recs), nv, W, H, int(round(s * 1e6)), int(round(w * 1e6)))
+    body = b"".join(struct.pack("<IHHBBB", r[2], r[0], r[1], r[3], r[4], len(r[5])) + b"".join(struct.pack("<HH", x, y) for x, y in r[5]) for r in recs)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "wb") as f:
+        f.write(head + body)
+    cnt = [0] * 4
+    for r in recs:
+        cnt[r[3]] += 1
+    print(f"файл {out}: {len(head) + len(body)} байт, зданий {len(recs)}, вершин {nv}, жилых {cnt[0]}, работ {cnt[1]}, школ и садов {cnt[2]}, магазинов {cnt[3]}")
+    print("  отброшено (вид building):", dict(sorted(skipped.items(), key=lambda kv: -kv[1])[:8]))
+    print("© OpenStreetMap contributors, ODbL")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--endpoint", default=ENDPOINT)
     ap.add_argument("--from-cache", action="store_true", help="не ходить в сеть: собрать из кэша")
+    ap.add_argument("--buildings", action="store_true", help="здания вместо дорог (Obx/Rsrc/Traffic/<имя>.bld)")
     ap.add_argument("--reverse", action="store_true", help="плитки с конца: второй запрос навстречу первому")
     ap.add_argument("--out", help="выходной файл (по умолчанию Obx/Rsrc/Traffic/kaluga.tmap)")
     a = ap.parse_args()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cachedir = os.path.join(root, ".work", "traffic-osm")
     out = a.out or os.path.join(root, "Obx", "Rsrc", "Traffic", "kaluga.tmap")
+    if a.buildings:
+        bout = a.out or os.path.join(root, "Obx", "Rsrc", "Traffic", "kaluga.bld")
+        if a.from_cache:
+            ways = []
+            for k in range(len(BLD_PIECES)):
+                for i in range(BTILES):
+                    for j in range(BTILES):
+                        fn = os.path.join(cachedir, f"bld{k}-{i}-{j}.json")
+                        if os.path.exists(fn):
+                            with open(fn, encoding="utf-8") as f:
+                                ways += json.load(f)
+            ways = list({el["id"]: el for el in ways}.values())
+        else:
+            ways = fetch_buildings(a.endpoint, cachedir, a.reverse)
+        build_buildings(ways, bout)
+        return
     if a.from_cache:
         ways, nodes = [], []
         for i in range(TILES):

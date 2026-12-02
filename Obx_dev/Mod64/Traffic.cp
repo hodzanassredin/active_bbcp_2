@@ -7,7 +7,7 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, T := ObxTraffic;
+	IMPORT SYSTEM, Math, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 
@@ -52,6 +52,160 @@ MODULE Obx_devTraffic;
 		UnitAssert.True(Map.ne >= Map.nn, "рёбер не меньше перекрёстков");
 		UnitAssert.EqualInt(Map.nn + 1, LEN(Map.first^), "таблица исходящих рёбер")
 	END TestMapLoaded;
+
+	PROCEDURE TestBldLoaded*;
+	(* Здания Калуги читаются: десятки тысяч, виды 0..3, высота и контуры в границах карты, контур не меньше трёх вершин. *)
+		VAR res, i, k, f, bad, kinds: INTEGER;
+	BEGIN
+		Bld.Load(Bld.defPath, res);
+		UnitAssert.EqualInt(Bld.ok, res, "файл зданий прочитан");
+		UnitAssert.True((Bld.nb > 20000) & (Bld.nb < 60000), "зданий от 20 до 60 тысяч");
+		bad := 0; kinds := 0;
+		FOR i := 0 TO Bld.nb - 1 DO
+			IF (Bld.bkind[i] < 0) OR (Bld.bkind[i] > 3) OR (Bld.bh[i] < 1) OR (Bld.bn[i] < 3) THEN INC(bad) END;
+			IF Bld.bkind[i] = 0 THEN INC(kinds) END;
+			IF (Bld.bx[i] >= Bld.mapW) OR (Bld.by[i] >= Bld.mapH) THEN INC(bad) END;	(* центр внутри карты: по нему считаются ячейки *)
+			f := Bld.bv[i];
+			FOR k := 0 TO Bld.bn[i] - 1 DO
+				IF (Bld.vx[f + k] > Bld.mapW + 200) OR (Bld.vy[f + k] > Bld.mapH + 200) THEN INC(bad) END	(* контур может выходить за рамку на ширину дома *)
+			END
+		END;
+		UnitAssert.EqualInt(0, bad, "вид, высота, центры и контуры в границах");
+		UnitAssert.True(kinds > Bld.nb DIV 2, "большинство зданий жилые")
+	END TestBldLoaded;
+
+	PROCEDURE TestLcLoaded*;
+	(* Покров земли читается: растр по рамке с шагом 12 м, все классы в 0..7, есть вода, лес и жилая застройка, воды меньше четверти. *)
+		VAR res, i, n: INTEGER; cnt: ARRAY 8 OF INTEGER; c: INTEGER; bad: INTEGER;
+	BEGIN
+		Lc.Load(Lc.defPath, res);
+		UnitAssert.EqualInt(Lc.ok, res, "файл покрова прочитан");
+		UnitAssert.EqualInt(12, Lc.texel, "шаг 12 м");
+		UnitAssert.True((Lc.cols > 1500) & (Lc.rows > 1200), "растр покрывает рамку Калуги");
+		FOR i := 0 TO 7 DO cnt[i] := 0 END;
+		bad := 0; n := Lc.cols * Lc.rows;
+		FOR i := 0 TO n - 1 DO
+			c := Lc.Class(i MOD Lc.cols, i DIV Lc.cols);
+			IF (c < 0) OR (c > 7) THEN INC(bad) ELSE INC(cnt[c]) END
+		END;
+		UnitAssert.EqualInt(0, bad, "классы 0..7");
+		UnitAssert.True((cnt[1] > n DIV 100) & (cnt[1] < n DIV 4), "вода: от 1 до 25 процентов");
+		UnitAssert.True((cnt[2] > n DIV 20) & (cnt[4] > n DIV 20), "лес и жилая застройка есть")
+	END TestLcLoaded;
+
+	PROCEDURE TestDemLoaded*;
+	(* Рельеф Калуги читается; шаг 40 м, перепад больше ста метров (долина Оки и овраги), высоты считаются от минимума. *)
+		VAR res, i, lo, hi: INTEGER;
+	BEGIN
+		Dem.Load(Dem.defPath, res);
+		UnitAssert.EqualInt(Dem.ok, res, "файл рельефа прочитан");
+		UnitAssert.EqualInt(40, Dem.step, "шаг сетки 40 м");
+		UnitAssert.True((Dem.cols > 500) & (Dem.rows > 400), "сетка покрывает рамку Калуги");
+		lo := MAX(INTEGER); hi := MIN(INTEGER);
+		FOR i := 0 TO Dem.cols * Dem.rows - 1 DO
+			IF Dem.hdm[i] < lo THEN lo := Dem.hdm[i] END;
+			IF Dem.hdm[i] > hi THEN hi := Dem.hdm[i] END
+		END;
+		UnitAssert.EqualInt(0, lo, "минимум карты — ноль");
+		UnitAssert.True((hi > 1000) & (hi < 3000), "перепад от 100 до 300 м")
+	END TestDemLoaded;
+
+	PROCEDURE TestDemSeating*;
+	(* GroundAt в узлах равна высоте узла, внутри клетки не выходит за её углы, за краем прижимается к краю. *)
+		VAR res, i, j, k: INTEGER; x, y, h, lo, hi, st: REAL; bad: INTEGER;
+	BEGIN
+		Dem.Load(Dem.defPath, res); UnitAssert.EqualInt(Dem.ok, res, "файл рельефа прочитан");
+		st := Dem.step; bad := 0;
+		FOR k := 0 TO 999 DO
+			i := (k * 37) MOD (Dem.cols - 1); j := (k * 91) MOD (Dem.rows - 1);
+			h := Dem.GroundAt(i * st, j * st);
+			IF ABS(h - Dem.Node(i, j)) > 0.01 THEN INC(bad) END;
+			x := (i + 0.3) * st; y := (j + 0.6) * st; h := Dem.GroundAt(x, y);
+			lo := Dem.Node(i, j); hi := lo;
+			IF Dem.Node(i + 1, j) < lo THEN lo := Dem.Node(i + 1, j) END; IF Dem.Node(i + 1, j) > hi THEN hi := Dem.Node(i + 1, j) END;
+			IF Dem.Node(i, j + 1) < lo THEN lo := Dem.Node(i, j + 1) END; IF Dem.Node(i, j + 1) > hi THEN hi := Dem.Node(i, j + 1) END;
+			IF Dem.Node(i + 1, j + 1) < lo THEN lo := Dem.Node(i + 1, j + 1) END; IF Dem.Node(i + 1, j + 1) > hi THEN hi := Dem.Node(i + 1, j + 1) END;
+			IF (h < lo - 0.01) OR (h > hi + 0.01) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "в узлах и внутри клеток высота согласована");
+		UnitAssert.True(ABS(Dem.GroundAt(-500, -500) - Dem.Node(0, 0)) < 0.01, "за юго-западным краем — угловая высота");
+		UnitAssert.True(ABS(Dem.GroundAt(1.0E6, 1.0E6) - Dem.Node(Dem.cols - 1, Dem.rows - 1)) < 0.5, "за северо-восточным краем — угловая высота")
+	END TestDemSeating;
+
+	PROCEDURE TestProfileCollected*;
+	(* Таблица загрузки копится при выездах с рёбер: ячейки есть, каждая не меньше времени по пределу скорости, номер окна — по времени суток. *)
+		VAR i, e, bad, cells: INTEGER;
+	BEGIN
+		Make(cars, 5); Run(steps);
+		UnitAssert.True(Map.profCells > 100, "ячеек с данными больше ста");
+		bad := 0; cells := 0;
+		FOR i := 0 TO LEN(Map.prof^) - 1 DO
+			IF Map.prof[i] > 0 THEN
+				INC(cells); e := i MOD Map.ne;
+				IF Map.prof[i] < Map.elen[e] * 36 DIV Map.espeed[e] + 1 THEN INC(bad) END;
+				IF i DIV Map.ne # Map.WindowOf(T.startTod) THEN INC(bad) END	(* за 2 мин модельного времени окно одно: 07:30 *)
+			END
+		END;
+		UnitAssert.EqualInt(Map.profCells, cells, "счётчик ячеек верен");
+		UnitAssert.EqualInt(0, bad, "время не меньше свободного, окно по часам");
+		UnitAssert.EqualInt(30, Map.WindowOf(T.startTod), "07:30 — тридцатое окно");
+		UnitAssert.EqualInt(0, Map.WindowOf(86400), "сутки замыкаются");
+		UnitAssert.EqualInt(95, Map.WindowOf(86399), "последнее окно суток")
+	END TestProfileCollected;
+
+	PROCEDURE TestForecastByWindow*;
+	(* Прогноз по окну: ребро, «забитое» только в окне 40, A* обходит при отправлении в нём и идёт напрямую в другом окне и без прогноза. *)
+		VAR path, path2: ARRAY 160 OF INTEGER; n, n2, a, b, i, k, mid, still, avoided, kept, other: INTEGER;
+	BEGIN
+		Make(1, 1);
+		a := 3; b := Map.nn - 5; avoided := 0; kept := 0; other := 0;
+		FOR k := 1 TO 60 DO
+			a := (a * 7 + 11) MOD Map.nn; b := (b * 13 + 5) MOD Map.nn;
+			Map.useProfile := FALSE;
+			n := Map.Route(a, b, path, 160);
+			IF n >= 6 THEN
+				mid := path[n DIV 2];
+				Map.Observe(mid, 40, 1000000);
+				Map.useProfile := TRUE;
+				Map.SetTime(40 * Map.windowSec + 10);
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF (n2 > 0) & (still = 0) THEN INC(avoided) END;
+				Map.SetTime(41 * Map.windowSec + 10);
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF still = 1 THEN INC(other) END;
+				Map.useProfile := FALSE;
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF still = 1 THEN INC(kept) END;
+				Map.ResetProfile
+			END
+		END;
+		Map.useProfile := FALSE;
+		UnitAssert.True(avoided >= 3, "в окне с затором маршрут обходит ребро");
+		UnitAssert.True(other >= avoided, "в другом окне ребро снова в маршруте");
+		UnitAssert.True(kept >= avoided, "без прогноза затор окна не виден")
+	END TestForecastByWindow;
+
+	PROCEDURE TestForecastDeterministic*;
+	(* Режим прогноза: тот же хеш при том же зерне; таблица сохраняется и поднимается без потерь. *)
+		VAR h1, h2: LONGINT; res, i, before, cells: INTEGER; saved: POINTER TO ARRAY OF INTEGER; tmpName: ARRAY 40 OF SHORTCHAR;
+	BEGIN
+		Make(cars, 5); Run(steps); cells := Map.profCells;
+		NEW(saved, LEN(Map.prof^)); FOR i := 0 TO LEN(Map.prof^) - 1 DO saved[i] := (Map.prof[i] + 5) DIV 10 * 10 END;
+		Map.SaveProfile("obx-traffic-profile.test", res); UnitAssert.EqualInt(Map.ok, res, "таблица записана");
+		Map.ResetProfile; UnitAssert.EqualInt(0, Map.profCells, "таблица очищена");
+		Map.LoadProfile("obx-traffic-profile.test", res); UnitAssert.EqualInt(Map.ok, res, "таблица прочитана");
+		UnitAssert.EqualInt(cells, Map.profCells, "ячеек столько же");
+		before := 0; FOR i := 0 TO LEN(Map.prof^) - 1 DO IF Map.prof[i] # saved[i] THEN INC(before) END END;
+		UnitAssert.EqualInt(0, before, "значения до десятых секунд сохранены");
+		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h1 := T.Hash();
+		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h2 := T.Hash();
+		Map.useProfile := FALSE;
+		tmpName := "obx-traffic-profile.test"; res := Libc.remove(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(tmpName)));
+		UnitAssert.True(h1 = h2, "в режиме прогноза хеш воспроизводится")
+	END TestForecastDeterministic;
 
 	PROCEDURE TestRouteConnected*;
 		VAR path: ARRAY 160 OF INTEGER; n, i, a, b, ok, tries: INTEGER; cur: INTEGER;
@@ -170,17 +324,131 @@ MODULE Obx_devTraffic;
 		Make(cars, 5); Run(steps); Strings.IntToString(T.Hash(), num); Console.WriteStr("hash " + num); Console.WriteLn
 	END PrintHash;
 
-	PROCEDURE BenchN (nCars, nSteps: INTEGER);
-		VAR t0, t1: LONGINT; res: INTEGER; s: ARRAY 400 OF CHAR; num: ARRAY 24 OF CHAR; sec: REAL;
+	(* --- две модели движения: IDM в зоне, очередь на участках вне её (ADR 0075) --- *)
+
+	PROCEDURE Focus (node, r: INTEGER);
+	BEGIN
+		T.SetMeso(TRUE); T.SetFocus(Map.nx[node], Map.ny[node]); T.SetZone(r)
+	END Focus;
+
+	PROCEDURE TestMesoGoldenHash*;
+	(* Золотой хеш двух моделей (800 машин, зерно 3, зона 1000 м вокруг середины списка перекрёстков, 480 шагов): один на i386 и amd64. *)
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480);
+		UnitAssert.EqualInt(2016206839, SHORT(T.Hash()), "золотой хеш двух моделей")
+	END TestMesoGoldenHash;
+
+	PROCEDURE TestMesoDeterministic*;
+		VAR h1, h2: LONGINT; ex, me, ga: INTEGER;
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480); h1 := T.Hash();
+		T.Counts(ex, me, ga);
+		UnitAssert.True(me > 0, "есть машины в мезо");
+		UnitAssert.True(T.converted > 0, "машины меняли модель");
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480); h2 := T.Hash();
+		UnitAssert.True(h1 = h2, "тот же хеш при том же зерне и зоне")
+	END TestMesoDeterministic;
+
+	PROCEDURE MesoHash*;
+		VAR s: ARRAY 60 OF CHAR; num: ARRAY 24 OF CHAR;
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480);
+		Strings.IntToString(SHORT(T.Hash()), num); s := "MesoHash "; s := s + num; Console.WriteStr(s); Console.WriteLn
+	END MesoHash;
+
+	PROCEDURE TestMesoConserved*;
+		VAR ex, me, ga, e, sum: INTEGER;
+	BEGIN
+		Make(800, 4); Focus(Map.nn DIV 2, 800); Run(600);
+		T.Counts(ex, me, ga);
+		UnitAssert.EqualInt(800, ex + me + ga, "машин по моделям и гаражам столько же");
+		sum := 0; FOR e := 0 TO Map.ne - 1 DO sum := sum + T.mesoN[e] END;
+		UnitAssert.EqualInt(me, sum, "очереди участков сходятся с машинами мезо");
+		UnitAssert.True(T.trips > 0, "поездки заканчиваются")
+	END TestMesoConserved;
+
+	PROCEDURE Sweep (OUT worst: REAL; OUT jumps: INTEGER);
+	(* Зона ползёт по карте на 20 м за такт: участки и машины меняют модель в обе стороны. Наибольший сдвиг машины за такт, м. *)
+		VAR i, k, n0: INTEGER; x, y, dx, dy, d: REAL; px, py: POINTER TO ARRAY OF REAL; was: POINTER TO ARRAY OF BOOLEAN;
+	BEGIN
+		Make(1500, 5); n0 := Map.nn DIV 3; Focus(n0, 700);
+		NEW(px, 1500); NEW(py, 1500); NEW(was, 1500);
+		Run(40);
+		FOR i := 0 TO 1499 DO was[i] := FALSE END;
+		worst := 0; jumps := 0;
+		FOR k := 1 TO 480 DO
+			T.SetFocus(Map.nx[n0] + 20 * k, Map.ny[n0] + 10 * k);
+			T.Step;
+			FOR i := 0 TO 1499 DO
+				IF T.cEdge[i] >= 0 THEN
+					T.CarPos(i, x, y, dx, dy);
+					IF was[i] THEN
+						d := Math.Sqrt((x - px[i]) * (x - px[i]) + (y - py[i]) * (y - py[i]));
+						IF d > worst THEN worst := d END;
+						IF d > 60 THEN INC(jumps) END
+					END;
+					px[i] := x; py[i] := y; was[i] := TRUE
+				ELSE was[i] := FALSE
+				END
+			END
+		END
+	END Sweep;
+
+	PROCEDURE TestMesoNoTeleport*;
+		VAR worst: REAL; jumps: INTEGER;
+	BEGIN
+		Sweep(worst, jumps);
+		UnitAssert.True(T.converted > 100, "модель менялась на ходу");
+		UnitAssert.True(worst < 120, "машина не прыгает больше чем на 120 м за такт (250 мс)")
+	END TestMesoNoTeleport;
+
+	PROCEDURE SweepReport*;
+		VAR worst: REAL; jumps: INTEGER; s: ARRAY 160 OF CHAR; num: ARRAY 24 OF CHAR;
+	BEGIN
+		Sweep(worst, jumps);
+		s := "ObxTraffic.Sweep: наибольший сдвиг за такт м "; Strings.IntToString(ENTIER(worst), num); s := s + num;
+		s := s + ", сдвигов больше 60 м "; Strings.IntToString(jumps, num); s := s + num;
+		s := s + ", смен модели машин "; Strings.IntToString(T.converted, num); s := s + num;
+		s := s + ", смен участков "; Strings.IntToString(T.flips, num); s := s + num;
+		Console.WriteStr(s); Console.WriteLn
+	END SweepReport;
+
+	PROCEDURE TestMesoJournal*;
+		VAR k, car, e, a, b, bad: INTEGER;
+	BEGIN
+		Make(800, 6); Focus(Map.nn DIV 2, 600); Run(600);
+		UnitAssert.True(T.jN > 500, "журнал пополняется");
+		bad := 0;
+		FOR k := MAX(0, T.jN - 500) TO T.jN - 1 DO
+			T.JournalAt(k, car, e, a, b);
+			IF (car < 0) OR (car >= 800) OR (e < 0) OR (e >= Map.ne) OR (b < a) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "интервалы «машина, участок, вошла, вышла» верны")
+	END TestMesoJournal;
+
+	PROCEDURE TestMesoThroughput*;
+	(* Все участки мезо (зона у края карты): поток того же порядка, что в точной модели. *)
+		VAR t0, t1: INTEGER;
+	BEGIN
+		Make(800, 7); Run(1200); t0 := T.trips;
+		Make(800, 7); T.SetMeso(TRUE); T.SetFocus(-100000, -100000); T.SetZone(100); Run(1200); t1 := T.trips;
+		UnitAssert.True(t0 > 20, "точная модель закончила поездки");
+		UnitAssert.True((t1 * 2 > t0) & (t1 < t0 * 2), "мезо: поездок того же порядка")
+	END TestMesoThroughput;
+
+	PROCEDURE BenchM (nCars, nSteps, zone, warm: INTEGER);
+	(* zone = 0 — точная модель везде; иначе зона радиуса zone м вокруг середины карты, дальше мезо (ADR 0075). *)
+		VAR t0, t1: LONGINT; res, ex, me, ga, w0, p0: INTEGER; s: ARRAY 400 OF CHAR; num: ARRAY 24 OF CHAR; sec: REAL;
 	BEGIN
 		T.Init(nCars, 1, res);
-		Run(40);
+		IF zone > 0 THEN Focus(Map.nn DIV 2, zone) END;
+		Run(warm); w0 := T.woken; p0 := T.plans;
 		t0 := Services.Ticks(); Run(nSteps); t1 := Services.Ticks();
 		sec := (t1 - t0) / 1000.0;
-		s := "ObxTraffic.Bench: машин "; Strings.IntToString(nCars, num); s := s + num;
+		s := "ObxTraffic.Bench: зона м "; Strings.IntToString(zone, num); s := s + num; s := s + ", мезо машин "; T.Counts(ex, me, ga); Strings.IntToString(me, num); s := s + num; s := s + ", машин "; Strings.IntToString(nCars, num); s := s + num;
 		s := s + ", на дорогах "; Strings.IntToString(T.onRoad, num); s := s + num;
 		s := s + ", шагов "; Strings.IntToString(nSteps, num); s := s + num;
-		s := s + ", шагов/с "; Strings.IntToString(ENTIER(nSteps / sec), num); s := s + num;
+		s := s + ", писем Move на шаг "; Strings.IntToString((T.woken - w0) DIV nSteps, num); s := s + num; s := s + ", маршрутов на шаг "; Strings.IntToString((T.plans - p0) * 10 DIV nSteps, num); s := s + num; s := s + " (x0,1)"; s := s + ", шагов/с "; Strings.IntToString(ENTIER(nSteps / sec), num); s := s + num;
 		s := s + ", наездов "; Strings.IntToString(T.collisions, num); s := s + num;
 		s := s + ", поездок "; Strings.IntToString(T.trips, num); s := s + num;
 		s := s + ", перекрёстков со светофором проехано "; Strings.IntToString(T.crossings, num); s := s + num;
@@ -188,10 +456,29 @@ MODULE Obx_devTraffic;
 		s := s + ", средняя скорость км/ч "; Strings.IntToString(T.MeanSpeed() * 36 DIV 10000, num); s := s + num;
 		s := s + ", наименьший зазор мм "; Strings.IntToString(T.minGap, num); s := s + num;
 		Console.WriteStr(s); Console.WriteLn
+	END BenchM;
+
+	PROCEDURE BenchN (nCars, nSteps: INTEGER);
+	BEGIN
+		BenchM(nCars, nSteps, 0, 40)
 	END BenchN;
+
 
 	PROCEDURE Bench*; BEGIN BenchN(5000, 1200) END Bench;
 	PROCEDURE Bench1k*; BEGIN BenchN(1000, 1200) END Bench1k;
 	PROCEDURE Bench20k*; BEGIN BenchN(20000, 600) END Bench20k;
+	PROCEDURE Bench50k*; BEGIN BenchN(50000, 400) END Bench50k;
+	PROCEDURE BenchW20k*; BEGIN BenchM(20000, 600, 0, 400) END BenchW20k;
+	PROCEDURE BenchWMeso20k*; BEGIN BenchM(20000, 600, 1500, 400) END BenchWMeso20k;
+	PROCEDURE BenchW50k*; BEGIN BenchM(50000, 400, 0, 400) END BenchW50k;
+	PROCEDURE BenchWMeso50k*; BEGIN BenchM(50000, 400, 1500, 400) END BenchWMeso50k;
+	PROCEDURE BenchW100k*; BEGIN BenchM(100000, 300, 0, 400) END BenchW100k;
+	PROCEDURE BenchWMeso100k*; BEGIN BenchM(100000, 300, 1500, 400) END BenchWMeso100k;
+	PROCEDURE Bench100*; BEGIN BenchN(100, 1200) END Bench100;
+	PROCEDURE Bench100k*; BEGIN BenchN(100000, 300) END Bench100k;
+	PROCEDURE BenchMeso5k*; BEGIN BenchM(5000, 1200, 1500, 40) END BenchMeso5k;
+	PROCEDURE BenchMeso20k*; BEGIN BenchM(20000, 600, 1500, 40) END BenchMeso20k;
+	PROCEDURE BenchMeso50k*; BEGIN BenchM(50000, 400, 1500, 40) END BenchMeso50k;
+	PROCEDURE BenchMeso100k*; BEGIN BenchM(100000, 300, 1500, 40) END BenchMeso100k;
 
 END Obx_devTraffic.
