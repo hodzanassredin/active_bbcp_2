@@ -85,6 +85,7 @@ Actor_devRx|proc|300|ActorV ActorRx
 Actor_devFlow|proc|300|ActorV ActorRx ActorFlow
 # Потоки ActorVStream как Orleans Streams (П4 раздела 5а, ADR 0056): подписка по Id, страницы подписчиков в хранилище, надёжный поток на журнале (pos, догоняние, повторы, подъём), лёгкий, у владельца корзины; порчи VSTREAM_MUT.
 Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVNet ActorVStream
+Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
