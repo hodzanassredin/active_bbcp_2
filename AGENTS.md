@@ -328,6 +328,7 @@ code, and the checks to run before a commit.
 | `docs/speed-main.md` | task speed in the main branch: stack providers, before/after measurements |
 | `docs/monitor-object.md` | monitor object and pass in `Tasks`: signatures, rules, examples, measurements, divergences |
 | `docs/gl3d.md` | subsystem `Gl3d`: OpenGL and SDL2 from BlackBox amd64, city demo, 60 fps in the GUI, measurements, licences (Russian) |
+| `docs/traffic.md` | machines as actors on the OSM road graph of Kaluga: IDM, traffic-light actors, trips, A* over travel times, flat and 3D views (Russian) |
 | `docs/adr/README.md` | decision records (Russian only): options considered and why rejected |
 | `Unit/Docu/ru/Testing.md`, `Unit/Docu/Testing.md` | test rules |
 | `Obx/Docu/Sys-Map.md` | Overview by Example |
