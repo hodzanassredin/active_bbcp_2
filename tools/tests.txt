@@ -46,6 +46,8 @@ Async_devCtxSleep|proc|600|AsyncSelect AsyncChan||active
 Async_devCtxChan|proc|600|AsyncSelect AsyncChan||active
 # Ввод-вывод задач поверх неблокирующих потоков Comm.
 Async_devIO|proc|600|AsyncIO AsyncSelect AsyncChan||active
+# Poller на epoll: много ожидающих (>4096), одноразовость, два на дескриптор, Remove, повтор из Ready, обрыв, файл, повторный номер.
+Async_devPoller|proc|300|||active
 # Рабочие нити ОС и компутоны.
 Async_devWorkers|proc|300|LinThreads LinNative AsyncWork AsyncWorkLin||active
 Async_devComputons|proc|600|AsyncComputon AsyncIO AsyncSelect AsyncChan LinNative LinThreads||active
