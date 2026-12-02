@@ -14,11 +14,12 @@
 из открытого бакета AWS `copernicus-dem-30m`, без ключей; кэш `.work/traffic-osm/`).
 
 ```sh
-tools/go64.sh ActorV LinPace LinInit ObxTrafficMap ObxTraffic ObxTrafficView   # плоский вид в окне BlackBox (запуск — ниже)
-tools/go64.sh Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dTraffic Gl3dTrafficGui
-echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh                      # 3D-окно, управление — раздел 2
-echo 'Gl3dTraffic.Snap' | SDL_VIDEODRIVER=offscreen tools/run64.sh      # кадры .work/BB64LIN/Gl3d/traffic-{high,low}.ppm
-echo 'Gl3dTraffic.Bench' | SDL_VIDEODRIVER=offscreen tools/run64.sh     # мс на кадр (Bench20k — 20 000 машин)
+# акторы (System/Mod64Active) есть только в ядре active: и go64.sh, и run64.sh — с --active (или BB_KERNEL=active)
+tools/go64.sh --active ActorV LinPace LinInit ObxTrafficMap ObxTraffic ObxTrafficView   # плоский вид в окне BlackBox (запуск — ниже)
+tools/go64.sh --active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dTraffic Gl3dTrafficGui
+echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh --active             # 3D-окно, управление — раздел 2
+echo 'Gl3dTraffic.Snap' | SDL_VIDEODRIVER=offscreen tools/run64.sh --active # кадры .work/BB64LIN/Gl3d/traffic-{high,low}.ppm
+echo 'Gl3dTraffic.Bench' | SDL_VIDEODRIVER=offscreen tools/run64.sh --active # мс на кадр (Bench20k — 20 000 машин)
 tools/test-traffic-gui.sh      # окно BlackBox на gtk4-broadwayd: кадры/с и шаги мира
 tools/test-traffic-input.sh    # ввод в 3D-окне: Xephyr, раскладка ru,us, XTest: W, правая кнопка, Esc, F10
 tools/test-traffic3d.sh        # 3D-окно BlackBox (SDL offscreen): кадры/с, шагов мира/с, наезды, выделения кучи
