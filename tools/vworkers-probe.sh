@@ -10,7 +10,10 @@
 # Строки — "VWORK phase=… ключ=значение"; код 0 — все ступени дошли до
 # phase=done ok=1.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 WORLD=64
 while [ $# -gt 0 ]; do

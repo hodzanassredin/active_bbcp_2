@@ -41,7 +41,10 @@
 # порты 21000..21099 заняты только внутри него. Перед прогоном нужна
 # собранная установка: tools/build64.sh --no-help.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 QUICK=0
 MODES=all

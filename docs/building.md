@@ -127,6 +127,19 @@ echo 'DemoParameters.Do some parameters' | tools/run64.sh
 cd .work/BB64LIN && LD_LIBRARY_PATH=. ./blackbox
 ```
 
+Примеры на задачах и акторах (город, муравьи, жизнь, кластер) собираются и работают только на ядре active
+(docs/adr/0070-two-kernels-one-tree.md). Окно города на своём экране:
+
+```sh
+tools/build64.sh --kernel active                                  # .work/BB64LIN-active
+tools/run64.sh --gui --active --BB_RUN=ObxCityView.Start          # город; --BB_RUN=ObxCityView.StartMap — карта
+tools/test-city-gui.sh [--map]                                    # то же без экрана (broadway), сам берёт active
+```
+
+Сценарии `test-*-gui.sh`, `test-cluster.sh`, `stress-*.sh`, `test-ants.sh` и другие на задачах и акторах по умолчанию берут ядро
+active, а с явным `--kernel std` отказывают с подсказкой «--active». `tools/run64.sh --gui` на std, если у команды `--BB_RUN` нет
+кода модуля в установке, отказывает с той же подсказкой.
+
 Тексты для `Help → Examples` готовит `tools/gui-world.sh`: он копирует `Docu` и исходники
 подсистем в установку и кладёт рядом с каждым текстом `.odc` командой `Dev_devOdc.All`.
 

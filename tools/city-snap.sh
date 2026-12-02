@@ -6,6 +6,7 @@
 #   tools/city-snap.sh --days 0,35,60,100 --out docs/img --name city
 #   tools/city-snap.sh --side 10 --pd 480 --seed 5 --size 1000
 #   tools/city-snap.sh --keep-ppm                        # оставить и PPM
+#   tools/city-snap.sh --map --total 200 --days 0,50,80,110 --out docs/img --name city-osm   # карта OpenStreetMap
 #
 # Ключи: --out каталог (по умолчанию .work/city), --side районов по стороне, --pd жителей в
 # районе (кратно 24), --seed зерно, --cases заразных в начале (по умолчанию жителей / 400),
@@ -13,11 +14,19 @@
 # умолчанию 13: жители на работе и в школе), --size ширина кадра в точках, --name начало имён
 # файлов, --keep-ppm — не стирать PPM. PNG собирает python3 (Pillow) из PPM и подписей: сутки, час,
 # легенда цветов, оси и подпись цвета карты — по-русски; цвет района — доля болеющих сейчас (E + I).
+# Режим «карта»: --map [файл] (по умолчанию Obx/Rsrc/City/kaluga.cmap, Калуга; нужны данные
+# tools/city-osm-fetch.py), --cases заразных в начале (по умолчанию 1/400 жителей), --at район вспышки
+# (-2 самый населённый, -1 по всему городу); --side и --pd не нужны; кадр с атрибуцией
+# «© OpenStreetMap contributors, ODbL», районы 1 км, точки зданий.
 # Перед запуском — tools/build64.sh.
 set -eu
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 OUT="$BB/.work/city"; SIDE=8; PD=312; SEED=2; CASES=""; TOTAL=120; DAYS=0,30,45,60; HOUR=13; SIZE=800; NAME=""; KEEP=0
+MAP=""; AT=-2
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--out) OUT=$2; shift 2;;
@@ -31,19 +40,24 @@ while [ $# -gt 0 ]; do
 		--size) SIZE=$2; shift 2;;
 		--name) NAME=$2; shift 2;;
 		--keep-ppm) KEEP=1; shift;;
+		--map) if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then MAP=$2; shift 2; else MAP="Obx/Rsrc/City/kaluga.cmap"; shift; fi;;
+		--at) AT=$2; shift 2;;
 		*) echo "city-snap: неизвестный ключ $1" >&2; exit 2;;
 	esac
 done
-[ -n "$NAME" ] || NAME="city-s$SEED"
-[ -n "$CASES" ] || CASES=$((SIDE * SIDE * PD / 400))
+[ -n "$NAME" ] || { if [ -n "$MAP" ]; then NAME="city-osm-s$SEED"; else NAME="city-s$SEED"; fi; }
+if [ -z "$CASES" ]; then
+	if [ -n "$MAP" ]; then CASES=-25; else CASES=$((SIDE * SIDE * PD / 400)); fi
+fi
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
-"$BB/tools/go64.sh" ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity Obx_devCitySnap > "${TMPDIR:-/tmp}/city-compile.log" 2>&1 \
+"$BB/tools/go64.sh" ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCitySnap > "${TMPDIR:-/tmp}/city-compile.log" 2>&1 \
 	|| { tail -20 "${TMPDIR:-/tmp}/city-compile.log"; exit 1; }
 cmd=$(mktemp)
 trap 'rm -f "$cmd"' EXIT
 echo "Obx_devCitySnap.Run" > "$cmd"
 (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL" nice "$INTERP" --OUT="$OUT" --NAME="$NAME" --DAYS="$DAYS" \
-	--SIDE="$SIDE" --PD="$PD" --SEED="$SEED" --CASES="$CASES" --TOTAL="$TOTAL" --HOUR="$HOUR" --SIZE="$SIZE" < "$cmd")
+	--SIDE="$SIDE" --PD="$PD" --SEED="$SEED" --CASES="$CASES" --TOTAL="$TOTAL" --HOUR="$HOUR" --SIZE="$SIZE" \
+	--MAP="$MAP" --AT="$AT" < "$cmd")
 python3 - "$OUT" "$NAME" "$KEEP" <<'PY'
 # PPM + подписи <имя>.lab (модуль Obx_devCitySnap кириллицы не рисует) -> PNG. Нужен Pillow и DejaVu Sans.
 import glob, os, sys
@@ -70,7 +84,9 @@ for ppm in sorted(glob.glob(f"{out}/{name}-*.ppm")):
         elif kind == "leg":
             d.text((x, y), LEG[a], font=font, fill=TXT)
         elif kind == "cap":
-            d.text((x, y), "район: доля болеющих сейчас", font=font, fill=TXT)
+            d.text((x, y), "район 1 км: доля болеющих сейчас" if a == 1 else "район: доля болеющих сейчас", font=font, fill=TXT)
+        elif kind == "osm":
+            d.text((x, y), "© OpenStreetMap contributors, ODbL", font=font, fill=(200, 205, 215))
         elif kind == "cap0":
             d.text((x, y), "0 %", font=font, fill=GREY, anchor="ra")
         elif kind == "cap1":

@@ -9,7 +9,10 @@
 # Строки "STRESS mode=vjournal …" — в .work/stress/vjournal.txt. Файлы
 # журналов — в каталоге установки (не tmpfs: fsync настоящий).
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 LADDER="1000000 10000000"; LOGS="none file kv raft"; REPEATS=3; BATCH=100000; ROUNDS=3
 OUT="$BB/.work/stress/vjournal.txt"

@@ -8,7 +8,10 @@
 # определения RobustParallel в стиле MPI: rank 0 раздаёт работу, ранги
 # 1..size-1 считают. Размер мира — внешняя переменная ROBUST_SIZE.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 MOD=Robust_devParallel
 MARKS=proc

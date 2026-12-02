@@ -42,7 +42,10 @@
 # Перед прогоном нужна собранная установка: tools/build64.sh --no-help.
 # Сам сценарий компилирует Actor_devCluster с зависимостями в установку.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 RUNS=20
 QUICK=0

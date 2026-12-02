@@ -12,7 +12,10 @@
 # LIFE ключ=значение ...; память — /usr/bin/time -f %M (КБ), если он есть.
 # Перед запуском — tools/build64.sh.
 set -eu
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 G=16; K=6; PER=16; SEED=2; WARM=100; STEPS=400
 while [ $# -gt 0 ]; do

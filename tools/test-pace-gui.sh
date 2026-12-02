@@ -11,7 +11,10 @@
 # Всё идёт в своём сетевом пространстве (unshare -rmn); DISPLAY пользователя не используется.
 # Нет gtk4-broadwayd — SKIP.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 TMO=60
 # Пороги (десятые доли: fps_x10 450 = 45 кадров/с).

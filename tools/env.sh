@@ -41,7 +41,10 @@ set_kernel() {
 	INTERP="$INSTALL/blackbox-console"
 	export BB_KERNEL
 }
-set_kernel "${BB_KERNEL:-std}"
+# Сценарии на задачах и акторах ставят BB_KERNEL_DEFAULT=active до подключения
+# env.sh и зовут need_active: без явного выбора берут active, а явный
+# `--kernel std` отклоняют с подсказкой.
+set_kernel "${BB_KERNEL:-${BB_KERNEL_DEFAULT:-std}}"
 
 # Ключи выбора ядра: --kernel std|active, --kernel=std|active, --active.
 # env.sh подключают точкой без аргументов, поэтому позиционные параметры —
@@ -107,3 +110,9 @@ require_chain_librarian() {
 	fi
 }
 if [ "$BB_KERNEL" = active ]; then require_chain_librarian; fi
+need_active() {
+	if [ "$BB_KERNEL" != active ]; then
+		echo "$(basename "$0"): задачи, акторы и примеры на них собираются только ядром active — запустите с --active (или --kernel active)" >&2
+		exit 2
+	fi
+}

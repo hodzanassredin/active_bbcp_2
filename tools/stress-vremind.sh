@@ -10,7 +10,10 @@
 # Строки "STRESS mode=vremind …" — в .work/stress/vremind.txt. Файл
 # хранилища — в каталоге установки (не tmpfs).
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 LADDER="100000 1000000"; STORES="mem file"; SPREAD=10000; BUCKET=1000; AHEAD=2
 OUT="$BB/.work/stress/vremind.txt"

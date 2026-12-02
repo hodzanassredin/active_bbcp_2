@@ -24,9 +24,9 @@ MODULE Obx_devCity;
 		Ints = POINTER TO ARRAY OF INTEGER;
 
 	VAR
-		rst, rsince, rloc, rday, rleg, rcls, rmove, rdis: Ints;	(* эталон *)
+		rst-, rsince-, rloc-, rday-, rleg-, rcls, rmove, rdis: Ints;	(* эталон *)
 		cntN, cntI: Ints;
-		rS, rE, rI, rR: Ints;	(* ряды эталона по часам *)
+		rS-, rE-, rI-, rR-: Ints;	(* ряды эталона по часам *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
 		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
@@ -77,12 +77,13 @@ MODULE Obx_devCity;
 		END
 	END NextAt;
 
-	PROCEDURE RefInit;
+	PROCEDURE RefInit*;
+	(** Эталон: начальное состояние жителей мира ObxCity (и синтетического, и «карта»). *)
 		VAR i, n: INTEGER;
 	BEGIN
 		n := City.pop;
 		NEW(rst, n); NEW(rsince, n); NEW(rloc, n); NEW(rday, n); NEW(rleg, n); NEW(rcls, n); NEW(rmove, n); NEW(rdis, n);
-		NEW(cntN, 4 * City.nd * (City.pd DIV 3)); NEW(cntI, LEN(cntN^));
+		NEW(cntN, City.nplaces); NEW(cntI, LEN(cntN^));
 		NEW(rS, City.days * 24); NEW(rE, City.days * 24); NEW(rI, City.days * 24); NEW(rR, City.days * 24);
 		FOR i := 0 TO n - 1 DO
 			rcls[i] := City.Class(i); rday[i] := 0; rleg[i] := 0; rsince[i] := 0;
@@ -92,7 +93,8 @@ MODULE Obx_devCity;
 		END
 	END RefInit;
 
-	PROCEDURE RefHour (t: INTEGER);
+	PROCEDURE RefHour* (t: INTEGER);
+	(** Эталон: час t простым счётом, без акторов и писем. *)
 		VAR i, h, k, p: INTEGER; infect: Ints; c: ARRAY 4 OF INTEGER;
 	BEGIN
 		FOR i := 0 TO City.pop - 1 DO	(* фаза 1: сроки болезни и ноги распорядка *)
