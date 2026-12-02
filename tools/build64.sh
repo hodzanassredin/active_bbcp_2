@@ -91,9 +91,15 @@ echo "build64: компиляция подсистем:$subs"
 	# каждый — отдельным CompileThis. Примеры друг друга не импортируют.
 	case " $subs " in
 	*" Obx "*)
+		# Порядок: цепочка ObxTraffic* импортирует друг друга (Map, затем Traffic, затем Traffic*), а glob алфавитный и ставит
+		# Traffic.cp раньше TrafficMap.cp; поэтому сначала модули, от которых зависят остальные, затем всё прочее.
+		for b in TrafficMap TrafficBld TrafficDem Traffic; do
+			[ -f "$BB/Obx/Mod64/$b.cp" ] && echo "DevCompiler64.CompileThis Obx$b"
+		done
 		for f in "$BB"/Obx/Mod64/*.cp; do
 			[ -f "$f" ] || continue
 			b=$(basename "$f" .cp)
+			case "$b" in TrafficMap|TrafficBld|TrafficDem|Traffic) continue ;; esac
 			echo "DevCompiler64.CompileThis Obx$b"
 		done
 		;;

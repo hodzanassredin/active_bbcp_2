@@ -7,7 +7,7 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, T := ObxTraffic;
+	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 
@@ -52,6 +52,66 @@ MODULE Obx_devTraffic;
 		UnitAssert.True(Map.ne >= Map.nn, "рёбер не меньше перекрёстков");
 		UnitAssert.EqualInt(Map.nn + 1, LEN(Map.first^), "таблица исходящих рёбер")
 	END TestMapLoaded;
+
+	PROCEDURE TestBldLoaded*;
+	(* Здания Калуги читаются: десятки тысяч, виды 0..3, высота и контуры в границах карты, контур не меньше трёх вершин. *)
+		VAR res, i, k, f, bad, kinds: INTEGER;
+	BEGIN
+		Bld.Load(Bld.defPath, res);
+		UnitAssert.EqualInt(Bld.ok, res, "файл зданий прочитан");
+		UnitAssert.True((Bld.nb > 20000) & (Bld.nb < 60000), "зданий от 20 до 60 тысяч");
+		bad := 0; kinds := 0;
+		FOR i := 0 TO Bld.nb - 1 DO
+			IF (Bld.bkind[i] < 0) OR (Bld.bkind[i] > 3) OR (Bld.bh[i] < 1) OR (Bld.bn[i] < 3) THEN INC(bad) END;
+			IF Bld.bkind[i] = 0 THEN INC(kinds) END;
+			IF (Bld.bx[i] >= Bld.mapW) OR (Bld.by[i] >= Bld.mapH) THEN INC(bad) END;	(* центр внутри карты: по нему считаются ячейки *)
+			f := Bld.bv[i];
+			FOR k := 0 TO Bld.bn[i] - 1 DO
+				IF (Bld.vx[f + k] > Bld.mapW + 200) OR (Bld.vy[f + k] > Bld.mapH + 200) THEN INC(bad) END	(* контур может выходить за рамку на ширину дома *)
+			END
+		END;
+		UnitAssert.EqualInt(0, bad, "вид, высота, центры и контуры в границах");
+		UnitAssert.True(kinds > Bld.nb DIV 2, "большинство зданий жилые")
+	END TestBldLoaded;
+
+	PROCEDURE TestDemLoaded*;
+	(* Рельеф Калуги читается; шаг 40 м, перепад больше ста метров (долина Оки и овраги), высоты считаются от минимума. *)
+		VAR res, i, lo, hi: INTEGER;
+	BEGIN
+		Dem.Load(Dem.defPath, res);
+		UnitAssert.EqualInt(Dem.ok, res, "файл рельефа прочитан");
+		UnitAssert.EqualInt(40, Dem.step, "шаг сетки 40 м");
+		UnitAssert.True((Dem.cols > 500) & (Dem.rows > 400), "сетка покрывает рамку Калуги");
+		lo := MAX(INTEGER); hi := MIN(INTEGER);
+		FOR i := 0 TO Dem.cols * Dem.rows - 1 DO
+			IF Dem.hdm[i] < lo THEN lo := Dem.hdm[i] END;
+			IF Dem.hdm[i] > hi THEN hi := Dem.hdm[i] END
+		END;
+		UnitAssert.EqualInt(0, lo, "минимум карты — ноль");
+		UnitAssert.True((hi > 1000) & (hi < 3000), "перепад от 100 до 300 м")
+	END TestDemLoaded;
+
+	PROCEDURE TestDemSeating*;
+	(* GroundAt в узлах равна высоте узла, внутри клетки не выходит за её углы, за краем прижимается к краю. *)
+		VAR res, i, j, k: INTEGER; x, y, h, lo, hi, st: REAL; bad: INTEGER;
+	BEGIN
+		Dem.Load(Dem.defPath, res); UnitAssert.EqualInt(Dem.ok, res, "файл рельефа прочитан");
+		st := Dem.step; bad := 0;
+		FOR k := 0 TO 999 DO
+			i := (k * 37) MOD (Dem.cols - 1); j := (k * 91) MOD (Dem.rows - 1);
+			h := Dem.GroundAt(i * st, j * st);
+			IF ABS(h - Dem.Node(i, j)) > 0.01 THEN INC(bad) END;
+			x := (i + 0.3) * st; y := (j + 0.6) * st; h := Dem.GroundAt(x, y);
+			lo := Dem.Node(i, j); hi := lo;
+			IF Dem.Node(i + 1, j) < lo THEN lo := Dem.Node(i + 1, j) END; IF Dem.Node(i + 1, j) > hi THEN hi := Dem.Node(i + 1, j) END;
+			IF Dem.Node(i, j + 1) < lo THEN lo := Dem.Node(i, j + 1) END; IF Dem.Node(i, j + 1) > hi THEN hi := Dem.Node(i, j + 1) END;
+			IF Dem.Node(i + 1, j + 1) < lo THEN lo := Dem.Node(i + 1, j + 1) END; IF Dem.Node(i + 1, j + 1) > hi THEN hi := Dem.Node(i + 1, j + 1) END;
+			IF (h < lo - 0.01) OR (h > hi + 0.01) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "в узлах и внутри клеток высота согласована");
+		UnitAssert.True(ABS(Dem.GroundAt(-500, -500) - Dem.Node(0, 0)) < 0.01, "за юго-западным краем — угловая высота");
+		UnitAssert.True(ABS(Dem.GroundAt(1.0E6, 1.0E6) - Dem.Node(Dem.cols - 1, Dem.rows - 1)) < 0.5, "за северо-восточным краем — угловая высота")
+	END TestDemSeating;
 
 	PROCEDURE TestRouteConnected*;
 		VAR path: ARRAY 160 OF INTEGER; n, i, a, b, ok, tries: INTEGER; cur: INTEGER;

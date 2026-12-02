@@ -99,7 +99,7 @@ done
 # манифеста — из tools/tests.txt.
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
 ObxLife Obx_devLife Obx_devLifeFile ObxCity Obx_devCity Obx_devCityFile
-ObxTrafficMap ObxTraffic Obx_devTraffic
+ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTraffic Obx_devTraffic
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
 System_devUnloadCode System_devUnload

@@ -73,7 +73,7 @@ s0 = 2 м; v0 — предел скорости участка, умноженн
 
 ## Следствия
 
-- Новые модули: `ObxTrafficMap`, `ObxTraffic`, `ObxTrafficView` (`Obx/Mod64`), `Gl3dTraffic`, `Gl3dTrafficGui` (`Gl3d/Mod`);
+- Новые модули: `ObxTrafficMap`, `ObxTraffic`, `ObxTrafficBld`, `ObxTrafficDem`, `ObxTrafficView` (`Obx/Mod64`), `Gl3dTraffic`, `Gl3dTrafficGui` (`Gl3d/Mod`);
   тесты `Obx_devTraffic` (`tools/tests.txt`, `tools/test32.sh`); скрипты `tools/test-traffic-gui.sh`, `tools/test-traffic3d.sh`,
   `tools/traffic-osm-fetch.py`. Файл `Obx/Rsrc/Traffic/kaluga.tmap` в репозитории; данные © OpenStreetMap contributors, ODbL.
 - `Gl3dWin.wheel`, `Gl3dSdl.EV_WHEEL`.
@@ -87,9 +87,32 @@ s0 = 2 м; v0 — предел скорости участка, умноженн
   не измерена.
 - Пересчёт маршрута на каждом перекрёстке по свежим стоимостям (сейчас раз в 60 с).
 
+## Дополнение: здания и рельеф (02.12.2026)
+
+- **Здания.** `Obx/Rsrc/Traffic/kaluga.bld` (формат BLD1, `tools/traffic-osm-fetch.py --buildings`): тот же источник, зеркало и
+  рамка, что у карты жителей (ADR 0066), поэтому центр здания, номер пути OSM и порядок ячеек 500 м совпадают, и житель потом
+  сможет жить в этом доме. Контуры упрощены (Дуглас-Пекер 0,6 м), координаты и высоты целыми: запись 11 байт плюс 4 байта на
+  вершину; 30 773 здания, 158 855 вершин, 974 КБ. Виды те же, что у `ObxCityMap`: жилые, работа, школы и сады, магазины;
+  прочие виды (`yes`, гаражи, сараи, стройки) не берутся. Высота: `height`, иначе `building:levels` × 3 м + 1 м крыши, иначе по
+  виду (apartments 5 этажей, residential 3, dormitory 5, прочие 2) — выбор принят как грубая оценка, этажность Калуги в OSM
+  заполнена не везде. Один статический буфер вершин, порядок по ячейкам 500 м, рисуются ячейки ближе 1,5 км + 1,2 × высота камеры.
+- **Рельеф.** `Obx/Rsrc/Traffic/kaluga.dem` (формат DEM1, `tools/traffic-dem-fetch.py`): Copernicus DEM GLO-30 (30 м, цифровая
+  модель поверхности), плитка `N54_00_E036_00` из открытого бакета AWS `copernicus-dem-30m` без ключей; билинейная выборка в
+  сетку 40 м по рамке Калуги в той же проекции, что граф дорог; int16 в дециметрах: 550 x 443 узла, 487 КБ, высоты 112,6-253,9 м
+  (перепад 141 м). Модель поверхности — с кронами и крышами, поэтому высоты в городе завышены на единицы метров; при шаге 40 м
+  это не видно. Поверхность — сетка треугольников (клетка делится диагональю), нормаль грани шейдер берёт по производным, цвет по
+  высоте. Дороги режутся на куски по 25 м и сажаются на рельеф по вершинам, машины и лампы — по `GroundAt`, здание стоит на
+  самой низкой земле под контуром. Вертикальный масштаб 1:1, клавиша V — ×3 (шейдер умножает высоту статических вершин, динамика
+  считается на процессоре).
+  Лицензия: Copernicus DEM, использование свободное с указанием источника: «Produced using Copernicus WorldDEM-30 © DLR e.V.
+  2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved».
+- Отвергнуто: SRTM 1" (запасной путь, нужны ключи или зеркало); рельеф шагом 80 м (дороги и здания не садятся на склоны оврагов);
+  отдельный буфер на каждое здание (десятки тысяч вызовов отрисовки).
+
 ## Источники
 
 - Treiber M., Hennecke A., Helbing D. Congested traffic states in empirical observations and microscopic simulations // Phys.
   Rev. E 62, 1805 (2000): модель и параметры.
 - OpenStreetMap, Overpass API (зеркало maps.mail.ru), 02.12.2026; © OpenStreetMap contributors, ODbL.
+- Copernicus DEM GLO-30, https://spacedata.copernicus.eu/collections/copernicus-digital-elevation-model, бакет `copernicus-dem-30m`, 02.12.2026.
 - ADR 0066 (карта Калуги), 0068 (привязки Gl3d), 0069 (исполнитель ActorV в окне).
