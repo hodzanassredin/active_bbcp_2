@@ -1897,7 +1897,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 	(* Аргументы уже лежат на стеке cdecl-порядком ([rsp] = arg1, слоты по 8 байт).
 	   SysVPreCall: сохраняет rsp в r12, выравнивает rsp по 16, копирует хвост
 	   (аргументы за 6 регистровыми) вниз, грузит arg1..6 в rdi,rsi,rdx,rcx,r8,r9,
-	   AL := 0 (variadic). ExternalPostCall: mov rsp, r12; pop r12 (чистит всё). *)
+	   вещественные — в xmm0..7, AL := число xmm (variadic). ExternalPostCall: mov rsp, r12; pop r12 (чистит всё). *)
 
 	PROCEDURE BeginCCall*;	(* вызывается из CPVamd64 для ccall через proc-переменную *)
 	BEGIN
@@ -1935,13 +1935,21 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 		RETURN n
 	END CCallSlots;
 
+	PROCEDURE RegDisp (m, d: INTEGER);	(* ModRM с базой r12 (SIB 24H) и смещением d: disp8, если влезает, иначе disp32 *)
+	BEGIN
+		IF d < 128 THEN GenB(m); GenB(24H); GenB(d)
+		ELSE GenB(m + 40H); GenB(24H); GenD(d)
+		END
+	END RegDisp;
+
 	PROCEDURE SysVPreCall (proc: DevCPT.Object; typ: DevCPT.Struct; nslots: INTEGER);
-		VAR p: DevCPT.Object; i, src, t2, gi, fi, nstk, psz, slot, si: INTEGER;
+		VAR p: DevCPT.Object; i, src, t2, gi, fi, nstk, psz, slot, si, m: INTEGER;
 			cls: ARRAY 64 OF INTEGER;	(* 0=GP 1=xmm 2=stack *)
+			p1: ARRAY 64 OF BOOLEAN;	(* слот xmm — Real32 (movss), иначе Real64 (movsd) *)
 	BEGIN
 		IF proc # NIL THEN p := proc.link ELSE p := typ.link END;
 		gi := 0; fi := 0; slot := 0;
-		WHILE p # NIL DO	(* классификация слотов: real64 -> xmm, int -> GP, остальное -> стек *)
+		WHILE p # NIL DO	(* классификация слотов: real32/real64 -> xmm, int -> GP, остальное -> стек *)
 			IF p.mode = VarPar THEN
 				IF (p.typ.comp = DynArr) & ~p.typ.untagged THEN psz := p.typ.n + 1
 				ELSIF (p.typ.comp = Record) & ~p.typ.untagged THEN psz := 2
@@ -1952,7 +1960,9 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 			END;
 			i := 0;
 			WHILE (i < psz) & (slot < 64) DO
-				IF (p.mode # VarPar) & (psz = 1) & (p.typ.form = Real64) & (fi < 8) THEN cls[slot] := 1; INC(fi)
+				p1[slot] := p.typ.form = Real32;
+				IF (p.mode # VarPar) & (psz = 1) & (p.typ.form IN {Real32, Real64}) THEN
+					IF fi < 8 THEN cls[slot] := 1; INC(fi) ELSE cls[slot] := 2 END	(* девятый и далее — на стек, не в целые регистры *)
 				ELSIF gi < 6 THEN cls[slot] := 0; INC(gi)
 				ELSE cls[slot] := 2
 				END;
@@ -1986,22 +1996,27 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 			src := 8 + i * 8;
 			IF cls[i] = 0 THEN
 				CASE gi OF
-				| 0: GenB(49H); GenB(8BH); GenB(7CH); GenB(24H)	(* mov rdi, [r12+d8] *)
-				| 1: GenB(49H); GenB(8BH); GenB(74H); GenB(24H)	(* mov rsi, [r12+d8] *)
-				| 2: GenB(49H); GenB(8BH); GenB(54H); GenB(24H)	(* mov rdx, [r12+d8] *)
-				| 3: GenB(49H); GenB(8BH); GenB(4CH); GenB(24H)	(* mov rcx, [r12+d8] *)
-				| 4: GenB(4DH); GenB(8BH); GenB(44H); GenB(24H)	(* mov r8, [r12+d8] *)
-				| 5: GenB(4DH); GenB(8BH); GenB(4CH); GenB(24H)	(* mov r9, [r12+d8] *)
+				| 0: GenB(49H); GenB(8BH); m := 7CH	(* mov rdi, [r12+d] *)
+				| 1: GenB(49H); GenB(8BH); m := 74H	(* mov rsi, [r12+d] *)
+				| 2: GenB(49H); GenB(8BH); m := 54H	(* mov rdx, [r12+d] *)
+				| 3: GenB(49H); GenB(8BH); m := 4CH	(* mov rcx, [r12+d] *)
+				| 4: GenB(4DH); GenB(8BH); m := 44H	(* mov r8, [r12+d] *)
+				| 5: GenB(4DH); GenB(8BH); m := 4CH	(* mov r9, [r12+d] *)
 				END;
-				GenB(src);	(* disp8: 8..48 *)
+				RegDisp(m, src);
 				INC(gi)
 			ELSIF cls[i] = 1 THEN
-				GenB(0F2H); GenB(49H); GenB(0FH); GenB(10H); GenB(44H + fi * 8); GenB(24H); GenB(src);	(* movsd xmmF, [r12+d8] *)
+				(* SysV: float и double — младшие 4 / 8 байт слота идут в xmmN (movss / movsd); слот Real32 на
+				   машстеке — 8 байт, число в младших четырёх (fstp dword [rsp]) *)
+				IF p1[i] THEN GenB(0F3H) ELSE GenB(0F2H) END;
+				GenB(49H); GenB(0FH); GenB(10H); RegDisp(44H + fi * 8, src);
 				INC(fi)
 			END;
 			INC(i)
 		END;
-		GenB(31H); GenB(0C0H)	(* xor eax, eax: AL = 0 vector regs для variadic *)
+		IF fi = 0 THEN GenB(31H); GenB(0C0H)	(* xor eax, eax *)
+		ELSE GenB(0B8H); GenD(fi)	(* mov eax, fi *)
+		END	(* AL = число xmm-регистров с аргументами: так вызываемый variadic (printf) знает, сколько сохранять *)
 	END SysVPreCall;
 
 	PROCEDURE Ms64PreCall (proc: DevCPT.Object; typ: DevCPT.Struct; nslots: INTEGER);
