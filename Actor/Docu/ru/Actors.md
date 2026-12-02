@@ -3165,3 +3165,28 @@ e.celsius := 21; ok := VS.Publish(s, e);
 - В кластере поток живёт у владельца корзины своего ключа; письма ему и от него идут кадрами.
 
 Проверки: `Actor_devVStream` (тесты, порчи `VSTREAM_MUT`), `Actor_devVStream.Bench` (measurements §31.4).
+
+### 19.5. Окна по ключу `ActorVWindow` (как Flink)
+
+ADR 0057. Ключ — виртуальный актор, окна — запись `Windows` в его состоянии.
+
+```
+TYPE Counter = RECORD (VG.State) w: VW.Windows END;
+
+PROCEDURE (VAR s: Counter) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
+BEGIN
+	WITH m: Ev DO
+		IF s.w.size = 0 THEN VW.Init(s.w, 300, 100) END;	(* окно 300 мс, шаг 100 *)
+		ok := VW.Add(s.w, m.t, 1); ok := VW.Arm(s.w, self, 1)	(* напоминание № 1 на конец окна *)
+	| m: VR.Reminder DO n := VW.Due(s.w, self, sink, 1)	(* окна — письмами VW.Result в sink *)
+	ELSE
+	END
+END Handle;
+```
+
+- `size = slide` — окна встык, `size > slide` — скользящие. Пустые окна не уходят.
+- Событие уже ушедшего окна попадает в `late`, событие дальше кольца (32 доли) — в `overflow`.
+- Контрольная точка — `VG.Checkpoint`. После падения окно уходит хотя бы раз, поэтому приёмник
+  отсекает повтор по `(key, end)`.
+
+Проверки: `Actor_devVWindow` (тесты, порчи `VWIN_MUT`), `Actor_devVWindow.Bench` (measurements §31.5).
