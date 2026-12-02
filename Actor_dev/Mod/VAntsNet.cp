@@ -529,6 +529,22 @@ MODULE Actor_devVAntsNet;
 		INC(tFlush, Services.Ticks() - t0)	(* журнал и снимки — потом письма на провод *)
 	END Pass;
 
+	PROCEDURE Warm;
+	(* Разогрев таблиц: по ячейке на каждого муравья на этом узле — все, какие прогон когда-либо
+	   создаст (ячейка ушедшего остаётся, ключ муравья на узле один). Первый приход чужого муравья
+	   создаёт ячейку, и таблица ключей ActorVGrain (каталог, номера кусков, плиты ActorV) на
+	   пике растёт посреди счёта: выделения, число и момент которых зависят от порядка приходов.
+	   Пустая ячейка (flags = 0) в счёт и в аудит не входит; Resume ей — пустая операция. *)
+		VAR a, j: INTEGER; id: VG.Id; rm: Resume; ok: BOOLEAN;
+	BEGIN
+		rm.tag := 0; j := 0;
+		FOR a := 0 TO ants - 1 DO
+			IF Home(a, idx, id) THEN ok := VG.Tell(id, rm) END;
+			INC(j); IF j = 5000 THEN j := 0; Pass(0) END
+		END;
+		FOR j := 1 TO 30 DO Pass(1) END
+	END Warm;
+
 	PROCEDURE Start;
 	(* каждому своему муравью — первый ход; пачками *)
 		VAR a, j, z: INTEGER; g: Go; id: VG.Id; ok: BOOLEAN;
@@ -538,6 +554,7 @@ MODULE Actor_devVAntsNet;
 			IF (a # idx) & Home(ants + idx, a * (zones DIV n), id) THEN ok := VG.Tell(id, g) END
 		END;
 		FOR j := 1 TO 30 DO Pass(1) END;
+		IF ~fail THEN Warm END;
 		g.round := 0; a := idx; j := 0;
 		IF fail THEN
 			FOR a := 0 TO ants - 1 DO
