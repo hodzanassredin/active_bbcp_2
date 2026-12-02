@@ -1029,12 +1029,34 @@ MODULE Gl3dTraffic;
 		IF speedLevel = 0 THEN debt := 0 END;
 		IF allowStep & (debt >= StepSec) & T.Idle() THEN
 			T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+			IF T.driver # NIL THEN
+				IF ~T.driver() THEN RETURN FALSE END	(* граница часа жителей идёт письмами: шаг позже, долг не списан *)
+			ELSE T.Launch
+			END;
 			debt := debt - StepSec; INC(stepsN);
-			IF T.driver # NIL THEN T.driver ELSE T.Launch END;
 			RETURN TRUE
 		END;
 		RETURN FALSE
 	END Sim;
+
+	PROCEDURE SimBlocking* (dt: REAL; budgetMs: INTEGER);
+	(** То же для консольного цикла (не из обработчика ActorV): долг dt * множитель отсчитывается блокирующими шагами T.Step подряд, не
+		дольше budgetMs мс (остаток долга — на следующий кадр; не больше 2 с модельного времени). Под x1 один модельный шаг (0,25 с)
+		набегает за 250 мс реального времени, а не каждый кадр. **)
+		VAR t0: LONGINT;
+	BEGIN
+		debt := debt + dt * Mult();
+		IF debt > 2.0 THEN debt := 2.0 END;
+		IF speedLevel = 0 THEN debt := 0 END;
+		IF debt >= StepSec THEN
+			T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+			t0 := Win.Ticks();
+			WHILE (debt >= StepSec) & (Win.Ms(Win.Ticks() - t0) < budgetMs) DO
+				IF T.boundary # NIL THEN T.boundary END;
+				T.Step; debt := debt - StepSec; INC(stepsN)
+			END
+		END
+	END SimBlocking;
 
 	PROCEDURE WaitMs* (): INTEGER;
 	(** Через сколько мс долг дорастёт до шага (1 — мир ещё считает или шаг сейчас; не больше 1000; пауза — 1000). **)
@@ -1127,6 +1149,26 @@ MODULE Gl3dTraffic;
 
 	(* --- команды консольной версии ------------------------------------------------------------- *)
 
+	PROCEDURE Pace*;
+	(** Проверка хода времени (tools/test-traffic-pace.sh, окно без экрана): 10 с реального при x1 и 10 с при x10, печатает пройденные
+		модельные секунды и часы HUD. Ждём: x1 — 10 +- 0,5 с, x10 — 100 +- 5 с. **)
+		VAR t0, t1, start: LONGINT; dt: REAL; res, lev, k0, k1: INTEGER;
+	BEGIN
+		T.Init(300, 1, res); ASSERT(res = 0, 100);
+		IF ~Open("Gl3dTraffic pace", FALSE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
+		FOR lev := 1 TO 2 DO
+			speedLevel := lev; debt := 0; k0 := T.tick; t0 := Win.Ticks(); start := t0;
+			WHILE Win.Ms(t0 - start) < 10000 DO
+				t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
+				SimBlocking(dt, 10); Step(dt, FALSE, FALSE)
+			END;
+			k1 := T.tick;
+			Log.String("Pace x"); Log.Int(SHORT(ENTIER(Mult()))); Log.String(" model_ms "); Log.Int((k1 - k0) * 250);
+			Log.String(" real_ms "); Log.Int(SHORT(ENTIER(Win.Ms(t0 - start)))); Log.String(" clock_min_x100 "); Log.Int(SHORT(ENTIER(clockMin * 100))); Log.Ln
+		END;
+		Close
+	END Pace;
+
 	PROCEDURE Run*;
 		VAR t0, t1: LONGINT; dt: REAL; res: INTEGER;
 	BEGIN
@@ -1136,7 +1178,7 @@ MODULE Gl3dTraffic;
 		t0 := Win.Ticks();
 		WHILE ~Win.quit DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
-			T.Step; Step(dt, TRUE, FALSE)
+			SimBlocking(dt, 10); Step(dt, TRUE, FALSE)
 		END;
 		Close
 	END Run;
@@ -1157,7 +1199,7 @@ MODULE Gl3dTraffic;
 		t0 := Win.Ticks(); start := t0; last := 0;
 		WHILE ~Win.quit & (Win.Ms(t0 - start) < 30000) DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
-			T.Step; Step(dt, TRUE, FALSE);
+			SimBlocking(dt, 10); Step(dt, TRUE, FALSE);
 			IF Win.Ms(t0 - start) >= (last + 1) * 3000 THEN
 				INC(last); Log.String("Listen t="); Log.Int(last * 3); Log.String(" машин "); Log.Int(aN);
 				Log.String(" ближайшая "); Log.Int(SHORT(ENTIER(Aud.Nearest()))); Log.String(" м, мотор "); Log.Int(SHORT(ENTIER(Aud.Engine() * 100)));

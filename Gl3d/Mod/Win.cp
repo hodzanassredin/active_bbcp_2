@@ -5,7 +5,7 @@ MODULE Gl3dWin;
 	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
 **)
 
-	IMPORT SYSTEM, Sdl := Gl3dSdl, Log;
+	IMPORT Console, SYSTEM, Sdl := Gl3dSdl, Log;
 
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
@@ -25,13 +25,16 @@ MODULE Gl3dWin;
 	BEGIN
 		t := Sdl.GetError(); i := 0;
 		IF t # NIL THEN WHILE (i < 255) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END;
-		s[i] := 0X; Log.String("SDL: " + s); Log.Ln
+		s[i] := 0X; Log.String("SDL: " + s); Log.Ln; Console.WriteStr("SDL: " + s); Console.WriteLn
 	END SdlError;
 
 	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
-		VAR r: INTEGER; t: ARRAY 128 OF SHORTCHAR;
+		VAR r: INTEGER; t, hn, hv: ARRAY 128 OF SHORTCHAR;
 	BEGIN
 		t := SHORT(title$);
+		(* GL-контекст SDL через EGL: GTK4 в том же процессе (окно BlackBox) держит свой GL-контекст, и GLX-контекст SDL не становился текущим
+			(BadAccess, «нет окна SDL/OpenGL»). Переменная SDL_VIDEO_X11_FORCE_EGL=0 в окружении отключает (подсказка её не перебивает). *)
+		hn := "SDL_VIDEO_X11_FORCE_EGL"; hv := "1"; r := Sdl.SetHint(hn, hv);
 		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlError; RETURN FALSE END;
 		r := Sdl.GL_SetAttribute(Sdl.GL_DOUBLEBUFFER, 1);
 		r := Sdl.GL_SetAttribute(Sdl.GL_DEPTH_SIZE, 24);
