@@ -14,6 +14,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	CONST
 		INIT_VIDEO* = 20H; INIT_EVENTS* = 4000H;
 		WINDOW_OPENGL* = 2; WINDOW_SHOWN* = 4; WINDOW_RESIZABLE* = 20H;
+		WINDOW_FULLSCREEN_DESKTOP* = 1001H;	(* SDL_WINDOW_FULLSCREEN_DESKTOP: на весь экран без смены режима *)
 		WINDOWPOS_UNDEFINED* = 1FFF0000H;
 		(* SDL_GLattr *)
 		GL_DOUBLEBUFFER* = 5; GL_DEPTH_SIZE* = 6; GL_MULTISAMPLEBUFFERS* = 13; GL_MULTISAMPLESAMPLES* = 14;
@@ -21,11 +22,11 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 		GL_CONTEXT_PROFILE_CORE* = 1; GL_CONTEXT_PROFILE_COMPATIBILITY* = 2;
 		(* SDL_EventType *)
 		EV_QUIT* = 100H; EV_KEYDOWN* = 300H; EV_KEYUP* = 301H; EV_WHEEL* = 403H;
-		EV_WINDOW* = 200H; EV_MOUSEDOWN* = 401H; EV_MOUSEUP* = 402H; WIN_FOCUS_LOST* = 13;
+		EV_WINDOW* = 200H; EV_MOUSEDOWN* = 401H; EV_MOUSEUP* = 402H; WIN_FOCUS_LOST* = 13; WIN_SIZE_CHANGED* = 6;
 		EventSize* = 56;
 		(* SDL_Scancode *)
 		SC_A* = 4; SC_D* = 7; SC_E* = 8; SC_M* = 16; SC_P* = 19; SC_Q* = 20; SC_S* = 22; SC_W* = 26;
-		SC_ESCAPE* = 41; SC_SPACE* = 44; SC_LSHIFT* = 225; SC_F10* = 67;
+		SC_ESCAPE* = 41; SC_SPACE* = 44; SC_LSHIFT* = 225; SC_F10* = 67; SC_F1* = 58; SC_F11* = 68;
 		(* SDL_BUTTON_LMASK, SDL_BUTTON_RMASK *)
 		BUTTON_LMASK* = 1; BUTTON_RMASK* = 4;
 
@@ -40,6 +41,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	PROCEDURE [ccall] GetError* ["SDL_GetError"] (): Text;
 	PROCEDURE [ccall] CreateWindow* ["SDL_CreateWindow"] (IN title: ARRAY [untagged] OF SHORTCHAR;
 		x, y, w, h, flags: INTEGER): Handle;
+	PROCEDURE [ccall] SetWindowFullscreen* ["SDL_SetWindowFullscreen"] (win: Handle; flags: INTEGER): INTEGER;
 	PROCEDURE [ccall] RaiseWindow* ["SDL_RaiseWindow"] (win: Handle);
 	PROCEDURE [ccall] DestroyWindow* ["SDL_DestroyWindow"] (win: Handle);
 	PROCEDURE [ccall] SetWindowTitle* ["SDL_SetWindowTitle"] (win: Handle; IN title: ARRAY [untagged] OF SHORTCHAR);

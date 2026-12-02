@@ -10,6 +10,7 @@ MODULE Gl3dWin;
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
 		width-, height-: INTEGER;
+		fullscreen-: BOOLEAN;	(* окно на весь экран (Fullscreen) *)
 		quit-: BOOLEAN;	(* закрыто окно, F10 или (escExit) Esc *)
 		down: ARRAY 512 OF BOOLEAN;	(* свои нажатия по KEYDOWN/KEYUP: массив SDL_GetKeyboardState не нужен *)
 		rightHeld-: BOOLEAN;	(* правая кнопка мыши зажата: на это время мышь захвачена (Poll) *)
@@ -50,9 +51,20 @@ MODULE Gl3dWin;
 		freq := Sdl.GetPerformanceFrequency();
 		Sdl.RaiseWindow(win);
 		FOR r := 0 TO 511 DO down[r] := FALSE END; rightHeld := FALSE; r := Sdl.SetRelativeMouseMode(0);
-		quit := FALSE; escExit := TRUE;
+		quit := FALSE; escExit := TRUE; fullscreen := FALSE;
 		RETURN TRUE
 	END Open;
+
+	PROCEDURE Fullscreen* (on: BOOLEAN);
+	(** Окно на весь экран (SDL_WINDOW_FULLSCREEN_DESKTOP: размер рабочего стола, режим не меняется) или обратно в окно; width и height
+		обновляются сразу и ещё раз по событию смены размера в Poll — вызывающий строит вьюпорт и проекцию по ним на каждом кадре. **)
+		VAR r: INTEGER;
+	BEGIN
+		IF win = 0 THEN RETURN END;
+		IF on THEN r := Sdl.SetWindowFullscreen(win, Sdl.WINDOW_FULLSCREEN_DESKTOP) ELSE r := Sdl.SetWindowFullscreen(win, 0) END;
+		IF r = 0 THEN fullscreen := on END;
+		Sdl.GL_GetDrawableSize(win, width, height)
+	END Fullscreen;
 
 	PROCEDURE Close*;
 	BEGIN
@@ -101,7 +113,8 @@ MODULE Gl3dWin;
 				IF b = 3 THEN rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0) END
 			ELSIF type = Sdl.EV_WINDOW THEN
 				SYSTEM.GET(SYSTEM.ADR(ev) + 12, b);	(* SDL_WindowEvent.event *)
-				IF b = Sdl.WIN_FOCUS_LOST THEN
+				IF b = Sdl.WIN_SIZE_CHANGED THEN Sdl.GL_GetDrawableSize(win, width, height)
+				ELSIF b = Sdl.WIN_FOCUS_LOST THEN
 					FOR i := 0 TO 511 DO down[i] := FALSE END; rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0)
 				END
 			END
