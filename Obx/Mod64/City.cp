@@ -799,24 +799,33 @@ MODULE ObxCity;
 		VAR s, e, i, r: INTEGER;
 	BEGIN
 		Counts(s, e, i, r);
-		Say("день ", day); Say(": S ", s); Say(" E ", e); Say(" I ", i); Say(" R ", r); Console.WriteLn
+		Say("сутки ", day); Say(": S ", s); Say(" E ", e); Say(" I ", i); Say(" R ", r); Console.WriteLn
 	END Line;
 
-	PROCEDURE Do*;
+	PROCEDURE Epidemic (closeDay: INTEGER; table: BOOLEAN);
+	(* Сто суток города 4 x 4 районов по 144 жителя; с суток closeDay школы и работы закрыты (меньше 0 — нет). *)
 		VAR res, n, d, peak, peakDay, s, e, i, r: INTEGER;
 	BEGIN
 		Init(4, 144, 3, 6, 2, 100, res); ASSERT(res = VG.ok, 100);
-		Say("жителей: ", pop); Console.WriteLn;
 		peak := 0; peakDay := 0;
 		FOR d := 0 TO 99 DO
+			IF d = closeDay THEN Close({kSchool, kWork}) END;
 			n := Run(d * 24 + 23);
 			Counts(s, e, i, r);
 			IF i > peak THEN peak := i; peakDay := d END;
-			IF d MOD 10 = 9 THEN Line(d + 1) END
+			IF table & (d MOD 10 = 9) THEN Line(d + 1) END
 		END;
-		Say("наибольше заразных: ", peak); Say(" на сутках ", peakDay + 1); Console.WriteLn;
+		Say("наибольшее число заразных: ", peak); Say(" на сутках ", peakDay + 1); Say(", переболело ", r); Console.WriteLn
+	END Epidemic;
+
+	PROCEDURE Do*;
+	BEGIN
+		Say("жителей: ", 4 * 4 * 144); Console.WriteLn;
+		Epidemic(-1, TRUE);
 		Say("писем: ", sent); Say(", отказов: ", refused); Console.WriteLn;
-		Say("выгрузок жителей: ", persons.passivations); Say(", подъёмов: ", persons.loads); Console.WriteLn
+		Say("выгрузок жителей: ", persons.passivations); Say(", подъёмов: ", persons.loads); Console.WriteLn;
+		Console.WriteStr("школы и работы закрыты с 15 суток"); Console.WriteLn;
+		Epidemic(15, FALSE)
 	END Do;
 
 BEGIN

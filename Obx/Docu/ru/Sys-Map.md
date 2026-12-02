@@ -59,6 +59,7 @@
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../../Mod64/Cluster.cp)		счета в кластере: виртуальные акторы, сага перевода, потеря узла
 [ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../../Mod64/Ants.cp)		муравьи в кластере: стада — виртуальные акторы, переезд между узлами, миллион муравьёв
 [ObxLife](Life.md)  [docu](Life.md)/[sources](../../Mod64/Life.cp)		Particle Life: клетка поля — виртуальный актор, соседи обмениваются ореолом и перешедшими частицами письмами; окно ObxLifeView
+[ObxCity](City.md)  [docu](City.md)/[sources](../../Mod64/City.cp)		Город и эпидемия: места и жители — виртуальные акторы, распорядок — напоминания на модельных часах, суточные окна районов; окно ObxCityView
 [ObxBank0](Bank0.md)  [docu](Bank0.md)/[sources](../../Mod64/Bank0.cp)		учебник: действие и задача делают одну работу
 [ObxBank1](Bank1.md)  [docu](Bank1.md)/[sources](../../Mod64/Bank1.cp)		учебник: кассиры, Join, Sleep, отмена, группа
 [ObxBank2](Bank2.md)  [docu](Bank2.md)/[sources](../../Mod64/Bank2.cp)		учебник: ожидание денег без монитора и с монитором-объектом
