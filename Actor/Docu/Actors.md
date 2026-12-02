@@ -3044,6 +3044,11 @@ END
 - **Moving.** After a membership change, `Rebalance` passivates the keys of buckets that moved and
   sends their snapshots to the new owner (`TakeOut`/`PutIn`). The next letter activates the actor
   there.
+- **Node loss.** The ant-cluster example (`Actor_dev/Mod/VAntsNet.cp`, ADR 0062): keys are grouped
+  into zones of about 170 buckets; a live node adopts the lost one - it reads its snapshots as a
+  layer and hands keys over through `Rebalance`. A snapshot on every pass before letters leave the
+  node; moves are at-least-once. Do not make a zone of a single bucket: `Bucket` equals the hash of
+  the `ActorVGrain` key table, the keys land in one place and the table degenerates.
 - Delivery is at most once. There are no requests and no supervision between nodes yet.
 
 Checked over TCP by `tools/test-vcluster.sh` (`--mixed` runs one node on i386).
