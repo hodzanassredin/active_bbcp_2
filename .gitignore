@@ -7,3 +7,6 @@ OLD/
 .work/
 __pycache__/
 *.pyc
+# Сторонние пакеты Paket «Ogl» и «Sdl2» (tools/paket-sdl.sh): в репозиторий не кладём (лицензия)
+/Ogl/
+/Sdl2/
