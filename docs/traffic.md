@@ -52,12 +52,12 @@ WASD работает на любой раскладке, в том числе �
 
 | Модуль | Файл | Что делает |
 |---|---|---|
-| `ObxTrafficMap` | `Obx/Mod64/TrafficMap.cp` | читает `.tmap`, таблицы перекрёстков и рёбер, стоимости рёбер, A* (`Route`) |
+| `ObxTrafficMap` | `Obx/Mod64Active/TrafficMap.cp` | читает `.tmap`, таблицы перекрёстков и рёбер, стоимости рёбер, A* (`Route`) |
 | `ObxTraffic` | `Traffic.cp` | машины, светофоры и часы — акторы `ActorV`; IDM; снимок мира; хеш, счётчики; `Order` — поездка письмом |
 | `ObxTrafficBld` | `TrafficBld.cp` | читает `.bld`: контуры зданий, вид, высота, центр и номер пути OSM (тот же центр и порядок ячеек 500 м, что у карты жителей) |
 | `ObxTrafficDem` | `TrafficDem.cp` | читает `.dem`; `GroundAt(x, y)` — высота земли по тем же треугольникам, что рисуются |
 | `ObxTrafficView` | `TrafficView.cp` | плоский вид в окне BlackBox |
-| `Gl3dTraffic`, `Gl3dTrafficGui` | `Gl3d/Mod/Traffic.cp`, `TrafficGui.cp` | 3D-вид и его запуск в окне BlackBox на 60 кадрах/с |
+| `Gl3dTraffic`, `Gl3dTrafficGui` | `Gl3d/ModActive/Traffic.cp`, `TrafficGui.cp` | 3D-вид и его запуск в окне BlackBox на 60 кадрах/с |
 | `Obx_devTraffic` | `Obx_dev/Mod64/Traffic.cp` | тесты и `Bench` |
 
 Порчи для проверки тестов — переменная `TRAFFIC_MUT`: 0 — машина не тормозит (наезды, красный `TestNoCollisions`),
