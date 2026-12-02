@@ -6,12 +6,15 @@ MODULE Obx_devCityGui;
 	ObxCityView.CloseSchools закрывает школы, мир идёт ещё трое суток, и
 	проверяется, что в школы после закрытия никто не пришёл, а число
 	жителей в окне не менялось. Итог — строка «ObxCityGui: ok=1» и выход
-	из процесса. Мышь не эмулируется. *)
+	из процесса. Мышь не эмулируется.
+
+	Команда RunMap — то же в режиме «карта» (ObxCityView.StartMap, Калуга, Obx/Rsrc/City/kaluga.cmap):
+	окно рисует кадры карты, школы закрываются, в школы после закрытия никто не приходит. *)
 
 	IMPORT Kernel, Services, Dialog, Console, Strings, ObxCity, ObxCityView;
 
 	CONST
-		needHours = 48; moreHours = 72; needFrames = 10; limitMs = 90000;
+		needHours = 48; moreHours = 72; needFrames = 10; limitMs = 240000;
 
 	TYPE
 		Script = POINTER TO RECORD (Services.Action) END;
@@ -60,13 +63,23 @@ MODULE Obx_devCityGui;
 		END
 	END Do;
 
-	PROCEDURE Run*;
+	PROCEDURE Go (IN start: ARRAY OF CHAR);
 		VAR a: Script; res: INTEGER;
 	BEGIN
-		Dialog.Call("ObxCityView.Start", "", res);
+		Dialog.Call(start, "", res);
 		IF res # 0 THEN Console.WriteStr("ObxCityGui: ok=0 command failed"); Console.WriteLn; Kernel.Quit(1) END;
 		since := Services.Ticks(); first := 0; phase := 0;
 		NEW(a); Services.DoLater(a, Services.Ticks() + 100)
+	END Go;
+
+	PROCEDURE Run*;
+	BEGIN
+		Go("ObxCityView.Start")
 	END Run;
+
+	PROCEDURE RunMap*;
+	BEGIN
+		Go("ObxCityView.StartMap")
+	END RunMap;
 
 END Obx_devCityGui.

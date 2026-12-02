@@ -1,7 +1,8 @@
 #!/bin/sh
 # Окно «Город и эпидемия» ObxCityView в живом BlackBox без экрана пользователя.
 #
-#   tools/test-city-gui.sh
+#   tools/test-city-gui.sh           # синтетический город 8 x 8
+#   tools/test-city-gui.sh --map     # режим «карта» (Калуга по Obx/Rsrc/City/kaluga.cmap; дольше: ~30 с на построение)
 #
 # BlackBox идёт на gtk4-broadwayd; команда Obx_devCityGui.Run (хук
 # --BB_RUN) запускает ObxCityView.Start, ждёт, пока окно нарисует кадры и мир
@@ -12,12 +13,12 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
-TMO=120
+TMO=120; RUN=Obx_devCityGui.Run
 
 skip() { echo "SKIP ObxCity gui: $*"; exit 0; }
 
 if [ "${1:-}" = --inner ]; then
-	work=$2; BROADWAYD=$3
+	work=$2; BROADWAYD=$3; RUN=${4:-Obx_devCityGui.Run}; [ "$RUN" = Obx_devCityGui.Run ] || TMO=300
 	ip link set lo up || exit 2
 	rt="$work/runtime"
 	d=100
@@ -33,13 +34,14 @@ if [ "${1:-}" = --inner ]; then
 	(
 		cd "$INSTALL" &&
 		env -u DISPLAY XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Obx_devCityGui.Run"
+			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="$RUN"
 	) >"$work/out" 2>&1
 	rc=$?
 	kill "$dpid" 2>/dev/null
 	exit $rc
 fi
 
+if [ "${1:-}" = --map ]; then RUN=Obx_devCityGui.RunMap; TMO=300; fi
 BROADWAYD="$BB/.work/gtk4-bin/usr/bin/gtk4-broadwayd"
 if [ ! -x "$BROADWAYD" ]; then
 	BROADWAYD=$(command -v gtk4-broadwayd 2>/dev/null || true)
@@ -55,14 +57,14 @@ trap 'rm -rf "$work"' EXIT INT TERM
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" LinInit ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity ObxCityView Obx_devCityGui >"$work/compile.log" 2>&1; then break; fi
+	if "$BB/tools/go64.sh" LinInit ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxCityView Obx_devCityGui >"$work/compile.log" 2>&1; then break; fi
 	if [ $pass -eq 3 ]; then
 		echo "test-city-gui: компиляция не удалась:" >&2
 		tail -40 "$work/compile.log" >&2; exit 1
 	fi
 done
 
-unshare -rmn sh "$0" --inner "$work" "$BROADWAYD"
+unshare -rmn sh "$0" --inner "$work" "$BROADWAYD" "$RUN"
 rc=$?
 grep -E '^ObxCityGui:' "$work/out" | tail -10 || true
 if [ $rc -ne 0 ] || ! grep -q 'ObxCityGui: ok=1' "$work/out"; then

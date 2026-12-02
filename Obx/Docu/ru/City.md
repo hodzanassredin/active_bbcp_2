@@ -74,12 +74,24 @@ MODULE ObxCity;
 	жителей; подгруппы одного места — из разных районов, поэтому
 	заражение переходит из района в район, и от района вспышки идёт волна.
 
+	Режим «карта» (OpenMap, InitMap): город — здания карты OpenStreetMap, а не сетка
+	формул. Модуль ObxCityMap читает файл зданий (tools/city-osm-fetch.py,
+	© OpenStreetMap contributors, ODbL) и строит из него жителей, домохозяйства,
+	единицы работы, школы и магазина (до 24 закреплённых жителей) и районы-ячейки 1 км;
+	привязка жителя — таблицы номера жителя, а не формулы (PlaceCode, Class, IsCase,
+	DistOf, KindOfCode читают их в этом режиме). Акторы, фазы часа, напоминания и окна —
+	те же, что в синтетическом городе; вид места определяется по коду единицы.
+	Болезнь — грипп: скрытый срок 24..48 часов, заразность 72..120 часов, R0 по умолчанию 1,5
+	(литература — страница примера); вероятность заражения по виду места (beta) подбирает
+	Calibrate по распорядку так, чтобы R0 модели был заданным, а вид места давал заданную долю
+	R0. Синтетический режим (Init) не менялся: его хеш и тесты прежние.
+
 	Что узел держит вне состояний акторов (не входит в снимки, нужно
 	только узлу): список горячих мест, показания для окна — состояние и
 	район каждого жителя (shownState, shownDist), суточные ряды, часовые
 	ряды S, E, I, R из счётчиков районов. *)
 
-	IMPORT Console, Strings, ActorV, VG := ActorVGrain, VR := ActorVRemind, VW := ActorVWindow;
+	IMPORT Console, Strings, ActorV, VG := ActorVGrain, VR := ActorVRemind, VW := ActorVWindow, Map := ObxCityMap;
 
 	CONST
 		kHome* = 0; kWork* = 1; kSchool* = 2; kShop* = 3;	(** виды мест *)
@@ -95,6 +107,12 @@ MODULE ObxCity;
 		mutDropLeave* = 0;	(** уходя, житель не шлёт Leave прежнему месту *)
 		mutIgnorePlace* = 1;	(** заражение не учитывает вид места: везде как дома *)
 		mutNoReminder* = 2;	(** распорядок без напоминания: следующая нога не ставится *)
+		mutNoOnward* = 3;	(** заражённый не становится заразным (E -> R): замер R0 режима «карта» — заражения только от начальных больных *)
+
+		defR0* = 1500; defHome* = 300; defWork* = 190; defSchool* = 180;
+			(** режим «карта» по умолчанию: R0 1,5; доли R0 по виду места, тысячные (магазин и улица — остаток 330) *)
+
+		horizon = 168;	(* часов недели для калибровки режима «карта» *)
 
 	TYPE
 		Person = RECORD (VG.State)
@@ -145,7 +163,11 @@ MODULE ObxCity;
 			(** районов по стороне и всего; жителей в районе и всего; зерно; мест-домов в районе; ... *)
 		mulW, mulS, mulP, addW, addS, addP: INTEGER;
 		now-: INTEGER;	(** модельный час; -1 — мир не начат *)
-		beta: ARRAY 4 OF INTEGER;	(* вероятность заражения в час при всех заразных, ppm *)
+		beta-: ARRAY 4 OF INTEGER;	(** вероятность заражения в час при всех заразных, ppm *)
+		mapMode-: BOOLEAN;	(** мир построен InitMap: места и привязки — из ObxCityMap *)
+		nplaces-: INTEGER;	(** мест (единиц): кодов места 0..nplaces-1 *)
+		r0Model-: INTEGER;	(** режим «карта»: R0 модели по распорядку и бета, тысячные (расчёт Calibrate) *)
+		contactShare-: ARRAY 4 OF INTEGER;	(** режим «карта»: доли вида места в R0 по расчёту, тысячные *)
 		sample: Person; samplePl: Place; sampleD: District; sampleR: Report; noTemp: VG.NoTemp;
 
 		hotA, hotB: Ints; hotCur, hotNext: Ints; hotN: INTEGER;
@@ -200,23 +222,27 @@ MODULE ObxCity;
 	END Prob;
 
 	PROCEDURE Latent* (who, t: INTEGER): INTEGER;
-	(** Скрытый срок после заражения в час t, часов: 36..84. *)
+	(** Скрытый срок после заражения в час t, часов: 36..84; в режиме «карта» 24..48 (1–2 суток, грипп). *)
 	BEGIN
+		IF mapMode THEN RETURN 24 + Roll(who, t, 3) MOD 25 END;
 		RETURN 36 + Roll(who, t, 3) MOD 49
 	END Latent;
 
 	PROCEDURE Infectious* (who, t: INTEGER): INTEGER;
-	(** Срок заразности, начатой в час t, часов: 72..168. *)
+	(** Срок заразности, начатой в час t, часов: 72..168; в режиме «карта» 72..120 (3–5 суток, грипп). *)
 	BEGIN
+		IF mapMode THEN RETURN 72 + Roll(who, t, 2) MOD 49 END;
 		RETURN 72 + Roll(who, t, 2) MOD 97
 	END Infectious;
 
 	(* --- устройство города ------------------------------------------------------------ *)
 
 	PROCEDURE Class* (who: INTEGER): INTEGER;
-	(** 0 — работает (42 %), 1 — учится (20 %), 2 — дома и в магазин (38 %). *)
+	(** 0 — работает (42 %), 1 — учится (20 %), 2 — дома и в магазин (38 %); в режиме «карта» доли и номера
+		даёт ObxCityMap.Build. *)
 		VAR r: INTEGER;
 	BEGIN
+		IF mapMode THEN RETURN Map.pcls[who] END;
 		r := Roll(who, 0, 4) MOD 100;
 		IF r < 42 THEN RETURN 0 ELSIF r < 62 THEN RETURN 1 ELSE RETURN 2 END
 	END Class;
@@ -226,6 +252,7 @@ MODULE ObxCity;
 		район вспышки — на треть стороны от угла сетки. *)
 		VAR step: INTEGER;
 	BEGIN
+		IF mapMode THEN RETURN Map.isCase[who] = 1 END;
 		IF who DIV pd # side DIV 3 * side + side DIV 3 THEN RETURN FALSE END;
 		step := pd DIV MIN(cases, pd); IF step < 1 THEN step := 1 END;
 		RETURN who MOD pd MOD step = seed MOD step
@@ -260,6 +287,14 @@ MODULE ObxCity;
 		поэтому эпидемия идёт от района вспышки волной. *)
 		VAR d, j, p, u: INTEGER;
 	BEGIN
+		IF mapMode THEN
+			CASE pkind OF
+				kHome: RETURN Map.homeU[who]
+			| kWork: RETURN Map.workU[who]
+			| kSchool: RETURN Map.schoolU[who]
+			| kShop: RETURN Map.shopU[who]
+			END
+		END;
 		d := who DIV pd; j := who MOD pd;
 		CASE pkind OF
 			kHome: RETURN stride * kHome + d * groups + j DIV 3
@@ -274,11 +309,13 @@ MODULE ObxCity;
 	PROCEDURE DistOf* (code: INTEGER): INTEGER;
 	(** Район места с кодом code. *)
 	BEGIN
+		IF mapMode THEN RETURN Map.udist[code] END;
 		RETURN code MOD stride DIV groups
 	END DistOf;
 
 	PROCEDURE KindOfCode* (code: INTEGER): INTEGER;
 	BEGIN
+		IF mapMode THEN RETURN Map.ukind[code] END;
 		RETURN code DIV stride
 	END KindOfCode;
 
@@ -336,7 +373,7 @@ MODULE ObxCity;
 		VAR m: Trans;
 	BEGIN
 		m.from := from; m.to := to; m.t := t; m.pad := 0;
-		Send(districts, who DIV pd, m)
+		IF mapMode THEN Send(districts, Map.pdist[who], m) ELSE Send(districts, who DIV pd, m) END
 	END SendTrans;
 
 	PROCEDURE Show (who, st, loc: INTEGER);
@@ -419,6 +456,7 @@ MODULE ObxCity;
 	BEGIN
 		who := SHORT(self.key MOD base);
 		IF s.st = sE THEN
+			IF mutNoOnward IN mutations THEN Become(s, self, who, sR, t); RETURN END;
 			Become(s, self, who, sI, t);
 			IF ~VR.Register(self, noDisease, Infectious(who, t), 0) THEN INC(regFailed) END
 		ELSIF s.st = sI THEN Become(s, self, who, sR, t)
@@ -494,7 +532,7 @@ MODULE ObxCity;
 	PROCEDURE (VAR s: Place) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 		VAR i: INTEGER;
 	BEGIN
-		IF s.born = 0 THEN s.born := 1; s.pkind := SHORT(self.key MOD base) DIV stride END;
+		IF s.born = 0 THEN s.born := 1; s.pkind := KindOfCode(SHORT(self.key MOD base)) END;
 		WITH m: Arrive DO
 			ASSERT(s.n < cap, 70);	(* место вмещает cap жителей; привязка даёт не больше 24 *)
 			s.ents[s.n] := m.who * 4 + m.st; INC(s.n);
@@ -688,28 +726,15 @@ MODULE ObxCity;
 		store := st
 	END SetStore;
 
-	PROCEDURE Init* (sideN, perDistrict, sd, caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
-	(** Новый мир: sideN x sideN районов, perDistrict жителей в каждом, зерно sd, около caseCount заразных
-		в начале в одном районе (не больше жителей района), житель без писем idleTicks часов выгружается (0 — не выгружается), ряды на dayCount
-		суток. Жители и места появляются с первым письмом. Прежний мир остаётся в памяти узла.
-		Пред: 2 <= sideN <= maxSide — 20; perDistrict кратно 24, 24 <= perDistrict <= maxPd — 21;
-		sideN * sideN * perDistrict < 2^24 — 22; 1 <= caseCount — 23; 1 <= dayCount <= maxDays — 24.
-		Пост: res = ActorVGrain.ok или отказ RegisterKind. *)
+	PROCEDURE Open (caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
+	(* Общая часть Init и InitMap: массивы мира, виды акторов, часы и хранилище напоминаний. *)
 		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; r: INTEGER;
 	BEGIN
-		ASSERT((sideN >= 2) & (sideN <= maxSide), 20);
-		ASSERT((perDistrict MOD group = 0) & (perDistrict >= group) & (perDistrict <= maxPd), 21);
-		ASSERT(sideN * sideN * perDistrict < 1000000H, 22);
-		ASSERT(caseCount >= 1, 23); ASSERT((dayCount >= 1) & (dayCount <= maxDays), 24);
 		res := VG.ok;
-		INC(gen); side := sideN; nd := sideN * sideN; pd := perDistrict; pop := nd * pd; seed := sd;
+		INC(gen);
 		cases := caseCount; idle := idleTicks; days := dayCount; now := -1;
-		groups := pd DIV 3; stride := nd * groups;
-		mulW := Coprime(1); mulS := Coprime(2); mulP := Coprime(3);
-		addW := Roll(1, 0, 92) MOD pd; addS := Roll(2, 0, 92) MOD pd; addP := Roll(3, 0, 92) MOD pd;
 		closed := {};
-		beta[kHome] := 24000; beta[kWork] := 150000; beta[kSchool] := 270000; beta[kShop] := 200000;
-		NEW(hotA, stride * 4 + hotSlack); NEW(hotB, stride * 4 + hotSlack);
+		NEW(hotA, nplaces + hotSlack); NEW(hotB, nplaces + hotSlack);
 		hotCur := hotA; hotNext := hotB; hotN := 0;
 		NEW(shownState, pop); NEW(shownDist, pop);
 		NEW(serS, days * 24); NEW(serE, days * 24); NEW(serI, days * 24); NEW(serR, days * 24);
@@ -736,7 +761,120 @@ MODULE ObxCity;
 		remStore := VG.NewMemStore();
 		VR.SetWheel(1, 3); VR.Open(remStore, clock);
 		VG.IdOf(reports, LONG(gen) * base + 1, reportId)
+	END Open;
+
+	PROCEDURE Init* (sideN, perDistrict, sd, caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
+	(** Новый мир: sideN x sideN районов, perDistrict жителей в каждом, зерно sd, около caseCount заразных
+		в начале в одном районе (не больше жителей района), житель без писем idleTicks часов выгружается (0 — не выгружается), ряды на dayCount
+		суток. Жители и места появляются с первым письмом. Прежний мир остаётся в памяти узла.
+		Пред: 2 <= sideN <= maxSide — 20; perDistrict кратно 24, 24 <= perDistrict <= maxPd — 21;
+		sideN * sideN * perDistrict < 2^24 — 22; 1 <= caseCount — 23; 1 <= dayCount <= maxDays — 24.
+		Пост: res = ActorVGrain.ok или отказ RegisterKind. *)
+	BEGIN
+		ASSERT((sideN >= 2) & (sideN <= maxSide), 20);
+		ASSERT((perDistrict MOD group = 0) & (perDistrict >= group) & (perDistrict <= maxPd), 21);
+		ASSERT(sideN * sideN * perDistrict < 1000000H, 22);
+		ASSERT(caseCount >= 1, 23); ASSERT((dayCount >= 1) & (dayCount <= maxDays), 24);
+		mapMode := FALSE;
+		side := sideN; nd := sideN * sideN; pd := perDistrict; pop := nd * pd; seed := sd;
+		groups := pd DIV 3; stride := nd * groups; nplaces := stride * 4;
+		mulW := Coprime(1); mulS := Coprime(2); mulP := Coprime(3);
+		addW := Roll(1, 0, 92) MOD pd; addS := Roll(2, 0, 92) MOD pd; addP := Roll(3, 0, 92) MOD pd;
+		beta[kHome] := 24000; beta[kWork] := 150000; beta[kSchool] := 270000; beta[kShop] := 200000;
+		r0Model := 0;
+		Open(caseCount, idleTicks, dayCount, res)
 	END Init;
+
+	(* --- режим «карта» ------------------------------------------------------------------ *)
+
+	PROCEDURE NextMove (VAR day, leg: INTEGER; cls, who: INTEGER): INTEGER;
+	(* Час следующей ноги: день и номер ноги переходят, если в дне ног не осталось; -1 — нет. *)
+		VAR h, k, tries: INTEGER;
+	BEGIN
+		tries := 0;
+		LOOP
+			IF Leg(cls, who, day, leg, h, k) THEN RETURN day * 24 + h END;
+			INC(day); leg := 0; INC(tries);
+			IF tries > 8 THEN RETURN -1 END
+		END
+	END NextMove;
+
+	PROCEDURE Calibrate (r0Milli, shHome, shWork, shSchool: INTEGER);
+	(* Бета по виду места так, чтобы R0 модели был r0Milli (тысячные), а вид места давал заданную долю.
+		Один заразный в полностью восприимчивом городе заражает за час в единице из n присутствующих
+		(n - 1) * beta / n человек; суммируем (n - 1) / n по часам недели распорядка (все жители ходят
+		по распорядку), по всем жителям, по виду места; на срок заразности (в среднем infMean часов)
+		выходит R_k = beta_k * W_k * infMean / horizon, где W_k — сумма по неделе (n - 1) / n, усреднённая
+		по жителям. beta_k = доля_k * R0 / (W_k * infMean / horizon). Целая арифметика. *)
+		CONST infMean = 96;
+		VAR t, i, k, h, u, n: INTEGER; den: LONGINT; day, leg, mv, loc: Ints; cnt: Ints; sum: ARRAY 4 OF LONGINT;
+			w: ARRAY 4 OF LONGINT; r: LONGINT; sh: ARRAY 4 OF INTEGER;
+	BEGIN
+		NEW(day, pop); NEW(leg, pop); NEW(mv, pop); NEW(loc, pop); NEW(cnt, nplaces);
+		FOR i := 0 TO pop - 1 DO loc[i] := Map.homeU[i]; mv[i] := NextMove(day[i], leg[i], Class(i), i) END;
+		FOR k := 0 TO 3 DO sum[k] := 0 END;
+		FOR t := 0 TO horizon - 1 DO
+			FOR i := 0 TO pop - 1 DO
+				IF mv[i] = t THEN
+					IF Leg(Class(i), i, day[i], leg[i], h, k) THEN loc[i] := PlaceCode(i, k); INC(leg[i]) END;
+					mv[i] := NextMove(day[i], leg[i], Class(i), i)
+				END
+			END;
+			FOR u := 0 TO nplaces - 1 DO cnt[u] := 0 END;
+			FOR i := 0 TO pop - 1 DO INC(cnt[loc[i]]) END;
+			FOR i := 0 TO pop - 1 DO
+				u := loc[i]; n := cnt[u];
+				sum[Map.ukind[u]] := sum[Map.ukind[u]] + LONG(n - 1) * 1048576 DIV n
+			END
+		END;
+		den := LONG(1000) * 1048576 * horizon;
+		sh[kHome] := shHome; sh[kWork] := shWork; sh[kSchool] := shSchool; sh[kShop] := 1000 - shHome - shWork - shSchool;
+		r := 0;
+		FOR k := 0 TO 3 DO
+			w[k] := MAX(sum[k] DIV pop, LONG(1));	(* на жителя за неделю, в долях 2^-20 *)
+			beta[k] := SHORT(MIN(LONG(1000000), LONG(sh[k]) * r0Milli * 1048576 * horizon DIV (w[k] * infMean)));
+			r := r + LONG(beta[k]) * w[k] * infMean DIV den
+		END;
+		r0Model := SHORT(r);
+		FOR k := 0 TO 3 DO
+			contactShare[k] := SHORT(LONG(beta[k]) * w[k] * infMean DIV den * 1000 DIV MAX(r, LONG(1)))
+		END
+	END Calibrate;
+
+	PROCEDURE InitMap* (sd, idleTicks, dayCount, r0Milli, shHome, shWork, shSchool: INTEGER; OUT res: INTEGER);
+	(** Новый мир на карте: устройство уже построено ObxCityMap.Load, Crop, Build с тем же зерном sd.
+		Жители, дома, работы, школы и магазины — из ObxCityMap; районы — ячейки сетки карты, нумерация
+		по строкам с юга (side — число районов в строке). Ряды на dayCount суток. Бета по видам мест
+		подобраны так, что R0 модели равен r0Milli тысячным (Calibrate), а доли R0 по виду места —
+		shHome, shWork, shSchool и остаток на магазин, тысячные. Заражение, скрытый срок 24..48 и срок
+		заразности 72..120 часов — как у гриппа (страница примера).
+		Пред: Build выполнен (ObxCityMap.pop > 0); 1 <= dayCount <= maxDays — 24; 500 <= r0Milli <= 4000 — 25;
+		доли неотрицательны и их сумма не больше 1000 — 26. Пост: res = ActorVGrain.ok или отказ RegisterKind. *)
+	BEGIN
+		ASSERT(Map.pop > 0, 20);
+		ASSERT((dayCount >= 1) & (dayCount <= maxDays), 24);
+		ASSERT((r0Milli >= 500) & (r0Milli <= 4000), 25);
+		ASSERT((shHome >= 0) & (shWork >= 0) & (shSchool >= 0) & (shHome + shWork + shSchool <= 1000), 26);
+		mapMode := TRUE;
+		side := Map.gridW; nd := Map.nd; pd := 0; pop := Map.pop; seed := sd;
+		groups := 0; stride := 0; nplaces := Map.nu;
+		closed := {};
+		Calibrate(r0Milli, shHome, shWork, shSchool);
+		Open(1, idleTicks, dayCount, res)
+	END InitMap;
+
+	PROCEDURE OpenMap* (IN path: ARRAY OF CHAR; sd, cases, seedAt, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
+	(** Город по файлу карты: Load, Build и InitMap с параметрами по умолчанию (районы 1 км, ячейки гравитации
+		500 м, R0 defR0, доли defHome, defWork, defSchool). cases заразных в начале: seedAt = -1 — по всему городу,
+		-2 — в самом населённом районе, иначе номер района. Пост: res = 0 (ActorVGrain.ok) — мир создан;
+		ObxCityMap.noFile, badFile, noKind — карта не загрузилась или в ней нет жилых зданий, работ, школ или магазинов. *)
+	BEGIN
+		Map.Load(path, res);
+		IF res # Map.ok THEN RETURN END;
+		Map.Build(sd, Map.defGrid, Map.defCell, Map.defWorkShare, Map.defSchoolShare, Map.defGravA, cases, seedAt, res);
+		IF res # Map.ok THEN RETURN END;
+		InitMap(sd, idleTicks, dayCount, defR0, defHome, defWork, defSchool, res)
+	END OpenMap;
 
 	(* --- сверка --------------------------------------------------------------------------- *)
 
@@ -799,14 +937,14 @@ MODULE ObxCity;
 			IF ~VG.Active(id) THEN Send(persons, i, nop) END
 		END;
 		n := Settle();
-		NEW(expN, stride * 4); NEW(expI, stride * 4);
+		NEW(expN, nplaces); NEW(expI, nplaces);
 		auHash := 0; auPresent := 0; auBad := 0;
 		FOR i := 0 TO 3 DO auCnt[i] := 0 END;
 		FOR i := 0 TO pop - 1 DO
 			VG.IdOf(persons, Key(i), id);
 			IF VG.With(id, v) THEN END
 		END;
-		FOR c := 0 TO stride * 4 - 1 DO
+		FOR c := 0 TO nplaces - 1 DO
 			VG.IdOf(places, Key(c), id); vp.code := c;
 			IF VG.With(id, vp) THEN
 			ELSIF expN[c] > 0 THEN INC(auBad)
@@ -956,3 +1094,95 @@ S + E + I + R равна 2304 в каждой строке: проверка `Au
 размера, как распорядок и болезнь ставятся напоминаниями на модельных часах, как неактивные жители
 уходят в хранилище, не меняя итога, и как проверить такой счёт: сохранением числа жителей, суммой
 S + E + I + R, равенством последовательному счёту и золотым хешем на i386 и amd64.
+
+## Карта OSM и грипп
+
+Тот же мир можно построить не по сетке, а по настоящему городу: `ObxCity.OpenMap(path, sd, cases, seedAt,
+idleTicks, dayCount, res)` читает файл карты и строит места по зданиям, `InitMap` — тот же мир по уже
+загруженной карте. Режим «карта» отдельный: синтетический `Init` и его золотой хеш не менялись.
+Это учебная модель, а не прогноз: она показывает, как устроен счёт, а не сколько человек заболеет в Калуге.
+
+Откуда данные. `tools/city-osm-fetch.py` (запуск `python3 -I`) собирает через Overpass API здания,
+школы и детские сады, магазины и офисные объекты Калуги в рамке 54,44–54,60 с. ш., 36,08–36,42 в. д. и
+пишет компактный двоичный файл `Obx/Rsrc/City/kaluga.cmap` (276 336 байт; заголовок 32 байта и 8 байт на
+здание: координаты в метрах, вместимость, вид; указателей нет). Снимок OSM от 02.12.2026: 34 538 зданий —
+33 047 жилых, 891 рабочее, 149 школ и садов, 451 магазин. Запросы идут по одному на вид объектов,
+с паузами и повтором, `User-Agent` без личных данных. Не берутся здания, заданные отношениями (relation):
+запрос по ним шлюз зеркала не отдаёт за приемлемое время. Жителей в доме оценивает не OSM: число этажей
+и площадь здания дают вместимость (площадь · этажи · 0,65 / 25 м² на жителя), и сумму по городу
+приводят к 324 989 — оценке численности населения Калуги на 1 января 2025 г. (Росстат, по данным
+«Википедии»), методом наибольшего остатка.
+© OpenStreetMap contributors, лицензия [ODbL](https://opendatacommons.org/licenses/odbl/); подпись есть
+и в окне примера, и на кадрах.
+
+Как строится город. Дом — жилое здание, жители делятся на домохозяйства по 1–5 человек (доли 27, 30, 22,
+14 и 7 %). Место — «единица» не больше чем на 24 жителя (запись `Place` держит до 32): большое здание
+делится на несколько единиц. Работа выбирается гравитационной моделью: вес рабочего здания —
+вместимость, делённая на расстояние в степени 1,5, считается по ячейкам 500 м, дальше жителей
+раскладывает цепочка «следующая свободная единица» (union-find), так что единицы заполняются до
+предела. Школа и сад — ближайшие по расстоянию, магазин — рядом с домом или работой. Район для
+подсчёта и раскраски — ячейка 1 км (396 районов у Калуги). Среднее расстояние дом — работа 3198 м, дом —
+школа 2867 м, дом — магазин 3400 м; единиц 173 958 (домохозяйств 147 782, работ 6 999, школ 2 927,
+магазинов 16 250). Акторы те же, что в ADR 0061: место и житель — `ActorVGrain`, распорядок и болезнь —
+напоминания `ActorVRemind`; привязка не формулой от номера, а по таблицам, которые строит `ObxCityMap`
+один раз до запуска (индексы единиц), и счёт по-прежнему детерминирован: одно зерно — один хеш.
+
+Параметры гриппа и откуда они.
+
+| Что | Значение в модели | Источник |
+|---|---|---|
+| скрытый срок (E) | 24–48 ч, равномерно | Carrat и др., 2008: выделение вируса начинается через 0,5–1 сут после заражения и достигает пика на 2-е сутки; Chao и др., 2010 (FluTE): инкубация 1–3 сут |
+| срок заразности (I) | 72–120 ч, в среднем 96 ч | Carrat и др., 2008: выделение вируса 4,80 сут (95 % ДИ 4,31–5,29) |
+| R0 по умолчанию | 1,5 | Biggerstaff и др., 2014: сезонный грипп, медиана 1,27 (МКР 1,19–1,37), пандемия 2009 г. — 1,46 (1,30–1,70); взято верхнее значение интервала сезонного гриппа и пандемии |
+| доли R0 по видам места: дом 30 %, работа 19 %, школа 18 %, магазин и улица 33 % | калибровка беты | Ferguson и др., 2006: в США 30 % заражений — в семье, 33 % — в сообществе, 37 % — в школах и на работе; контакты в школе вдвое чаще, чем на работе |
+| связь роста и R | не используется в счёте, только для проверки порядка величин | Wallinga, Lipsitch, 2007 |
+
+Источники: Carrat F. и др. Time lines of infection and disease in human influenza: a review of volunteer
+challenge studies. Am J Epidemiol 2008; 167(7): 775–785. Biggerstaff M. и др. Estimates of the
+reproduction number for seasonal, pandemic, and zoonotic influenza: a systematic review of the
+literature. BMC Infect Dis 2014; 14: 480. Ferguson N. M. и др. Strategies for mitigating an influenza
+pandemic. Nature 2006; 442: 448–452. Chao D. L. и др. FluTE, a publicly available stochastic influenza
+epidemic simulation model. PLoS Comput Biol 2010; 6(1): e1000656. Wallinga J., Lipsitch M. How generation
+intervals shape the relationship between growth rates and reproductive numbers. Proc R Soc B 2007;
+274: 599–604. Существование и числа сверены с первоисточниками 02.12.2026.
+
+Калибровка. Бета (вероятность заражения за час при доле заразных 1) у каждого вида места своя. Модель
+считает ожидаемое число повторных заражений одним заразным за срок заразности по недельному
+распорядку: для места из n присутствующих заразный встречает (n − 1)/n соседей, и сумма по неделе
+для вида даёт долю R0 этого вида. Бета подбирается бисекцией так, чтобы доля вида совпала с таблицей, а
+сумма — с целевым R0. Расчётный R0 равен 1,496 при цели 1,5; беты (миллионные доли в час): дом 11 177,
+работа 27 119, школа 78 963, магазин 297 320. Измерение независимо от расчёта: порча `mutNoOnward`
+(заражённый сразу становится переболевшим и не заразен) оставляет только первое поколение, 0,5 %
+жителей (1 625) заражают с зерна, считаем заражения за 216 часов на одного затравочного. Три зерна дали
+R0 1,419, 1,435 и 1,463 (среднее 1,44): на 4 % ниже расчётного, потому что у затравочных часть срока
+заразности выходит за окно, а соседи затравочных иногда уже больны.
+
+Что видно в окне. Точки — здания, цвет точки и района — доля болеющих сейчас (E + I) от синего через жёлтый
+к красному, красный — 10 % и больше. Кадры — `tools/city-snap.sh --map --total 100 --days 0,30,45,70 --out docs/img --size 1000 --name city-osm`
+(1 заражённый на 400 жителей в самом населённом районе в сутки 0): сутки 0, 30, 45, 70.
+
+![сутки 0](../../../docs/img/city-osm-0.png)
+![сутки 30](../../../docs/img/city-osm-30.png)
+![сутки 45](../../../docs/img/city-osm-45.png)
+![сутки 70](../../../docs/img/city-osm-70.png)
+
+Пик — около 5 % жителей одновременно болеют на 35–45 сутках, к концу эпидемии переболело около
+48 % (S 169 240, R 155 749 на 120 сутках при зерне 2, одном заражённом на 400 жителей в самом населённом районе); для гриппа без
+вмешательств и без иммунитета это порядок величин, а не оценка для города.
+
+Цена. Весь город — 324 989 жителей, 173 958 мест, около 380 МБ резидентной памяти (до 415 МБ с выгрузкой после двух часов),
+3,3 млн жителе-часов в секунду на одной нити (2,8 млн с выгрузкой), построение карты — 6–7 с. Замеры — раздел 41
+[docs/measurements.md](../../../docs/measurements.md).
+
+Ограничения (модель игрушечная). Нет бессимптомных: все заразные одинаково заразны, заразность плоская, а
+не растёт и спадает, поэтому среднее поколение около 3,5 суток против 2,5 у Carrat и др.; нет
+иммунитета от прошлых сезонов, вакцин, возрастов, праздников и каникул; класс жителя
+не зависит от семьи; жители оценены по площади зданий, а не по переписи; здания-отношения OSM не
+взяты; ходьба, транспорт и расстояние за час не моделируются — только распорядок «дом — работа или
+школа — магазин»; один город, один снимок карты.
+
+Проверки режима: `Obx_devCityMap` (12 тестов, i386 и amd64): устройство и гравитация, калибровка, сохранение
+числа жителей, S + E + I + R = N, одно зерно — один хеш, равенство последовательному счёту на куске
+города 30 726 жителей, выгрузка не меняет итог, измеренный R0 в пределах 1,3–1,7, распорядок, закрытие
+мест, золотой хеш. Порча `CITY_MUT=0` (уходя, не шлёт `Leave`) краснит 3 теста из 12 режима карты,
+`CITY_MUT=1` (заражение без учёта вида места) — 3, `CITY_MUT=2` (без напоминания) — 5.
