@@ -1,0 +1,207 @@
+MODULE ObxCityView;
+(** Окно «Город и эпидемия»: мир ObxCity (виртуальные акторы — жители, места,
+	районы) считается в процессе окна, раз в кадр окно рисует карту районов и
+	кривую S, E, I, R внизу. Район закрашен тем краснее, чем больше доля
+	заболевших (E + I + R) среди его жителей; точки — выборка жителей там, где
+	они сейчас: днём они стягиваются в районы работы и школ, ночью возвращаются
+	домой; цвет точки — состояние (зелёный S, жёлтый E, красный I, синий R).
+	На кадр уходит не больше 25 мс счёта (столько модельных часов, сколько
+	успеет); в строке состояния — сутки и час, число заразных и закрыты ли
+	школы и работы.
+
+	Команды:
+		ObxCityView.Start	город 8 x 8 районов по 312 жителей, зерно 2, 120 суток;
+		ObxCityView.Stop	остановить счёт (окно остаётся);
+		ObxCityView.CloseSchools	закрыть школы: школьники остаются дома;
+		ObxCityView.CloseWork	закрыть работы: работающие остаются дома;
+		ObxCityView.OpenAll	открыть всё.
+
+	Параметры командной строки BlackBox: --SIDE районов по стороне, --PD жителей
+	в районе (кратно 24), --SEED зерно, --CASES заразных в начале, --DAYS суток
+	ряда — для команды Start. *)
+
+	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ObxCity;
+
+	CONST
+		budgetMs = 25;	(* счёта на кадр *)
+		frameMs = 15;	(* пауза между кадрами *)
+		maxDots = 6000;	(* точек жителей на карте *)
+
+	TYPE
+		View = POINTER TO RECORD (Views.View) END;
+		Timer = POINTER TO RECORD (Services.Action) END;
+
+	VAR
+		view: View; timer: Timer; timerOn: BOOLEAN;
+		running: BOOLEAN;
+		side, pd, seed, cases, days: INTEGER;
+		hour-: INTEGER;	(** модельный час мира *)
+		frames-: INTEGER;	(** кадров нарисовано *)
+		infected-: INTEGER;	(** заразных и скрытых сейчас: E + I *)
+		total-: INTEGER;	(** жителей: S + E + I + R, не меняется *)
+		color: ARRAY 4 OF Ports.Color;
+
+	PROCEDURE Heat (share: INTEGER): Ports.Color;
+	(* Цвет района по доле заболевших в тысячных: от тёмно-синего к насыщенному красному. *)
+		VAR t: INTEGER;
+	BEGIN
+		t := share; IF t > 800 THEN t := 800 END;
+		RETURN Ports.RGBColor(24 + t * 170 DIV 800, 30 + t * 8 DIV 800, 48 - t * 20 DIV 800)
+	END Heat;
+
+	PROCEDURE (v: View) Restore* (f: Views.Frame; l, t, r, b: INTEGER);
+		VAR w, h, u, statusH, chartH, mapSide, ox, oy, cell, gap, dot, d, i, step, x, y, k, s, e, inf, rr, share,
+			cx0, cx1, cy0, cy1, n, px, py, day, tick: INTEGER;
+			line, num: ARRAY 160 OF CHAR; font: Fonts.Font;
+	BEGIN
+		v.context.GetSize(w, h);
+		u := Ports.mm; statusH := 8 * u; font := Fonts.dir.Default();
+		IF w > 1000 * u THEN w := 1000 * u END;	(* до первой подгонки окно может быть огромным *)
+		IF h > 1000 * u THEN h := 1000 * u END;
+		f.DrawRect(0, 0, w, h, Ports.fill, Ports.RGBColor(12, 14, 22));
+		IF (ObxCity.now >= 0) & (w > 60 * u) & (h > 90 * u) THEN
+			chartH := h * 40 DIV 100;
+			mapSide := h - statusH - chartH - 2 * u; IF mapSide > w THEN mapSide := w END;
+			ox := (w - mapSide) DIV 2; oy := statusH;
+			cell := mapSide DIV side; gap := Ports.point; dot := 2 * Ports.point;
+			FOR d := 0 TO ObxCity.nd - 1 DO	(* район: цвет по доле заболевших *)
+				ObxCity.DistCounts(d, s, e, inf, rr);
+				share := (e + inf + rr) * 1000 DIV ObxCity.pd;
+				x := ox + d MOD side * cell; y := oy + d DIV side * cell;
+				f.DrawRect(x + gap, y + gap, x + cell - gap, y + cell - gap, Ports.fill, Heat(share))
+			END;
+			step := ObxCity.pop DIV maxDots; IF step < 1 THEN step := 1 END;
+			i := 0;
+			WHILE i < ObxCity.pop DO	(* жители там, где они сейчас; положение в районе — по номеру *)
+				d := ObxCity.shownDist[i];
+				x := ox + d MOD side * cell + 2 * gap + SHORT(LONG(i * 7919 MOD 1013) * (cell - 4 * gap - dot) DIV 1013);
+				y := oy + d DIV side * cell + 2 * gap + SHORT(LONG(i * 6007 MOD 1009) * (cell - 4 * gap - dot) DIV 1009);
+				f.DrawRect(x, y, x + dot, y + dot, Ports.fill, color[ObxCity.shownState[i]]);
+				INC(i, step)
+			END;
+			cx0 := 8 * u; cx1 := w - 4 * u; cy0 := oy + mapSide + 6 * u; cy1 := h - 6 * u;
+			f.DrawRect(cx0, cy0, cx1, cy1, Ports.fill, Ports.RGBColor(20, 24, 36));
+			f.DrawRect(cx0, cy0, cx1, cy1, 0, Ports.RGBColor(90, 100, 120));
+			n := days * 24 - 1;
+			FOR day := 10 TO days - 1 BY 10 DO	(* сетка и подписи суток *)
+				x := cx0 + SHORT(LONG(day * 24) * (cx1 - cx0) DIV n);
+				f.DrawLine(x, cy0, x, cy1, 0, Ports.RGBColor(50, 56, 72));
+				Strings.IntToString(day, num); f.DrawString(x - u, cy1 + 4 * u, Ports.RGBColor(160, 170, 190), num, font)
+			END;
+			FOR tick := 0 TO 2 DO
+				y := cy1 - tick * (cy1 - cy0) DIV 2;
+				f.DrawLine(cx0, y, cx1, y, 0, Ports.RGBColor(50, 56, 72));
+				Strings.IntToString(tick * 50, num); num := num + "%"; f.DrawString(u, y + u, Ports.RGBColor(160, 170, 190), num, font)
+			END;
+			FOR k := 0 TO 3 DO
+				px := -1; py := 0;
+				FOR i := 0 TO ObxCity.now BY 3 DO
+					x := cx0 + SHORT(LONG(i) * (cx1 - cx0) DIV n);
+					CASE k OF
+						0: s := ObxCity.serS[i]
+					| 1: s := ObxCity.serE[i]
+					| 2: s := ObxCity.serI[i]
+					| 3: s := ObxCity.serR[i]
+					END;
+					y := cy1 - SHORT(LONG(s) * (cy1 - cy0) DIV ObxCity.pop);
+					IF px >= 0 THEN f.DrawLine(px, py, x, y, (1 + k DIV 2) * Ports.point, color[k]) END;
+					px := x; py := y
+				END
+			END;
+			line := "сутки "; Strings.IntToString(hour DIV 24, num); line := line + num;
+			line := line + ", час "; Strings.IntToString(hour MOD 24, num); line := line + num;
+			line := line + ", жителей "; Strings.IntToString(total, num); line := line + num;
+			line := line + ", болеют (E+I) "; Strings.IntToString(infected, num); line := line + num;
+			IF ObxCity.kSchool IN ObxCity.closed THEN line := line + "; школы закрыты" END;
+			IF ObxCity.kWork IN ObxCity.closed THEN line := line + "; работы закрыты" END;
+			f.DrawString(3 * u, 6 * u, Ports.white, line, font)
+		END;
+		INC(frames)
+	END Restore;
+
+	PROCEDURE (v: View) HandlePropMsg- (VAR msg: Properties.Message);
+	BEGIN
+		WITH msg: Properties.SizePref DO
+			IF (msg.w = Views.undefined) OR (msg.h = Views.undefined) THEN
+				msg.w := 170 * Ports.mm; msg.h := 220 * Ports.mm
+			END
+		| msg: Properties.ResizePref DO
+			msg.horFitToWin := TRUE; msg.verFitToWin := TRUE
+		ELSE
+		END
+	END HandlePropMsg;
+
+	PROCEDURE Frame;
+	(* Счёт на отведённое время. *)
+		VAR t0, now: LONGINT; n, s, e, i, r: INTEGER;
+	BEGIN
+		t0 := Services.Ticks();
+		REPEAT
+			IF ObxCity.now + 1 < days * 24 THEN n := ObxCity.Run(ObxCity.now + 1) ELSE running := FALSE END;
+			now := Services.Ticks()
+		UNTIL ~running OR (now - t0 >= budgetMs);
+		hour := ObxCity.now;
+		ObxCity.Counts(s, e, i, r);
+		infected := e + i; total := s + e + i + r
+	END Frame;
+
+	PROCEDURE (t: Timer) Do;
+	BEGIN
+		IF running THEN Frame END;
+		IF (view # NIL) & (view.context # NIL) THEN
+			Views.Update(view, Views.keepFrames);
+			Services.DoLater(t, Services.Ticks() + frameMs)
+		ELSE timerOn := FALSE; running := FALSE
+		END
+	END Do;
+
+	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
+		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
+	BEGIN
+		Dialog.GetPar(key, s, res); IF res # 0 THEN RETURN def END;
+		Strings.StringToInt(s, x, res); IF res # 0 THEN RETURN def END;
+		RETURN x
+	END GetInt;
+
+	PROCEDURE Start*;
+	(** Новый город и окно. *)
+		VAR res, n: INTEGER;
+	BEGIN
+		side := GetInt("SIDE", 8); pd := GetInt("PD", 312); seed := GetInt("SEED", 2); days := GetInt("DAYS", 120);
+		IF side < 2 THEN side := 2 ELSIF side > 16 THEN side := 16 END;
+		pd := pd DIV 24 * 24; IF pd < 24 THEN pd := 24 ELSIF pd > 4800 THEN pd := 4800 END;
+		IF days < 5 THEN days := 5 ELSIF days > ObxCity.maxDays THEN days := ObxCity.maxDays END;
+		cases := GetInt("CASES", side * side * pd DIV 400); IF cases < 1 THEN cases := 1 END;
+		ObxCity.Init(side, pd, seed, cases, 2, days, res); ASSERT(res = 0, 100);
+		n := ObxCity.Run(0); hour := 0; frames := 0;
+		running := TRUE;
+		IF (view = NIL) OR (view.context = NIL) THEN NEW(view); Views.OpenAux(view, "ObxCity") END;
+		IF ~timerOn THEN NEW(timer); timerOn := TRUE; Services.DoLater(timer, Services.Ticks() + frameMs) END
+	END Start;
+
+	PROCEDURE Stop*;
+	BEGIN
+		running := FALSE
+	END Stop;
+
+	PROCEDURE CloseSchools*;
+	(** Школы закрыты: школьники остаются дома. *)
+	BEGIN
+		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.closed + {ObxCity.kSchool}) END
+	END CloseSchools;
+
+	PROCEDURE CloseWork*;
+	(** Работы закрыты: работающие остаются дома. *)
+	BEGIN
+		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.closed + {ObxCity.kWork}) END
+	END CloseWork;
+
+	PROCEDURE OpenAll*;
+	BEGIN
+		IF ObxCity.now >= 0 THEN ObxCity.Close({}) END
+	END OpenAll;
+
+BEGIN
+	color[0] := Ports.RGBColor(70, 210, 110); color[1] := Ports.RGBColor(255, 200, 60);
+	color[2] := Ports.RGBColor(255, 70, 70); color[3] := Ports.RGBColor(90, 150, 255)
+END ObxCityView.
