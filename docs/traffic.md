@@ -1,18 +1,18 @@
-# Машины-акторы на дорогах Калуги
+# Машины, автобусы и пешеходы на дорогах Калуги
 
-**3D-город Калуги с машинами-акторами запускается тремя командами из корня репозитория на Linux amd64, ядро active.**
+**3D-город Калуги с машинами-акторами, автобусами и пешеходами запускается тремя командами из корня репозитория на Linux amd64, ядро active.**
 
 - Нужны системные библиотеки `libSDL2-2.0.so.0` и `libGL.so.1` (amd64). Ставятся пакетом:
   Debian/Ubuntu — `sudo apt install libsdl2-2.0-0 libgl1`; Fedora — `sudo dnf install SDL2 mesa-libGL`;
   Arch — `sudo pacman -S sdl2 mesa`. Проверка: `ldconfig -p | grep -E 'libSDL2-2.0.so.0|libGL.so.1'`.
-- Данные карты, зданий, рельефа и покрова уже лежат в `Obx/Rsrc/Traffic/`, скачивать ничего не нужно.
-- Решения — ADR 0071 (трафик), 0075 (две модели движения), 0076 (жители), 0074 (солнце). Замеры — `measurements.md` §43.
+- Данные карты, зданий, рельефа, покрова, автобусных маршрутов (`kaluga.bus`) и троп (`kaluga.ped`) уже лежат в `Obx/Rsrc/Traffic/`, скачивать ничего не нужно.
+- Решения — ADR 0071 (трафик), 0075 (две модели движения), 0076 (жители), 0078 (автобусы и пешеходы), 0074 (солнце). Замеры — `measurements.md` §43.
 
 ## Запуск
 
 ```sh
 tools/build64.sh --active
-tools/go64.sh --active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTraffic
+tools/go64.sh --active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed
 tools/go64.sh --active ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui
 echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh --active
 ```
@@ -24,6 +24,10 @@ echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh --active
 ```sh
 blackbox --BB_RUN=Gl3dTrafficGui.Residents --CARS=80000 --HALF=0   # HALF — полуширина куска карты, м; 0 — весь город
 ```
+
+Автобусы по маршрутам OpenStreetMap включены в `Gl3dTraffic.Run` и в `Residents`; `--BUSES=0` выключает их (и пеших жителей). Пешеходы и выбор вида поездки
+(пешком, автобус, машина) работают только с жителями. Доли видов поездки — веса среди доступных вариантов: `--WALK=600 --BUS=300 --CAR=500`, предел пешей
+поездки `--WALKMAX=1200` м.
 
 Плоский вид в окне BlackBox: `tools/go64.sh --active ActorV LinPace LinInit ObxTrafficMap ObxTraffic ObxTrafficView`,
 затем команда `ObxTrafficView.Start`.
@@ -47,13 +51,28 @@ blackbox --BB_RUN=Gl3dTrafficGui.Residents --CARS=80000 --HALF=0   # HALF — п
 Клавиши работают на любой раскладке. Скорость выше ×15 достигается только на малом числе машин: на экране рядом с выбранной
 скоростью показана фактическая.
 
+## Автобусы и пешеходы
+
+- **Автобусы.** 81 маршрут OpenStreetMap (`route=bus`: одно направление — один маршрут), ~1100 мест остановок; интервал 10, 15 или 20 минут по хешу номера (в карте
+  интервалов нет), 06:00–23:00, парк маршрута — оборот делённый на интервал плюс один, до 16, всего ~450 автобусов. Автобус — актор той же модели, что машина:
+  IDM у камеры, мезо вдали (ADR 0075), 12 м, вместимость 80. На остановке выходящие выходят, пауза 20 с и 1,5 с на выходящего, при выезде садятся ждущие по очереди
+  (не влезли — ждут следующего); на конечной обратный проезд до первой остановки без остановок и пауза 2 мин.
+  Остановка занимает перекрёсток (отдельного кармана у дороги нет).
+- **Пешеходы.** Граф — улицы между перекрёстками (тротуар вдоль каждой) и тропы OpenStreetMap (footway, path, pedestrian, steps), связанные с перекрёстком до 40 м;
+  1,34 м/с с личным коэффициентом 0,85–1,15, ступени 0,6 от неё. На перекрёстке со светофором пешеход, пришедший по улице, ждёт зелёного той группы, вдоль которой идёт.
+- **Выбор вида поездки.** Пешком — цель ближе 1200 м; автобусом — есть маршрут с остановками в 600 м от обоих концов и он быстрее машины (машина: 420 с на
+  «дойти и припарковаться» + прямая ×1,3 при 8 м/с); машиной — всегда. Бросок по весам среди доступных. Жители, не нашедшие пеший путь, едут машиной.
+- **HUD.** «В АВТОБУСАХ», «ПЕШКОМ», «В МАШИНАХ», «АВТОБУСОВ … ЖДУТ …» (ждут на остановках); в сцене — автобусы цвета маршрута, столбы остановок (ближе 700 м), пешеходы (ближе 350 м).
+
 ## Проверки
 
 ```sh
 tools/test-traffic3d.sh        # 3D без экрана: кадры/с, шаги мира, наезды, ход времени
 tools/test-traffic-input.sh    # клавиатура и мышь (Xephyr, раскладки ru и us)
 tools/test-traffic-pace.sh     # ход времени x1 и x10
-tools/unit.sh Obx_devTraffic --marks proc --compile "ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic"
+tools/test-traffic3d.sh FastTransit   # окно с жителями, автобусами и пешеходами
+tools/unit.sh Obx_devTraffic --marks proc --compile "ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic"
+tools/unit.sh Obx_devTrafficTransit --marks proc --compile "ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity"
 tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 ```
 
@@ -64,8 +83,10 @@ tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 | Модуль | Что делает |
 |---|---|
 | `ObxTrafficMap` | граф дорог из `.tmap`, A* (`Route`), таблица загрузки по 15-минутным окнам (`SaveProfile`/`LoadProfile`, `useProfile`) |
-| `ObxTraffic` | машины, светофоры, часы — акторы `ActorV`; IDM у камеры, очереди вдали (`SetMeso`); хеш мира |
-| `ObxTrafficCity` | жители → поездки, пассивные в хранилище |
+| `ObxTraffic` | машины, автобусы, светофоры, часы — акторы `ActorV`; IDM у камеры, очереди вдали (`SetMeso`); остановки, посадка; хеш мира |
+| `ObxTrafficCity` | жители → поездки (вид поездки: пешком, автобус, машина), пассивные в хранилище |
+| `ObxTrafficBus` | маршруты и остановки из `.bus`, привязка к перекрёсткам, парк, оценка поездки автобусом (`Ride`) |
+| `ObxTrafficPed` | пешеходный граф (улицы + тропы из `.ped`), A*, шаг пешеходов, светофоры |
 | `ObxTrafficBld`, `ObxTrafficDem`, `ObxTrafficLc` | здания, рельеф, покров земли |
 | `ObxSun` | солнце, восход, закат, часовой пояс (NOAA) |
 | `Gl3dTraffic`, `Gl3dTrafficGui` | 3D-вид и запуск в окне BlackBox |
@@ -73,7 +94,7 @@ tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 | `Gl3dAudio`, `Gl3dAudioSynth` | звук без файлов через очередь SDL2; без звуковой карты — молча |
 
 Пересобрать данные из OpenStreetMap и Copernicus: `python3 -I tools/traffic-osm-fetch.py [--buildings] [--from-cache]`,
-`tools/traffic-lc-fetch.py`, `tools/traffic-dem-fetch.py` (кэш `.work/traffic-osm/`).
+`tools/traffic-lc-fetch.py`, `tools/traffic-dem-fetch.py`, автобусы и тропы — `python3 -I tools/traffic-bus-fetch.py [--footways] [--from-cache]` (кэш `.work/traffic-osm/`).
 Порча для проверки тестов — `TRAFFIC_MUT`: 0 — машина не тормозит, 1 — въезд без места, 2 — красный не виден.
 
 ## Окно в процессе BlackBox: GL-контекст и граница часа жителей

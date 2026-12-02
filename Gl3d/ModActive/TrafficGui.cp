@@ -7,10 +7,13 @@ MODULE Gl3dTrafficGui;
 	  Gl3dTrafficGui.Run     — просмотр до F10 или закрытия окна (5000 машин, --CARS);
 	  Gl3dTrafficGui.Residents — то же с жителями города (ObxTrafficCity, ADR 0076): едут по расписанию дом-работа-дом, пассивные
 			лежат в хранилище; на HUD счётчики жителей и машин; параметры CARS (пул машин, 8000), HALF (полуширина куска карты, м; 0 — весь город), DAYS (30);
+	  Автобусы и пешеходы (ADR 0078): в Run и Residents включены, параметр BUSES=0 выключает (автобусы ходят по маршрутам OpenStreetMap; пешеходы и выбор вида
+			поездки — только с жителями); WALK, BUS, CAR — доли видов поездки (веса, 600 300 500), WALKMAX — предел пешей поездки, м (1200);
+	  Gl3dTrafficGui.FastTransit — замер 8 с с жителями, автобусами и пешеходами (CARS, HALF); печатает «Transit, автобусов …»;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
-	IMPORT Kernel, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Dialog;
+	IMPORT Kernel, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
 
 	CONST
 		FrameMs = 16;
@@ -52,6 +55,13 @@ MODULE Gl3dTrafficGui;
 			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s);
 			s := s + ", наездов "; Num(T.collisions, s);
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
+			Console.WriteStr(s); Console.WriteLn
+		END;
+		IF measure & (T.nb > 0) THEN
+			s := "Gl3dTrafficGui: Transit, автобусов "; Num(T.nb, s); s := s + ", остановок "; Num(T.busStops, s);
+			s := s + ", посадок "; Num(T.boardings, s); s := s + ", высадок "; Num(T.alightings, s);
+			s := s + ", пешком начато "; Num(Ped.started, s); s := s + ", пришло "; Num(Ped.arrived, s);
+			s := s + ", автобусов нарисовано "; Num(View.nBusDrawn, s); s := s + ", столбов "; Num(View.nPostDrawn, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
 		IF T.residents # NIL THEN
@@ -106,18 +116,19 @@ MODULE Gl3dTrafficGui;
 		RETURN x
 	END GetInt;
 
-	PROCEDURE Start (meas, residents: BOOLEAN; level: INTEGER);
+	PROCEDURE Start (meas, residents, transit: BOOLEAN; level: INTEGER);
 		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		measure := meas; frames := 0; slow := 0; worst := 0;
 		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
 		IF residents THEN
 			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
+			TC.Transit(transit); TC.SetShares(GetInt("WALK", 600), GetInt("BUS", 300), GetInt("CAR", 500), GetInt("WALKMAX", 1200));
 			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98);
 			IF meas THEN TC.Prepare(8, 8)	(* 07:59:58: через 2 с модельного граница часа и утренние поездки *)
 			ELSIF GetInt("START", 7) > 0 THEN TC.Prepare(GetInt("START", 7), 0)
 			END
-		ELSE T.Init(cars, 1, res); ASSERT(res = 0, 99)
+		ELSE T.SetBuses(transit); T.Init(cars, 1, res); ASSERT(res = 0, 99)
 		END;
 		IF ~View.Open("Gl3dTraffic (GUI)", TRUE) THEN
 			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL (драйвер GL не создаёт контекст? запуск через tools/traffic-gui.sh берёт программный Mesa)"); Console.WriteLn;
@@ -135,10 +146,11 @@ MODULE Gl3dTrafficGui;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 
-	PROCEDURE Run*; BEGIN Start(FALSE, FALSE, 1) END Run;
-	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE, 1) END Residents;
-	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE, 3) END Fast60;
-	PROCEDURE FastPace*; BEGIN Start(TRUE, FALSE, 1) END FastPace;	(* x1: за 8 с реального 8 +- 0,5 с модельного, шагов мира 4/с *)
-	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE, 3) END FastResidents;
+	PROCEDURE Run*; BEGIN Start(FALSE, FALSE, GetInt("BUSES", 1) # 0, 1) END Run;
+	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE, GetInt("BUSES", 1) # 0, 1) END Residents;
+	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE, GetInt("BUSES", 0) # 0, 3) END Fast60;
+	PROCEDURE FastPace*; BEGIN Start(TRUE, FALSE, FALSE, 1) END FastPace;	(* x1: за 8 с реального 8 +- 0,5 с модельного, шагов мира 4/с *)
+	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE, GetInt("BUSES", 0) # 0, 3) END FastResidents;
+	PROCEDURE FastTransit*; BEGIN Start(TRUE, TRUE, TRUE, 3) END FastTransit;	(* жители, автобусы и пешеходы в окне: граница часа письмами, пешеходы и автобусы на кадрах *)
 
 END Gl3dTrafficGui.

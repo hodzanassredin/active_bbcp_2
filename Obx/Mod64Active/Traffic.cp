@@ -26,7 +26,7 @@ MODULE ObxTraffic;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT Math, ActorV, Map := ObxTrafficMap;
+	IMPORT Math, ActorV, Map := ObxTrafficMap, Bus := ObxTrafficBus;
 
 	CONST
 		ok* = 0; noMap* = 1; noMemory* = 2;	(** результаты Init *)
@@ -39,6 +39,10 @@ MODULE ObxTraffic;
 		maxRoute = 160; replanTicks = 240; replanMeso = 960; lookAhead = 250000; stopLine = 1000;
 		cycleMs = 48000; greenMs = 20000; graceMs = 3000;
 		far = 1000000000;
+		busCap* = 80;	(** вместимость автобуса, человек (принято: городской 12 м, 80 мест с учётом стоящих) **)
+		busLen = 12000;	(* длина автобуса, мм *)
+		opStart = 21600; opEnd = 82800;	(* автобусы ходят с 06:00 до 23:00 (принято) *)
+		layoverTicks = 480; dwellBase = 80; dwellPax = 6; dwellMax = 240;	(* конечная 2 мин; остановка 20 с + 1,5 с на выходящего, не больше 1 мин *)
 		mesoCell = 7500; satTicks = 8; retargetEvery = 8; forceTicks = 480; retryTicks = 4; jCap = 262144;	(* мезо: мм хранилища на машину; такты между машинами на полосе (2 с); период пересмотра зоны; ожидание до насильственного въезда (2 мин); журнал интервалов *)
 		(** порчи (mutations) для проверки тестов *)
 		mutNoBrake* = 0;	(** машина не тормозит: только свободная дорога *)
@@ -68,17 +72,28 @@ MODULE ObxTraffic;
 	VAR
 		mutations*: SET;
 		kCar, kLight, kClock: ActorV.Kind; clock: ActorV.Ref;
+		nPriv-, nb-: INTEGER;	(** личных машин (номера 0 .. nPriv-1); автобусов (номера nPriv .. nc-1); nc = nPriv + nb **)
+		busesOn-: BOOLEAN;	(** автобусы включены (SetBuses до Init) и файл маршрутов найден **)
+		wantBuses: BOOLEAN;
+		bLine-, bStop, bPhase, bBoard, bRank, bLoad-, bHead, bAt-, lineNext: Ints;	(** автобус: маршрут (-1 у машины), следующее место остановки, 0 в рейсе / 1 обратный проезд / 2 не начинал, посадка при выезде, номер в парке маршрута, пассажиров, список пассажиров, перекрёсток стоянки; по маршруту — ближайший выезд (такт) **)
+		wHead, wTail: Ints;	(* очередь ожидающих по месту остановки *)
+		pxWho, pxTag, pxTo, pxNext: Ints; pxCap, pxFree: INTEGER;	(* пассажиры: житель, метка поездки, место высадки, следующий *)
+		rdWho, rdTag, rdNode: Ints; rdHead, rdCount: INTEGER;	(* высадившиеся: кольцо *)
+		busStops-: INTEGER;	(** остановок автобусов (прибытий на место остановки) **)
+		lDep-: Ints;	(** по маршруту: выездов с первой остановки **)
+		waiting-, onboard-, boardings-, alightings-, leftBehind-: INTEGER;	(** ждут на остановках; едут; посадок; высадок; случаев «не влезли» (очередь осталась) **)
+		pulse*: PROCEDURE (n: INTEGER);	(** NIL — ничего; иначе зовётся на каждом шаге до движения машин (пешеходы, высадившиеся пассажиры) **)
 		carRef: Refs; lightRef: Refs; lightNode: Ints;
 		nc-, nl-, nLanes: INTEGER;	(** машин, светофоров, полос *)
 		tick-: INTEGER;	(** выполнено шагов *)
 		trips-, collisions-, onRoad-, crossings-, redRuns-: INTEGER;	(** поездок закончено; пар «машина въехала в лидера» за всё время; машин на дорогах сейчас *)
 		cEdge-, cLane-, cPos-, cSpd-, cNext-: Ints;	(** машины: участок (-1 в гараже), полоса, мм от начала, мм/с, следующий участок *)
 		lGap, lSpd, lFlag: Ints;
-		laneBase, laneStart, laneFill, order, tail, tailSpd, egrp, lightOff: Ints;
+		laneBase, laneStart, laneFill, order, tail, tailSpd, tailLen, egrp, lightOff: Ints;
 		lightG-: Ints;	(** светофор: номер зелёной группы подходов (0 запад-восток, 1 север-юг), -1 — красный всем; по перекрёстку *)
 		eN-, eV-: Ints;	(** участок: машин сейчас, сумма скоростей (мм/с) *)
 		route: Ints;
-		mapReady: BOOLEAN;
+		mapReady, busTried, busFound: BOOLEAN;
 		gSeed: INTEGER;
 		cMode-: Ints;	(** машины: 0 — точная модель (IDM), 1 — мезо (очередь на участке) **)
 		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
@@ -140,6 +155,11 @@ MODULE ObxTraffic;
 
 	(* --- выбор полосы и вход ------------------------------------------------------------ *)
 
+	PROCEDURE LenOf (c: INTEGER): INTEGER;
+	BEGIN
+		IF c >= nPriv THEN RETURN busLen ELSE RETURN carLen END
+	END LenOf;
+
 	PROCEDURE Admit (e, over: INTEGER; OUT lane: INTEGER): BOOLEAN;
 	(* Полоса участка e с наибольшим свободным местом за хвостом; вход на over мм от начала, если машина с зазором помещается. *)
 		VAR l, best, bt: INTEGER;
@@ -147,7 +167,7 @@ MODULE ObxTraffic;
 		best := laneBase[e]; bt := tail[best];
 		FOR l := laneBase[e] + 1 TO laneBase[e] + Map.elanes[e] - 1 DO IF tail[l] > bt THEN bt := tail[l]; best := l END END;
 		lane := best;
-		RETURN (mutNoAdmit IN mutations) OR (bt - over >= carLen + s0)
+		RETURN (mutNoAdmit IN mutations) OR (bt - over >= tailLen[best] + s0)
 	END Admit;
 
 	PROCEDURE NextTrip (idx, from: INTEGER; VAR rng: INTEGER; OUT to, delay: INTEGER);
@@ -168,6 +188,130 @@ MODULE ObxTraffic;
 
 	(* --- машина ------------------------------------------------------------------------ *)
 
+	PROCEDURE Tod (tick: INTEGER): INTEGER;
+	(* Время суток модели в секундах: старт в startTod (07:30), шаг dtMs. *)
+	BEGIN
+		RETURN (startTod + tick * dtMs DIV 1000) MOD 86400
+	END Tod;
+
+	(* --- автобусы: остановки, посадка, высадка (ADR 0078) ------------------------------------ *)
+
+	PROCEDURE GrowPx;
+		VAR n, i: INTEGER; a, b, c, d: Ints;
+	BEGIN
+		n := pxCap * 2; IF n < 1024 THEN n := 1024 END;
+		NEW(a, n); NEW(b, n); NEW(c, n); NEW(d, n);
+		FOR i := 0 TO pxCap - 1 DO a[i] := pxWho[i]; b[i] := pxTag[i]; c[i] := pxTo[i]; d[i] := pxNext[i] END;
+		FOR i := pxCap TO n - 2 DO d[i] := i + 1 END;
+		d[n - 1] := pxFree; pxFree := pxCap;
+		pxWho := a; pxTag := b; pxTo := c; pxNext := d; pxCap := n
+	END GrowPx;
+
+	PROCEDURE NewPx (): INTEGER;
+		VAR k: INTEGER;
+	BEGIN
+		IF pxFree < 0 THEN GrowPx END;
+		k := pxFree; pxFree := pxNext[k];
+		RETURN k
+	END NewPx;
+
+	PROCEDURE WaitAt* (who, tag, line, si, sj: INTEGER);
+	(** Житель who (метка поездки tag) ждёт автобус маршрута line на месте остановки si, чтобы доехать до места sj (si < sj). Очередь на месте FIFO. **)
+		VAR slot, k: INTEGER;
+	BEGIN
+		ASSERT(busesOn & (line >= 0) & (line < Bus.nl) & (si >= 0) & (si < sj) & (sj < Bus.lCount[line]), 20);
+		slot := Bus.lFirst[line] + si; k := NewPx();
+		pxWho[k] := who; pxTag[k] := tag; pxTo[k] := sj; pxNext[k] := -1;
+		IF wTail[slot] < 0 THEN wHead[slot] := k ELSE pxNext[wTail[slot]] := k END;
+		wTail[slot] := k; INC(waiting)
+	END WaitAt;
+
+	PROCEDURE NextRider* (OUT who, tag, node: INTEGER): BOOLEAN;
+	(** Следующий высадившийся из автобуса (по порядку высадки): житель, метка поездки, перекрёсток остановки. FALSE — никого. **)
+	BEGIN
+		IF rdCount = 0 THEN RETURN FALSE END;
+		who := rdWho[rdHead]; tag := rdTag[rdHead]; node := rdNode[rdHead];
+		rdHead := (rdHead + 1) MOD arrCap; DEC(rdCount);
+		RETURN TRUE
+	END NextRider;
+
+	PROCEDURE Alight (i, si, node: INTEGER): INTEGER;
+	(* На месте остановки si выходят все, кому здесь выходить; число вышедших. *)
+		VAR k, nx, prev, cnt, r: INTEGER;
+	BEGIN
+		k := bHead[i]; prev := -1; cnt := 0;
+		WHILE k >= 0 DO
+			nx := pxNext[k];
+			IF pxTo[k] <= si THEN
+				IF prev < 0 THEN bHead[i] := nx ELSE pxNext[prev] := nx END;
+				ASSERT(rdCount < arrCap, 105);
+				r := (rdHead + rdCount) MOD arrCap; rdWho[r] := pxWho[k]; rdTag[r] := pxTag[k]; rdNode[r] := node; INC(rdCount);
+				pxNext[k] := pxFree; pxFree := k;
+				DEC(bLoad[i]); DEC(onboard); INC(alightings); INC(cnt)
+			ELSE prev := k
+			END;
+			k := nx
+		END;
+		RETURN cnt
+	END Alight;
+
+	PROCEDURE Board (i, line, si: INTEGER);
+	(* Посадка с места остановки si: по очереди, пока есть места. *)
+		VAR slot, k: INTEGER;
+	BEGIN
+		slot := Bus.lFirst[line] + si;
+		WHILE (wHead[slot] >= 0) & (bLoad[i] < busCap) DO
+			k := wHead[slot]; wHead[slot] := pxNext[k];
+			IF wHead[slot] < 0 THEN wTail[slot] := -1 END;
+			pxNext[k] := bHead[i]; bHead[i] := k;
+			INC(bLoad[i]); INC(onboard); DEC(waiting); INC(boardings)
+		END;
+		IF wHead[slot] >= 0 THEN INC(leftBehind) END
+	END Board;
+
+	PROCEDURE OpAdjust (dep: INTEGER): INTEGER;
+	(* Выезд не раньше начала дня движения: вне 06:00..23:00 — на ближайшие 06:00. *)
+		VAR t, w: INTEGER;
+	BEGIN
+		t := Tod(dep);
+		IF (t >= opStart) & (t < opEnd) THEN RETURN dep END;
+		w := (opStart - t + 86400) MOD 86400;
+		RETURN dep + (w * 1000 + dtMs - 1) DIV dtMs
+	END OpAdjust;
+
+	PROCEDURE BusCycle (VAR s: Car; n: INTEGER; first: BOOLEAN);
+	(* Автобус на первой остановке маршрута: выезд по расписанию. Первый выезд: n + место в парке x интервал (в первый час дня); следующие — не раньше
+		чем через layoverTicks и не раньше lineNext (интервал после предыдущего выезда маршрута). Посадка — при выезде. *)
+		VAR i, ln, f, dep, iv: INTEGER;
+	BEGIN
+		i := s.idx; ln := bLine[i]; f := Bus.lFirst[ln]; iv := Bus.lInterval[ln] * 60000 DIV dtMs;
+		IF first THEN dep := OpAdjust(n + 1) + bRank[i] * iv
+		ELSE
+			dep := n + layoverTicks; IF dep < lineNext[ln] THEN dep := lineNext[ln] END;
+			dep := OpAdjust(dep)
+		END;
+		IF dep + iv > lineNext[ln] THEN lineNext[ln] := dep + iv END;
+		bPhase[i] := 0; bStop[i] := 1; bBoard[i] := 1; bAt[i] := Bus.sNode[f];
+		s.tfrom := Bus.sNode[f]; s.tto := Bus.sNode[f + 1]; s.rlen := 0; s.depart := dep; cWake[i] := dep
+	END BusCycle;
+
+	PROCEDURE BusArrive (VAR s: Car; node, n: INTEGER);
+	(* Автобус дошёл до места остановки (или до первой остановки после обратного проезда). Остановка: выходят, потом пауза; посадка — при выезде. *)
+		VAR i, ln, f, k, al, dwell: INTEGER;
+	BEGIN
+		i := s.idx; ln := bLine[i]; f := Bus.lFirst[ln];
+		s.edge := -1; s.spd := 0; s.rlen := 0; s.ri := 0; s.tfrom := node;
+		cEdge[i] := -1; cNext[i] := -1; cSpd[i] := 0; cMode[i] := 0; bAt[i] := node;
+		IF bPhase[i] = 1 THEN BusCycle(s, n, FALSE); RETURN END;
+		k := bStop[i];
+		al := Alight(i, k, node); INC(busStops);
+		dwell := dwellBase + al * dwellPax; IF dwell > dwellMax THEN dwell := dwellMax END;
+		IF k >= Bus.lCount[ln] - 1 THEN bPhase[i] := 1; bBoard[i] := 0; s.tto := Bus.sNode[f]
+		ELSE bBoard[i] := 1; s.tto := Bus.sNode[f + k + 1]; bStop[i] := k + 1
+		END;
+		s.depart := n + dwell; cWake[i] := s.depart
+	END BusArrive;
+
 	PROCEDURE Park (VAR s: Car; node: INTEGER; n: INTEGER);
 	(* Приехала: в гараж у перекрёстка node, следующая поездка от генератора. *)
 		VAR delay: INTEGER;
@@ -183,6 +327,7 @@ MODULE ObxTraffic;
 	(* Поездка кончилась в перекрёстке node. Извне заказанная — в кольцо прибытий, машина свободна и ждёт; своя — следующая от генератора. *)
 		VAR k, delay: INTEGER;
 	BEGIN
+		IF s.idx >= nPriv THEN BusArrive(s, node, n); RETURN END;
 		Park(s, node, n);
 		IF s.owner >= 0 THEN
 			ASSERT(arrCount < arrCap, 104);
@@ -191,12 +336,6 @@ MODULE ObxTraffic;
 		END;
 		IF external THEN s.depart := far; cWake[s.idx] := far END
 	END Arrive;
-
-	PROCEDURE Tod (tick: INTEGER): INTEGER;
-	(* Время суток модели в секундах: старт в startTod (07:30), шаг dtMs. *)
-	BEGIN
-		RETURN (startTod + tick * dtMs DIV 1000) MOD 86400
-	END Tod;
 
 	PROCEDURE Plan (VAR s: Car; from, now: INTEGER): BOOLEAN;
 	(* Маршрут from -> s.tto в таблице машины по текущим стоимостям участков. FALSE — пути нет (прежний маршрут цел). *)
@@ -297,6 +436,13 @@ MODULE ObxTraffic;
 	(* Срок поездки наступил: маршрут и въезд на первый участок, если есть место. *)
 		VAR e, lane: INTEGER;
 	BEGIN
+		IF s.idx >= nPriv THEN
+			IF bPhase[s.idx] = 2 THEN BusCycle(s, n, TRUE); RETURN END;
+			IF bBoard[s.idx] = 1 THEN
+				Board(s.idx, bLine[s.idx], bStop[s.idx] - 1); bBoard[s.idx] := 0;
+				IF bStop[s.idx] = 1 THEN INC(lDep[bLine[s.idx]]) END
+			END
+		END;
 		IF s.rlen = 0 THEN
 			IF ~Plan(s, s.tfrom, n) THEN Arrive(s, s.tfrom, n); RETURN END
 		END;
@@ -306,7 +452,7 @@ MODULE ObxTraffic;
 			ELSE cWake[s.idx] := n + retryTicks
 			END
 		ELSIF Admit(e, 0, lane) THEN
-			s.edge := e; s.lane := lane; s.pos := 0; s.spd := 0; s.ri := 0; s.enter := n; tail[lane] := 0;
+			s.edge := e; s.lane := lane; s.pos := 0; s.spd := 0; s.ri := 0; s.enter := n; tail[lane] := 0; tailLen[lane] := LenOf(s.idx);
 			SetNext(s); Publish(s); INC(onRoad); cWake[s.idx] := 0
 		ELSE cWake[s.idx] := n + 1
 		END
@@ -368,7 +514,7 @@ MODULE ObxTraffic;
 		IF s.pos >= Lmm(s.edge) THEN
 			over := s.pos - Lmm(s.edge); node := Map.eto[s.edge];
 			IF s.ri + 1 >= s.rlen THEN	(* маршрут кончился *)
-				IF node = s.tto THEN Leave(s, n); INC(trips); DEC(onRoad); Arrive(s, node, n); RETURN END;
+				IF node = s.tto THEN Leave(s, n); IF s.idx < nPriv THEN INC(trips) END; DEC(onRoad); Arrive(s, node, n); RETURN END;
 				IF ~Plan(s, node, n) THEN Leave(s, n); DEC(onRoad); Arrive(s, node, n); RETURN END;
 				s.ri := -1	(* новый маршрут: первый участок — ri + 1 = 0 *)
 			ELSIF n - s.planned >= replanTicks THEN	(* пересчёт на перекрёстке по свежим временам проезда *)
@@ -385,7 +531,7 @@ MODULE ObxTraffic;
 				INC(s.ri); s.edge := ne; s.lane := lane; s.pos := over; s.enter := n;
 				IF eMeso[ne] = 1 THEN EnterMeso(s, ne, over, n)
 				ELSE
-					IF over < tail[lane] THEN tail[lane] := over END;
+					IF over < tail[lane] THEN tail[lane] := over; tailLen[lane] := LenOf(s.idx) END;
 					SetNext(s)
 				END
 			ELSE
@@ -404,7 +550,7 @@ MODULE ObxTraffic;
 		IF n < cOut[i] THEN cWake[i] := cOut[i]; RETURN END;
 		node := Map.eto[e];
 		IF s.ri + 1 >= s.rlen THEN
-			IF node = s.tto THEN Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; INC(trips); DEC(onRoad); Arrive(s, node, n); RETURN END;
+			IF node = s.tto THEN Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; IF s.idx < nPriv THEN INC(trips) END; DEC(onRoad); Arrive(s, node, n); RETURN END;
 			IF ~Plan(s, node, n) THEN Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; DEC(onRoad); Arrive(s, node, n); RETURN END;
 			s.ri := -1
 		ELSIF n - s.planned >= replanMeso THEN
@@ -426,7 +572,7 @@ MODULE ObxTraffic;
 		IF eMeso[ne] = 1 THEN EnterMeso(s, ne, 0, n)
 		ELSE
 			s.lane := lane; s.pos := 0; s.spd := MesoSpeed(ne, s.v0f); IF s.spd > 8000 THEN s.spd := 8000 END;
-			IF tail[lane] > 0 THEN tail[lane] := 0 END;
+			IF tail[lane] > 0 THEN tail[lane] := 0; tailLen[lane] := LenOf(i) END;
 			cWake[i] := 0; SetNext(s); Publish(s)
 		END
 	END MesoStep;
@@ -442,12 +588,17 @@ MODULE ObxTraffic;
 			s.lane := cLane[s.idx]; s.pos := cPos[s.idx]; s.spd := cSpd[s.idx];
 			IF cMode[s.idx] = 0 THEN SetNext(s) ELSE cNext[s.idx] := -1 END
 		| m: Birth DO
-			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.v0f := 850 + Rand(s.rng, 251); s.owner := -1;
-			s.tfrom := Rand(s.rng, Map.nn); s.rlen := 0;
-			IF external THEN s.tto := s.tfrom; s.depart := far
+			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.owner := -1; s.rlen := 0;
+			IF m.idx >= nPriv THEN	(* автобус: стоит на первой остановке маршрута, первый выезд — на первом шаге (BusCycle) *)
+				s.v0f := 900; s.tfrom := Bus.sNode[Bus.lFirst[bLine[m.idx]]]; s.tto := s.tfrom; s.depart := 0; bAt[m.idx] := s.tfrom
 			ELSE
-				NextTrip(s.idx, s.tfrom, s.rng, s.tto, s.depart);
-				s.depart := Rand(s.rng, 240) + s.depart DIV 8
+				s.v0f := 850 + Rand(s.rng, 251);
+				s.tfrom := Rand(s.rng, Map.nn);
+				IF external THEN s.tto := s.tfrom; s.depart := far
+				ELSE
+					NextTrip(s.idx, s.tfrom, s.rng, s.tto, s.depart);
+					s.depart := Rand(s.rng, 240) + s.depart DIV 8
+				END
 			END;
 			cEdge[s.idx] := -1; cNext[s.idx] := -1; cMode[s.idx] := 0; cWake[s.idx] := s.depart
 		| m: Trip DO	(* поездка извне: перекрёсток отправления, цель и срок *)
@@ -477,18 +628,18 @@ MODULE ObxTraffic;
 
 	PROCEDURE Snapshot;
 	(* Кто впереди каждой машины: сортировка по полосам, лидер на соседнем участке, красный сигнал; счёт наездов. *)
-		VAR i, l, e, k, a, b, c, d, nx, t, rem, lg, ls, lf, tm, ts, lane: INTEGER;
+		VAR i, l, e, k, a, b, c, d, nx, t, rem, lg, ls, lf, tm, ts, tl, lane: INTEGER;
 	BEGIN
 		FOR l := 0 TO nLanes DO laneStart[l] := 0 END;
 		FOR e := 0 TO Map.ne - 1 DO eN[e] := 0; eV[e] := 0 END;
-		FOR l := 0 TO nLanes - 1 DO tail[l] := far; tailSpd[l] := 0 END;
+		FOR l := 0 TO nLanes - 1 DO tail[l] := far; tailSpd[l] := 0; tailLen[l] := carLen END;
 		onRoad := 0;
 		FOR i := 0 TO nc - 1 DO
 			IF cEdge[i] >= 0 THEN
 				INC(eN[cEdge[i]]); INC(eV[cEdge[i]], cSpd[i]); INC(onRoad);
 				IF cMode[i] = 0 THEN
 					l := cLane[i]; INC(laneStart[l + 1]);
-					IF cPos[i] < tail[l] THEN tail[l] := cPos[i]; tailSpd[l] := cSpd[i] END
+					IF cPos[i] < tail[l] THEN tail[l] := cPos[i]; tailSpd[l] := cSpd[i]; tailLen[l] := LenOf(i) END
 				END
 			END
 		END;
@@ -510,16 +661,16 @@ MODULE ObxTraffic;
 			FOR k := laneStart[l] TO laneStart[l + 1] - 1 DO
 				i := order[k]; e := cEdge[i]; lg := far; ls := 0; lf := 0;
 				IF k + 1 < laneStart[l + 1] THEN
-					c := order[k + 1]; lg := cPos[c] - cPos[i] - carLen; ls := cSpd[c];
+					c := order[k + 1]; lg := cPos[c] - cPos[i] - LenOf(c); ls := cSpd[c];
 					IF lg < minGap THEN minGap := lg END;
 					IF lg < 0 THEN INC(collisions) END
 				ELSIF cNext[i] >= 0 THEN	(* лидер — хвост следующего участка *)
-					nx := cNext[i]; tm := far; ts := 0;
+					nx := cNext[i]; tm := far; ts := 0; tl := carLen;
 					FOR lane := laneBase[nx] TO laneBase[nx] + Map.elanes[nx] - 1 DO
-						IF tail[lane] < tm THEN tm := tail[lane]; ts := tailSpd[lane] END
+						IF tail[lane] < tm THEN tm := tail[lane]; ts := tailSpd[lane]; tl := tailLen[lane] END
 					END;
 					IF tm < far THEN
-						rem := Lmm(e) - cPos[i] + tm - carLen;
+						rem := Lmm(e) - cPos[i] + tm - tl;
 						IF rem < lookAhead THEN lg := rem; ls := ts END
 					END
 				END;
@@ -583,7 +734,7 @@ MODULE ObxTraffic;
 		(ближе чем на длину машины с зазором к передней не ставится); в мезо — с их места и скорости, выход не раньше, чем
 		через Hdw после передней. Машине уходит письмо Sync. *)
 		VAR e, i, k, m, c, nm, cur, rank, l, lanes, p, v, rem, t, cnt: INTEGER; ri2, ro2: LONGINT; ok: BOOLEAN;
-			lastP: ARRAY 16 OF INTEGER; sy: Sync;
+			lastP, lastL: ARRAY 16 OF INTEGER; sy: Sync;
 	BEGIN
 		ri2 := LONG(zoneR) * zoneR; ro2 := ri2 * 25 DIV 16;
 		m := 0; c := 0;
@@ -615,16 +766,16 @@ MODULE ObxTraffic;
 			i := sIdx[k]; e := cEdge[i];
 			IF e # cur THEN
 				cur := e; rank := 0;
-				FOR l := 0 TO 15 DO lastP[l] := far END
+				FOR l := 0 TO 15 DO lastP[l] := far; lastL[l] := carLen END
 			END;
 			lanes := Map.elanes[e]; IF lanes > 16 THEN lanes := 16 END;
 			l := rank MOD lanes; INC(rank);
 			IF eMeso[e] = 0 THEN	(* в точную: от головы, место по времени, не теснее длины машины с зазором *)
 				p := SHORT(sKey[k] MOD 1073741824); p := 1073741823 - p;
-				IF p > lastP[l] - (carLen + s0) THEN p := lastP[l] - (carLen + s0) END;
+				IF p > lastP[l] - (lastL[l] + s0) THEN p := lastP[l] - (lastL[l] + s0) END;
 				IF p < 0 THEN p := 0 END;
 				IF p > Lmm(e) - 1 THEN p := Lmm(e) - 1 END;
-				lastP[l] := p;
+				lastP[l] := p; lastL[l] := LenOf(i);
 				cLane[i] := laneBase[e] + l; cPos[i] := p; cMode[i] := 0; cWake[i] := 0; DEC(mesoN[e])
 			ELSE	(* в мезо: с места и скорости *)
 				p := cPos[i]; rem := Lmm(e) - p;
@@ -646,6 +797,7 @@ MODULE ObxTraffic;
 			FOR i := 0 TO nl - 1 DO ok := ActorV.Tell(lightRef[i], ph); ASSERT(ok, 100) END;
 			sn.n := m.n; ok := ActorV.Tell(self, sn); ASSERT(ok, 101)
 		| m: Snap DO
+			IF pulse # NIL THEN pulse(m.n) END;
 			IF (m.n MOD retargetEvery = 0) & (mesoOn OR mesoAny) THEN Retarget(m.n) END;
 			Snapshot;
 			mv.n := m.n;
@@ -660,7 +812,7 @@ MODULE ObxTraffic;
 	(* --- мир -------------------------------------------------------------------------- *)
 
 	PROCEDURE InitW (cars, seed: INTEGER; ext: BOOLEAN; OUT res: INTEGER);
-		VAR e, i, l, n, k, sd, dx, dy, px, py: INTEGER; ok: BOOLEAN; car: Car; lt: Light; clk: Clock;
+		VAR e, i, l, n, k, sd, dx, dy, px, py, nbus, br: INTEGER; ok: BOOLEAN; car: Car; lt: Light; clk: Clock;
 			b: Birth; tk: Tick; sn: Snap; mv: Move; ph: Phase; trip: Trip; sy: Sync; none: ActorV.Ref;
 	BEGIN
 		res := 0; external := ext; startTod := defTod; arrHead := 0; arrCount := 0;
@@ -699,10 +851,33 @@ MODULE ObxTraffic;
 		END;
 		mesoOn := FALSE; mesoAny := FALSE; fx := 0; fy := 0; zoneR := 1500; jN := 0; flips := 0; converted := 0; woken := 0; plans := 0;
 		IF jCar = NIL THEN NEW(jCar, jCap); NEW(jEdge, jCap); NEW(jIn, jCap); NEW(jOut, jCap) END;
-		NEW(laneStart, nLanes + 1); NEW(laneFill, nLanes + 1); NEW(tail, nLanes); NEW(tailSpd, nLanes);
-		nc := cars; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
+		NEW(laneStart, nLanes + 1); NEW(laneFill, nLanes + 1); NEW(tail, nLanes); NEW(tailSpd, nLanes); NEW(tailLen, nLanes);
+		nPriv := cars; nbus := 0; busesOn := FALSE;
+		IF wantBuses THEN
+			IF ~busTried THEN busTried := TRUE; Bus.Load(Bus.defPath, br); busFound := br = Bus.ok END;
+			IF busFound THEN
+				busesOn := TRUE;
+				FOR i := 0 TO Bus.nl - 1 DO INC(nbus, Bus.lFleet[i]) END
+			END
+		END;
+		nb := nbus; nc := cars + nbus; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
 		NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
 		NEW(lGap, nc); NEW(lSpd, nc); NEW(lFlag, nc); NEW(order, nc); NEW(route, nc * maxRoute);
+		NEW(bLine, nc); NEW(bStop, nc); NEW(bPhase, nc); NEW(bBoard, nc); NEW(bRank, nc); NEW(bLoad, nc); NEW(bHead, nc); NEW(bAt, nc);
+		FOR i := 0 TO nc - 1 DO bLine[i] := -1; bHead[i] := -1; bPhase[i] := 0; bBoard[i] := 0; bRank[i] := 0; bLoad[i] := 0; bAt[i] := -1 END;
+		busStops := 0; waiting := 0; onboard := 0; boardings := 0; alightings := 0; leftBehind := 0; rdHead := 0; rdCount := 0; pxCap := 0; pxFree := -1; pxWho := NIL;
+		IF busesOn THEN
+			NEW(lineNext, Bus.nl); NEW(lDep, Bus.nl); NEW(wHead, Bus.ns); NEW(wTail, Bus.ns);
+			FOR i := 0 TO Bus.nl - 1 DO lDep[i] := 0 END;
+			FOR i := 0 TO Bus.nl - 1 DO lineNext[i] := 0 END;
+			FOR i := 0 TO Bus.ns - 1 DO wHead[i] := -1; wTail[i] := -1 END;
+			IF rdWho = NIL THEN NEW(rdWho, arrCap); NEW(rdTag, arrCap); NEW(rdNode, arrCap) END;
+			GrowPx;
+			k := cars;
+			FOR l := 0 TO Bus.nl - 1 DO
+				FOR i := 0 TO Bus.lFleet[l] - 1 DO bLine[k] := l; bRank[k] := i; bPhase[k] := 2; INC(k) END
+			END
+		END;
 		NEW(carRef, nc); NEW(cMode, nc); NEW(cWake, nc); NEW(cP0, nc); NEW(cIn, nc); NEW(cOut, nc); NEW(sKey, nc); NEW(sIdx, nc);
 		nl := 0;
 		FOR i := 0 TO Map.nn - 1 DO IF Map.sig[i] = 1 THEN INC(nl) END END;
@@ -741,6 +916,13 @@ MODULE ObxTraffic;
 		InitW(cars, seed, TRUE, res)
 	END InitExternal;
 
+	PROCEDURE SetBuses* (on: BOOLEAN);
+	(** Автобусы по маршрутам OpenStreetMap (ADR 0078): включить до Init или InitExternal. Файл маршрутов не нашёлся — автобусов нет (busesOn = FALSE).
+		Выключено (по умолчанию) — мир прежний, хеш прежний. **)
+	BEGIN
+		wantBuses := on
+	END SetBuses;
+
 	PROCEDURE SetStart* (sec: INTEGER);
 	(** Время суток на шаге 0, секунды. Звать сразу после Init, до первого шага. *)
 	BEGIN
@@ -753,7 +935,7 @@ MODULE ObxTraffic;
 		VAR t: Trip;
 	BEGIN
 		t.from := from; t.to := to; t.depart := depart; t.who := who;
-		RETURN (car >= 0) & (car < nc) & ActorV.Tell(carRef[car], t)
+		RETURN (car >= 0) & (car < nPriv) & ActorV.Tell(carRef[car], t)
 	END OrderFor;
 
 	PROCEDURE NextArrival* (OUT car, who: INTEGER): BOOLEAN;
@@ -797,14 +979,32 @@ MODULE ObxTraffic;
 	END SetZone;
 
 	PROCEDURE Counts* (OUT exact, meso, garage: INTEGER);
-	(** Машин в точной модели, в мезо и в гаражах. **)
+	(** Личных машин в точной модели, в мезо и в гаражах (автобусы — BusCounts). **)
 		VAR i: INTEGER;
 	BEGIN
 		exact := 0; meso := 0; garage := 0;
-		FOR i := 0 TO nc - 1 DO
+		FOR i := 0 TO nPriv - 1 DO
 			IF cEdge[i] < 0 THEN INC(garage) ELSIF cMode[i] = 1 THEN INC(meso) ELSE INC(exact) END
 		END
 	END Counts;
+
+	PROCEDURE BusCounts* (OUT exact, meso, stopped: INTEGER);
+	(** Автобусов в точной модели, в мезо и на остановках или конечной. **)
+		VAR i: INTEGER;
+	BEGIN
+		exact := 0; meso := 0; stopped := 0;
+		FOR i := nPriv TO nc - 1 DO
+			IF cEdge[i] < 0 THEN INC(stopped) ELSIF cMode[i] = 1 THEN INC(meso) ELSE INC(exact) END
+		END
+	END BusCounts;
+
+	PROCEDURE PedWait* (node, group, n: INTEGER): INTEGER;
+	(** Пешеход идёт вдоль дороги группы group (0 запад-восток, 1 север-юг) и приходит к перекрёстку node в такт n: сколько тактов ждать
+		зелёного (переходит дорогу вместе с попутными машинами; 0 — без светофора или зелёный). **)
+	BEGIN
+		IF (node < 0) OR (node >= Map.nn) OR (Map.sig[node] # 1) THEN RETURN 0 END;
+		RETURN GreenIn(node, group, n)
+	END PedWait;
 
 	PROCEDURE Launch*;
 	(** Заказать один шаг мира (асинхронно; считают акторы в исполнителе ActorV). *)
@@ -819,7 +1019,7 @@ MODULE ObxTraffic;
 		VAR m: Trip;
 	BEGIN
 		m.from := t.from; m.to := t.to; m.depart := t.depart; m.who := -1;
-		RETURN (car >= 0) & (car < nc) & ActorV.Tell(carRef[car], m)
+		RETURN (car >= 0) & (car < nPriv) & ActorV.Tell(carRef[car], m)
 	END Order;
 
 	PROCEDURE Idle* (): BOOLEAN;
@@ -845,6 +1045,10 @@ MODULE ObxTraffic;
 			h := (h * 16777619 + cPos[i]) MOD 4294967296;
 			h := (h * 16777619 + cSpd[i]) MOD 4294967296;
 			IF cMode[i] = 1 THEN h := (h * 16777619 + cOut[i]) MOD 4294967296 END
+		END;
+		IF nb > 0 THEN
+			h := (h * 16777619 + boardings) MOD 4294967296; h := (h * 16777619 + alightings) MOD 4294967296;
+			h := (h * 16777619 + waiting) MOD 4294967296; h := (h * 16777619 + onboard) MOD 4294967296
 		END;
 		RETURN h
 	END Hash;
@@ -889,6 +1093,14 @@ MODULE ObxTraffic;
 		x := ax + dy * l; y := ay - dx * l
 	END CarPos;
 
+	PROCEDURE BusPos* (i: INTEGER; OUT x, y, dx, dy: REAL);
+	(** Место автобуса i (nPriv .. nc-1) на плоскости, м, и направление: на дороге — как у машины, на остановке — перекрёсток остановки. **)
+	BEGIN
+		IF cEdge[i] >= 0 THEN CarPos(i, x, y, dx, dy)
+		ELSE x := Map.nx[bAt[i]]; y := Map.ny[bAt[i]]; dx := 1; dy := 0
+		END
+	END BusPos;
+
 BEGIN
-	mutations := {}; startTod := defTod; external := FALSE; driver := NIL; boundary := NIL; residents := NIL
+	mutations := {}; wantBuses := FALSE; busesOn := FALSE; nPriv := 0; nb := 0; pulse := NIL; startTod := defTod; external := FALSE; driver := NIL; boundary := NIL; residents := NIL
 END ObxTraffic.
