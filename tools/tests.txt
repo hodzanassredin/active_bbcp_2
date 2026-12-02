@@ -188,3 +188,7 @@ Comm_devFixes|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
+Web_devHttp||180|WebHttp||active
+# Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
+Web_devServer|proc|300|WebHttp WebServer||active
