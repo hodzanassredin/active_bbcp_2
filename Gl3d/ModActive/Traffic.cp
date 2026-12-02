@@ -503,7 +503,7 @@ MODULE Gl3dTraffic;
 		VAR sec: REAL; k, warm, ce, e, a, lx, ly, lz, l: REAL; i: INTEGER; dn, d0: INTEGER; sw: REAL;
 	BEGIN
 		sec := T.tick * 0.25;
-		clockMin := 450 + sec / 60 + extraMin;	(* старт в 07:30 *)
+		clockMin := T.startTod / 60.0 + sec / 60 + extraMin;
 		dayOff := SHORT(ENTIER(clockMin / 1440)); clockMin := clockMin - 1440 * dayOff;
 		d0 := DayNumber(2026, 12, 2) + dayOff;
 		SunPos(d0, clockMin, elevDeg, azimDeg);
@@ -533,7 +533,7 @@ MODULE Gl3dTraffic;
 	PROCEDURE SetClock* (min: REAL);
 	(** Поставить часы модели на минуты от местной полуночи начального дня (для снимков и проверок). *)
 	BEGIN
-		extraMin := min - 450 - T.tick * 0.25 / 60
+		extraMin := min - T.startTod / 60.0 - T.tick * 0.25 / 60
 	END SetClock;
 
 	(* --- шрифт 5 x 7 для HUD ------------------------------------------------------------------ *)

@@ -31,6 +31,7 @@ MODULE ObxTraffic;
 	CONST
 		ok* = 0; noMap* = 1; noMemory* = 2;	(** результаты Init *)
 		dtMs* = 250;	(** шаг модельного времени, мс *)
+		startTod* = 27000;	(** время суток модели на шаге 0, секунды: 07:30 *)
 		carLen = 4500; s0 = 2000; hdwy = 1600;	(* мм; мм; мс *)
 		aMax = 730; bComf = 1670; maxDecel = 9000; redDecel = 6000;	(* мм/с2 *)
 		sqrtAB2 = 2208;	(* 2 sqrt(a b) в мм/с2 *)
@@ -159,10 +160,17 @@ MODULE ObxTraffic;
 		cEdge[s.idx] := -1; cNext[s.idx] := -1; cSpd[s.idx] := 0
 	END Park;
 
+	PROCEDURE Tod (tick: INTEGER): INTEGER;
+	(* Время суток модели в секундах: старт в startTod (07:30), шаг dtMs. *)
+	BEGIN
+		RETURN (startTod + tick * dtMs DIV 1000) MOD 86400
+	END Tod;
+
 	PROCEDURE Plan (VAR s: Car; from, now: INTEGER): BOOLEAN;
 	(* Маршрут from -> s.tto в таблице машины по текущим стоимостям участков. FALSE — пути нет (прежний маршрут цел). *)
 		VAR path: ARRAY maxRoute OF INTEGER; i, k: INTEGER;
 	BEGIN
+		Map.SetTime(Tod(now));
 		k := Map.Route(from, s.tto, path, maxRoute);
 		IF k = 0 THEN RETURN FALSE END;
 		FOR i := 0 TO k - 1 DO route[s.idx * maxRoute + i] := path[i] END;
@@ -202,7 +210,8 @@ MODULE ObxTraffic;
 		free := Map.elen[s.edge] * 36 DIV Map.espeed[s.edge] + 1;
 		IF sample < free THEN sample := free END;
 		old := Map.cost[s.edge];
-		Map.SetCost(s.edge, (old * 15 + sample) DIV 16)
+		Map.SetCost(s.edge, (old * 15 + sample) DIV 16);
+		Map.Observe(s.edge, Map.WindowOf(Tod(n)), sample)
 	END Leave;
 
 	PROCEDURE RedAge (node, group, n: INTEGER): INTEGER;
@@ -394,7 +403,7 @@ MODULE ObxTraffic;
 			ActorV.RegisterMsg(ph, res); ASSERT(res = ActorV.ok, 107);
 			ActorV.RegisterMsg(trip, res); ASSERT(res = ActorV.ok, 108)
 		END;
-		res := 0;
+		res := 0; Map.ResetProfile; Map.useProfile := FALSE;
 		FOR i := 0 TO Map.ne - 1 DO Map.SetCost(i, Map.elen[i] * 36 DIV Map.espeed[i] + 1) END;
 		NEW(laneBase, Map.ne); NEW(egrp, Map.ne); NEW(eN, Map.ne); NEW(eV, Map.ne);
 		nLanes := 0;
