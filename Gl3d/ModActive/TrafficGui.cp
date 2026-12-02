@@ -100,7 +100,7 @@ MODULE Gl3dTrafficGui;
 			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
 		END;
-		IF meas THEN View.SetView(FALSE) END;
+		IF meas THEN View.SetView(FALSE); View.SetSpeed(3) END;
 		IF kind = NIL THEN
 			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
 			ActorV.RegisterMsg(f, res); ASSERT(res = ActorV.ok, 101)
