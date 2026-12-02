@@ -89,3 +89,11 @@ context current: BadAccess», «нет окна SDL/OpenGL»), обходом б
 доставляет исполнитель). Окно стартует в 7:00 (`--START`, час; 0 — с полуночи): города до этого часа доводятся блокирующе до первого кадра (`ObxTrafficCity.Prepare`),
 на весь город это десятки секунд. Тест окна с жителями — `tools/test-traffic3d.sh FastResidents` (`CARS=1500 HALF=400`): старт 07:59:58, граница 8:00 и утренние
 поездки за 8 с; до этого `FastResidents` ни в одном сценарии не запускался, поэтому ловушку граница часа не показала.
+
+**Нет GL-контекста на дисплее (разбор 03.12.2026).** Симптом «SDL: Could not create GL context: BadValue» и «Failed to realize renderer of type
+GskGLRenderer ... Unable to create a GL context» на :0 — не код окна: в 00:16 обновился пакет NVIDIA (userspace 580.196.07), а загруженный модуль ядра остался
+580.178.04 (`nvidia-smi`: «Driver/library version mismatch»), и GL драйвера не создаёт ни одного контекста (даже `glxinfo -B`). Gl3dWin.Open между
+9f301e1e и 777e4e83 изменился только подсказкой EGL, атрибуты контекста те же. Починка — перезагрузка (или перезагрузка модулей nvidia). Пока этого нет,
+`tools/traffic-gui.sh [Residents|Run] [--CARS=..] [--HALF=..]` проверяет `glxinfo -B` и при отказе ставит `__EGL_VENDOR_LIBRARY_FILENAMES` на программный
+Mesa (50_mesa.json): окно открывается (57 кадр/с на 300 машинах, на 80 тысячах будет медленнее). `TRAFFIC_GL=mesa|native` задаёт путь явно. Ошибки SDL при
+открытии окна теперь идут и в stdout процесса (не только в Log BlackBox).

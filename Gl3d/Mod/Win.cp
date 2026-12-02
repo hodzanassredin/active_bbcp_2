@@ -5,7 +5,7 @@ MODULE Gl3dWin;
 	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
 **)
 
-	IMPORT SYSTEM, Sdl := Gl3dSdl, Log;
+	IMPORT Console, SYSTEM, Sdl := Gl3dSdl, Log;
 
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
@@ -25,7 +25,7 @@ MODULE Gl3dWin;
 	BEGIN
 		t := Sdl.GetError(); i := 0;
 		IF t # NIL THEN WHILE (i < 255) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END;
-		s[i] := 0X; Log.String("SDL: " + s); Log.Ln
+		s[i] := 0X; Log.String("SDL: " + s); Log.Ln; Console.WriteStr("SDL: " + s); Console.WriteLn
 	END SdlError;
 
 	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
