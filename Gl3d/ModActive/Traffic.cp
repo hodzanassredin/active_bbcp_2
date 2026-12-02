@@ -31,7 +31,7 @@ MODULE Gl3dTraffic;
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
-		MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
+		StepSec = 0.25; MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
 		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
 		DrawDist = 3000.0;
 		Pi = 3.14159265358979;
@@ -125,7 +125,9 @@ MODULE Gl3dTraffic;
 		elevDeg, azimDeg: REAL;	(* солнце сейчас *)
 		riseMin, setMin: REAL; light, eye: ARRAY 3 OF SHORTREAL;
 		heat-: BOOLEAN;	(* подсветка дорог по скорости потока *)
-		speedLevel-: INTEGER;	(* 1, 2, 3 *)
+		speedLevel-: INTEGER;	(* ход времени: 0 пауза, 1 x1 (реальное время), 2 x10, 3 x60, 4 x600 *)
+		stepsN, realX: INTEGER;	(* шагов мира за полсекунды; фактический ход (модельных секунд в секунду) *)
+		debt: REAL;	(* модельных секунд, которые осталось отсчитать (набегает dt * множитель, шаг модели 0,25 с) *)
 		frame: INTEGER;
 		nCarsDrawn-: INTEGER;
 		sx, sz: ARRAY 262 OF REAL;	(* ломаная ребра в мировых координатах *)
@@ -607,10 +609,25 @@ MODULE Gl3dTraffic;
 		END
 	END Num;
 
+	PROCEDURE Mult (): REAL;
+	(* Множитель хода времени: пауза, x1, x10, x60, x600. *)
+	BEGIN
+		CASE speedLevel OF
+			0: RETURN 0.0 | 1: RETURN 1.0 | 2: RETURN 10.0 | 3: RETURN 60.0
+		ELSE RETURN 600.0
+		END
+	END Mult;
+
+	PROCEDURE SetSpeed* (level: INTEGER);
+	(** Ход времени: 0 пауза, 1 x1, 2 x10, 3 x60, 4 x600. **)
+	BEGIN
+		IF (level >= 0) & (level <= 4) THEN speedLevel := level END
+	END SetSpeed;
+
 	PROCEDURE Hud;
 	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
 		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
-		VAR l1, l2, l3, l4, l5, l6, l7, l8: ARRAY 40 OF CHAR; ly, bottom: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
+		VAR l1, l2, l3, l4, l5, l6, l7, l8, l9: ARRAY 40 OF CHAR; ly, bottom: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
 		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
@@ -632,13 +649,15 @@ MODULE Gl3dTraffic;
 		Num(l7, 6, 6, carEx + carMeso + carPark); Num(l7, 19, 6, carPark);
 		l8 := "ТОЧНО 000000 МЕЗО 000000";
 		Num(l8, 6, 6, carEx); Num(l8, 18, 6, carMeso);
-		IF T.residents # NIL THEN bottom := 170 ELSE bottom := 134 END;
+		IF speedLevel = 0 THEN l9 := "ХОД  ПАУЗА" ELSE l9 := "ХОД X0000 ФАКТ X000"; Num(l9, 5, 4, SHORT(ENTIER(Mult()))); Num(l9, 17, 3, realX) END;
+		IF T.residents # NIL THEN bottom := 188 ELSE bottom := 152 END;
 		Rect(8 * u, 8 * u, (8 + 6 * 2 * 27 + 8) * u, bottom * u, 0.03, 0.04, 0.08);
 		Text(14 * u, 12 * u, 3 * u, l1, 1.0, 0.95, 0.7);
 		Text(14 * u, 39 * u, 2 * u, l2, 0.75, 0.85, 1.0);
 		Text(14 * u, 57 * u, 2 * u, l3, 0.7, 1.0, 0.75);
 		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
-		ly := 93;
+		Text(14 * u, 93 * u, 2 * u, l9, 1.0, 0.9, 0.5);
+		ly := 111;
 		IF T.residents # NIL THEN
 			Text(14 * u, ly * u, 2 * u, l5, 1.0, 0.8, 0.6); Text(14 * u, (ly + 18) * u, 2 * u, l6, 1.0, 0.8, 0.6); INC(ly, 36)
 		END;
@@ -652,8 +671,8 @@ MODULE Gl3dTraffic;
 			Text(14 * u, (hy + 54) * u, 2 * u, "Q  БЫСТРЕЕ, ПОКА ЗАЖАТА", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 72) * u, 2 * u, "КОЛЕСО  ВПЕРЕД И НАЗАД", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 90) * u, 2 * u, "ПРАВАЯ КНОПКА  ПОВОРОТ", 0.85, 0.9, 1.0);
-			Text(14 * u, (hy + 108) * u, 2 * u, "1 2 3  СКОРОСТЬ МИРА", 0.85, 0.9, 1.0);
-			Text(14 * u, (hy + 126) * u, 2 * u, "T  ЧАС ВПЕРЕД", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 108) * u, 2 * u, "+ -  ХОД ВРЕМЕНИ X1 10 60 600", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 126) * u, 2 * u, "P  ПАУЗА   T  ЧАС ВПЕРЕД", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 144) * u, 2 * u, "H  ПОДСВЕТКА ЗАТОРОВ", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 162) * u, 2 * u, "V  РЕЛЬЕФ В 1 ИЛИ 3 РАЗА", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 180) * u, 2 * u, "M  ДВЕ МОДЕЛИ ДВИЖЕНИЯ", 0.85, 0.9, 1.0);
@@ -880,7 +899,7 @@ MODULE Gl3dTraffic;
 		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
 		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0; resTot := 0; resTrip := 0; resSleep := 0; carEx := 0; carMeso := 0; carPark := 0;
 		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
-		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
+		SetView(TRUE); heat := TRUE; speedLevel := 1; debt := 0; stepsN := 0; realX := 0; frame := 0; built := TRUE;
 		RETURN TRUE
 	END Open;
 
@@ -988,7 +1007,6 @@ MODULE Gl3dTraffic;
 	PROCEDURE Step* (dt: REAL; input, sim: BOOLEAN);
 	(** Один кадр: события и ввод (input), заказ шага мира (sim: если мир затих и подошёл кадр), камера, рисование, Swap.
 		Выделений из кучи нет. *)
-		VAR every: INTEGER;
 	BEGIN
 		IF dt > 0 THEN
 			fpsT := fpsT + dt; INC(fpsN);
@@ -996,6 +1014,7 @@ MODULE Gl3dTraffic;
 				fpsShown := SHORT(ENTIER(fpsN / fpsT + 0.5)); msTenths := SHORT(ENTIER(fpsT * 10000 / fpsN + 0.5));
 				IF msTenths > 999 THEN msTenths := 999 END;
 				IF fpsShown > 999 THEN fpsShown := 999 END;
+				realX := SHORT(ENTIER(stepsN * StepSec / fpsT + 0.5)); stepsN := 0;
 				fpsT := 0; fpsN := 0;
 				IF T.residents # NIL THEN T.residents(resTot, resTrip, resSleep) END;
 				T.Counts(carEx, carMeso, carPark)
@@ -1004,6 +1023,10 @@ MODULE Gl3dTraffic;
 		IF input THEN
 			Win.Poll;
 			IF Win.pressed = 30 THEN speedLevel := 1 ELSIF Win.pressed = 31 THEN speedLevel := 2 ELSIF Win.pressed = 32 THEN speedLevel := 3
+			ELSIF Win.pressed = 33 THEN speedLevel := 4	(* 4: x600 *)
+			ELSIF (Win.pressed = 46) OR (Win.pressed = 87) THEN IF speedLevel < 4 THEN INC(speedLevel) END	(* + : быстрее *)
+			ELSIF (Win.pressed = 45) OR (Win.pressed = 86) THEN IF speedLevel > 1 THEN DEC(speedLevel) END	(* - : медленнее, до x1 *)
+			ELSIF Win.pressed = 19 THEN IF speedLevel = 0 THEN speedLevel := 1 ELSE speedLevel := 0 END	(* P: пауза *)
 			ELSIF Win.pressed = 11 THEN heat := ~heat	(* H *)
 			ELSIF Win.pressed = Sdl.SC_F1 THEN helpOn := ~helpOn	(* F1: подсказка *)
 			ELSIF Win.pressed = Sdl.SC_F11 THEN Win.Fullscreen(~Win.fullscreen)	(* F11: на весь экран и обратно; вьюпорт и проекция идут от Win.width и Win.height *)
@@ -1015,9 +1038,12 @@ MODULE Gl3dTraffic;
 			Fly(dt)
 		END;
 		IF sim THEN
-			IF speedLevel = 1 THEN every := 4 ELSIF speedLevel = 2 THEN every := 2 ELSE every := 1 END;
-			IF (frame MOD every = 0) & T.Idle() THEN
+			debt := debt + dt * Mult();
+			IF debt > 1.0 THEN debt := 1.0 END;	(* не копить долг: под x1 мир не бежит вперёд, под большим — тянет сколько успевает за кадр *)
+			IF speedLevel = 0 THEN debt := 0 END;
+			IF T.Idle() & (debt >= StepSec) THEN
 				T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+				debt := debt - StepSec; INC(stepsN);	(* один шаг в кадре: считают акторы в исполнителе, пока рисуем; под x60 и x600 упираемся в кадры *)
 				IF T.driver # NIL THEN T.driver ELSE T.Launch END
 			END
 		END;

@@ -224,9 +224,9 @@ MODULE ObxTrafficCity;
 		total := City.pop; inTrip := inFlight; asleep := total - loaded
 	END Stats;
 
-	PROCEDURE Advance*;
-	(** Один шаг мира для окна (асинхронно, T.Launch): на границе часа — итог прошлого часа и BeginHour, на границе минуты —
-		прибытия, заказы и свободные машины. Пред: T.Idle(). Часы идут сами, пока звать. **)
+	PROCEDURE Boundary*;
+	(** Работа на границе минуты и часа перед шагом мира: на границе часа — итог прошлого часа и BeginHour, на границе минуты —
+		прибытия, заказы и свободные машины. Пред: T.Idle(). **)
 		VAR k, h, m: INTEGER;
 	BEGIN
 		ASSERT(ready, 20);
@@ -239,8 +239,13 @@ MODULE ObxTrafficCity;
 				City.BeginHour(h); hourOpen := TRUE
 			END;
 			Dispatch(m); Assign
-		END;
-		T.Launch
+		END
+	END Boundary;
+
+	PROCEDURE Advance*;
+	(** Один шаг мира для окна (асинхронно, T.Launch). Пред: T.Idle(). **)
+	BEGIN
+		Boundary; T.Launch
 	END Advance;
 
 	PROCEDURE Open* (sd, cases, cars, idleTicks, days, half: INTEGER; OUT res: INTEGER);
@@ -278,14 +283,14 @@ MODULE ObxTrafficCity;
 		NEW(queue, 1024); qHead := 0; qCount := 0;
 		FOR i := 0 TO 59 DO bucket[i] := -1 END;
 		inBuckets := 0; ordered := 0; arrived := 0; waited := 0; inFlight := 0; peakRoad := 0; hours := 0; skipped := 0;
-		City.travel := Hook; T.residents := Stats; T.driver := Advance; hourOpen := FALSE;
+		City.travel := Hook; T.residents := Stats; T.driver := Advance; T.boundary := Boundary; hourOpen := FALSE;
 		ready := TRUE
 	END Open;
 
 	PROCEDURE Close*;
 	(** Жители снова приходят в место сразу (ObxCity.travel = NIL). **)
 	BEGIN
-		City.travel := NIL; T.residents := NIL; T.driver := NIL; ready := FALSE
+		City.travel := NIL; T.residents := NIL; T.driver := NIL; T.boundary := NIL; ready := FALSE
 	END Close;
 
 	PROCEDURE RunTo* (last: INTEGER);
