@@ -24,7 +24,7 @@ MODULE Gl3dTraffic;
 **)
 
 	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, T := ObxTraffic;
+		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST
 		W* = 1280; H* = 720;
@@ -43,10 +43,35 @@ MODULE Gl3dTraffic;
 
 		FS = "#version 330 core" + 0AX
 			+ "in vec3 vPos; in vec3 vNrm; in vec3 vCol; uniform vec3 uLight; uniform vec3 uEye; uniform float uWin; uniform float uTer; uniform float uVz; out vec4 oCol;" + 0AX
+			+ "uniform sampler2D uLc; uniform vec3 uLcInfo;" + 0AX
+			+ "float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }" + 0AX
+			+ "float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);" + 0AX
+			+ " return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y); }" + 0AX
+			+ "vec3 lcCol(int k, vec2 p) {" + 0AX
+			+ " float n = 0.55 * vnoise(p * 0.12) + 0.45 * vnoise(p * 0.7);" + 0AX
+			+ " if (k == 1) return vec3(0.15, 0.33, 0.58) * (0.9 + 0.2 * vnoise(p * 0.05));" + 0AX
+			+ " if (k == 2) return vec3(0.10, 0.27, 0.11) * (0.65 + 0.7 * vnoise(p * 0.35));" + 0AX
+			+ " if (k == 3) return vec3(0.36, 0.55, 0.22) * (0.85 + 0.3 * n);" + 0AX
+			+ " if (k == 4) return vec3(0.47, 0.50, 0.38) * (0.9 + 0.2 * n);" + 0AX
+			+ " if (k == 5) return vec3(0.46, 0.45, 0.43) * (0.9 + 0.2 * n);" + 0AX
+			+ " if (k == 6) { float s = 0.5 + 0.5 * sin((p.x * 0.8 + p.y * 0.3) * 0.5 + n * 3.0); return mix(vec3(0.62, 0.55, 0.30), vec3(0.50, 0.52, 0.25), s); }" + 0AX
+			+ " if (k == 7) return vec3(0.28, 0.38, 0.26) * (0.85 + 0.3 * n);" + 0AX
+			+ " return vec3(0.42, 0.50, 0.28) * (0.85 + 0.3 * n); }" + 0AX
+			+ "vec4 lcBlend(vec2 p) {" + 0AX
+			+ " vec2 t = p / uLcInfo.z - 0.5; ivec2 i0 = ivec2(floor(t)); vec2 f = fract(t); ivec2 sz = ivec2(uLcInfo.xy); vec4 acc = vec4(0.0);" + 0AX
+			+ " for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {" + 0AX
+			+ "  ivec2 ij = clamp(i0 + ivec2(dx, dy), ivec2(0), sz - 1); int k = int(texelFetch(uLc, ij, 0).r * 255.0 + 0.5);" + 0AX
+			+ "  float w = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y); acc += w * vec4(lcCol(k, p), k == 1 ? 1.0 : 0.0); }" + 0AX
+			+ " return acc; }" + 0AX
 			+ "void main() {" + 0AX
-			+ " vec3 n = normalize(vNrm); vec3 c = vCol;" + 0AX
-			+ " if (uTer > 0.5) n = normalize(cross(dFdx(vPos), dFdy(vPos)));" + 0AX	(* рельеф: грань затеняется по своему наклону *)
-			+ " if (uWin > 0.5 && abs(n.y) < 0.5) {" + 0AX	(* стены зданий: ряды окон *)
+			+ " float nl = length(vNrm); vec3 n = vNrm / max(nl, 0.0001); vec3 c = vCol;" + 0AX
+			+ " if (nl < 0.5) { oCol = vec4(c, 1.0); return; }" + 0AX
+			+ " if (uTer > 0.5) {" + 0AX
+			+ "  n = normalize(cross(dFdx(vPos), dFdy(vPos)));" + 0AX
+			+ "  if (uLcInfo.x > 0.5) { vec4 lc = lcBlend(vec2(vPos.x, -vPos.z)); c = lc.rgb;" + 0AX
+			+ "   c = mix(c, vec3(0.45, 0.38, 0.30), smoothstep(0.2, 0.5, 1.0 - n.y) * (1.0 - lc.a));" + 0AX
+			+ "   n = normalize(mix(n, vec3(0.0, 1.0, 0.0), lc.a)); } }" + 0AX
+			+ " if (uWin > 0.5 && abs(n.y) < 0.5) {" + 0AX
 			+ "  vec2 w = vec2(fract((vPos.x + vPos.z) * 0.33), fract(vPos.y / uVz * 0.3));" + 0AX
 			+ "  if (w.x > 0.2 && w.x < 0.75 && w.y > 0.3 && w.y < 0.8) c = mix(c, vec3(0.95, 0.85, 0.5), 0.5); }" + 0AX
 			+ " float d = max(dot(n, normalize(uLight)), 0.0);" + 0AX
@@ -59,7 +84,7 @@ MODULE Gl3dTraffic;
 
 	VAR
 		sta, dyn, bld, ter: Buf;
-		cellFirst, cellN, terFirst, terN: POINTER TO ARRAY OF INTEGER; cw, chh, tcw, tch: INTEGER; locWin, locTer, locVz: INTEGER; hasBld, hasDem: BOOLEAN;
+		cellFirst, cellN, terFirst, terN: POINTER TO ARRAY OF INTEGER; cw, chh, tcw, tch: INTEGER; locWin, locTer, locVz, locLc, locLcInfo, lcTex: INTEGER; hasBld, hasDem, hasLc: BOOLEAN;
 		vz-: REAL;	(* вертикальный масштаб: 1 — как есть, 3 — рельеф и здания втрое выше (клавиша V) *)
 		ribLim: INTEGER;
 		nBldDrawn-: INTEGER;	(* зданий в нарисованных ячейках на последнем кадре *)
@@ -67,7 +92,7 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; light, eye: ARRAY 3 OF SHORTREAL;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; light, eye: ARRAY 3 OF SHORTREAL;
 		heat-: BOOLEAN;	(* подсветка дорог по скорости потока *)
 		speedLevel-: INTEGER;	(* 1, 2, 3 *)
 		frame: INTEGER;
@@ -266,6 +291,23 @@ MODULE Gl3dTraffic;
 		Upload(ter, vmem, LONG(wi) * 4, Glx.GL_STATIC_DRAW);
 		Mem.Free(vmem, bytes); vmem := 0
 	END BuildTerrain;
+
+	PROCEDURE BuildLandCover;
+	(* Покров земли (ObxTrafficLc) — текстура одного канала, класс в байте; шейдер сам красит и смешивает соседние тексели. *)
+		VAR res: INTEGER;
+	BEGIN
+		Lc.Load(Lc.defPath, res); hasLc := (res = Lc.ok) & hasDem;
+		IF hasLc THEN
+			Gl.PixelStorei(Gl.GL_UNPACK_ALIGNMENT, 1);
+			Gl.GenTextures(1, SYSTEM.ADR(lcTex)); Gl.BindTexture(Gl.GL_TEXTURE_2D, lcTex);
+			Gl.TexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST);
+			Gl.TexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST);
+			Gl.TexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE);
+			Gl.TexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE);
+			Gl.TexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RED, Lc.cols, Lc.rows, 0, Gl.GL_RED, Gl.GL_UNSIGNED_BYTE, SYSTEM.ADR(Lc.cls[0]))
+		ELSE Log.String("Gl3dTraffic: покрова земли нет (Obx/Rsrc/Traffic/kaluga.lc), res "); Log.Int(res); Log.Ln
+		END
+	END BuildLandCover;
 
 	(* --- здания --------------------------------------------------------------------------- *)
 
@@ -491,6 +533,7 @@ MODULE Gl3dTraffic;
 		Dem.Load(Dem.defPath, res); hasDem := res = Dem.ok; vz := 1;
 		IF hasDem THEN BuildTerrain ELSE Log.String("Gl3dTraffic: рельефа нет (Obx/Rsrc/Traffic/kaluga.dem)"); Log.Ln END;
 		BuildStatic;
+		BuildLandCover;
 		Bld.Load(Bld.defPath, res);
 		hasBld := res = Bld.ok;
 		IF hasBld THEN BuildBuildings ELSE Log.String("Gl3dTraffic: зданий нет (Obx/Rsrc/Traffic/kaluga.bld)"); Log.Ln END;
@@ -499,6 +542,7 @@ MODULE Gl3dTraffic;
 		Upload(dyn, 0, dynBytes, Glx.GL_DYNAMIC_DRAW);
 		locVP := Glx.GetUniformLocation(prog, "uVP");
 		locLight := Glx.GetUniformLocation(prog, "uLight"); locEye := Glx.GetUniformLocation(prog, "uEye"); locWin := Glx.GetUniformLocation(prog, "uWin"); locTer := Glx.GetUniformLocation(prog, "uTer"); locVz := Glx.GetUniformLocation(prog, "uVz");
+		locLc := Glx.GetUniformLocation(prog, "uLc"); locLcInfo := Glx.GetUniformLocation(prog, "uLcInfo");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Glf.ClearColor(0.62, 0.72, 0.85, 1);
 		Win.escExit := FALSE;
@@ -510,6 +554,7 @@ MODULE Gl3dTraffic;
 	BEGIN
 		IF built THEN
 			Glx.DeleteBuffers(1, SYSTEM.ADR(sta.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(sta.vao));
+			IF hasLc THEN Gl.DeleteTextures(1, SYSTEM.ADR(lcTex)); hasLc := FALSE END;
 			IF hasDem THEN Glx.DeleteBuffers(1, SYSTEM.ADR(ter.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(ter.vao)) END;
 			Glx.DeleteBuffers(1, SYSTEM.ADR(dyn.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(dyn.vao));
 			Glx.DeleteProgram(prog); Mem.Free(dynMem, dynBytes); dynMem := 0; built := FALSE
@@ -555,6 +600,12 @@ MODULE Gl3dTraffic;
 		Glx.UniformMatrix4fv(locVP, 1, FALSE, SYSTEM.ADR(vp));
 		Glx.Uniform3fv(locLight, 1, SYSTEM.ADR(light)); Glx.Uniform3fv(locEye, 1, SYSTEM.ADR(eye));
 		Glf.Uniform1f(locVz, SHORT(vz)); Glf.Uniform1f(locTer, 0.0); Glf.Uniform1f(locWin, 0.0);
+		IF hasLc THEN
+			lcInfo[0] := Lc.cols; lcInfo[1] := Lc.rows; lcInfo[2] := Lc.texel;
+			Glx.ActiveTexture(Glx.GL_TEXTURE0); Gl.BindTexture(Gl.GL_TEXTURE_2D, lcTex); Glx.Uniform1i(locLc, 0)
+		ELSE lcInfo[0] := 0; lcInfo[1] := 0; lcInfo[2] := 1
+		END;
+		Glx.Uniform3fv(locLcInfo, 1, SYSTEM.ADR(lcInfo));
 		Glx.BindVertexArray(sta.vao); Gl.DrawArrays(Gl.GL_TRIANGLES, 0, sta.nVerts);
 		IF hasDem THEN Glf.Uniform1f(locTer, 1.0); Glx.BindVertexArray(ter.vao); DrawTerrain; Glf.Uniform1f(locTer, 0.0) END;
 		nBldDrawn := 0;
