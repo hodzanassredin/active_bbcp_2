@@ -5,6 +5,7 @@
 #
 #   tools/test-traffic-input.sh
 set -u
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
 command -v Xephyr >/dev/null 2>&1 && command -v setxkbmap >/dev/null 2>&1 || { echo "SKIP traffic-input: нет Xephyr или setxkbmap"; exit 0; }
 [ -n "${DISPLAY:-}" ] || { echo "SKIP traffic-input: нет DISPLAY родителя для Xephyr"; exit 0; }
@@ -15,7 +16,7 @@ xpid=$!
 trap 'kill $xpid 2>/dev/null' EXIT INT TERM
 sleep 2
 DISPLAY=$D setxkbmap -layout ru,us
-"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dSky Gl3dTraffic >/dev/null 2>&1 || { echo "test-traffic-input: компиляция не удалась" >&2; exit 1; }
+"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic >/dev/null 2>&1 || { echo "test-traffic-input: компиляция не удалась" >&2; exit 1; }
 out=$(mktemp)
 ( while ! grep -q "^Probe" "$out"; do sleep 0.3; done; sleep 3; python3 -I "$BB/tools/xtest-input.py" $D none ) &
 ipid=$!
