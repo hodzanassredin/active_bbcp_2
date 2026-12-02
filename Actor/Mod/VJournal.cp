@@ -64,7 +64,7 @@ MODULE ActorVJournal;
 			minGarbage*: LONGINT;	(** Compact убирает от стольких брошенных байт; по умолчанию 16 МБ *)
 			fd: INTEGER;
 			path: POINTER TO ARRAY OF CHAR;
-			tab: S.ADDRESS; cap: INTEGER;
+			t: VG.Chunks;	(* указатель: (вид, ключ) -> смещение и длина, кусками (ADR 0059) *)
 			names: Names; nNames: INTEGER;
 			wb: Bytes
 		END;
@@ -224,69 +224,26 @@ MODULE ActorVJournal;
 
 	(* --- FileStore: указатель ------------------------------------------------------- *)
 
-	PROCEDURE Slot (key: LONGINT; kind, cap: INTEGER): INTEGER;
-		VAR x: INTEGER;
-	BEGIN
-		x := SHORT(key MOD 40000000H) + SHORT((key DIV 40000000H) MOD 40000000H) * 31 + kind * 7919;
-		x := x * (-1640531535); x := ORD(BITS(x) / BITS(ASH(x, -15)));
-		x := x * (-2048144789); x := ORD(BITS(x) / BITS(ASH(x, -13)));
-		RETURN x MOD cap
-	END Slot;
-
 	PROCEDURE FAt (st: FileStore; p: INTEGER): FE;
 	BEGIN
-		RETURN S.VAL(FE, st.tab + Off(p, SIZE(FRec)))
+		RETURN S.VAL(FE, st.t.At(p))
 	END FAt;
-
-	PROCEDURE Find (st: FileStore; kind: INTEGER; key: LONGINT; OUT p: INTEGER): BOOLEAN;
-		VAR e: FE;
-	BEGIN
-		p := Slot(key, kind, st.cap);
-		LOOP
-			e := FAt(st, p);
-			IF e.kind = 0 THEN RETURN FALSE END;
-			IF (e.kind = kind) & (e.key = key) THEN RETURN TRUE END;
-			p := (p + 1) MOD st.cap
-		END
-	END Find;
-
-	PROCEDURE GrowTab (st: FileStore): BOOLEAN;
-		VAR old, t: S.ADDRESS; ocap, i, p: INTEGER; e: FE;
-	BEGIN
-		ocap := st.cap; old := st.tab;
-		IF ocap = 0 THEN st.cap := 1024 ELSE st.cap := 2 * ocap END;
-		t := Map(Pages(st.cap, SIZE(FRec)));
-		IF t = 0 THEN st.cap := ocap; RETURN FALSE END;
-		st.tab := t;
-		FOR i := 0 TO ocap - 1 DO
-			e := S.VAL(FE, old + Off(i, SIZE(FRec)));
-			IF e.kind # 0 THEN IF Find(st, e.kind, e.key, p) THEN END; FAt(st, p)^ := e^ END
-		END;
-		Unmap(old, Pages(ocap, SIZE(FRec)));
-		RETURN TRUE
-	END GrowTab;
 
 	PROCEDURE Remember (st: FileStore; kind: INTEGER; key, off: LONGINT; len: INTEGER): BOOLEAN;
 	(* указатель: (kind, key) -> off, len; len < 0 — удалить *)
-		VAR p, j, h: INTEGER; e, f: FE; i: INTEGER;
+		VAR p: INTEGER; e: FE;
 	BEGIN
-		IF (2 * (st.count + 1) > st.cap) & ~GrowTab(st) THEN RETURN FALSE END;
-		IF Find(st, kind, key, p) THEN
+		IF st.t.Find(kind, key, p) THEN
 			e := FAt(st, p); DEC(st.bytes, e.len); INC(st.garbage, head + Pad(e.len));
 			IF len < 0 THEN	(* удаление сдвигом назад *)
-				INC(st.garbage, head); DEC(st.count);
-				i := p; j := p;
-				LOOP
-					j := (j + 1) MOD st.cap; f := FAt(st, j);
-					IF f.kind = 0 THEN EXIT END;
-					h := Slot(f.key, f.kind, st.cap);
-					IF (i <= j) & ((h <= i) OR (h > j)) OR (i > j) & (h <= i) & (h > j) THEN FAt(st, i)^ := f^; i := j END
-				END;
-				FAt(st, i).kind := 0;
+				INC(st.garbage, head); DEC(st.count); st.t.Remove(p);
 				RETURN TRUE
 			END
 		ELSIF len < 0 THEN INC(st.garbage, head); RETURN TRUE
-		ELSE INC(st.count)
+		ELSE
+			IF ~st.t.Reserve(kind, key) THEN RETURN FALSE END;
+			IF st.t.Find(kind, key, p) THEN END;	(* свободное место: кусок мог поделиться *)
+			INC(st.count); st.t.Added(p)
 		END;
 		e := FAt(st, p); e.kind := kind; e.key := key; e.off := off; e.len := len; INC(st.bytes, len);
 		RETURN TRUE
@@ -338,7 +295,7 @@ MODULE ActorVJournal;
 		VAR off: LONGINT;
 	BEGIN
 		ASSERT(kind > 0, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21); ASSERT(st.fd >= 0, 22);
-		IF (2 * (st.count + 1) > st.cap) & ~GrowTab(st) THEN RETURN FALSE END;
+		IF ~st.t.Reserve(kind, key) THEN RETURN FALSE END;
 		IF len > 0 THEN
 			IF ~Append(st, kind, key, S.ADR(b[0]), len, off) THEN RETURN FALSE END
 		ELSIF ~Append(st, kind, key, 0, 0, off) THEN RETURN FALSE
@@ -350,7 +307,7 @@ MODULE ActorVJournal;
 		VAR p, n: INTEGER; e: FE; off: LONGINT;
 	BEGIN
 		len := 0;
-		IF (st.cap = 0) OR ~Find(st, kind, key, p) THEN RETURN FALSE END;
+		IF ~st.t.Find(kind, key, p) THEN RETURN FALSE END;
 		e := FAt(st, p); len := e.len; off := e.off;
 		n := MIN(len, LEN(b));
 		IF (n > 0) & (ReadAt(st.fd, off + head, S.ADR(b[0]), n) # n) THEN len := 0; RETURN FALSE END;
@@ -360,7 +317,7 @@ MODULE ActorVJournal;
 	PROCEDURE (st: FileStore) Delete* (kind: INTEGER; key: LONGINT);
 		VAR off: LONGINT; p: INTEGER;
 	BEGIN
-		IF (st.cap = 0) OR ~Find(st, kind, key, p) THEN RETURN END;
+		IF ~st.t.Find(kind, key, p) THEN RETURN END;
 		IF Append(st, kind, key, 0, -1, off) & Remember(st, kind, key, off, -1) THEN END
 	END Delete;
 
@@ -371,7 +328,7 @@ MODULE ActorVJournal;
 		VAR e: FE; ek: INTEGER;
 	BEGIN
 		key := 0;
-		WHILE pos < st.cap DO
+		WHILE pos < st.t.Limit() DO
 			e := FAt(st, pos); ek := e.kind; INC(pos);
 			IF ek = kind THEN key := e.key; RETURN TRUE END
 		END;
@@ -425,7 +382,7 @@ MODULE ActorVJournal;
 		IF (st.garbage < st.minGarbage) OR (st.garbage < st.bytes) THEN RETURN TRUE END;	(* убирать рано *)
 		NEW(tmp, LEN(st.path$) + 5); tmp^ := st.path$ + ".new";
 		fd := OpenFile(tmp, TRUE); IF fd < 0 THEN RETURN FALSE END;
-		offs := Map(Pages(MAX(st.cap, 1), 8)); IF offs = 0 THEN Close(fd); RETURN FALSE END;
+		offs := Map(Pages(MAX(st.t.Limit(), 1), 8)); IF offs = 0 THEN Close(fd); RETURN FALSE END;
 		off := 0; okc := TRUE; NEW(data, 4096);
 		FOR i := 0 TO st.nNames - 1 DO
 			IF okc THEN
@@ -434,7 +391,7 @@ MODULE ActorVJournal;
 			END
 		END;
 		p := 0;
-		WHILE okc & (p < st.cap) DO
+		WHILE okc & (p < st.t.Limit()) DO
 			e := FAt(st, p);
 			IF e.kind # 0 THEN
 				el := e.len; ek := e.kind; x := e.off;	(* в локальные: см. Remember *)
@@ -450,31 +407,30 @@ MODULE ActorVJournal;
 		IF okc & Rename(tmp, st.path) THEN
 			SyncDir(st.path);
 			Close(st.fd); st.fd := OpenFile(st.path, FALSE);
-			FOR p := 0 TO st.cap - 1 DO e := FAt(st, p); IF e.kind # 0 THEN S.GET(offs + Off(p, 8), x); e.off := x END END;
+			FOR p := 0 TO st.t.Limit() - 1 DO e := FAt(st, p); IF e.kind # 0 THEN S.GET(offs + Off(p, 8), x); e.off := x END END;
 			st.size := off; st.garbage := 0
 		ELSE okc := FALSE; Remove(tmp)
 		END;
-		Unmap(offs, Pages(MAX(st.cap, 1), 8));
+		Unmap(offs, Pages(MAX(st.t.Limit(), 1), 8));
 		RETURN okc & (st.fd >= 0)
 	END Compact;
 
 	PROCEDURE (st: FileStore) Close*, NEW;
 	(** Файл закрывается; хранилищем больше не пользуются. *)
 	BEGIN
-		Close(st.fd); Unmap(st.tab, Pages(st.cap, SIZE(FRec))); st.tab := 0; st.cap := 0
+		Close(st.fd); st.t.Free
 	END Close;
 
 	PROCEDURE OpenStore* (IN path: ARRAY OF CHAR; OUT res: INTEGER): FileStore;
 	(** Открыть или создать файл снимков path.
 		Пост: res = ok — хранилище с записями файла (недописанный хвост
 		отброшен); res = ioError — NIL. *)
-		VAR st: FileStore;
+		VAR st: FileStore; fr: FRec;
 	BEGIN
 		res := ioError;
-		NEW(st); NEW(st.names, 8); NEW(st.wb, 4096); st.minGarbage := 1000000H;
+		NEW(st); st.t.Init(SIZE(FRec), SHORT(S.ADR(fr.kind) - S.ADR(fr)), SHORT(S.ADR(fr.kind) - S.ADR(fr))); NEW(st.names, 8); NEW(st.wb, 4096); st.minGarbage := 1000000H;
 		NEW(st.path, LEN(path$) + 1); st.path^ := path$;
 		st.fd := OpenFile(path, FALSE); IF st.fd < 0 THEN RETURN NIL END;
-		IF ~GrowTab(st) THEN Close(st.fd); RETURN NIL END;
 		IF ~Load(st) & ~st.Compact() THEN st.Close; RETURN NIL END;
 		res := ok;
 		RETURN st
