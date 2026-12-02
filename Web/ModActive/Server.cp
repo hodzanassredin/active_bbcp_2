@@ -256,6 +256,7 @@ MODULE WebServer;
 		VAR w: Work; nb: Buf; cap, i: INTEGER;
 	BEGIN
 		w := c.w;
+		IF w = NIL THEN w := c.srv.GetWork(); c.w := w END;	(* сессия пишет, пока буферы отданы в пул *)
 		IF w.outLen + n <= LEN(w.out^) THEN RETURN TRUE END;
 		(* сперва выбросить уже отправленное *)
 		IF w.outSent > 0 THEN
@@ -702,7 +703,11 @@ MODULE WebServer;
 				END;
 				IF c.state = sClosed THEN RETURN END;
 				IF ~c.ReadMore() THEN
-					IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
+					IF c.state # sClosed THEN
+						w := c.w;	(* простаивающая сессия отдаёт буферы: миллион тихих WebSocket не держит по 24 КБ *)
+						IF (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) & (c.src = NIL) THEN c.srv.PutWork(w); c.w := NIL END;
+						Poller.Add(c.fd, Poller.In, c)
+					END;
 					RETURN
 				END;
 				w := c.w; k := w.inBeg; w.inBeg := w.inEnd;

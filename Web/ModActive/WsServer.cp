@@ -27,7 +27,7 @@ MODULE WebWsServer;
 			ep: Endpoint;
 			idx: INTEGER;
 			buf: Bytes; bufLen: INTEGER;
-			msg: Bytes; msgLen, msgOp: INTEGER;
+			msg: Bytes; msgLen, msgOp, msgChk: INTEGER;	(* msgChk — до какого байта текст сообщения уже проверен (граница знака) *)
 			closing, parsing: BOOLEAN;
 			closeCode-: INTEGER;		(* код закрытия клиента; 1006 — оборвалось без Close *)
 			lastRx, pingAt: LONGINT;
@@ -154,6 +154,29 @@ MODULE WebWsServer;
 		END
 	END Control;
 
+	PROCEDURE (ws: Ws) CheckMsg (): BOOLEAN, NEW;
+		(* проверить новые байты сообщения с границы знака; запомнить новую границу *)
+		VAR tail: INTEGER;
+	BEGIN
+		IF ~WebWs.ValidUtf8Prefix(ws.msg^, ws.msgChk, ws.msgLen - ws.msgChk) THEN RETURN FALSE END;
+		tail := WebWs.Utf8Tail(ws.msg^, ws.msgChk, ws.msgLen - ws.msgChk);
+		ws.msgChk := ws.msgLen - tail;
+		RETURN TRUE
+	END CheckMsg;
+
+	PROCEDURE (ws: Ws) EarlyUtf8 (op, hl, maskAt, avail: INTEGER), NEW;
+		(* быстрый отказ на недоставленном кадре: уже пришедшее начало короткой порции текста проверяется
+		   сразу (Autobahn 6.4.3/6.4.4); большие порции не проверяем, чтобы не гонять один и тот же участок *)
+		VAR tmp: ARRAY 4096 + 16 OF BYTE; i: INTEGER; text: BOOLEAN;
+	BEGIN
+		IF (avail <= 0) OR (avail > 4096) THEN RETURN END;
+		text := (op = WebWs.opText) OR ((op = WebWs.opCont) & (ws.msgOp = WebWs.opText) & (ws.msgChk = ws.msgLen));
+		IF ~text THEN RETURN END;
+		FOR i := 0 TO hl + avail - 1 DO tmp[i] := ws.buf[i] END;
+		WebWs.Unmask(tmp, maskAt, hl, avail);
+		IF ~WebWs.ValidUtf8Prefix(tmp, hl, avail) THEN ws.Shut(WebWs.cBadData) END
+	END EarlyUtf8;
+
 	PROCEDURE (ws: Ws) Parse, NEW;
 		VAR r, op, hl, maskAt, total, i: INTEGER; fin: BOOLEAN; pl: LONGINT; maxPl: LONGINT;
 	BEGIN
@@ -165,6 +188,8 @@ MODULE WebWsServer;
 			IF r = WebWs.tooBig THEN ws.Shut(WebWs.cTooBig); RETURN END;
 			total := hl + SHORT(pl);
 			IF total > ws.bufLen THEN
+				ws.EarlyUtf8(op, hl, maskAt, ws.bufLen - hl);
+				IF ws.closing OR (ws.conn = NIL) THEN RETURN END;
 				Grow(ws.buf, ws.bufLen, total);
 				RETURN
 			END;
@@ -177,7 +202,9 @@ MODULE WebWsServer;
 					Grow(ws.msg, ws.msgLen, ws.msgLen + SHORT(pl));
 					FOR i := 0 TO SHORT(pl) - 1 DO ws.msg[ws.msgLen + i] := ws.buf[hl + i] END;
 					INC(ws.msgLen, SHORT(pl));
-					IF fin THEN
+					IF (ws.msgOp = WebWs.opText) & ~fin & ~ws.CheckMsg() THEN
+						ws.Shut(WebWs.cBadData)	(* быстрый отказ: первое же плохое место *)
+					ELSIF fin THEN
 						i := ws.msgOp; ws.msgOp := -1;
 						ws.Complete(ws.msg^, 0, ws.msgLen, i); ws.msgLen := 0
 					END
@@ -188,7 +215,9 @@ MODULE WebWsServer;
 				ELSE
 					ws.msgOp := op; Grow(ws.msg, 0, SHORT(pl));
 					FOR i := 0 TO SHORT(pl) - 1 DO ws.msg[i] := ws.buf[hl + i] END;
-					ws.msgLen := SHORT(pl)
+					ws.msgLen := SHORT(pl);
+					ws.msgChk := 0;
+					IF (op = WebWs.opText) & ~ws.CheckMsg() THEN ws.Shut(WebWs.cBadData) END
 				END
 			END;
 			(* кадр съеден: сдвиг буфера *)
