@@ -1,0 +1,112 @@
+MODULE Gl3dTest;
+(**
+	Проверки привязок Gl3d на живом контексте (нужны DISPLAY, libSDL2, libGL).
+	  Gl3dTest.Info   — версия/производитель, загрузка расширений в контексте core 3.3, сборка шейдера, VBO, VAO.
+	  Gl3dTest.Floats — матрица после Translatef/Rotatef/Scalef через Gl3dGlf (контекст совместимости): красная — нужен
+	                    обход Gl3dGlRaw (дыра компилятора, SHORTREAL в [ccall]); зелёная — обход работает или снят.
+	  Gl3dTest.Raw    — то же БЕЗ обхода (прямой вызов glTranslatef с SHORTREAL): показывает, исправлен ли компилятор.
+	Итог — строки «OK ...»/«FAIL ...» и «Gl3dTest: ok|fail».
+**)
+
+	IMPORT SYSTEM, Log, Sdl := Gl3dSdl, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem;
+
+	TYPE PTranslate = PROCEDURE [ccall] (x, y, z: SHORTREAL);
+
+	VAR failed: BOOLEAN;
+
+	PROCEDURE Check (ok: BOOLEAN; IN what: ARRAY OF CHAR);
+	BEGIN
+		IF ok THEN Log.String("OK   ") ELSE Log.String("FAIL "); failed := TRUE END;
+		Log.String(what); Log.Ln
+	END Check;
+
+	PROCEDURE Str (t: POINTER [untagged] TO ARRAY [untagged] OF SHORTCHAR; VAR s: ARRAY OF CHAR);
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; IF t # NIL THEN WHILE (i < LEN(s) - 1) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END; s[i] := 0X
+	END Str;
+
+	PROCEDURE Near (a, b: SHORTREAL): BOOLEAN;
+	BEGIN
+		RETURN ABS(a - b) < 0.0001
+	END Near;
+
+	PROCEDURE Info*;
+		VAR s: ARRAY 160 OF CHAR; prog, vao, vbo, n, loc, i: INTEGER; mem: SYSTEM.ADDRESS; f: Mem.Floats; mask: INTEGER;
+	BEGIN
+		failed := FALSE;
+		IF ~Win.Open("Gl3dTest", 320, 240, TRUE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
+		Str(Gl.GetString(Gl.GL_VERSION), s); Log.String("GL_VERSION  " + s); Log.Ln;
+		Str(Gl.GetString(Gl.GL_RENDERER), s); Log.String("GL_RENDERER " + s); Log.Ln;
+		Gl.GetIntegerv(Gl.GL_MAJOR_VERSION, SYSTEM.ADR(n)); Check(n >= 3, "GL_MAJOR_VERSION >= 3");
+		Gl.GetIntegerv(Glx.GL_CONTEXT_PROFILE_MASK, SYSTEM.ADR(mask)); Check(ODD(mask), "профиль core");
+		Check(Glx.Load(), "Gl3dGlx.Load: все функции найдены");
+		IF Glx.loaded THEN
+			Check(Glx.BuildProgram(
+				"#version 330 core" + 0AX + "layout(location=0) in vec3 p; void main(){gl_Position=vec4(p,1.0);}",
+				"#version 330 core" + 0AX + "out vec4 o; void main(){o=vec4(1.0);}", prog), "шейдеры собраны и связаны");
+			Glx.UseProgram(prog);
+			loc := Glx.GetAttribLocation(prog, "p"); Check(loc = 0, "GetAttribLocation(p) = 0");
+			Glx.GenVertexArrays(1, SYSTEM.ADR(vao)); Glx.BindVertexArray(vao);
+			Glx.GenBuffers(1, SYSTEM.ADR(vbo)); Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, vbo);
+			mem := Mem.Alloc(4096); f := Mem.AsFloats(mem);
+			f[0] := -0.5; f[1] := -0.5; f[2] := 0; f[3] := 0.5; f[4] := -0.5; f[5] := 0; f[6] := 0; f[7] := 0.5; f[8] := 0;
+			Glx.BufferData(Glx.GL_ARRAY_BUFFER, 36, mem, Glx.GL_STATIC_DRAW);
+			Glx.VertexAttribPointer(0, 3, Gl.GL_FLOAT, FALSE, 12, 0); Glx.EnableVertexAttribArray(0);
+			Gl.Viewport(0, 0, 320, 240);
+			Glf.ClearColor(0, 0, 0, 1); Gl.Clear(Gl.GL_COLOR_BUFFER_BIT);
+			Gl.DrawArrays(Gl.GL_TRIANGLES, 0, 3);
+			f[0] := 0; f[1] := 0; f[2] := 0;
+			Gl.PixelStorei(Gl.GL_PACK_ALIGNMENT, 1);
+			Gl.ReadPixels(160, 120, 1, 1, Gl.GL_RGB, Gl.GL_UNSIGNED_BYTE, mem);
+			SYSTEM.GET(mem, i);
+			Check(i MOD 1000000H = 0FFFFFFH, "центр кадра белый после DrawArrays (VBO + VAO + шейдер)");
+			Mem.Free(mem, 4096)
+		END;
+		Check(Gl.GetError() = Gl.GL_NO_ERROR, "glGetError = 0");
+		Win.Close;
+		IF failed THEN Log.String("Gl3dTest: fail") ELSE Log.String("Gl3dTest: ok") END; Log.Ln
+	END Info;
+
+	PROCEDURE Floats*;
+		VAR m: ARRAY 16 OF SHORTREAL; v: ARRAY 4 OF INTEGER;
+	BEGIN
+		failed := FALSE;
+		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
+		Gl.MatrixMode(Gl.GL_MODELVIEW);
+		Gl.LoadIdentity; Glf.Translatef(2, 3, 4); Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
+		Check(Near(m[12], 2) & Near(m[13], 3) & Near(m[14], 4), "Translatef(2,3,4)");
+		Gl.LoadIdentity; Glf.Scalef(2, 3, 4); Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
+		Check(Near(m[0], 2) & Near(m[5], 3) & Near(m[10], 4), "Scalef(2,3,4)");
+		Gl.LoadIdentity; Glf.Rotatef(90, 0, 0, 1); Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
+		Check(Near(m[0], 0) & Near(m[1], 1) & Near(m[4], -1) & Near(m[5], 0), "Rotatef(90,0,0,1)");
+		Gl.LoadIdentity; Gl.Translated(5, 6, 7); Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
+		Check(Near(m[12], 5) & Near(m[13], 6) & Near(m[14], 7), "Translated(5,6,7) (double, без обхода)");
+		Glf.ClearColor(0.25, 0.5, 0.75, 1);
+		Gl.GetFloatv(0C22H (* GL_COLOR_CLEAR_VALUE *), SYSTEM.ADR(m));
+		Check(Near(m[0], 0.25) & Near(m[1], 0.5) & Near(m[2], 0.75) & Near(m[3], 1), "ClearColor(0.25,0.5,0.75,1)");
+		Check(Gl.GetError() = Gl.GL_NO_ERROR, "glGetError = 0");
+		Win.Close;
+		IF failed THEN Log.String("Gl3dTest: fail") ELSE Log.String("Gl3dTest: ok") END; Log.Ln
+	END Floats;
+
+	PROCEDURE Raw*;
+	(** glTranslatef, объявленный напрямую с SHORTREAL, без обхода: «дыра есть» — компилятор ещё не исправлен. *)
+		VAR m: ARRAY 16 OF SHORTREAL; tr: PTranslate;
+	BEGIN
+		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
+		tr := SYSTEM.VAL(PTranslate, Sdl.GL_GetProcAddress("glTranslatef"));
+		Gl.MatrixMode(Gl.GL_MODELVIEW); Gl.LoadIdentity; tr(2, 3, 4);
+		Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
+		IF Near(m[12], 2) & Near(m[13], 3) & Near(m[14], 4) THEN
+			Log.String("Gl3dTest.Raw: SHORTREAL в [ccall] работает — компилятор исправлен, обход Gl3dGlRaw можно снять")
+		ELSE
+			Log.String("Gl3dTest.Raw: дыра есть — translate(2,3,4) дал сдвиг ");
+			Log.RealForm(m[12], 6, 0, -3, " "); Log.Char(" "); Log.RealForm(m[13], 6, 0, -3, " "); Log.Char(" ");
+			Log.RealForm(m[14], 6, 0, -3, " "); Log.String("; обход Gl3dGlRaw нужен")
+		END;
+		Log.Ln;
+		Win.Close
+	END Raw;
+
+END Gl3dTest.

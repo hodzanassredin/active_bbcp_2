@@ -1,16 +1,17 @@
 #!/bin/sh
-# Проба: окно SDL2/OpenGL (Gl3dProbe.Run) из GUI-версии blackbox — главный цикл GTK4 на Broadway, окно SDL на
+# Замер 60 кадров/с демо «город» (Gl3dCity0Gui) в GUI-версии blackbox: главный цикл GTK4 на Broadway, окно SDL/OpenGL — на
 # X-дисплее пользователя ($DISPLAY, по умолчанию :0), всё на одной (главной) нити процесса.
 #
-#   tools/test-sdl-gui.sh      # после tools/paket-sdl.sh
+#   tools/test-gl3d-gui.sh [Baseline|Fast|Fast60]     # по умолчанию Fast60
 #
-# Команда --BB_RUN исполняется на главной нити внутри окна BlackBox; пока Run крутит кадры (6 с), GTK-цикл стоит —
-# это и проверяется: процесс не падает, кадры идут. Итог — строка «frames N» в выводе. SKIP без gtk4-broadwayd.
+# Команда --BB_RUN исполняется на главной нити внутри окна BlackBox и заводит действие-кадр (Services.DoLater); итог — строка
+# «Gl3dCity0Gui: … кадр/с …» в выводе. Подробности — docs/gl3d.md, раздел 6. SKIP без gtk4-broadwayd.
 set -u
 . "$(dirname "$0")/env.sh"
 
-MOD=Gl3dProbe
+MOD=Gl3dCity0Gui
 TMO=90
+CMD="${1:-Fast60}"
 
 skip() {
 	echo "SKIP $MOD: $*"
@@ -25,8 +26,8 @@ fi
 [ -x "$INTERP" ] || { echo "test-gui: нет $INTERP — соберите tools/build64.sh" >&2; exit 2; }
 [ -x "$INSTALL/blackbox" ] || { echo "test-gui: нет $INSTALL/blackbox — соберите tools/build64.sh" >&2; exit 2; }
 
-# Хук --BB_RUN живёт в LinInit; исходники компилируем в установку.
-mods="LinInit"
+# Хук --BB_RUN живёт в LinInit; модули Gl3d компилируем в установку вместе с ним.
+mods="LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dCity0Gui"
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
@@ -73,12 +74,12 @@ fi
 (
 	cd "$INSTALL" &&
 	env DISPLAY="${DISPLAY:-:0}" XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dProbe.${SDL_CMD:-RunGui}"
+		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dCity0Gui.$CMD"
 ) >"$work/out" 2>&1
 rc=$?
 
-grep -E "^Gl3dProbe:" "$work/out" || true
-if [ $rc -ne 0 ] || ! grep -q "^Gl3dProbe: frames" "$work/out"; then
+grep -E "^Gl3dCity0Gui:" "$work/out" || true
+if [ $rc -ne 0 ] || ! grep -q "^Gl3dCity0Gui: .*кадр/с" "$work/out"; then
 	echo "test-gui: $MOD — провал (код $rc)" >&2
 	tail -30 "$work/out" >&2; exit 1
 fi
