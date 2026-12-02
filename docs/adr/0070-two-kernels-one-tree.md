@@ -1,6 +1,6 @@
 # 0070. Два ядра в одном дереве: std и active, выбор при сборке
 
-Статус: принято, в работе (шаг 1 — механизм; ядра пока одинаковы). Дата: 02.12.2026.
+Статус: принято; шаги 1 и 2 сделаны (механизм; разделение тел ядер). Дата: 02.12.2026.
 
 ## Задача
 
@@ -44,8 +44,9 @@ FIXES.md) — то, что можно предложить апстриму и �
 
 Компилятор и `dev0Linux` общие: язык не расширен. Правка `Librarian.cp` попадает в `Dev/Code` проходом `tools/bootstrap.sh`
 (`tools/worktree.sh` его запускает); упакованный в `dev0Linux` `DevLibrarian` — прежний и работает с фильтрами без двоеточия, поэтому
-`dev0Linux` не перепакован. Пока он не перепакован, для цепочки нужен `Dev/Code` после `tools/bootstrap.sh`; перепаковка
-(`tools/pack-dev0-linux.sh`) — отдельный шаг, чтобы не менять двоичный файл, который трогают параллельные ветки.
+на шаге 1 `dev0Linux` не перепаковывали. На шаге 2 он перепакован (`tools/pack-dev0-linux.sh`: проходы B и C совпали, D совпал с B побайтно,
+sha256 `2b5835ae…085ec5`): цепочка вариантов работает и без `Dev/Code`. `tools/env.sh` по-прежнему требует свежий `Dev/Code` для active — защита от
+старого компилятора в ветках, не перебазированных на этот коммит.
 
 **Сборка и запуск.** Выбор — ключ `--kernel std|active` (по умолчанию `std`), его читает `tools/env.sh` и вырезает из аргументов,
 поэтому он действует у `build64.sh`, `build32.sh`, `go64.sh`, `compile32.sh`, `test.sh`, `test32.sh`, `unit.sh`, `run64.sh` и
@@ -126,8 +127,6 @@ file» (экспорт пропал), «is redefined» (отпечаток из�
 
 ## Не установлено
 
-- Перепаковка `dev0Linux` с `DevLibrarian`, знающим цепочку: нужна ли она, пока `Dev/Code` строит `bootstrap.sh`; CI и `worktree.sh`
-  его вызывают.
 - Запуск на Windows (`Win/Mod64Active`) и сборка Windows для active не проверялись.
 - Список подсистем только для active получен грубым счётом импортов, не разбором компилятором.
 
@@ -137,3 +136,40 @@ file» (экспорт пропал), «is redefined» (отпечаток из�
 - tools/test-kernel-variants.sh, tools/check-kernel-superset.sh, System_dev/Mod/VariantProbe.cp.
 - docs/kernel-hooks-study.md (ветка `hooks-study`), FIXES.md (ветка `fixes`).
 - Решение владельца 02.12.2026.
+
+## Шаг 2: разделение (сделано 02.12.2026)
+
+**Тела.** std — ядро из `github/fixes` (ed84f9af): `System/Mod/Kernel.cp`, `System/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp`,
+`Lin/Mod64/Kernel.cp`, `Win/Mod64/Kernel.cp` взяты оттуда без изменений. active — прежние тела `main-obx` (с многонитевой кучей, ADR 0065)
+в `Mod*Active/Kernel.cp` (git mv — история сохранена). Интерфейс active остаётся надмножеством std: `tools/check-kernel-superset.sh`
+зелёный в обоих мирах.
+
+**Только для active (физически лежат в `Mod*Active`, std их не видит):** `System/ModActive/{Tasks,Taskarch,Poller}.cp`,
+`System/Mod64Active/Taskarch.cp`, `Lin/ModActive/Pace.cp`, `Lin/Mod64Active/{Native,Threads}.cp` (`LinNative`, `LinThreads`), а также
+`Lin/ModActive/{Console,Init}.cp` — версии, которые зовут `Poller` и `LinPace` (в `Lin/Mod/` лежат одноимённые файлы из fixes).
+Подсистемы целиком — `ACTIVE_ONLY_SUBS` в `tools/env.sh`: `Async Robust Kv Actor Raft Demo`; примеры `Obx/Mod64` и всё остальное, что
+импортирует их, собираются только при `--kernel active`. Монитор и многонитевая куча — часть тела ядра active, отдельных модулей у них нет.
+Остальные общие модули (`Files`, `Services`, `Loop`, `Models`, `Streams`, `TCP__Lin`, `Libc` и др.) остались одним файлом в `Mod`/`Mod64`:
+они собираются обоими ядрами (проверено сборкой std и active с нуля).
+
+**Цепочка amd64 уточнена: `Mod64Active:ModActive:Mod64:Mod`.** Переносимые модули только для active (Tasks, Poller, Pace) лежат в
+`ModActive` и должны быть видны и амд64-сборке; поэтому `ModActive` стоит перед `Mod64`. Опасность — i386-файл из `ModActive`, у которого есть
+amd64-пара в `Mod64`, заслонил бы её: `tools/test-kernel-variants.sh` проверяет, что у каждого такого файла есть пара в `Mod64Active`
+(сейчас это только `Kernel.cp`). Для i386-компиляции переносимых модулей `Mod64` фильтр active — `Mod64Active:Mod64` (`MOD64P_FILTER`),
+иначе `LinThreads` и `LinNative` не находятся.
+
+**Тесты.** `tools/tests.txt` получил шестую колонку «ядро»: `active` — модуль гоняется только на active (все `Async_dev*`, `Actor_dev*`,
+`Raft_dev*`, `Kv_dev*`, `Demo_dev*`, тесты задач и ядра `System_dev*`, примеры `Obx` на задачах и акторах). `tools/test.sh` и
+`tools/test32.sh` пропускают такие модули на std; `test32.sh` не компилирует для std служебные модули задач. На std остаются: `Unit`, `Check`,
+`Dev_dev*` (компилятор), `Lin_devFiles`, `Cas`, `Crypto`, `System_devInt64`. Прогоны с нуля (`build64.sh --clean`, `build32.sh --clean`):
+std 38 из 38 (amd64) и 35 этапов (i386), active — см. отчёт ветки. Стоит помнить: std-установка поверх старой active-установки без
+`--clean` даёт ложные зелёные (старые `.ocf` подсистем Actor остаются на диске); прогон std — всегда на чистой установке.
+
+**Сверка интерфейсов после разделения.** Зелёная в обоих мирах с одним исключением: тип `Kernel.Platform` («is redefined»). Это расширяемая запись,
+которую наследуют только модули платформы (`LinKernel`, `WinKernel`); active добавил ей методы (память стека, контекст `Try`), отпечаток
+типа изменился. Модуль платформы всегда идёт в паре с ядром своего варианта, клиентов `Platform` нет, поэтому `tools/check-kernel-superset.sh`
+допускает `redefined` только для имён из `KERNEL_SUPERSET_ALLOW` (по умолчанию `Platform`); любое иное изменение, пропавший экспорт — красное.
+Остальное — 21 новый экспорт active (`Stack`, `StackDesc`, `StackOf`, `SwitchSave`, `SwitchRestore`, `Threads`, ...), допустимо.
+
+**Не сделано / открыто.** Windows: `Win/Mod64/Kernel.cp` из fixes стоит в std, но Windows-часть задач и сборка `@Win` для std не разделены и под wine не
+прогонялись. Крючки в основном ядре (раздел выше) — следующий шаг: их появление в std позволит ставить `Tasks` расширением. BSD — потом.

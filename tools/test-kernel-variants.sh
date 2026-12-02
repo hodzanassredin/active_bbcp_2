@@ -83,6 +83,18 @@ corrupt_root() { # <мир> -> путь
 	echo "$r"
 }
 
+# Охрана цепочки amd64 (Mod64Active:ModActive:Mod64): файл из <Sub>/ModActive,
+# у которого есть amd64-пара в <Sub>/Mod64, обязан иметь пару и в Mod64Active,
+# иначе i386-вариант заслонит amd64-вариант.
+shadow=""
+for f in "$BB"/*/ModActive/*.cp; do
+	[ -f "$f" ] || continue
+	sub=$(basename "$(dirname "$(dirname "$f")")"); n=$(basename "$f")
+	if [ -f "$BB/$sub/Mod64/$n" ] && [ ! -f "$BB/$sub/Mod64Active/$n" ]; then shadow="$shadow $sub/$n"; fi
+done
+if [ -z "$shadow" ]; then ok "цепочка amd64: ModActive не заслоняет Mod64"
+else fail "цепочка amd64: ModActive заслоняет Mod64 у:$shadow"; fi
+
 for w in $WORLDS; do
 	probe "$w" std
 	probe "$w" active

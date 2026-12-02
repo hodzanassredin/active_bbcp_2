@@ -65,6 +65,8 @@ echo "build32: компиляция подсистем"
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	echo "DevCompiler.CompileSubs @Lin $SUBS"
+	# Задачи и их потребители — только для ядра active (ADR 0070).
+	if [ "$BB_KERNEL" = active ]; then
 	echo "DevCompiler.CompileThis Taskarch"
 	echo "DevCompiler.CompileThis Tasks"
 	# Async/Mod (каналы, выбор, события, Once, IO, Stm) собирается после Tasks.
@@ -74,6 +76,7 @@ echo "build32: компиляция подсистем"
 	# Actor (в т. ч. ActorNetTls поверх Crypto) и Raft — после Async и Kv.
 	echo "DevCompiler.CompileSubs @Lin Actor"
 	echo "DevCompiler.CompileSubs @Lin Raft"
+	fi
 	echo 'DevLibrarian.DisableDevLib'
 	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
 	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,
@@ -82,9 +85,11 @@ echo "build32: компиляция подсистем"
 	# фасад RobustParallel. Фильтр 'Mod64' меняет только выбор исходника:
 	# компилятор и установка остаются i386. AsyncMpi не собирается — ему
 	# нужна C-библиотека MPI (tools/bbmpi.c, tools/test-mpi.sh).
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')"
+	if [ "$BB_KERNEL" = active ]; then
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
 	for m in $MOD64_PORTABLE; do echo "DevCompiler.CompileThis $m"; done
 	echo 'DevLibrarian.DisableDevLib'
+	fi
 } > "$LOG.cmd"
 # BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf.
 if ! "$DEV0" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then

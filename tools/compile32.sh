@@ -28,7 +28,7 @@ trap 'rm -f "$log" "$log.cmd"' EXIT
 	for m in "$@"; do echo "DevCompiler.CompileThis $m"; done
 	echo 'DevLibrarian.DisableDevLib'
 	if [ -n "$MOD64" ]; then
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
 		for m in $MOD64; do echo "DevCompiler.CompileThis $m"; done
 		echo 'DevLibrarian.DisableDevLib'
 	fi

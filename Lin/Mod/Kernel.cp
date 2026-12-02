@@ -40,19 +40,8 @@ MODULE LinKernel;
 		
 		trapReturn = 1; (* Return value for sigsetjmp given from siglongjmp *)
 
-		stopSignal = 35;	(* остановка нитей для сборщика: SIGRTMIN + 1, glibc берёт 32 и 33 себе, SIGRTMIN = 34 *)
-
 	TYPE
-		TryContext = POINTER TO Libc.sigjmp_buf;
-
 		Platform = RECORD (Kernel.Platform) END;
-		(** Обработчик трапа рабочей нити ОС (не главной): sig — сигнал, err — номер трапа
-			как у Kernel.err, pc — адрес трапа, val — адрес обращения. Зовётся в обработчике
-			сигнала на стеке рабочей нити; кучу не трогает и не возвращается (siglongjmp в точку
-			восстановления нити). Вернулся — краткий отчёт и выход процесса с кодом 3. *)
-		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val: S.ADDRESS);
-		PthreadKill = PROCEDURE [ccall] (thread: S.ADDRESS; sig: INTEGER): INTEGER;
-		SchedYield = PROCEDURE [ccall] (): INTEGER;
 
 		ErrLog = RECORD
 			string: PROCEDURE (IN string: ARRAY OF CHAR);
@@ -62,7 +51,6 @@ MODULE LinKernel;
 		
 	VAR
 		baseStack: INTEGER;	(* received from Kernel thru InitPlatform *)
-		pthreadKill: PthreadKill; schedYield: SchedYield;	(* для остановки нитей, находятся при Kernel.AllowThreads *)
 		err, pc, sp, fp, val, sig: INTEGER;
 		argc-: INTEGER;
 		argv-: Libc.StrArray;
@@ -74,10 +62,8 @@ MODULE LinKernel;
 
 		loopContext: Libc.sigjmp_buf; (* trap return context, if no Kernel.Try has been used. *)
 		currentTryContext: POINTER TO Libc.sigjmp_buf; (* trap return context, if Kernel.Try has been used. *)
-		sharedContext: Libc.sigjmp_buf;	(* контекст TryShared: один на процесс, задачи хранят его адрес *)
 		isReadableContext: Libc.sigjmp_buf; (* for IsReadable *)
 		isReadableCheck: BOOLEAN;
-		workerTrap: WorkerTrap;	(* трап на рабочей нити ОС; NIL — отчёт и выход *)
 		
 		trap: RECORD
 			depth: INTEGER;	(** counts recursive traps *)
@@ -271,70 +257,8 @@ MODULE LinKernel;
 		hi := baseStack;
 		inMainStack := ((trap.top = pc) OR Below(trap.top, pc)) & Below(pc, hi);
 		inSignalStack := ((sigStack = pc) OR Below(sigStack, pc)) & Below(pc, sigStack + sigStackSize);
-		RETURN inMainStack OR inSignalStack OR (Kernel.StackOf(pc) # NIL)
+		RETURN inMainStack OR inSignalStack
 	END InActivationStack;
-
-	PROCEDURE (VAR p: Platform) AllocateStackMem (size: INTEGER; OUT lo, hi: S.ADDRESS);
-	(* Стек задачи: mmap + одна сторожевая страница PROT_NONE снизу. *)
-		CONST protection = Libc.PROT_READ + Libc.PROT_WRITE;
-			flags = Libc.MAP_PRIVATE + Libc.MAP_ANON;
-		VAR guard, total: S.ADDRESS; base: S.ADDRESS; res: INTEGER;
-	BEGIN
-		guard := p.PageSize();
-		total := ((size + guard - 1) DIV guard) * guard + guard;
-		base := Libc.mmap(0, total, protection, flags, -1, 0);
-		IF base = Libc.MAP_FAILED THEN lo := 0; hi := 0; RETURN END;
-		res := Libc.mprotect(base, guard, Libc.PROT_NONE);
-		IF res # 0 THEN
-			res := Libc.munmap(base, total);
-			lo := 0; hi := 0; RETURN
-		END;
-		lo := base + guard; hi := base + total
-	END AllocateStackMem;
-
-	PROCEDURE (VAR p: Platform) AllocateStackSlab (size, n: INTEGER; OUT base: S.ADDRESS; OUT step: INTEGER);
-	(* Плита: одно отображение на n стеков, сторожевые страницы ставятся здесь,
-	   один раз на стек плиты. Стек плиты освобождается DeallocateStackMem:
-	   munmap части отображения допустим. *)
-		CONST protection = Libc.PROT_READ + Libc.PROT_WRITE;
-			flags = Libc.MAP_PRIVATE + Libc.MAP_ANON;
-		VAR total: S.ADDRESS; guard, i, res: INTEGER;
-	BEGIN
-		guard := p.PageSize();
-		step := ((size + guard - 1) DIV guard) * guard + guard;
-		total := step; total := total * n;
-		base := Libc.mmap(0, total, protection, flags, -1, 0);
-		IF base = Libc.MAP_FAILED THEN base := 0; step := 0; RETURN END;
-		i := 0;
-		WHILE i < n DO
-			res := Libc.mprotect(base + i * step, guard, Libc.PROT_NONE);
-			IF res # 0 THEN
-				res := Libc.munmap(base, total);
-				base := 0; step := 0; RETURN
-			END;
-			INC(i)
-		END
-	END AllocateStackSlab;
-
-	PROCEDURE (VAR p: Platform) DeallocateStackMem (lo, hi: S.ADDRESS);
-		VAR guard, res: INTEGER;
-	BEGIN
-		IF lo # 0 THEN
-			guard := p.PageSize();
-			res := Libc.munmap(lo - guard, hi - lo + guard);
-			ASSERT(res = 0, 103)
-		END
-	END DeallocateStackMem;
-
-	PROCEDURE (VAR p: Platform) GetTryContext (): S.ADDRESS;
-	BEGIN
-		RETURN S.VAL(S.ADDRESS, currentTryContext)
-	END GetTryContext;
-
-	PROCEDURE (VAR p: Platform) SetTryContext (ctx: S.ADDRESS);
-	BEGIN
-		currentTryContext := S.VAL(TryContext, ctx)
-	END SetTryContext;
 
 	(* Alexander Shiryaev, 2012.10: Linux: can be implemented through mincore/madvise *)
 	(* This procedure can be called from TrapHandler also *)
@@ -378,10 +302,10 @@ MODULE LinKernel;
 		VAR res: INTEGER; context: Libc.sigjmp_buf; oldContext: POINTER TO Libc.sigjmp_buf;
 	BEGIN
 		oldContext := currentTryContext;
-		(* Маска сигналов не сохраняется: обработчики трапов ставятся с SA_NODEFER,
-		   трап маску не меняет, и siglongjmp возвращает ту же маску. Сохранение
-		   стоило бы системного вызова rt_sigprocmask на каждый Try (условия
-		   AWAIT вычисляются под Try). *)
+		(* The signal mask is not saved: trap handlers are installed with SA_NODEFER
+		   and an empty sa_mask, so a trap does not change the mask and siglongjmp
+		   returns with the same one. Saving it costs an rt_sigprocmask system call
+		   per Try. *)
 		res := Libc.sigsetjmp(context, Libc.FALSE);
 		currentTryContext := S.ADR(context);
 		IF res = 0 THEN (* first time around *)
@@ -392,25 +316,6 @@ MODULE LinKernel;
 		END;
 		currentTryContext := oldContext;
 	END Try;
-
-	PROCEDURE (VAR p: Platform) TryShared (h: Kernel.TryHandler; a, b, c: S.ADDRESS): BOOLEAN;
-	(* Как Try, но контекст — sharedContext модуля: стеки задач хранят его адрес,
-	   и он годен в любом проходе планировщика. Вложенный TryShared не допускается
-	   (Kernel.TryTasks). *)
-		VAR res: INTEGER; oldContext: POINTER TO Libc.sigjmp_buf;
-	BEGIN
-		oldContext := currentTryContext;
-		res := Libc.sigsetjmp(sharedContext, Libc.FALSE);
-		currentTryContext := S.ADR(sharedContext);
-		IF res = 0 THEN
-			h(a, b, c)
-		ELSIF res = trapReturn THEN
-		ELSE
-			HALT(100)
-		END;
-		currentTryContext := oldContext;
-		RETURN TRUE
-	END TryShared;
 
 	PROCEDURE SigToErr (pc, sig, fpe: INTEGER; VAR err, val: INTEGER);
 	(** Translate Linux signal number sig and fpe error code into BB err number and, if applicable - program trap number val. pc is only relevant in case of SIGILL to retrieve trap/runtime error number *)
@@ -481,17 +386,11 @@ MODULE LinKernel;
 		passing := FALSE
 	END GetTrapInfo;
 	
-	PROCEDURE SetWorkerTrap* (h: WorkerTrap);
-	(** Поставить обработчик трапов рабочих нитей ОС; NIL — снять. Один на процесс. *)
-	BEGIN
-		workerTrap := h
-	END SetWorkerTrap;
-
 	PROCEDURE [code] ExitGroup
 		0BBH, 3, 0, 0, 0, 0B8H, 0FCH, 0, 0, 0, 0CDH, 80H;	(* mov ebx, 3; mov eax, 252 (exit_group); int 80h *)
 
 	PROCEDURE WorkerErr (sig, code: INTEGER; pc: S.ADDRESS): INTEGER;
-	(* Номер трапа без кучи и без IsReadable (тот не годится для нитей): SIGILL исполнился
+	(* Номер трапа без кучи и без IsReadable (тот не годится для чужой нити): SIGILL исполнился
 	   по pc, значит pc читаем. *)
 		VAR x, err: INTEGER;
 	BEGIN
@@ -510,9 +409,12 @@ MODULE LinKernel;
 		RETURN err
 	END WorkerErr;
 
-	PROCEDURE WorkerReport (sig, err: INTEGER; pc, val: S.ADDRESS);
-	(* Одна строка в stderr через write(2): без кучи, без stdio. *)
-		VAR b: ARRAY 256 OF SHORTCHAR; n, k: INTEGER;	(* вместе с запасом: ни одна запись не выходит за b *) res: Libc.ssize_t;
+	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	(* Трап не на главной нити ОС: отчёт ядра (куча, Try главной нити, siglongjmp на чужой стек)
+	   здесь недопустим. Одна строка в stderr через write(2) без кучи и stdio, выход exit_group(3)
+	   (Libc.exit звал бы atexit и сброс stdio с чужой нити). *)
+		VAR b: ARRAY 256 OF SHORTCHAR;	(* строка до ~180 байт; Str/Int/Hex не пишут за LEN(b) - 1 *)
+			n, err: INTEGER; pc, val: S.ADDRESS; res: Libc.ssize_t;
 
 		PROCEDURE Str (IN s: ARRAY OF SHORTCHAR);
 			VAR i: INTEGER;
@@ -531,7 +433,7 @@ MODULE LinKernel;
 			VAR i, h: INTEGER;
 		BEGIN
 			Str("0x");
-			FOR i := 4 * 2 - 1 TO 0 BY -1 DO
+			FOR i := SIZE(S.ADDRESS) * 2 - 1 TO 0 BY -1 DO
 				h := SHORT(S.LSH(x, -4 * i) MOD 16);
 				IF n < LEN(b) - 1 THEN
 					IF h < 10 THEN b[n] := SHORT(CHR(ORD("0") + h)) ELSE b[n] := SHORT(CHR(ORD("A") + h - 10)) END;
@@ -541,86 +443,19 @@ MODULE LinKernel;
 		END Hex;
 
 	BEGIN
+		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
+			RETURN	(* SIGPIPE, SIGINT, SIGTERM на чужой нити: пропуск *)
+		END;
+		pc := context.uc_mcontext.gregs[Libc.REG_EIP];
+		val := siginfo._sifields._sigfault.si_addr;
+		err := WorkerErr(sig, siginfo.si_code, pc);
 		n := 0;
-		Str("TRAP in worker thread (not main), no handler: sig="); Int(sig); Str(" err="); Int(err);
+		Str("TRAP in non-main OS thread: sig="); Int(sig); Str(" err="); Int(err);
 		IF err = Kernel.foreignThread THEN Str(" (NEW or collection outside the main OS thread)") END;
 		Str(" pc="); Hex(pc); Str(" val="); Hex(val); Str(". Exit 3."); b[n] := 0AX; INC(n);
-		k := 0; res := Libc.write(2, S.ADR(b), n)
-	END WorkerReport;
-
-	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
-	(* Трап не на главной нити: отчёт ядра (куча, Try главной нити) здесь недопустим. *)
-		VAR wpc, wval: S.ADDRESS; werr: INTEGER; h: WorkerTrap;
-	BEGIN
-		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
-			RETURN	(* SIGPIPE, SIGINT, SIGTERM на рабочей нити: пропуск (рабочие нити их блокируют) *)
-		END;
-		wpc := context.uc_mcontext.gregs[Libc.REG_EIP];
-		wval := siginfo._sifields._sigfault.si_addr;
-		werr := WorkerErr(sig, siginfo.si_code, wpc);
-		h := workerTrap;
-		IF h # NIL THEN h(sig, werr, wpc, wval) END;
-		WorkerReport(sig, werr, wpc, wval);
+		res := Libc.write(2, S.ADR(b), n);
 		ExitGroup
 	END WorkerTrapped;
-
-	(* --------------------- остановка нитей для сборщика (FIXES.md, Б11) --------------------- *)
-	(* Kernel.AllowThreads включает режим; сигнал остановки ставится тогда же. pthread_kill и sched_yield
-	   берутся через dlsym при включении: libc старше 2.34 держит их в libpthread, а привязка LinLibc
-	   с отсутствующим именем не загрузилась бы вовсе. *)
-
-	PROCEDURE [ccall] StopHandler (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
-	(* Работает на стеке остановленной нити без SA_ONSTACK: кадр сигнала с регистрами нити остаётся выше
-	   вершины, которую запишет Kernel.ThreadStopped, и попадёт в просмотр сборщика. *)
-	BEGIN
-		Kernel.ThreadStopped
-	END StopHandler;
-
-	PROCEDURE Sym (h: Dl.HANDLE; IN name: ARRAY OF SHORTCHAR): S.ADDRESS;
-		VAR s: ARRAY 64 OF SHORTCHAR;
-	BEGIN
-		s := name$;
-		RETURN Dl.dlsym(h, s)
-	END Sym;
-
-	PROCEDURE FindSyms;
-		VAR h: Dl.HANDLE; s: ARRAY 32 OF SHORTCHAR;
-	BEGIN
-		pthreadKill := NIL; schedYield := NIL;
-		h := Dl.dlopen(NIL, Dl.RTLD_LAZY);
-		IF h # Dl.NULL THEN
-			pthreadKill := S.VAL(PthreadKill, Sym(h, "pthread_kill"));
-			schedYield := S.VAL(SchedYield, Sym(h, "sched_yield"))
-		END;
-		IF pthreadKill = NIL THEN
-			s := "libpthread.so.0";
-			h := Dl.dlopen(s, Dl.RTLD_LAZY);
-			IF h # Dl.NULL THEN pthreadKill := S.VAL(PthreadKill, Sym(h, "pthread_kill")) END
-		END
-	END FindSyms;
-
-	PROCEDURE InstallStop (): BOOLEAN;
-		VAR sa: Libc.sigaction_t; res: INTEGER;
-	BEGIN
-		FindSyms;
-		IF (pthreadKill = NIL) OR (schedYield = NIL) THEN RETURN FALSE END;
-		sa.sa_sigaction := StopHandler;
-		res := Libc.sigemptyset(S.ADR(sa.sa_mask));
-		sa.sa_flags := Libc.SA_SIGINFO + Libc.SA_RESTART;
-		RETURN Libc.sigaction(stopSignal, sa, NIL) = 0
-	END InstallStop;
-
-	PROCEDURE SignalThread (tcb: S.ADDRESS): BOOLEAN;
-	BEGIN
-		RETURN pthreadKill(tcb, stopSignal) = 0
-	END SignalThread;
-
-	PROCEDURE YieldCpu;
-		VAR res: INTEGER;
-	BEGIN
-		res := schedYield()
-	END YieldCpu;
-
 
 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
@@ -690,17 +525,14 @@ MODULE LinKernel;
 		(* Do not intercept service signals used by native libraries.
 		   Preserve BlackBox interrupt, termination and broken-pipe handling. *)
 		IF Libc.sigaction(Libc.SIGINT, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGINT failed"); log.Ln END;
-		IF Libc.sigaction(Libc.SIGPIPE, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGPIPE failed"); log.Ln END;
-		IF Libc.sigaction(Libc.SIGTERM, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGTERM failed"); log.Ln END;
-
-		(* Сигналы трапа (SIGILL — HALT, ASSERT, отмена; SIGFPE, SIGBUS, SIGSEGV)
-		   обрабатываются на альтернативном стеке: Kernel.HandleTrap с отчётом
-		   берёт около 5 КБ, и на стеке задачи эта глубина добавлялась бы к её
-		   собственной (docs/stacks-study.md, замер глубины). *)
-		sa.sa_flags := sa.sa_flags + Libc.SA_ONSTACK;
 		IF Libc.sigaction(Libc.SIGILL, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGILL failed"); log.Ln END;
 		IF Libc.sigaction(Libc.SIGFPE, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGFPE failed"); log.Ln END;
 		IF Libc.sigaction(Libc.SIGBUS, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGBUS failed"); log.Ln END;
+		IF Libc.sigaction(Libc.SIGPIPE, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGPIPE failed"); log.Ln END;
+		IF Libc.sigaction(Libc.SIGTERM, sa, NIL) # 0 THEN log.String("LinKernel: sigaction SIGTERM failed"); log.Ln END;
+
+		(* SIGSEGV to be executed on an alternative stack *)
+		sa.sa_flags := sa.sa_flags + Libc.SA_ONSTACK;
 		IF Libc.sigaction(Libc.SIGSEGV, sa, NIL) # 0 THEN
 			log.String("LinKernel: failed to install SIGSEGV handler"); log.Ln
 		END;
@@ -836,7 +668,6 @@ MODULE LinKernel;
 	END ReserveCrossBorder;
 
 	PROCEDURE Init;
-		VAR sigStk: Kernel.Stack;
 	BEGIN
 		log.string := ErrString; log.ln := ErrLn;
 
@@ -867,10 +698,6 @@ MODULE LinKernel;
 		platform.tag := S.TYP(Platform);
 		Kernel.SetPlatform(S.VAL(S.PTR, S.ADR(platform.p)));
 		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
-		(* Сигнальный стек — в общем реестре: MarkLocals должен уметь
-		   разобрать GC, запущенный в обработчике трапа. *)
-		sigStk := Kernel.RegisterSignalStack(sigStack, sigStack + sigStackSize);
-		Kernel.SetThreadHooks(InstallStop, SignalThread, YieldCpu);	(* рабочие нити: Kernel.AllowThreads *)
 	END Init;
 
 BEGIN Init

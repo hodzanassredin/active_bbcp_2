@@ -18,13 +18,23 @@ DEV0="$BB/dev0Linux"
 #   BB32DIR      — установка i386: build/BB32LIN | build/BB32LIN-active;
 #   MOD_FILTER   — цепочка каталогов-вариантов i386 для DevLibrarian.EnableDevLib
 #                  ("Mod" | "ModActive:Mod");
-#   MOD64_FILTER — то же для amd64 ("Mod64" | "Mod64Active:Mod64").
+#   MOD64_FILTER — то же для amd64 ("Mod64" | "Mod64Active:ModActive:Mod64");
+#   MOD64P_FILTER — фильтр переносимых модулей Mod64 при компиляции в i386
+#                  ("Mod64" | "Mod64Active:Mod64").
 # BB64INSTALL и BB32INSTALL по-прежнему перекрывают каталоги установки.
+# Подсистемы целиком только для active: им нужны задачи (Tasks/Taskarch) и
+# расширения ядра. std-сборка их не берёт (ADR 0070).
+ACTIVE_ONLY_SUBS="Async Robust Kv Actor Raft Demo"
+ACTIVE_MOD_FILTER=ModActive:Mod
+# ModActive в цепочке amd64: переносимые модули только для active (Tasks, Poller,
+# Pace, ...) лежат в <Sub>/ModActive; одноимённый файл Mod64 без пары в
+# Mod64Active они бы заслонили (охраняет tools/test-kernel-variants.sh).
+ACTIVE_MOD64_FILTER=Mod64Active:ModActive:Mod64
 set_kernel() {
 	case "$1" in
-		std) BB_KERNEL=std; MOD_FILTER=Mod; MOD64_FILTER=Mod64
+		std) BB_KERNEL=std; MOD_FILTER=Mod; MOD64_FILTER=Mod64; MOD64P_FILTER=Mod64
 			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN}"; BB32DIR="$BB/build/BB32LIN";;
-		active) BB_KERNEL=active; MOD_FILTER=ModActive:Mod; MOD64_FILTER=Mod64Active:Mod64
+		active) BB_KERNEL=active; MOD_FILTER=$ACTIVE_MOD_FILTER; MOD64_FILTER=$ACTIVE_MOD64_FILTER; MOD64P_FILTER=Mod64Active:Mod64
 			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN-active}"; BB32DIR="$BB/build/BB32LIN-active";;
 		*) echo "$(basename "$0"): --kernel: ожидается std или active, получено '$1'" >&2; exit 2;;
 	esac
