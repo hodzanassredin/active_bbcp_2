@@ -126,8 +126,8 @@ Obx_devLifeFile|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal ObxLife
 Obx_devCity|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity
 # Жители ObxCity в FileStore (выгрузка на каждом часу): хеш тот же, что без выгрузки.
 Obx_devCityFile|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJournal ObxCity
-# Машины-акторы на графе дорог Калуги (ObxTraffic, ObxTrafficMap): граф и A* (маршрут связный, обход затора по текущим временам проезда), детерминизм по зерну, машины в гаражах и на дорогах постоянны, наездов нет, светофоры держат, вход на участок только при месте, участки копят время проезда, поездка Trip извне; хеш одинаков на i386 и amd64; порчи TRAFFIC_MUT (0 машина не тормозит, 1 вход без места, 2 красный не виден).
-Obx_devTraffic|proc|600|ActorV ObxTrafficMap ObxTraffic
+# Машины-акторы на графе дорог Калуги (ObxTraffic, ObxTrafficMap): граф и A* (маршрут связный, обход затора по текущим временам проезда), детерминизм по зерну, машины в гаражах и на дорогах постоянны, наездов нет, светофоры держат, вход на участок только при месте, участки копят время проезда, поездка Trip извне; здания ObxTrafficBld (файл читается, виды и контуры в границах); рельеф ObxTrafficDem (файл читается, посадка GroundAt в узлах и клетках); хеш одинаков на i386 и amd64; порчи TRAFFIC_MUT (0 машина не тормозит, 1 вход без места, 2 красный не виден).
+Obx_devTraffic|proc|600|ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTraffic
 # Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
 Obx_devAnts||180|ObxAnts ObxAntsNode
 # Счёт и координатор ObxCluster: границы Fits, окно 128 номеров, поток в двадцать окон, 600 переводов по сети в памяти.
