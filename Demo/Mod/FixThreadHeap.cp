@@ -9,8 +9,8 @@ MODULE DemoFixThreadHeap;
 	держит живой список. Ожидается строка "ok": живые объекты целы, процесс не падает, куча
 	не растёт (память после последней сборки и пик Kernel.Used много меньше выделенного).
 	Foreign: нить не зарегистрирована, режим включён — трап 124 и выход 3 (как DemoFixForeignNew).
-	Bench: NEW в секунду на 0..8 нитях (режим выключен/включён). Pause: пауза Kernel.Collect с 0, 4, 8
-	нитями. Cost: цена горячего NEW на главной нити в режиме без нитей и с включённым режимом.
+	Bench: NEW в секунду на 0..8 нитях (режим выключен/включён). Pause, PauseOff: пауза Kernel.Collect с 0, 4, 8
+	нитями и без режима. Cost: цена горячего NEW на главной нити в режиме без нитей и с включённым режимом.
 	На Windows и BSD AllowThreads даёт FALSE, примеры ничего не проверяют. *)
 
 IMPORT S := SYSTEM, Kernel, Log, Dl := LinDl, Libc := LinLibc;
@@ -350,19 +350,34 @@ BEGIN
 	Log.String(" min="); Log.Int(SHORT(best DIV 1000)); Log.String(" max="); Log.Int(SHORT(worst DIV 1000)); Log.Ln
 END PauseN;
 
-PROCEDURE Pause*;
+PROCEDURE PauseSet (live: INTEGER; threads: BOOLEAN);
 	VAR i: INTEGER; n: Node;
 BEGIN
-	Libs;
 	big := NIL;
-	FOR i := 1 TO bigN DO n := NewNode(i, 0); n.next := big; big := n END;
-	Log.String("PAUSE live nodes="); Log.Int(bigN); Log.Ln;
-	Log.String("PAUSE mode: AllowThreads not called"); Log.Ln;
-	PauseN(0);
-	IF Kernel.AllowThreads() THEN
+	FOR i := 1 TO live DO n := NewNode(i, 0); n.next := big; big := n END;
+	Kernel.Collect;
+	Log.String("PAUSE live nodes="); Log.Int(live); Log.Ln;
+	IF ~threads THEN
+		Log.String("PAUSE mode: AllowThreads not called"); Log.Ln; PauseN(0)
+	ELSIF Kernel.AllowThreads() THEN
 		Log.String("PAUSE mode: AllowThreads on"); Log.Ln;
 		PauseN(0); PauseN(4); PauseN(8)
-	END;
+	END
+END PauseSet;
+
+PROCEDURE PauseOff*;
+(* Пауза сборки в процессе, где AllowThreads не зовётся. *)
+BEGIN
+	Libs;
+	PauseSet(bigN, FALSE); PauseSet(0, FALSE);
+	big := NIL; Kernel.Collect
+END PauseOff;
+
+PROCEDURE Pause*;
+(* Пауза сборки с 0, 4 и 8 зарегистрированными нитями (они спят в usleep). *)
+BEGIN
+	Libs;
+	PauseSet(bigN, TRUE); PauseSet(0, TRUE);
 	big := NIL; Kernel.Collect
 END Pause;
 

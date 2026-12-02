@@ -52,6 +52,7 @@ MODULE Kernel;
 		threadNotStopped* = 127;
 		maxThreads = 64;	(* зарегистрированных нитей, включая главную *)
 		stopTimeout = 10000;	(* мс ожидания остановки или возобновления нити *)
+		spinsBeforeYield = 100;	(* оборотов ожидания замка до sched_yield *)
 		frameSlack = 64;	(* байт выше кадра процедуры-входа нити: адрес возврата, аргументы *)
 
 		littleEndian* = TRUE;
@@ -510,6 +511,8 @@ MODULE Kernel;
 		0B9H, 1, 0, 0, 0,	(* mov ecx, 1 *)
 		087H, 008H,	(* xchg [eax/rax], ecx *)
 		089H, 0C8H;	(* mov eax, ecx *)
+
+	PROCEDURE [code] Relax 0F3H, 090H;	(* pause: подсказка ядру в ожидании замка *)
 
 	(* procedure for memory erase *)
 
@@ -1244,7 +1247,7 @@ MODULE Kernel;
 		ELSE
 			n := 0;
 			WHILE (heapLock # 0) OR (Xchg1(S.ADR(heapLock)) # 0) DO
-				INC(n); IF n >= 100 THEN n := 0; Yield END
+				Relax; INC(n); IF n >= spinsBeforeYield THEN n := 0; Yield END
 			END;
 			lockOwner := me; lockDepth := 1
 		END
