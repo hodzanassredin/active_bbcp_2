@@ -106,6 +106,33 @@ MODULE DevLibrarian;
 		lib.res := 0
 	END GetSpec;
 
+	(* i-й (с нуля) каталог-вариант цепочки фильтра, имя которого оканчивается на
+	   "Active" (ADR 0070): компилятор добавляет такие каталоги к <Sub>/Mod при обходе
+	   подсистемы, чтобы модуль, которого нет в Mod, но есть в ModActive, попал в
+	   список. FALSE — больше нет или фильтр не цепочка DevLibrarian. *)
+	PROCEDURE ActiveDir* (i: INTEGER; OUT dir: ARRAY OF CHAR): BOOLEAN;
+		VAR lib: DevLibrarian; p, j, n: INTEGER; name: ARRAY 64 OF CHAR;
+	BEGIN
+		dir := "";
+		IF Librarian.lib IS DevLibrarian THEN
+			lib := Librarian.lib(DevLibrarian); p := 0; n := 0;
+			WHILE lib.modDirectory[p] # 0X DO
+				j := 0;
+				WHILE (lib.modDirectory[p] # 0X) & (lib.modDirectory[p] # ":") DO
+					name[j] := lib.modDirectory[p]; INC(p); INC(j)
+				END;
+				name[j] := 0X;
+				IF lib.modDirectory[p] = ":" THEN INC(p) END;
+				IF (j > 6) & (name[j - 1] = "e") & (name[j - 2] = "v") & (name[j - 3] = "i")
+						& (name[j - 4] = "t") & (name[j - 5] = "c") & (name[j - 6] = "A") THEN
+					IF n = i THEN dir := name$; RETURN TRUE END;
+					INC(n)
+				END
+			END
+		END;
+		RETURN FALSE
+	END ActiveDir;
+
 	PROCEDURE NewLibrarian* (from, to: Files.Locator; modDirectory: ARRAY OF CHAR);
 		VAR librarian: DevLibrarian;
 	BEGIN
