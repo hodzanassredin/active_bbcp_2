@@ -2020,19 +2020,29 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 	END SysVPreCall;
 
 	PROCEDURE Ms64PreCall (proc: DevCPT.Object; typ: DevCPT.Struct; nslots: INTEGER);
-		VAR p: DevCPT.Object; i, n, src: INTEGER;
+		(* Microsoft x64 (learn.microsoft.com/en-us/cpp/build/x64-calling-convention): первые четыре позиции — rcx, rdx,
+		   r8, r9 для целых и адресов, xmm0..xmm3 для float (movss) и double (movsd) — по НОМЕРУ позиции, не по порядку
+		   среди вещественных; остальные — на стек, по 8 байт на аргумент; перед ними 32 байта теневого пространства.
+		   Вещественный в позиции 0..3 дублируется и в целый регистр той же позиции: так его прочитает вариадическая
+		   или непрототипированная функция (printf, _snprintf); для прототипированной дубль безвреден. *)
+		VAR p: DevCPT.Object; i, n, src: INTEGER; fl: ARRAY 4 OF INTEGER;	(* 0 целый, 1 float, 2 double *)
 	BEGIN
 		IF proc # NIL THEN p := proc.link ELSE p := typ.link END;
-		(* The first implementation accepts scalar integer/address parameters and
-		   untagged VAR parameters. Reject aggregates and floating point rather
-		   than silently emitting a different ABI. *)
+		(* Агрегаты по значению и тегированные VAR не принимаются: лучше ошибка, чем чужая ABI. *)
 		IF proc # NIL THEN typ := proc.typ ELSE typ := typ.BaseTyp END;
-		IF typ.form IN {Real32, Real64, Comp} THEN DevCPM.err(200) END;
+		IF typ.form = Comp THEN DevCPM.err(200) END;	(* результат float/double — xmm0, см. Call *)
 		i := 0;
 		WHILE p # NIL DO
 			IF (p.mode = VarPar) THEN
 				IF (p.typ.comp IN {Record, DynArr}) & ~p.typ.untagged THEN DevCPM.err(200) END
-			ELSIF p.typ.form IN {Real32, Real64, Comp} THEN DevCPM.err(200)
+			ELSIF p.typ.form = Comp THEN DevCPM.err(200)
+			END;
+			IF i < 4 THEN
+				IF p.mode = VarPar THEN fl[i] := 0
+				ELSIF p.typ.form = Real32 THEN fl[i] := 1
+				ELSIF p.typ.form = Real64 THEN fl[i] := 2
+				ELSE fl[i] := 0
+				END
 			END;
 			INC(i); p := p.link
 		END;
@@ -2049,7 +2059,11 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 		n := nslots; IF n > 4 THEN n := 4 END;
 		FOR i := 0 TO n - 1 DO
 			src := 8 + i * 8;
-			CASE i OF
+			IF fl[i] # 0 THEN	(* movss / movsd xmm<i>, [r12+src] *)
+				IF fl[i] = 1 THEN GenB(0F3H) ELSE GenB(0F2H) END;
+				GenB(41H); GenB(0FH); GenB(10H); GenB(44H + i * 8); GenB(24H); GenB(src)
+			END;
+			CASE i OF	(* целый регистр позиции: аргумент или дубль вещественного *)
 			| 0: GenB(49H); GenB(8BH); GenB(4CH); GenB(24H) (* rcx *)
 			| 1: GenB(49H); GenB(8BH); GenB(54H); GenB(24H) (* rdx *)
 			| 2: GenB(4DH); GenB(8BH); GenB(44H); GenB(24H) (* r8 *)
@@ -2156,7 +2170,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 			IF x.typ.sysflag = ms64 THEN
 				Load(x, {AX}, wreg - {AX});
 				GenB(49H); GenB(89H); GenB(0C3H); Free(x); (* r11 = target *)
-				Ms64PreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
+				cc := TRUE; Ms64PreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
 				GenB(41H); GenB(0FFH); GenB(0D3H);
 				ExternalPostCall(CCallSlots(NIL, x.typ))
 			ELSIF x.typ.sysflag = ccall THEN
@@ -2184,7 +2198,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
 		CheckReg;
 		IF x.typ.form # NoTyp THEN GetReg(x, x.typ.form, {}, wreg - {AX} + {high}) END;
 		IF cc & (x.typ.form IN {Real32, Real64}) THEN
-			(* SysV returns float/double in XMM0; CP expressions use the x87 stack. *)
+			(* SysV и Microsoft x64 отдают float/double в XMM0; выражения CP живут на стеке x87. *)
 			GenB(48H); GenB(83H); GenB(0ECH); GenB(8);
 			IF x.typ.form = Real64 THEN GenB(0F2H) ELSE GenB(0F3H) END;
 			GenB(0FH); GenB(11H); GenB(04H); GenB(24H); (* movsd/movss [rsp], xmm0 *)
