@@ -199,7 +199,7 @@ Web_devSse|proc|300|WebHttp WebServer WebSse||active
 Web_devClient|proc|300|WebHttp WebServer WebClient||active
 Web_devWs||180|WebWs CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 Web_devJson||180|WebJson JsonWrite||active
-Web_devJsonPkg||180|JsonNative JsonWrite||active
+Web_devJsonPkg||180|JsonBase JsonNative JsonWrite||active
 Web_devWsServer|proc|300|WebHttp WebServer WebWs WebWsServer CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 Web_devWsClient|proc|300|WebHttp WebServer WebWs WebWsServer WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 Web_devWsActor|proc|300|WebHttp WebServer WebWs WebWsServer WebWsActor ActorCore ActorSup ActorRun CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active

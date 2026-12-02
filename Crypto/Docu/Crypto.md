@@ -271,11 +271,25 @@ ECDHE-ECDSA suites.
   exposed to a local high-resolution timing attacker.
 - TLS 1.2 session resumption and renegotiation are supported only as far as the original A2 code
   did; TLS 1.3 resumption is not supported and a server `NewSessionTicket` is not stored.
-- A handshake message must fit in one TLS record; fragmentation across records is rejected. The
-  server has no handshake timeout, so a silent client holds `Accept`.
-- There is no system CA store. `CryptoTLSStream` uses the default context and therefore rejects
-  every certificate until the caller configures trusted roots through the direct
-  `CryptoTLS.NewContext` API.
+- A handshake message must fit in one TLS record; fragmentation across records is rejected.
+- The server handshake in `Accept` has a total deadline, `Context.SetHandshakeTimeout(ms)` (default
+  10 s, 0 = none); every read of the handshake is also limited to that time, so a silent or
+  byte-dripping client releases `Accept`. After the handshake the read limit returns to the
+  connection's `timeoutSeconds` (10 s).
+- System roots: `CryptoTLS.SystemContext()` is a per-process client context with
+  `/etc/ssl/certs/ca-certificates.crt` (then the RHEL and BSD paths); `CryptoTLSStream.NewStream`
+  uses it. Checked against example.com and github.com (TLS 1.3) by `tools/test-crypto-hosts.sh`.
+- ALPN (RFC 7301): `Context.SetAlpn("h2,http/1.1")` offers the list on the client and, on the
+  server, picks the first of its own list that the client offered (TLS 1.2 in ServerHello, TLS 1.3 in
+  EncryptedExtensions); no common protocol means no ALPN, not an alert. `Connection.NegotiatedAlpn`
+  reads the result.
+- SNI: the client sends `server_name` (`SetServerName`, else the host of the address); the server reads it
+  (`Connection.ClientServerName`) and `Context.AddServerName(name, ctx)` serves another certificate
+  to that name (virtual hosts, up to 16, ASCII case-insensitive). Checked against openssl `s_client`
+  and curl by `tools/test-crypto-tls-web.sh`.
+- Not done: a non-blocking TLS mode other than the task transport (`CryptoAosCommStreams.onWait` makes
+  the reading task sleep on the descriptor, as `ActorNetTls` does); an HTTPS listener inside
+  `WebServer` and `wss://` in `WebWsClient` need a TLS stream adapter over the automaton connection.
 
 ## Build
 
