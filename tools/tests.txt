@@ -81,6 +81,8 @@ Actor_devVAntsTest|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal Actor_
 Actor_devSeq|proc|300|ActorV ActorVGrain ActorSeq
 # Rx-цепочки ActorRx внутри актора (П2 раздела 5а, ADR 0054): операторы, время через ActorV.After, слияние, ObserveOn, отписка; порчи RX_MUT.
 Actor_devRx|proc|300|ActorV ActorRx
+# Стадии со спросом ActorFlow (П3 раздела 5а, ADR 0055): Demand(n) письмами, источник/поток/приёмник, broadcast, слияние, звенья потока — цепочкой ActorRx; порчи FLOW_MUT.
+Actor_devFlow|proc|300|ActorV ActorRx ActorFlow
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
