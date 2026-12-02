@@ -91,9 +91,12 @@ echo "build64: компиляция подсистем:$subs"
 	# каждый — отдельным CompileThis. Примеры друг друга не импортируют.
 	case " $subs " in
 	*" Obx "*)
+		# Исключение: City импортирует CityMap, который по алфавиту позже, — CityMap идёт первым.
+		echo "DevCompiler64.CompileThis ObxCityMap"
 		for f in "$BB"/Obx/Mod64/*.cp; do
 			[ -f "$f" ] || continue
 			b=$(basename "$f" .cp)
+			[ "$b" = CityMap ] && continue
 			echo "DevCompiler64.CompileThis Obx$b"
 		done
 		;;

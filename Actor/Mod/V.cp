@@ -50,7 +50,7 @@ MODULE ActorV;
 	(Addrs) — массивы чисел. Сборщик обходит только массивы состояний видов
 	с указателями. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Libc := LinLibc;
+	IMPORT S := SYSTEM, Kernel, Services, Loop, Libc := LinLibc;
 
 	CONST
 		(** результаты: res у RegisterMsg, RegisterKind, lastRes после отказа *)
@@ -88,6 +88,9 @@ MODULE ActorV;
 		mutKidsFirstLost* = 12;	(** Stopping родителю не приходит, когда дети кончились *)
 
 		quantum* = 32;	(** писем одному актору подряд, потом очередь следующего *)
+		sliceMs = 5;	(* порция исполнителя Services за один вход, мс; потом управление главному циклу (GTK, перерисовка) *)
+		sliceBatch = 64;	(* писем между проверками часов внутри порции *)
+		nearMs = 100;	(* срок ближе — исполнитель держит Loop.quantum минимальным (Hurry) *)
 		maxMsg* = 4096 - 32;	(** наибольшая запись письма, байт *)
 
 		headBytes = 32;
@@ -238,7 +241,8 @@ MODULE ActorV;
 		curK: Kind; curI, curBlk: INTEGER; curStashed: BOOLEAN; curRef: Ref;
 		lastFire: INTEGER;
 
-		runner: Runner; scheduled: BOOLEAN;
+		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
+		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма; m лежит в блоке и действует до возврата. Из
@@ -892,11 +896,32 @@ MODULE ActorV;
 		INC(rqCount)
 	END PushReady;
 
+	PROCEDURE Hurry (on: BOOLEAN);
+	(* Главный цикл выполняет действия Services не чаще раза в Loop.quantum мс (в окне 50, LinInit): исполнитель
+	   с письмами или со сроком ближе nearMs снижает его до 1 мс, а когда работы нет — возвращает прежний.
+	   Единственное место, где исполнитель обходит предел; демо своих правок quantum не делают. Loop.Loop
+	   сверяет предел с временем от прошлого шага при каждом проходе, поэтому снижение действует сразу, а
+	   письму из обработчика события GTK не приходится ждать до 50 мс. Если quantum сменил кто-то иной, то
+	   возвращать нечего (проверка = 1). В консоли Loop не запущен, число никто не читает. *)
+	BEGIN
+		IF on THEN
+			IF Loop.quantum > 1 THEN savedQ := Loop.quantum; Loop.quantum := 1 END
+		ELSIF (Loop.quantum = 1) & (savedQ > 1) THEN
+			Loop.quantum := savedQ
+		END
+	END Hurry;
+
+	PROCEDURE Order (at: LONGINT);
+	(* Действие исполнителя — на срок at (Services.now — сейчас), если оно не заказано раньше. *)
+	BEGIN
+		IF ~scheduled OR (at < schedAt) THEN
+			scheduled := TRUE; schedAt := at; Services.DoLater(runner, at)
+		END
+	END Order;
+
 	PROCEDURE Wake;
 	BEGIN
-		IF (runner # NIL) & ~scheduled & ~running THEN
-			scheduled := TRUE; Services.DoLater(runner, Services.now)
-		END
+		IF (runner # NIL) & ~running THEN Order(Services.now); Hurry(TRUE) END
 	END Wake;
 
 	PROCEDURE SysOk (c: Cell): BOOLEAN;
@@ -1891,19 +1916,23 @@ MODULE ActorV;
 	END Timers;
 
 	PROCEDURE (r: Runner) Do;
-		VAR n: INTEGER; dl: LONGINT;
+		VAR n: INTEGER; dl, t0: LONGINT;
 	BEGIN
 		scheduled := FALSE;
-		n := Run(10000);
-		IF rqCount > 0 THEN scheduled := TRUE; Services.DoLater(runner, Services.now)
+		t0 := Services.Ticks();
+		REPEAT n := Run(sliceBatch) UNTIL (rqCount = 0) OR (Services.Ticks() - t0 >= sliceMs);
+		IF rqCount > 0 THEN Order(Services.now); Hurry(TRUE)	(* порция кончилась по времени: цикл успеет GTK, потом снова мы *)
 		ELSE
 			dl := NextDeadline();
-			IF dl >= 0 THEN scheduled := TRUE; Services.DoLater(runner, dl) END
+			IF dl >= 0 THEN Order(dl); Hurry(dl - Services.Ticks() < nearMs) ELSE Hurry(FALSE) END
 		END
 	END Do;
 
 	PROCEDURE Attach*;
-	(** Исполнитель — действие Services: письма разбираются в главном цикле ББ. *)
+	(** Исполнитель — действие Services: письма разбираются в главном цикле ББ порциями не дольше
+		sliceMs (5 мс), потом управление у цикла (GTK, окна). Пока есть письма или срок таймера ближе
+		100 мс, исполнитель держит Loop.quantum равным 1 (см. Hurry), в окне LinPace будит цикл
+		таймером GLib точно по сроку (ADR 0069). Простой — как раньше: цикл спит до события GTK. *)
 	BEGIN
 		IF runner = NIL THEN NEW(runner) END;
 		scheduled := FALSE; Wake
@@ -1912,7 +1941,7 @@ MODULE ActorV;
 	PROCEDURE Detach*;
 	(** Снимает действие Services. *)
 	BEGIN
-		IF runner # NIL THEN Services.RemoveAction(runner); runner := NIL; scheduled := FALSE END
+		IF runner # NIL THEN Services.RemoveAction(runner); runner := NIL; scheduled := FALSE; Hurry(FALSE) END
 	END Detach;
 
 	(* --- посетитель и каталог ---------------------------------------------------------- *)
