@@ -1,0 +1,884 @@
+MODULE WebServer;
+(** HTTP/1.1-сервер: соединение — запись-автомат без своего стека.
+
+	Потоки не нужны: соединение — запись Conn (она же Poller.Waiter), её будит
+	главный цикл, когда сокет готов. Простаивающее соединение держит только эту
+	запись и поток CommStreams: буферов нет, они берутся из пула (Work) на время
+	запроса и возвращаются, когда запрос кончился и ответ сброшен
+	(docs/adr/0076-http-scale-tasks-or-automata.md, замеры — там же).
+
+	Обработчик (Handler.Serve) идёт на главном стеке: быстрый отвечает сразу
+	(Reply), долгий откладывает ответ (Defer) и отвечает позже из задачи или актора
+	(Reply на отложенном соединении). Потоковый ответ (BeginStream/StreamWrite/
+	StreamEnd, SSE) и «апгрейд» (Session: WebSocket) держат соединение открытым.
+
+	Предельные размеры: строка запроса 414, заголовок 431, тело 413, число
+	соединений. Тайм-ауты: простой keep-alive (закрыть молча), чтение запроса
+	(408), запись (закрыть). Graceful Stop: слушатель закрыт, простаивающие
+	соединения закрыты, занятые доделываются.
+
+	Один процесс, одна нить: Server и Conn трогает только главная нить. *)
+
+	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp,
+		Libc := LinLibc, Net := LinNet, Strings;
+
+	CONST
+		(* состояние соединения *)
+		sIdle = 0;		(* ждёт запрос; буферов нет *)
+		sHead = 1;		(* идёт заголовок *)
+		sBody = 2;		(* идёт тело *)
+		sServing = 3;	(* обработчик работает *)
+		sDeferred = 4;	(* ответ отложен *)
+		sStream = 5;	(* потоковый ответ идёт *)
+		sUpgraded = 6;	(* соединение передано сессии (WebSocket) *)
+		sClosed = 7;
+
+		lstNone = 0; lstIdle = 1; lstBusy = 2;
+
+		inInit = 8192; outInit = 16384;
+		highWater = 12288;		(* сколько ответа копить до сброса *)
+		maxRoutes = 64;
+		maxOut = 64 * 1024 * 1024;	(* потолок буфера вывода *)
+		batch = 256;			(* принятий за один вызов *)
+
+		allMethods* = {0..7};
+
+	TYPE
+		Buf = POINTER TO ARRAY OF BYTE;
+
+		Handler* = POINTER TO ABSTRACT RECORD END;
+
+		(** Сессия соединения после BeginStream или Upgrade: данные от клиента и закрытие. *)
+		Session* = POINTER TO ABSTRACT RECORD END;
+
+		(** Источник тела: сервер берёт куски по мере того, как сокет принимает. *)
+		Source* = POINTER TO ABSTRACT RECORD END;
+
+		LogHook* = PROCEDURE (IN line: ARRAY OF CHAR);
+
+		Work* = POINTER TO RECORD
+			next: Work;
+			in-, out: Buf;
+			inBeg, inEnd: INTEGER;
+			outLen, outSent: INTEGER;
+			req-: WebHttp.Request;
+			body: WebHttp.Body;
+			bodyBeg-, bodyLen-: INTEGER;
+			bodyOut: INTEGER;
+			extra: ARRAY 1024 OF BYTE;	(* дополнительные заголовки ответа *)
+			extraLen: INTEGER
+		END;
+
+		Conn* = POINTER TO RECORD (Poller.Waiter)
+			srv-: Server;
+			s: CommStreams.Stream;
+			fd: INTEGER;
+			state: INTEGER;
+			w-: Work;
+			prev, next: Conn;
+			list: INTEGER;
+			deadline: LONGINT;
+			closeAfter: BOOLEAN;
+			replied: BOOLEAN;
+			inHandler: BOOLEAN;
+			chunked: BOOLEAN;		(* потоковый ответ с кусками *)
+			src: Source;
+			srcLeft: LONGINT;		(* сколько ещё взять из src; -1 — до eof *)
+			session: Session;
+			status, sent: INTEGER;	(* для журнала *)
+			requests-: INTEGER;
+			user*: INTEGER			(* для сессий: произвольное число *)
+		END;
+
+		Route = RECORD
+			prefix: ARRAY 64 OF SHORTCHAR;
+			plen: INTEGER;
+			methods: SET;
+			exact: BOOLEAN;
+			h: Handler
+		END;
+
+		LWaiter = POINTER TO RECORD (Poller.Waiter)
+			srv: Server
+		END;
+
+		Server* = POINTER TO RECORD
+			l: CommStreams.Listener;
+			lw: LWaiter;
+			lfd: INTEGER;
+			conns-: INTEGER;
+			maxConns, maxLine, maxHeader, maxBody: INTEGER;
+			idleMs, ioMs: LONGINT;
+			routes: ARRAY maxRoutes OF Route;
+			nroutes: INTEGER;
+			fallback: Handler;
+			pool: Work;
+			poolN: INTEGER;
+			stopping: BOOLEAN;
+			listening: BOOLEAN;
+			idleHead, idleTail, busyHead, busyTail: Conn;
+			now: LONGINT;
+			dateSec: LONGINT;
+			date: ARRAY 32 OF SHORTCHAR;
+			log: LogHook;
+			(* счётчики *)
+			accepted-, rejected-, requests-, timeouts-, errors-: INTEGER;
+			tick: TickAction
+		END;
+
+		TickAction = POINTER TO RECORD (Services.Action)
+			srv: Server
+		END;
+
+	VAR
+		scratch: ARRAY 16384 OF BYTE;	(* чтение сокета во временный буфер не нужно: читаем в in *)
+
+	(* --- абстрактные методы ---------------------------------------------------- *)
+
+	PROCEDURE (h: Handler) Serve* (c: Conn), NEW, ABSTRACT;
+	(** Запрос разобран; тело (если есть) целиком в c.w.in[c.w.bodyBeg, bodyBeg+bodyLen).
+		Ответить: c.Reply, либо c.Defer и ответить позже. *)
+
+	PROCEDURE (s: Session) Data* (c: Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
+	PROCEDURE (s: Session) Closed* (c: Conn), NEW, EMPTY;
+
+	PROCEDURE (s: Source) Fill* (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER;
+			OUT eof: BOOLEAN), NEW, ABSTRACT;
+	(** Дать не больше max байт в x[beg...]; eof — источник кончился. *)
+
+	(* --- вспомогательное ---------------------------------------------------------- *)
+
+	PROCEDURE NewBuf (n: INTEGER): Buf;
+		VAR b: Buf;
+	BEGIN
+		NEW(b, n);
+		RETURN b
+	END NewBuf;
+
+	PROCEDURE (srv: Server) GetWork (): Work, NEW;
+		VAR w: Work;
+	BEGIN
+		IF srv.pool # NIL THEN
+			w := srv.pool; srv.pool := w.next; w.next := NIL; DEC(srv.poolN)
+		ELSE
+			NEW(w); w.in := NewBuf(inInit); w.out := NewBuf(outInit)
+		END;
+		w.inBeg := 0; w.inEnd := 0; w.outLen := 0; w.outSent := 0; w.extraLen := 0;
+		w.bodyBeg := 0; w.bodyLen := 0; w.bodyOut := 0;
+		w.req.Reset;
+		RETURN w
+	END GetWork;
+
+	PROCEDURE (srv: Server) PutWork (w: Work), NEW;
+	BEGIN
+		(* большие буферы (выросшие под тело или поток) в пул не возвращаем *)
+		IF (LEN(w.in^) = inInit) & (LEN(w.out^) = outInit) & (srv.poolN < 4096) THEN
+			w.next := srv.pool; srv.pool := w; INC(srv.poolN)
+		END
+	END PutWork;
+
+	PROCEDURE (srv: Server) Unlink (c: Conn), NEW;
+	BEGIN
+		IF c.list = lstIdle THEN
+			IF c.prev # NIL THEN c.prev.next := c.next ELSE srv.idleHead := c.next END;
+			IF c.next # NIL THEN c.next.prev := c.prev ELSE srv.idleTail := c.prev END
+		ELSIF c.list = lstBusy THEN
+			IF c.prev # NIL THEN c.prev.next := c.next ELSE srv.busyHead := c.next END;
+			IF c.next # NIL THEN c.next.prev := c.prev ELSE srv.busyTail := c.prev END
+		END;
+		c.prev := NIL; c.next := NIL; c.list := lstNone
+	END Unlink;
+
+	PROCEDURE (srv: Server) Touch (c: Conn; list: INTEGER), NEW;
+		(* поставить в хвост списка со своим тайм-аутом; списки отсортированы по сроку *)
+	BEGIN
+		IF c.list # lstNone THEN srv.Unlink(c) END;
+		c.list := list;
+		IF list = lstIdle THEN
+			c.deadline := srv.now + srv.idleMs;
+			c.prev := srv.idleTail; c.next := NIL;
+			IF srv.idleTail # NIL THEN srv.idleTail.next := c ELSE srv.idleHead := c END;
+			srv.idleTail := c
+		ELSIF list = lstBusy THEN
+			c.deadline := srv.now + srv.ioMs;
+			c.prev := srv.busyTail; c.next := NIL;
+			IF srv.busyTail # NIL THEN srv.busyTail.next := c ELSE srv.busyHead := c END;
+			srv.busyTail := c
+		END
+	END Touch;
+
+	PROCEDURE (srv: Server) Clock, NEW;
+		VAR t: LONGINT;
+	BEGIN
+		srv.now := Kernel.Time();
+		IF srv.now DIV 1000 # srv.dateSec THEN
+			srv.dateSec := srv.now DIV 1000;
+			t := Libc.time(t);
+			WebHttp.FormatDate(t, srv.date)
+		END
+	END Clock;
+
+	(* --- закрытие -------------------------------------------------------------------- *)
+
+	PROCEDURE (c: Conn) Close*, NEW;
+		(** Закрыть соединение; сессия получает Closed. *)
+		VAR ses: Session;
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		Poller.Remove(c);
+		c.srv.Unlink(c);
+		ses := c.session; c.session := NIL;
+		c.state := sClosed;
+		IF c.s # NIL THEN c.s.Close; c.s := NIL END;
+		IF c.w # NIL THEN c.srv.PutWork(c.w); c.w := NIL END;
+		c.src := NIL;
+		DEC(c.srv.conns);
+		IF ses # NIL THEN ses.Closed(c) END
+	END Close;
+
+	(* --- запись ответа ---------------------------------------------------------------------- *)
+
+	PROCEDURE^ (c: Conn) Pump*, NEW;
+
+	PROCEDURE (c: Conn) Reserve (n: INTEGER): BOOLEAN, NEW;
+		(* место в буфере вывода для ещё n байт; FALSE — предел, соединение закрыто *)
+		VAR w: Work; nb: Buf; cap, i: INTEGER;
+	BEGIN
+		w := c.w;
+		IF w.outLen + n <= LEN(w.out^) THEN RETURN TRUE END;
+		(* сперва выбросить уже отправленное *)
+		IF w.outSent > 0 THEN
+			FOR i := 0 TO w.outLen - w.outSent - 1 DO w.out[i] := w.out[w.outSent + i] END;
+			DEC(w.outLen, w.outSent); w.outSent := 0;
+			IF w.outLen + n <= LEN(w.out^) THEN RETURN TRUE END
+		END;
+		cap := LEN(w.out^);
+		WHILE cap < w.outLen + n DO cap := cap * 2 END;
+		IF cap > maxOut THEN c.Close; RETURN FALSE END;
+		nb := NewBuf(cap);
+		FOR i := 0 TO w.outLen - 1 DO nb[i] := w.out[i] END;
+		w.out := nb;
+		RETURN TRUE
+	END Reserve;
+
+	PROCEDURE (c: Conn) AddHeader* (IN name, value: ARRAY OF SHORTCHAR), NEW;
+		(** Дополнительный заголовок ответа; до Reply/BeginStream. *)
+		VAR w: Work; ok: BOOLEAN;
+	BEGIN
+		w := c.w;
+		ok := WebHttp.Put(w.extra, w.extraLen, name) & WebHttp.Put(w.extra, w.extraLen, ": ")
+			& WebHttp.Put(w.extra, w.extraLen, value) & WebHttp.PutCrlf(w.extra, w.extraLen)
+	END AddHeader;
+
+	PROCEDURE (c: Conn) PutHead (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR; clen: LONGINT;
+			chunked: BOOLEAN), NEW;
+		(* заголовок ответа в буфер вывода; clen < 0 — длины нет *)
+		VAR w: Work; ok: BOOLEAN; srv: Server;
+	BEGIN
+		srv := c.srv; w := c.w;
+		IF srv.stopping OR w.req.closeConn THEN c.closeAfter := TRUE END;
+		ok := WebHttp.PutStatusLine(w.out^, w.outLen, status)
+			& WebHttp.Put(w.out^, w.outLen, "Server: abb") & WebHttp.PutCrlf(w.out^, w.outLen)
+			& WebHttp.Put(w.out^, w.outLen, "Date: ") & WebHttp.Put(w.out^, w.outLen, srv.date)
+			& WebHttp.PutCrlf(w.out^, w.outLen);
+		IF ctype # "" THEN
+			ok := WebHttp.Put(w.out^, w.outLen, "Content-Type: ") & WebHttp.Put(w.out^, w.outLen, ctype)
+				& WebHttp.PutCrlf(w.out^, w.outLen)
+		END;
+		IF chunked THEN
+			ok := WebHttp.Put(w.out^, w.outLen, "Transfer-Encoding: chunked") & WebHttp.PutCrlf(w.out^, w.outLen)
+		ELSIF clen >= 0 THEN
+			ok := WebHttp.Put(w.out^, w.outLen, "Content-Length: ") & WebHttp.PutInt(w.out^, w.outLen, SHORT(clen))
+				& WebHttp.PutCrlf(w.out^, w.outLen)
+		END;
+		IF c.closeAfter THEN
+			ok := WebHttp.Put(w.out^, w.outLen, "Connection: close") & WebHttp.PutCrlf(w.out^, w.outLen)
+		ELSIF w.req.minor = 0 THEN
+			ok := WebHttp.Put(w.out^, w.outLen, "Connection: keep-alive") & WebHttp.PutCrlf(w.out^, w.outLen)
+		END;
+		IF w.extraLen > 0 THEN
+			ok := WebHttp.PutBytes(w.out^, w.outLen, w.extra, 0, w.extraLen); w.extraLen := 0
+		END;
+		ok := WebHttp.PutCrlf(w.out^, w.outLen);
+		c.status := status
+	END PutHead;
+
+	PROCEDURE (c: Conn) Finish, NEW;
+		(* запрос обслужен: журнал, счётчики, следующий запрос *)
+		VAR srv: Server; line: ARRAY 512 OF CHAR; num: ARRAY 12 OF CHAR; i, n: INTEGER; r: CommStreams.Adr; w: Work;
+	BEGIN
+		srv := c.srv; w := c.w;
+		INC(srv.requests); INC(c.requests);
+		IF srv.log # NIL THEN
+			line := "";
+			r := c.s.RemoteAdr();
+			IF r # NIL THEN line := r$ END;
+			line := line + " ";
+			n := 0; WHILE line[n] # 0X DO INC(n) END;
+			FOR i := 0 TO w.req.uriLen - 1 DO
+				IF (n < LEN(line) - 40) THEN line[n] := CHR(w.in[w.req.uriBeg + i] MOD 256); INC(n) END
+			END;
+			line[n] := 0X;
+			line := line + " ";
+			Strings.IntToString(c.status, num);
+			line := line + num;
+			srv.log(line)
+		END;
+		IF w.req.closeConn OR srv.stopping THEN c.closeAfter := TRUE END;
+		c.replied := FALSE; c.state := sIdle;
+		w.extraLen := 0
+	END Finish;
+
+	PROCEDURE (c: Conn) ReplyAt* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR;
+			IN body: ARRAY OF BYTE; beg, len: INTEGER), NEW;
+		(** Ответить целиком телом body[beg, beg+len). На HEAD тело не пишется, длина остаётся. Можно звать позже
+			(после Defer), не из обработчика. *)
+		VAR w: Work;
+	BEGIN
+		IF (c.state = sClosed) OR c.replied THEN RETURN END;
+		w := c.w;
+		IF ~c.Reserve(512 + w.extraLen + len) THEN RETURN END;
+		w := c.w;
+		c.PutHead(status, ctype, len, FALSE);
+		IF (w.req.method # WebHttp.mHead) & (len > 0) THEN
+			IF WebHttp.PutBytes(w.out^, w.outLen, body, beg, len) THEN END
+		END;
+		c.sent := len;
+		c.replied := TRUE;
+		IF ~c.inHandler THEN c.Finish; c.Pump END
+	END ReplyAt;
+
+	PROCEDURE (c: Conn) Reply* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR;
+			IN body: ARRAY OF BYTE; len: INTEGER), NEW;
+	BEGIN
+		c.ReplyAt(status, ctype, body, 0, len)
+	END Reply;
+
+	PROCEDURE (c: Conn) ReplyStr* (status: INTEGER; IN ctype, text: ARRAY OF SHORTCHAR), NEW;
+		VAR b: Buf; n, i: INTEGER;
+	BEGIN
+		n := 0; WHILE text[n] # 0X DO INC(n) END;
+		NEW(b, n + 1);
+		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(text[i])) END;
+		c.Reply(status, ctype, b^, n)
+	END ReplyStr;
+
+	PROCEDURE (c: Conn) Defer*, NEW;
+		(** Ответ будет позже: обработчик возвращается, соединение ждёт Reply. *)
+	BEGIN
+		IF ~c.replied THEN c.state := sDeferred END
+	END Defer;
+
+	PROCEDURE (c: Conn) ReplySource* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR; len: LONGINT;
+			src: Source), NEW;
+		(** Ответить телом из источника: len байт (Content-Length известен). *)
+		VAR w: Work;
+	BEGIN
+		IF (c.state = sClosed) OR c.replied THEN RETURN END;
+		w := c.w;
+		IF ~c.Reserve(512 + w.extraLen) THEN RETURN END;
+		c.PutHead(status, ctype, len, FALSE);
+		IF w.req.method # WebHttp.mHead THEN c.src := src; c.srcLeft := len END;
+		c.sent := SHORT(len);
+		c.replied := TRUE;
+		IF ~c.inHandler THEN c.Finish; c.Pump END
+	END ReplySource;
+
+	PROCEDURE (c: Conn) BeginStream* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR; ses: Session), NEW;
+		(** Начать потоковый ответ без длины (HTTP/1.1 — chunked; 1.0 — до закрытия).
+			Данные — StreamWrite, конец — StreamEnd. ses (может быть NIL) узнает о закрытии. *)
+		VAR w: Work;
+	BEGIN
+		IF (c.state = sClosed) OR c.replied THEN RETURN END;
+		w := c.w;
+		IF ~c.Reserve(512 + w.extraLen) THEN RETURN END;
+		c.chunked := w.req.minor = 1;
+		IF ~c.chunked THEN c.closeAfter := TRUE END;
+		c.PutHead(status, ctype, -1, c.chunked);
+		c.session := ses;
+		c.replied := TRUE;
+		c.state := sStream;
+		c.srv.Unlink(c);	(* потоки живут без тайм-аута простоя *)
+		IF ~c.inHandler THEN c.Pump END
+	END BeginStream;
+
+	PROCEDURE (c: Conn) StreamWrite* (IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
+		VAR w: Work;
+	BEGIN
+		IF (c.state # sStream) OR (len <= 0) THEN RETURN END;
+		IF ~c.Reserve(len + 16) THEN RETURN END;
+		w := c.w;
+		IF c.chunked THEN
+			IF WebHttp.PutHex(w.out^, w.outLen, len) & WebHttp.PutCrlf(w.out^, w.outLen) THEN END
+		END;
+		IF WebHttp.PutBytes(w.out^, w.outLen, x, beg, len) THEN END;
+		IF c.chunked THEN IF WebHttp.PutCrlf(w.out^, w.outLen) THEN END END;
+		IF ~c.inHandler THEN c.Pump END
+	END StreamWrite;
+
+	PROCEDURE (c: Conn) StreamEnd*, NEW;
+		(** Конец потока: нулевой кусок; соединение — к следующему запросу (или закрыть). *)
+	BEGIN
+		IF c.state # sStream THEN RETURN END;
+		IF c.chunked THEN
+			IF c.Reserve(8) THEN IF WebHttp.Put(c.w.out^, c.w.outLen, "0") & WebHttp.PutCrlf(c.w.out^, c.w.outLen)
+				& WebHttp.PutCrlf(c.w.out^, c.w.outLen) THEN END END
+		END;
+		IF c.state = sClosed THEN RETURN END;
+		c.session := NIL;
+		c.Finish;
+		IF ~c.inHandler THEN c.Pump END
+	END StreamEnd;
+
+	PROCEDURE (c: Conn) Upgrade* (ses: Session), NEW;
+		(** После 101: сырые байты клиента идут сессии (Data). Ответ 101 пишет вызывающий
+			через Reply-подобный PutRaw. *)
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		c.session := ses; c.state := sUpgraded; c.replied := TRUE;
+		c.srv.Unlink(c);
+		(* остаток входного буфера — уже данные протокола *)
+		IF ~c.inHandler THEN c.Pump END
+	END Upgrade;
+
+	PROCEDURE (c: Conn) PutRaw* (IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
+		(** Сырые байты в вывод (после Upgrade). *)
+	BEGIN
+		IF (c.state = sClosed) OR (len <= 0) THEN RETURN END;
+		IF ~c.Reserve(len) THEN RETURN END;
+		IF WebHttp.PutBytes(c.w.out^, c.w.outLen, x, beg, len) THEN END;
+		IF ~c.inHandler THEN c.Pump END
+	END PutRaw;
+
+	PROCEDURE (c: Conn) Flush (): BOOLEAN, NEW;
+		(* сбросить вывод; TRUE — всё записано (и источник исчерпан), FALSE — упёрлись в сокет
+		   (ждём Out) или соединение закрыто *)
+		VAR w: Work; n, k: INTEGER; eof: BOOLEAN; take: LONGINT;
+	BEGIN
+		LOOP
+			w := c.w;
+			IF w = NIL THEN RETURN TRUE END;
+			WHILE w.outSent < w.outLen DO
+				c.s.WriteBytes(w.out^, w.outSent, w.outLen - w.outSent, n);
+				IF n > 0 THEN INC(w.outSent, n)
+				ELSE
+					IF ~c.s.IsConnected() THEN c.Close; RETURN FALSE END;
+					c.srv.Touch(c, lstBusy);
+					Poller.Add(c.fd, Poller.Out, c);
+					RETURN FALSE
+				END
+			END;
+			w.outLen := 0; w.outSent := 0;
+			IF c.src = NIL THEN RETURN TRUE END;
+			(* следующий кусок источника *)
+			take := LEN(w.out^) - 0;
+			IF take > 65536 THEN take := 65536 END;
+			IF (c.srcLeft >= 0) & (take > c.srcLeft) THEN take := c.srcLeft END;
+			k := 0; eof := FALSE;
+			IF take > 0 THEN c.src.Fill(w.out^, 0, SHORT(take), k, eof) ELSE eof := TRUE END;
+			w.outLen := k;
+			IF c.srcLeft >= 0 THEN DEC(c.srcLeft, k); IF c.srcLeft <= 0 THEN eof := TRUE END END;
+			IF eof THEN c.src := NIL END;
+			IF (k = 0) & (c.src # NIL) THEN RETURN TRUE END	(* источник пока пуст: не крутиться *)
+		END
+	END Flush;
+
+	(* --- ошибка протокола ------------------------------------------------------------------------ *)
+
+	PROCEDURE (c: Conn) Fail (status: INTEGER), NEW;
+		(* ответ-ошибка и закрытие; запрос недоразобран, keep-alive невозможен *)
+		VAR w: Work; msg: ARRAY 40 OF SHORTCHAR; n: INTEGER;
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		INC(c.srv.errors);
+		c.closeAfter := TRUE;
+		IF c.w = NIL THEN c.w := c.srv.GetWork() END;
+		w := c.w;
+		IF c.Reserve(512) THEN
+			WebHttp.Reason(status, msg);
+			n := 0; WHILE msg[n] # 0X DO INC(n) END;
+			c.PutHead(status, "text/plain", n, FALSE);
+			IF WebHttp.Put(w.out^, w.outLen, msg) THEN END
+		END;
+		c.replied := TRUE; c.state := sIdle; c.src := NIL
+	END Fail;
+
+	(* --- маршрутизация --------------------------------------------------------------------------- *)
+
+	PROCEDURE (srv: Server) Handle* (IN prefix: ARRAY OF SHORTCHAR; methods: SET; exact: BOOLEAN; h: Handler), NEW;
+		(** Маршрут: путь начинается с prefix (exact — совпадает целиком), метод из methods.
+			Побеждает самый длинный prefix. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT(srv.nroutes < maxRoutes, 20);
+		i := srv.nroutes; INC(srv.nroutes);
+		srv.routes[i].prefix := prefix$; srv.routes[i].plen := LEN(prefix$);
+		srv.routes[i].methods := methods; srv.routes[i].exact := exact; srv.routes[i].h := h
+	END Handle;
+
+	PROCEDURE (srv: Server) SetFallback* (h: Handler), NEW;
+	BEGIN srv.fallback := h
+	END SetFallback;
+
+	PROCEDURE (srv: Server) Route (c: Conn; OUT h: Handler; OUT pathMatched: BOOLEAN), NEW;
+		VAR i, best, bestLen, plen, j: INTEGER; r: WebHttp.Request; w: Work; ok: BOOLEAN;
+	BEGIN
+		w := c.w; r := w.req;
+		best := -1; bestLen := -1; pathMatched := FALSE; h := NIL;
+		FOR i := 0 TO srv.nroutes - 1 DO
+			plen := srv.routes[i].plen;
+			IF (r.pathLen >= plen) & ((~srv.routes[i].exact) OR (r.pathLen = plen)) THEN
+				j := 0;
+				WHILE (j < plen) & (w.in[r.uriBeg + j] MOD 256 = ORD(srv.routes[i].prefix[j])) DO INC(j) END;
+				IF j = plen THEN
+					pathMatched := TRUE;
+					IF (r.method IN srv.routes[i].methods) & (plen > bestLen) THEN best := i; bestLen := plen END
+				END
+			END
+		END;
+		IF best >= 0 THEN h := srv.routes[best].h
+		ELSIF srv.fallback # NIL THEN h := srv.fallback END
+	END Route;
+
+	(* --- разбор и обслуживание ----------------------------------------------------------------- *)
+
+	PROCEDURE (c: Conn) ReadMore (): BOOLEAN, NEW;
+		(* прочитать, что есть; TRUE — получены байты *)
+		VAR w: Work; n, i, free, need: INTEGER; nb: Buf;
+	BEGIN
+		w := c.w;
+		IF w = NIL THEN w := c.srv.GetWork(); c.w := w END;
+		(* в sBody смещения заголовка и принятого тела живут в буфере: не двигаем, только растим *)
+		IF (c.state # sBody) & (w.inBeg = w.inEnd) THEN w.inBeg := 0; w.inEnd := 0 END;
+		IF w.inEnd = LEN(w.in^) THEN
+			IF (c.state # sBody) & (w.inBeg > 0) THEN
+				FOR i := 0 TO w.inEnd - w.inBeg - 1 DO w.in[i] := w.in[w.inBeg + i] END;
+				DEC(w.inEnd, w.inBeg);
+				IF c.state = sHead THEN w.req.Reset END;
+				w.inBeg := 0
+			ELSE
+				need := LEN(w.in^) * 2;
+				IF need > c.srv.maxHeader + c.srv.maxBody + 65536 THEN c.Fail(413); RETURN FALSE END;
+				nb := NewBuf(need);
+				FOR i := 0 TO w.inEnd - 1 DO nb[i] := w.in[i] END;
+				w.in := nb
+			END
+		END;
+		free := LEN(w.in^) - w.inEnd;
+		c.s.ReadBytes(w.in^, w.inEnd, free, n);
+		IF n > 0 THEN
+			INC(w.inEnd, n);
+			RETURN TRUE
+		END;
+		IF ~c.s.IsConnected() THEN c.Close END;
+		RETURN FALSE
+	END ReadMore;
+
+	PROCEDURE (c: Conn) ProcessOne (): BOOLEAN, NEW;
+		(* разобрать и обслужить один запрос из входного буфера; TRUE — продвинулись *)
+		VAR w: Work; srv: Server; res, used, hres: INTEGER; h: Handler; matched: BOOLEAN;
+			first: BOOLEAN;
+	BEGIN
+		srv := c.srv; w := c.w;
+		IF w = NIL THEN RETURN FALSE END;
+		IF (c.state = sIdle) OR (c.state = sHead) THEN
+			IF w.inEnd = w.inBeg THEN RETURN FALSE END;
+			IF c.state = sIdle THEN w.req.Reset; c.state := sHead; srv.Touch(c, lstBusy) END;
+			w.req.Parse(w.in^, w.inBeg, w.inEnd, srv.maxLine, srv.maxHeader, res);
+			IF res = WebHttp.more THEN RETURN FALSE END;
+			IF res = WebHttp.error THEN c.Fail(w.req.status); RETURN TRUE END;
+			(* заголовок целый *)
+			IF srv.stopping THEN c.closeAfter := TRUE END;
+			IF (w.req.contentLength > srv.maxBody) THEN c.Fail(413); RETURN TRUE END;
+			w.body.Init(w.req, srv.maxBody);
+			w.inBeg := w.req.headEnd; w.bodyBeg := w.inBeg; w.bodyOut := w.inBeg;
+			c.state := sBody;
+			IF w.req.expect100 & (w.body.mode # WebHttp.bodyNone) THEN
+				IF c.Reserve(32) THEN
+					IF WebHttp.Put(w.out^, w.outLen, "HTTP/1.1 100 Continue") & WebHttp.PutCrlf(w.out^, w.outLen)
+						& WebHttp.PutCrlf(w.out^, w.outLen) THEN END
+				END
+			END
+		END;
+		IF c.state = sBody THEN
+			w.body.Feed(w.in^, w.inBeg, w.inEnd, w.bodyOut, used, res);
+			INC(w.inBeg, used);
+			IF res = WebHttp.more THEN RETURN (used > 0) OR (w.outLen > w.outSent) END;
+			IF res = WebHttp.error THEN c.Fail(w.body.status); RETURN TRUE END;
+			w.bodyLen := w.bodyOut - w.bodyBeg;
+			(* запрос целый: обработчик *)
+			c.state := sServing; c.replied := FALSE; c.inHandler := TRUE;
+			srv.Route(c, h, matched);
+			IF h = NIL THEN
+				IF matched THEN c.ReplyStr(405, "text/plain", "Method Not Allowed")
+				ELSE c.ReplyStr(404, "text/plain", "Not Found") END
+			ELSE
+				h.Serve(c)
+			END;
+			c.inHandler := FALSE;
+			IF c.state = sClosed THEN RETURN TRUE END;
+			IF c.state = sServing THEN
+				IF c.replied THEN c.Finish ELSE c.state := sDeferred; srv.Touch(c, lstBusy) END
+			END;
+			RETURN TRUE
+		END;
+		RETURN FALSE
+	END ProcessOne;
+
+	PROCEDURE (c: Conn) Process (): BOOLEAN, NEW;
+		(* Все целые запросы из буфера (конвейер): ответы копятся в выводе до порога. *)
+		VAR any: BOOLEAN;
+	BEGIN
+		any := FALSE;
+		WHILE c.ProcessOne() DO
+			any := TRUE;
+			IF (c.state # sIdle) OR c.closeAfter OR (c.w = NIL) OR (c.w.outLen >= highWater)
+					OR (c.w.inEnd = c.w.inBeg) THEN RETURN TRUE END
+		END;
+		RETURN any
+	END Process;
+
+	PROCEDURE (c: Conn) Park, NEW;
+		(* ждать сокет: простаивающее соединение отдаёт буферы *)
+		VAR w: Work;
+	BEGIN
+		w := c.w;
+		IF (c.state = sIdle) & (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) & (c.src = NIL) THEN
+			c.srv.PutWork(w); c.w := NIL
+		END;
+		IF c.state = sIdle THEN c.srv.Touch(c, lstIdle)
+		ELSIF (c.state = sHead) OR (c.state = sBody) OR (c.state = sDeferred) THEN
+			(* срок уже стоит с начала запроса; не продлеваем на каждый байт *)
+			IF c.list = lstNone THEN c.srv.Touch(c, lstBusy) END
+		END;
+		Poller.Add(c.fd, Poller.In, c)
+	END Park;
+
+	PROCEDURE (c: Conn) Pump*, NEW;
+		(** Продвинуть соединение: сбросить вывод, разобрать ввод, прочитать сокет. *)
+		VAR loops: INTEGER; w: Work; any: BOOLEAN;
+	BEGIN
+		loops := 0;
+		LOOP
+			IF c.state = sClosed THEN RETURN END;
+			IF ~c.Flush() THEN RETURN END;
+			IF c.state = sClosed THEN RETURN END;
+			IF c.closeAfter THEN c.Close; RETURN END;
+			IF c.state = sDeferred THEN
+				Poller.Add(c.fd, Poller.In, c); RETURN
+			END;
+			IF c.state = sStream THEN
+				(* клиент в потоке не шлёт; читаем, чтобы заметить закрытие *)
+				IF c.ReadMore() THEN
+					IF c.session # NIL THEN c.session.Data(c, c.w.in^, c.w.inBeg, c.w.inEnd - c.w.inBeg) END;
+					c.w.inBeg := c.w.inEnd
+				END;
+				IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
+				RETURN
+			END;
+			IF c.state = sUpgraded THEN
+				w := c.w;
+				IF (w # NIL) & (w.inEnd > w.inBeg) & (c.session # NIL) THEN
+					c.session.Data(c, w.in^, w.inBeg, w.inEnd - w.inBeg); w.inBeg := w.inEnd
+				END;
+				IF c.state = sClosed THEN RETURN END;
+				IF ~c.ReadMore() THEN
+					IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
+					RETURN
+				END;
+				w := c.w;
+				IF c.session # NIL THEN c.session.Data(c, w.in^, w.inBeg, w.inEnd - w.inBeg) END;
+				w.inBeg := w.inEnd;
+				INC(loops);
+				IF loops > 8 THEN Poller.Add(c.fd, Poller.In, c); RETURN END
+			ELSE
+				any := c.Process();
+				IF c.state = sClosed THEN RETURN END;
+				IF ~any THEN
+					IF ~c.ReadMore() THEN
+						IF c.state # sClosed THEN c.Park END;
+						RETURN
+					END;
+					INC(loops);
+					IF loops > 8 THEN Poller.Add(c.fd, Poller.In, c); RETURN END
+				ELSIF (c.w # NIL) & (c.w.outLen >= highWater) THEN
+					(* вывод вырос: сбросить до следующего разбора (начало цикла) *)
+				END
+			END
+		END
+	END Pump;
+
+	PROCEDURE (c: Conn) Ready* (events: SET);
+	BEGIN
+		c.srv.Clock;
+		c.Pump
+	END Ready;
+
+	(* --- принятие ---------------------------------------------------------------------------- *)
+
+	PROCEDURE SetNoDelay (fd: INTEGER);
+		VAR one, res: INTEGER;
+	BEGIN
+		one := 1;
+		res := Net.setsockopt(fd, Net.IPPROTO_TCP, S.VAL(Net.intFlags, 1), S.ADR(one), 4)	(* TCP_NODELAY = 1 *)
+	END SetNoDelay;
+
+	PROCEDURE (w: LWaiter) Ready* (events: SET);
+		VAR s: CommStreams.Stream; c: Conn; i: INTEGER; srv: Server;
+	BEGIN
+		srv := w.srv;
+		IF ~srv.listening THEN RETURN END;
+		srv.Clock;
+		i := 0;
+		LOOP
+			s := NIL;
+			srv.l.Accept(s);
+			IF s = NIL THEN EXIT END;
+			IF (srv.conns >= srv.maxConns) OR srv.stopping THEN
+				INC(srv.rejected); s.Close
+			ELSE
+				INC(srv.accepted); INC(srv.conns);
+				NEW(c); c.srv := srv; c.s := s; c.fd := s.Handle(); c.state := sIdle;
+				SetNoDelay(c.fd);
+				srv.Touch(c, lstIdle);
+				Poller.Add(c.fd, Poller.In, c)
+			END;
+			INC(i);
+			IF i >= batch THEN EXIT END
+		END;
+		IF srv.listening THEN Poller.Add(srv.lfd, Poller.In, w) END
+	END Ready;
+
+	(* --- таймеры ------------------------------------------------------------------------------- *)
+
+	PROCEDURE (srv: Server) Expire*, NEW;
+		(** Закрыть просроченные соединения. Зовётся периодически (Start ставит действие). *)
+		VAR c: Conn;
+	BEGIN
+		srv.Clock;
+		c := srv.idleHead;
+		WHILE (c # NIL) & (c.deadline <= srv.now) DO
+			INC(srv.timeouts); c.Close; c := srv.idleHead
+		END;
+		c := srv.busyHead;
+		WHILE (c # NIL) & (c.deadline <= srv.now) DO
+			INC(srv.timeouts);
+			IF (c.state = sHead) OR (c.state = sBody) THEN
+				srv.Unlink(c);
+				c.Fail(408);
+				IF c.Flush() THEN END;
+				IF c.state # sClosed THEN c.Close END
+			ELSE c.Close END;
+			c := srv.busyHead
+		END
+	END Expire;
+
+	PROCEDURE (a: TickAction) Do;
+	BEGIN
+		a.srv.Expire;
+		IF a.srv.listening OR (a.srv.conns > 0) THEN
+			Services.DoLater(a, Services.Ticks() + Services.resolution DIV 2)
+		END
+	END Do;
+
+	(* --- сервер ------------------------------------------------------------------------------- *)
+
+	PROCEDURE NewServer* (): Server;
+		VAR srv: Server;
+	BEGIN
+		NEW(srv);
+		srv.maxConns := 100000; srv.maxLine := WebHttp.defMaxLine; srv.maxHeader := WebHttp.defMaxHeader;
+		srv.maxBody := 1024 * 1024; srv.idleMs := 60000; srv.ioMs := 10000;
+		srv.date := "Thu, 01 Jan 1970 00:00:00 GMT";
+		RETURN srv
+	END NewServer;
+
+	PROCEDURE (srv: Server) SetLimits* (maxConns, maxLine, maxHeader, maxBody: INTEGER), NEW;
+		(** Предельные размеры: число соединений, строка запроса (414), заголовок (431), тело (413). *)
+	BEGIN
+		srv.maxConns := maxConns; srv.maxLine := maxLine; srv.maxHeader := maxHeader; srv.maxBody := maxBody
+	END SetLimits;
+
+	PROCEDURE (srv: Server) SetTimeouts* (idleMs, ioMs: INTEGER), NEW;
+		(** Простой keep-alive и ожидание запроса/записи, мс. *)
+	BEGIN
+		srv.idleMs := idleMs; srv.ioMs := ioMs
+	END SetTimeouts;
+
+	PROCEDURE (srv: Server) SetLog* (log: LogHook), NEW;
+		(** Журнал запросов: строка «адрес путь» на каждый обслуженный запрос. *)
+	BEGIN srv.log := log
+	END SetLog;
+
+	PROCEDURE (srv: Server) Listen* (IN addr: ARRAY OF CHAR): BOOLEAN, NEW;
+		VAR res: INTEGER; ta: TickAction;
+	BEGIN
+		CommTCP.NewListener(addr, srv.l, res);
+		IF (res # CommStreams.done) OR (srv.l = NIL) THEN RETURN FALSE END;
+		srv.lfd := srv.l.Handle(); srv.listening := TRUE;
+		srv.Clock;
+		NEW(srv.lw); srv.lw.srv := srv;
+		Poller.Add(srv.lfd, Poller.In, srv.lw);
+		NEW(ta); ta.srv := srv; srv.tick := ta;
+		Services.DoLater(ta, Services.Ticks() + Services.resolution DIV 2);
+		RETURN TRUE
+	END Listen;
+
+	PROCEDURE (srv: Server) Port* (): INTEGER, NEW;
+		VAR a: CommStreams.Adr; i, p: INTEGER;
+	BEGIN
+		IF srv.l = NIL THEN RETURN 0 END;
+		a := srv.l.LocalAdr();
+		i := LEN(a$);
+		WHILE (i > 0) & (a[i - 1] # ":") DO DEC(i) END;
+		p := 0;
+		WHILE a[i] # 0X DO p := p * 10 + ORD(a[i]) - 48; INC(i) END;
+		RETURN p
+	END Port;
+
+	PROCEDURE (srv: Server) Stop*, NEW;
+		(** Мягкая остановка: слушатель закрыт, простаивающие соединения закрыты, занятые
+			доделывают запрос и закрываются. Stopped станет TRUE, когда соединений не останется. *)
+		VAR c: Conn;
+	BEGIN
+		IF srv.stopping THEN RETURN END;
+		srv.stopping := TRUE;
+		IF srv.listening THEN
+			srv.listening := FALSE;
+			Poller.Remove(srv.lw);
+			srv.l.Close
+		END;
+		c := srv.idleHead;
+		WHILE c # NIL DO c.Close; c := srv.idleHead END
+	END Stop;
+
+	PROCEDURE (srv: Server) Stopped* (): BOOLEAN, NEW;
+	BEGIN
+		RETURN srv.stopping & (srv.conns = 0)
+	END Stopped;
+
+	PROCEDURE (srv: Server) CloseAll*, NEW;
+		(** Закрыть всё сразу (после Stop, когда ждать нет смысла). *)
+		VAR c: Conn;
+	BEGIN
+		srv.Stop;
+		c := srv.busyHead;
+		WHILE c # NIL DO c.Close; c := srv.busyHead END
+	END CloseAll;
+
+	(* --- удобство для обработчиков ----------------------------------------------------------------- *)
+
+	PROCEDURE (c: Conn) Method* (): INTEGER, NEW;
+	BEGIN RETURN c.w.req.method
+	END Method;
+
+	PROCEDURE (c: Conn) PathIs* (IN p: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+	BEGIN RETURN c.w.req.PathIs(c.w.in^, p)
+	END PathIs;
+
+	PROCEDURE (c: Conn) HeaderValue* (IN name: ARRAY OF SHORTCHAR; OUT beg, len: INTEGER): BOOLEAN, NEW;
+		(** Значение заголовка запроса: смещение и длина в c.w.in. *)
+	BEGIN RETURN c.w.req.Header(c.w.in^, name, beg, len)
+	END HeaderValue;
+
+END WebServer.
