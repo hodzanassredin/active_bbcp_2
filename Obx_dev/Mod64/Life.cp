@@ -4,6 +4,12 @@ MODULE Obx_devLife;
 	на весь прогон) и VGRAIN_MUT (порча ActorVGrain.mutations): проверка, что
 	тесты порчу ловят.
 
+	Выгрузка: клетка — состояние без указателей, ореол и письма вперёд — в нём же,
+	поэтому Life.Unload между любыми двумя разборами писем (в покое, на шаге, с
+	письмами в пути) и подъём из MemStore дают тот же итог, что прогон без выгрузки:
+	хеши, прямой счёт всех пар, золотой хеш. Порча LIFE_MUT=2 (выгрузка не сохраняет
+	ореол и письма вперёд) эти тесты краснит.
+
 	Инвариант: число частиц каждого вида сохраняется, ни одна не теряется и
 	не двоится на границе клетки, все лежат в своей клетке, клетки на выходе
 	на одном шаге. Прогон с одним зерном даёт те же хеши, в том числе при
@@ -47,7 +53,7 @@ MODULE Obx_devLife;
 	PROCEDURE Make (g, k, per, seed: INTEGER);
 		VAR res, n: INTEGER;
 	BEGIN
-		Life.Init(g, k, per, seed, g * g * 16 * per + 4096, res); UnitAssert.EqualInt(0, res, "мир создан");
+		Life.Init(g, k, per, seed, res); UnitAssert.EqualInt(0, res, "мир создан");
 		n := Life.Run(0)
 	END Make;
 
@@ -124,13 +130,28 @@ MODULE Obx_devLife;
 		END
 	END Reference;
 
-	PROCEDURE SameAsReference (g, k, per, seed, steps: INTEGER);
+	PROCEDURE RunTo (limit, every: INTEGER);
+	(* Шаги до limit; every > 0 — каждые every шагов все клетки выгружаются в хранилище (в покое) *)
+		VAR t, n, u: INTEGER;
+	BEGIN
+		IF every <= 0 THEN n := Life.Run(limit); RETURN END;
+		t := 0;
+		WHILE t < limit DO
+			t := MIN(t + every, limit); n := Life.Run(t);
+			IF t < limit THEN
+				u := Life.Unload(); UnitAssert.EqualInt(Life.g * Life.g, u, "выгружены все клетки");
+				UnitAssert.EqualInt(0, Life.kind.active, "в памяти клеток не осталось")
+			END
+		END
+	END RunTo;
+
+	PROCEDURE SameAsReference (g, k, per, seed, steps, every: INTEGER);
 		VAR i, id, bad, n: INTEGER;
 	BEGIN
 		Make(g, k, per, seed); n := g * g * per;
 		TakeSnapshot(n);
 		Reference(steps);
-		i := Life.Run(steps);
+		RunTo(steps, every);
 		Life.Snapshot;
 		UnitAssert.EqualInt(n, Life.snapN, "частиц столько же");
 		bad := 0;
@@ -189,14 +210,14 @@ MODULE Obx_devLife;
 	PROCEDURE TestMatchesDirectSum*;
 	(* то же, что счёт всех пар без клеток: ореол и переходы через границу — точно *)
 	BEGIN
-		SameAsReference(5, 3, 14, 3, 60)
+		SameAsReference(5, 3, 14, 3, 60, 0)
 	END TestMatchesDirectSum;
 
 	PROCEDURE TestMatchesDirectSumWithOverflow*;
 	(* клетка с 60 частицами не помещается в состояние (48): остальные — в пуле узла *)
 	BEGIN
-		SameAsReference(4, 3, 60, 5, 40);
-		UnitAssert.True(Life.ppeak > 0, "пул узла понадобился")
+		SameAsReference(4, 3, 60, 5, 40, 0);
+		UnitAssert.True(Life.ppeak > 48, "в клетке больше 48 частиц (прежние места под частицы кончились бы)")
 	END TestMatchesDirectSumWithOverflow;
 
 	PROCEDURE TestGoldenHash*;
@@ -207,6 +228,50 @@ MODULE Obx_devLife;
 		Sums(t, h1, h2, by, o, lo, hi);
 		UnitAssert.True(h1 = -67499073914, "хеш после 200 шагов")
 	END TestGoldenHash;
+
+	PROCEDURE TestUnloadMatchesDirectSum*;
+	(* каждые 7 шагов все клетки уходят в хранилище и поднимаются: те же частицы, что в прямом счёте *)
+	BEGIN
+		SameAsReference(5, 3, 14, 3, 60, 7)
+	END TestUnloadMatchesDirectSum;
+
+	PROCEDURE TestUnloadWithOverflowMatchesDirectSum*;
+	(* то же при 60 частицах на клетку: сверх прежних 48 мест и ореол — тоже в снимке *)
+	BEGIN
+		SameAsReference(4, 3, 60, 5, 40, 5);
+		UnitAssert.True(Life.ppeak > 48, "клетки были полнее 48 частиц");
+		UnitAssert.True(Life.kind.passivations >= 16 * 7, "клетки выгружались")
+	END TestUnloadWithOverflowMatchesDirectSum;
+
+	PROCEDURE TestUnloadGoldenHash*;
+	(* после выгрузок каждые 3 шага хеш тот же, что без них (золотой) *)
+		VAR t, h1, h2: LONGINT; by: ARRAY 8 OF LONGINT; o, lo, hi: INTEGER;
+	BEGIN
+		Make(6, 4, 24, 7); RunTo(200, 3);
+		Sums(t, h1, h2, by, o, lo, hi);
+		UnitAssert.True(h1 = -67499073914, "золотой хеш после 200 шагов с выгрузками");
+		UnitAssert.EqualInt(0, o, "все частицы — в своих клетках");
+		UnitAssert.True(Life.kind.loads >= 36 * 60, "клетки поднимались из снимков")
+	END TestUnloadGoldenHash;
+
+	PROCEDURE TestUnloadMidRun*;
+	(* выгрузка посреди счёта: между порциями разбора писем выгружаются клетки с пустым ящиком — на шаге,
+	   с ореолом и письмами вперёд в клетке; итог — тот же хеш *)
+		VAR t1, h1, h2, g1, g2: LONGINT; by: ARRAY 8 OF LONGINT; o, lo, hi, n, u, total: INTEGER;
+	BEGIN
+		Make(5, 4, 20, 11); n := Life.Run(80);
+		Sums(t1, h1, g1, by, o, lo, hi);
+		Make(5, 4, 20, 11);
+		Life.Launch(80); total := 0;
+		WHILE ActorV.Ready() > 0 DO n := ActorV.Run(37); u := Life.Unload(); INC(total, u) END;
+		UnitAssert.True(total > 25 * 20, "клетки выгружались посреди счёта");
+		n := Life.Run(80);	(* поднимает выгруженные и доводит до конца *)
+		Sums(t1, h2, g2, by, o, lo, hi);
+		UnitAssert.True(h1 = h2, "хеш тот же, что без выгрузок");
+		UnitAssert.True(g1 = g2, "и второй хеш");
+		UnitAssert.EqualInt(80, lo, "все клетки на последнем шаге");
+		UnitAssert.EqualInt(80, hi, "и самая ушедшая тоже")
+	END TestUnloadMidRun;
 
 	PROCEDURE TestNoAllocationsOnStep*;
 		VAR n: INTEGER; a0: LONGINT;
@@ -242,7 +307,7 @@ MODULE Obx_devLife;
 	BEGIN
 		g := GetInt("G", 16); k := GetInt("K", 6); per := GetInt("PER", 16); seed := GetInt("SEED", 2);
 		warm := GetInt("WARM", 100); steps := GetInt("STEPS", 400);
-		Life.Init(g, k, per, seed, g * g * 16 * per + 4096, res); ASSERT(res = 0, 100);
+		Life.Init(g, k, per, seed, res); ASSERT(res = 0, 100);
 		n := Life.Run(0); n := Life.Run(warm);
 		p0 := Life.pairs; i0 := Life.inRange; s0 := Life.sent; h0 := Life.cellSteps;
 		a0 := Kernel.AllocCount(); t0 := Services.Ticks();

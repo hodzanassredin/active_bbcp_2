@@ -114,8 +114,10 @@ Async_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent
 Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5
 # Счёт и координатор ObxCluster: границы Fits, снимок 128 номеров, повтор операции.
 Obx_devCluster||180|ObxCluster ActorCore
-# Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; порчи LIFE_MUT.
+# Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; выгрузка клеток в MemStore (в покое и посреди счёта) не меняет итог; порчи LIFE_MUT.
 Obx_devLife|proc|300|ActorV ActorVGrain ObxLife
+# Клетки ObxLife в FileStore: выгрузка и подъём каждые 3 шага, хеш равен золотому (без выгрузки).
+Obx_devLifeFile|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal ObxLife
 # Город и эпидемия ObxCity на виртуальных акторах (жители, места, районы, напоминания ActorVRemind, окна ActorVWindow): число жителей и S + E + I + R постоянны каждый час, детерминизм по зерну, равенство простому последовательному счёту, выгрузка жителей итог не меняет, закрытие школ и работ, кривая SIR, хеш одинаков на i386 и amd64, час без выделений; порчи CITY_MUT.
 Obx_devCity|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity
 # Жители ObxCity в FileStore (выгрузка на каждом часу): хеш тот же, что без выгрузки.

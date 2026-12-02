@@ -104,7 +104,7 @@ MODULE ObxLifeView;
 	PROCEDURE Create;
 		VAR res, n: INTEGER;
 	BEGIN
-		ObxLife.Init(g, k, per, seed, g * g * 16 * per + 4096, res); ASSERT(res = 0, 100);
+		ObxLife.Init(g, k, per, seed, res); ASSERT(res = 0, 100);
 		n := ObxLife.Run(0); step := 0; rate := 0; rateAt := Services.Ticks(); rateStep := 0;
 		ObxLife.Snapshot; total := ObxLife.snapN;
 		running := TRUE;
