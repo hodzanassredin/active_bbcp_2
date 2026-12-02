@@ -43,6 +43,7 @@ MODULE Gl3dGlx;
 		PUniform3fR = PROCEDURE [ccall] (loc: INTEGER; x, y, z: REAL);
 		PUniform4fR = PROCEDURE [ccall] (loc: INTEGER; x, y, z, w: REAL);
 		PDrawArraysInstanced = PROCEDURE [ccall] (mode, first, count, instances: INTEGER);
+		PAttribDivisor = PROCEDURE [ccall] (index, divisor: INTEGER);
 
 	VAR
 		GenBuffers-, DeleteBuffers-, GenVertexArrays-, DeleteVertexArrays-: PGenIds;
@@ -58,7 +59,7 @@ MODULE Gl3dGlx;
 		EnableVertexAttribArray-, DisableVertexAttribArray-: PAttribArray;
 		ActiveTexture-: PActiveTexture;
 		Uniform1fR-: PUniform1fR; Uniform3fR-: PUniform3fR; Uniform4fR-: PUniform4fR;
-		DrawArraysInstanced-: PDrawArraysInstanced;
+		DrawArraysInstanced-: PDrawArraysInstanced; VertexAttribDivisor-: PAttribDivisor;
 		loaded-: BOOLEAN; missing-: INTEGER;
 
 	PROCEDURE P (IN name: ARRAY OF SHORTCHAR): SYSTEM.ADDRESS;
@@ -98,6 +99,7 @@ MODULE Gl3dGlx;
 		Uniform1fR := SYSTEM.VAL(PUniform1fR, P("glUniform1f")); Uniform3fR := SYSTEM.VAL(PUniform3fR, P("glUniform3f"));
 		Uniform4fR := SYSTEM.VAL(PUniform4fR, P("glUniform4f"));
 		DrawArraysInstanced := SYSTEM.VAL(PDrawArraysInstanced, P("glDrawArraysInstanced"));
+		VertexAttribDivisor := SYSTEM.VAL(PAttribDivisor, P("glVertexAttribDivisor"));
 		loaded := missing = 0;
 		RETURN loaded
 	END Load;
