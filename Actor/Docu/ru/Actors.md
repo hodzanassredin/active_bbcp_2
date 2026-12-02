@@ -3078,3 +3078,39 @@ WHILE s.Next(out) DO ... END	(* s.res = Seq.ok, иначе ошибка сбор
 - `Seq` — сам источник: цепочку можно вложить в другую.
 
 Проверки: `Actor_devSeq` (тесты, порчи `SEQ_MUT`), `Actor_devSeq.Bench` (замер, measurements §31).
+
+### 19.2. Rx-цепочки `ActorRx` (push, внутри актора)
+
+ADR 0054. Цепочка живёт в состоянии актора; элементы — письма; между звеньями писем нет.
+
+```
+TYPE
+	Host = RECORD (ActorV.State)
+		c: Rx.Chain; o: MyObserver; even: Even; sq: Square; num: Num; big: Big; b: Rx.Batch
+	END;
+
+PROCEDURE (VAR s: Host) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	VAR ok: BOOLEAN; no: INTEGER;
+BEGIN
+	WITH m: ActorV.Started DO
+		Rx.Init(s.c, self, 1, s.num);	(* номер цепочки 1, вход — Num *)
+		Rx.Filter(s.c, s.even); Rx.Map(s.c, s.sq, s.num, s.big);	(* Num -> Big *)
+		Rx.Buffer(s.c, 100, 50, s.b);	(* пачка по 50 или через 100 мс *)
+		no := Rx.Subscribe(s.c, s.o)	(* или Rx.ObserveOn(s.c, другойАктор) *)
+	| m: Num DO ok := Rx.Push(s.c, m)
+	| m: Rx.Tick DO ok := Rx.OnTick(s.c, m)	(* таймеры звеньев *)
+	ELSE
+	END
+END Receive;
+```
+
+- Звенья: `Map`, `Filter`, `Scan` (накопитель `Acc`: `Add`, `Get`, `Reset`), `Take`, `Distinct`
+  (таблица `Seen`), `Throttle`, `Debounce`, `Buffer`, `Window`, `Delay`.
+- Время: таймер `ActorV.After` себе письмом `Tick`, которое `Receive` отдаёт в `OnTick`.
+- `Complete` сбрасывает накопленное и зовёт `OnDone`; `Fail` — `OnError`. Закрытая цепочка
+  отвергает `Push`.
+- Подписчики: `Subscribe` (запись `Observer`), `Pipe` (в другую цепочку того же актора — слияние),
+  `ObserveOn` (письмом другому актору; конец — письма `Done`/`Error`). `Unsubscribe(c, номер)`.
+- У виртуального актора цепочка — во временной части и строится заново после `Started`.
+
+Проверки: `Actor_devRx` (тесты, порчи `RX_MUT`), `Actor_devRx.Bench` (measurements §31.2).
