@@ -85,6 +85,18 @@ MODULE CryptoAosTCP;
 
 	END Accept;
 
+	PROCEDURE (c: Connection) SetReadTimeout* (seconds: INTEGER), NEW;
+	(** Предел ожидания одного чтения у уже открытого соединения (у принятого соединения —
+		после рукопожатия, если срок рукопожатия был короче). *)
+		VAR rd: Streams.Reader;
+	BEGIN
+		c.timeoutSeconds := seconds;
+		rd := c.r;
+		IF rd # NIL THEN
+			WITH rd: CryptoAosCommStreams.Reader DO rd.SetTimeout(seconds) END
+		END
+	END SetReadTimeout;
+
 	PROCEDURE (s: Connection) Close* (), EXTENSIBLE;
 	BEGIN
 		IF s.s # NIL THEN s.s.Close(); END;
