@@ -14,6 +14,7 @@ MODULE Gl3dTrafficGui;
 
 	CONST
 		FrameMs = 16;
+		SimBudgetMs = 10;
 		MeasureMs = 8000;
 
 	TYPE
@@ -23,7 +24,7 @@ MODULE Gl3dTrafficGui;
 	VAR
 		kind: ActorV.Kind; me: ActorV.Ref;
 		measure: BOOLEAN;
-		lastT, startT: LONGINT; frames, slow: INTEGER; worst: LONGINT; allocs0: LONGINT; tick0: INTEGER;
+		lastDraw, lastSim, startT: LONGINT; stepsInFrame: INTEGER; frames, slow: INTEGER; worst: LONGINT; allocs0: LONGINT; tick0: INTEGER;
 
 	PROCEDURE Num (x: LONGINT; VAR s: ARRAY OF CHAR);
 		VAR t: ARRAY 24 OF CHAR;
@@ -58,20 +59,31 @@ MODULE Gl3dTrafficGui;
 	END Finish;
 
 	PROCEDURE (VAR s: Painter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
-		VAR now, d: LONGINT; dt: REAL; id, wait: INTEGER; f: Frame; ok: BOOLEAN;
+	(* Письмо «Кадр» приходит чаще кадров: рисуем не чаще раза в FrameMs, между кадрами заказываем шаги мира (по одному за письмо,
+		пока не вышел бюджет SimBudgetMs после кадра; первый шаг после кадра — всегда). Исполнитель считает шаг между письмами,
+		поэтому за кадр их набегает много (x60 и x600 достижимы на малом мире). *)
+		VAR now, d: LONGINT; dt: REAL; id, wait, sinceDraw, toDraw: INTEGER; f: Frame; ok, launched: BOOLEAN;
 	BEGIN
 		WITH m: Frame DO
 			now := Win.Ticks();
-			dt := Win.Ms(now - lastT) / 1000; d := now - lastT; lastT := now;
-			IF frames > 0 THEN
-				IF d > worst THEN worst := d END;
-				IF Win.Ms(d) > 25 THEN INC(slow) END
+			sinceDraw := SHORT(ENTIER(Win.Ms(now - lastDraw)));
+			IF sinceDraw >= FrameMs THEN
+				dt := Win.Ms(now - lastDraw) / 1000; d := now - lastDraw; lastDraw := now;
+				IF frames > 0 THEN
+					IF d > worst THEN worst := d END;
+					IF Win.Ms(d) > 25 THEN INC(slow) END
+				END;
+				View.Step(dt, TRUE, FALSE);
+				INC(frames); stepsInFrame := 0; sinceDraw := 0
 			END;
-			View.Step(dt, TRUE, TRUE);
-			INC(frames);
+			launched := View.Sim(Win.Ms(now - lastSim) / 1000, (stepsInFrame = 0) OR (sinceDraw < SimBudgetMs));
+			lastSim := now;
+			IF launched THEN INC(stepsInFrame) END;
 			IF Win.quit OR measure & (Win.Ms(Win.Ticks() - startT) >= MeasureMs) THEN Finish
 			ELSE
-				wait := FrameMs - SHORT(ENTIER(Win.Ms(Win.Ticks() - now))); IF wait < 0 THEN wait := 0 END;
+				toDraw := FrameMs - SHORT(ENTIER(Win.Ms(Win.Ticks() - lastDraw)));
+				IF toDraw < 0 THEN toDraw := 0 END;
+				IF launched THEN wait := MIN(toDraw, 1) ELSE wait := MIN(toDraw, View.WaitMs()) END;
 				f.pad := 0; ok := ActorV.After(self, wait, f, id)
 			END
 		ELSE
@@ -108,7 +120,7 @@ MODULE Gl3dTrafficGui;
 		IF ~ActorV.Alive(me) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, me); ASSERT(ok, 102) END;
 		ActorV.Attach;
 		allocs0 := Kernel.AllocCount();
-		tick0 := T.tick; startT := Win.Ticks(); lastT := startT;
+		tick0 := T.tick; startT := Win.Ticks(); lastDraw := startT; lastSim := startT; stepsInFrame := 0;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 

@@ -1004,6 +1004,34 @@ MODULE Gl3dTraffic;
 		Gl.Enable(Gl.GL_DEPTH_TEST)
 	END Draw;
 
+	PROCEDURE Sim* (dt: REAL; allowStep: BOOLEAN): BOOLEAN;
+	(** Ход мира за dt реальных секунд: набегает долг dt * множитель (не больше 2 с модельного времени: под x1 мир не бежит вперёд),
+		и если мир затих и долг не меньше шага, а allowStep, заказывается один шаг (считают акторы в исполнителе). Звать из обработчика
+		кадра; несколько шагов за кадр — несколько вызовов в разных письмах (ActorV.Run из обработчика нельзя — ADR 0069), так что
+		блокирующий T.Step здесь не годится. TRUE — шаг заказан. **)
+	BEGIN
+		debt := debt + dt * Mult();
+		IF debt > 2.0 THEN debt := 2.0 END;
+		IF speedLevel = 0 THEN debt := 0 END;
+		IF allowStep & (debt >= StepSec) & T.Idle() THEN
+			T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+			debt := debt - StepSec; INC(stepsN);
+			IF T.driver # NIL THEN T.driver ELSE T.Launch END;
+			RETURN TRUE
+		END;
+		RETURN FALSE
+	END Sim;
+
+	PROCEDURE WaitMs* (): INTEGER;
+	(** Через сколько мс долг дорастёт до шага (1 — мир ещё считает или шаг сейчас; не больше 1000; пауза — 1000). **)
+		VAR m: REAL;
+	BEGIN
+		m := Mult();
+		IF m <= 0 THEN RETURN 1000 END;
+		IF ~T.Idle() OR (debt >= StepSec) THEN RETURN 1 END;
+		RETURN MIN(1000, 1 + SHORT(ENTIER((StepSec - debt) / m * 1000)))
+	END WaitMs;
+
 	PROCEDURE Step* (dt: REAL; input, sim: BOOLEAN);
 	(** Один кадр: события и ввод (input), заказ шага мира (sim: если мир затих и подошёл кадр), камера, рисование, Swap.
 		Выделений из кучи нет. *)
@@ -1037,16 +1065,7 @@ MODULE Gl3dTraffic;
 			END;
 			Fly(dt)
 		END;
-		IF sim THEN
-			debt := debt + dt * Mult();
-			IF debt > 1.0 THEN debt := 1.0 END;	(* не копить долг: под x1 мир не бежит вперёд, под большим — тянет сколько успевает за кадр *)
-			IF speedLevel = 0 THEN debt := 0 END;
-			IF T.Idle() & (debt >= StepSec) THEN
-				T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
-				debt := debt - StepSec; INC(stepsN);	(* один шаг в кадре: считают акторы в исполнителе, пока рисуем; под x60 и x600 упираемся в кадры *)
-				IF T.driver # NIL THEN T.driver ELSE T.Launch END
-			END
-		END;
+		IF sim THEN IF Sim(dt, TRUE) THEN END END;
 		INC(frame);
 		Draw;
 		Win.Swap
