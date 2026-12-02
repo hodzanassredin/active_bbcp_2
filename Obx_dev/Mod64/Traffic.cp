@@ -7,7 +7,7 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, T := ObxTraffic;
+	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 
@@ -73,6 +73,25 @@ MODULE Obx_devTraffic;
 		UnitAssert.EqualInt(0, bad, "вид, высота, центры и контуры в границах");
 		UnitAssert.True(kinds > Bld.nb DIV 2, "большинство зданий жилые")
 	END TestBldLoaded;
+
+	PROCEDURE TestLcLoaded*;
+	(* Покров земли читается: растр по рамке с шагом 12 м, все классы в 0..7, есть вода, лес и жилая застройка, воды меньше четверти. *)
+		VAR res, i, n: INTEGER; cnt: ARRAY 8 OF INTEGER; c: INTEGER; bad: INTEGER;
+	BEGIN
+		Lc.Load(Lc.defPath, res);
+		UnitAssert.EqualInt(Lc.ok, res, "файл покрова прочитан");
+		UnitAssert.EqualInt(12, Lc.texel, "шаг 12 м");
+		UnitAssert.True((Lc.cols > 1500) & (Lc.rows > 1200), "растр покрывает рамку Калуги");
+		FOR i := 0 TO 7 DO cnt[i] := 0 END;
+		bad := 0; n := Lc.cols * Lc.rows;
+		FOR i := 0 TO n - 1 DO
+			c := Lc.Class(i MOD Lc.cols, i DIV Lc.cols);
+			IF (c < 0) OR (c > 7) THEN INC(bad) ELSE INC(cnt[c]) END
+		END;
+		UnitAssert.EqualInt(0, bad, "классы 0..7");
+		UnitAssert.True((cnt[1] > n DIV 100) & (cnt[1] < n DIV 4), "вода: от 1 до 25 процентов");
+		UnitAssert.True((cnt[2] > n DIV 20) & (cnt[4] > n DIV 20), "лес и жилая застройка есть")
+	END TestLcLoaded;
 
 	PROCEDURE TestDemLoaded*;
 	(* Рельеф Калуги читается; шаг 40 м, перепад больше ста метров (долина Оки и овраги), высоты считаются от минимума. *)

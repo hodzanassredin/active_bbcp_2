@@ -15,7 +15,7 @@ xpid=$!
 trap 'kill $xpid 2>/dev/null' EXIT INT TERM
 sleep 2
 DISPLAY=$D setxkbmap -layout ru,us
-"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem Gl3dTraffic >/dev/null 2>&1 || { echo "test-traffic-input: компиляция не удалась" >&2; exit 1; }
+"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dTraffic >/dev/null 2>&1 || { echo "test-traffic-input: компиляция не удалась" >&2; exit 1; }
 out=$(mktemp)
 ( while [ ! -s "$out" ]; do sleep 0.3; done; sleep 8; python3 -I "$BB/tools/xtest-input.py" $D none ) &
 ipid=$!
