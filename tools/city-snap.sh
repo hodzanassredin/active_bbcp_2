@@ -11,7 +11,8 @@
 # районе (кратно 24), --seed зерно, --cases заразных в начале (по умолчанию жителей / 400),
 # --total суток ряда, --days сутки кадров через запятую, --hour час кадра в сутках (по
 # умолчанию 13: жители на работе и в школе), --size ширина кадра в точках, --name начало имён
-# файлов, --keep-ppm — не стирать PPM. PNG собирает python3 из PPM.
+# файлов, --keep-ppm — не стирать PPM. PNG собирает python3 (Pillow) из PPM и подписей: сутки, час,
+# легенда цветов, оси и подпись цвета карты — по-русски; цвет района — доля болеющих сейчас (E + I).
 # Перед запуском — tools/build64.sh.
 set -eu
 . "$(dirname "$0")/env.sh"
@@ -44,21 +45,46 @@ echo "Obx_devCitySnap.Run" > "$cmd"
 (cd "$INSTALL" && LD_LIBRARY_PATH="$INSTALL" nice "$INTERP" --OUT="$OUT" --NAME="$NAME" --DAYS="$DAYS" \
 	--SIDE="$SIDE" --PD="$PD" --SEED="$SEED" --CASES="$CASES" --TOTAL="$TOTAL" --HOUR="$HOUR" --SIZE="$SIZE" < "$cmd")
 python3 - "$OUT" "$NAME" "$KEEP" <<'PY'
-import glob, os, struct, sys, zlib
+# PPM + подписи <имя>.lab (модуль Obx_devCitySnap кириллицы не рисует) -> PNG. Нужен Pillow и DejaVu Sans.
+import glob, os, sys
+from PIL import Image, ImageDraw, ImageFont
 out, name, keep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+WHITE, GREY, TXT = (255, 255, 255), (160, 170, 190), (210, 218, 232)
+LEG = ["здоров (S)", "заражён, ещё не заразен (E)", "болен, заразен (I)", "переболел (R)"]
 for ppm in sorted(glob.glob(f"{out}/{name}-*.ppm")):
     data = open(ppm, "rb").read()
-    parts = data.split(b"\n", 1)
-    magic, w, h, mx = parts[0].split()
+    head, pix = data.split(b"\n", 1)
+    _, w, h, _ = head.split()
     w, h = int(w), int(h)
-    pix = parts[1][: w * h * 3]
-    raw = b"".join(b"\x00" + pix[y * w * 3:(y + 1) * w * 3] for y in range(h))
-    def chunk(t, d):
-        c = struct.pack(">I", len(d)) + t + d
-        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) \
-        + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-    open(ppm[:-4] + ".png", "wb").write(png)
+    img = Image.frombytes("RGB", (w, h), pix[: w * h * 3])
+    d = ImageDraw.Draw(img)
+    lab = ppm[:-4] + ".lab"
+    for ln in open(lab, encoding="ascii"):
+        f = ln.split()
+        kind, (x, y, fs, a, b, c, e) = f[0], [int(v) for v in f[1:]]
+        font = ImageFont.truetype(FONT, fs)
+        if kind == "title":
+            t = f"сутки {a}, час {b}   |   жителей {c}   |   болеют сейчас (E+I): {e}"
+            d.text((x, y), t, font=font, fill=WHITE)
+        elif kind == "leg":
+            d.text((x, y), LEG[a], font=font, fill=TXT)
+        elif kind == "cap":
+            d.text((x, y), "район: доля болеющих сейчас", font=font, fill=TXT)
+        elif kind == "cap0":
+            d.text((x, y), "0 %", font=font, fill=GREY, anchor="ra")
+        elif kind == "cap1":
+            d.text((x, y), f"{a} % и больше", font=font, fill=GREY)
+        elif kind == "ytitle":
+            d.text((x, y), "% жителей", font=font, fill=TXT)
+        elif kind == "xtitle":
+            d.text((x, y), "сутки", font=font, fill=TXT)
+        elif kind == "num":
+            d.text((x, y), str(a), font=font, fill=GREY)
+        elif kind == "pct":
+            d.text((x, y), f"{a} %", font=font, fill=GREY)
+    img.save(ppm[:-4] + ".png", optimize=True)
+    os.remove(lab)
     if not keep:
         os.remove(ppm)
     print(ppm[:-4] + ".png")
