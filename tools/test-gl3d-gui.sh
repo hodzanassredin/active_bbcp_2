@@ -2,7 +2,7 @@
 # Замер 60 кадров/с демо «город» (Gl3dCity0Gui) в GUI-версии blackbox: главный цикл GTK4 на Broadway, окно SDL/OpenGL — на
 # X-дисплее пользователя ($DISPLAY, по умолчанию :0), всё на одной (главной) нити процесса.
 #
-#   tools/test-gl3d-gui.sh [Baseline|Fast|Fast60]     # по умолчанию Fast60
+#   tools/test-gl3d-gui.sh [Fast|Fast60]     # по умолчанию Fast60
 #
 # Команда --BB_RUN исполняется на главной нити внутри окна BlackBox и заводит действие-кадр (Services.DoLater); итог — строка
 # «Gl3dCity0Gui: … кадр/с …» в выводе. Подробности — docs/gl3d.md, раздел 6. SKIP без gtk4-broadwayd.
@@ -27,7 +27,7 @@ fi
 [ -x "$INSTALL/blackbox" ] || { echo "test-gui: нет $INSTALL/blackbox — соберите tools/build64.sh" >&2; exit 2; }
 
 # Хук --BB_RUN живёт в LinInit; модули Gl3d компилируем в установку вместе с ним.
-mods="LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dCity0Gui"
+mods="ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dCity0Gui"
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
@@ -74,7 +74,7 @@ fi
 (
 	cd "$INSTALL" &&
 	env DISPLAY="${DISPLAY:-:0}" XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dCity0Gui.$CMD"
+		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dCity0Gui.$CMD" --PACE_MUT="${PACE_MUT:-0}"
 ) >"$work/out" 2>&1
 rc=$?
 
@@ -82,5 +82,13 @@ grep -E "^Gl3dCity0Gui:" "$work/out" || true
 if [ $rc -ne 0 ] || ! grep -q "^Gl3dCity0Gui: .*кадр/с" "$work/out"; then
 	echo "test-gui: $MOD — провал (код $rc)" >&2
 	tail -30 "$work/out" >&2; exit 1
+fi
+# Порог (ADR 0069): с ограничителем 16 мс исполнитель ActorV держит около 60 кадров/с (до — 20). PACE_MUT=1 — порча
+# «таймер GLib не ставится на срок»: порог обязан покраснеть.
+if [ "$CMD" = Fast60 ]; then
+	fps=$(sed -n 's/^Gl3dCity0Gui: .*кадр\/с \([0-9]*\)[,.]\([0-9]\).*/\1\2/p' "$work/out" | head -1)
+	if [ -z "$fps" ] || [ "$fps" -lt 500 ]; then
+		echo "test-gui: $MOD — кадров/с ниже порога 50 (${fps:-нет числа} десятых)" >&2; exit 1
+	fi
 fi
 exit 0

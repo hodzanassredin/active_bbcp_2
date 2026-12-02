@@ -9,6 +9,8 @@
 # проверяет, что за ещё трое суток в школы никто не пришёл. Успех — строка
 # «ObxCityGui: ok=1». Всё идёт в своём сетевом пространстве (unshare -rmn); мышь не эмулируется, DISPLAY
 # пользователя не используется. Нет gtk4-broadwayd — SKIP.
+# Порог кадров/с (ADR 0069) проверяет модуль теста; PACE_MUT=1 ставит порчу «таймер GLib не ставится на срок»
+# (LinPace): проверка обязана покраснеть.
 set -u
 . "$(dirname "$0")/env.sh"
 
@@ -33,7 +35,7 @@ if [ "${1:-}" = --inner ]; then
 	(
 		cd "$INSTALL" &&
 		env -u DISPLAY XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Obx_devCityGui.Run"
+			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Obx_devCityGui.Run" --PACE_MUT="${PACE_MUT:-0}"
 	) >"$work/out" 2>&1
 	rc=$?
 	kill "$dpid" 2>/dev/null
@@ -55,7 +57,7 @@ trap 'rm -rf "$work"' EXIT INT TERM
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" LinInit ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity ObxCityView Obx_devCityGui >"$work/compile.log" 2>&1; then break; fi
+	if "$BB/tools/go64.sh" LinPace LinInit ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity ObxCityView Obx_devCityGui >"$work/compile.log" 2>&1; then break; fi
 	if [ $pass -eq 3 ]; then
 		echo "test-city-gui: компиляция не удалась:" >&2
 		tail -40 "$work/compile.log" >&2; exit 1
