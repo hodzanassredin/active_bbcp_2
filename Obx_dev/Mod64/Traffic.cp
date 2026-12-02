@@ -132,6 +132,81 @@ MODULE Obx_devTraffic;
 		UnitAssert.True(ABS(Dem.GroundAt(1.0E6, 1.0E6) - Dem.Node(Dem.cols - 1, Dem.rows - 1)) < 0.5, "за северо-восточным краем — угловая высота")
 	END TestDemSeating;
 
+	PROCEDURE TestProfileCollected*;
+	(* Таблица загрузки копится при выездах с рёбер: ячейки есть, каждая не меньше времени по пределу скорости, номер окна — по времени суток. *)
+		VAR i, e, bad, cells: INTEGER;
+	BEGIN
+		Make(cars, 5); Run(steps);
+		UnitAssert.True(Map.profCells > 100, "ячеек с данными больше ста");
+		bad := 0; cells := 0;
+		FOR i := 0 TO LEN(Map.prof^) - 1 DO
+			IF Map.prof[i] > 0 THEN
+				INC(cells); e := i MOD Map.ne;
+				IF Map.prof[i] < Map.elen[e] * 36 DIV Map.espeed[e] + 1 THEN INC(bad) END;
+				IF i DIV Map.ne # Map.WindowOf(T.startTod) THEN INC(bad) END	(* за 2 мин модельного времени окно одно: 07:30 *)
+			END
+		END;
+		UnitAssert.EqualInt(Map.profCells, cells, "счётчик ячеек верен");
+		UnitAssert.EqualInt(0, bad, "время не меньше свободного, окно по часам");
+		UnitAssert.EqualInt(30, Map.WindowOf(T.startTod), "07:30 — тридцатое окно");
+		UnitAssert.EqualInt(0, Map.WindowOf(86400), "сутки замыкаются");
+		UnitAssert.EqualInt(95, Map.WindowOf(86399), "последнее окно суток")
+	END TestProfileCollected;
+
+	PROCEDURE TestForecastByWindow*;
+	(* Прогноз по окну: ребро, «забитое» только в окне 40, A* обходит при отправлении в нём и идёт напрямую в другом окне и без прогноза. *)
+		VAR path, path2: ARRAY 160 OF INTEGER; n, n2, a, b, i, k, mid, still, avoided, kept, other: INTEGER;
+	BEGIN
+		Make(1, 1);
+		a := 3; b := Map.nn - 5; avoided := 0; kept := 0; other := 0;
+		FOR k := 1 TO 60 DO
+			a := (a * 7 + 11) MOD Map.nn; b := (b * 13 + 5) MOD Map.nn;
+			Map.useProfile := FALSE;
+			n := Map.Route(a, b, path, 160);
+			IF n >= 6 THEN
+				mid := path[n DIV 2];
+				Map.Observe(mid, 40, 1000000);
+				Map.useProfile := TRUE;
+				Map.SetTime(40 * Map.windowSec + 10);
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF (n2 > 0) & (still = 0) THEN INC(avoided) END;
+				Map.SetTime(41 * Map.windowSec + 10);
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF still = 1 THEN INC(other) END;
+				Map.useProfile := FALSE;
+				n2 := Map.Route(a, b, path2, 160);
+				still := 0; FOR i := 0 TO n2 - 1 DO IF path2[i] = mid THEN INC(still) END END;
+				IF still = 1 THEN INC(kept) END;
+				Map.ResetProfile
+			END
+		END;
+		Map.useProfile := FALSE;
+		UnitAssert.True(avoided >= 3, "в окне с затором маршрут обходит ребро");
+		UnitAssert.True(other >= avoided, "в другом окне ребро снова в маршруте");
+		UnitAssert.True(kept >= avoided, "без прогноза затор окна не виден")
+	END TestForecastByWindow;
+
+	PROCEDURE TestForecastDeterministic*;
+	(* Режим прогноза: тот же хеш при том же зерне; таблица сохраняется и поднимается без потерь. *)
+		VAR h1, h2: LONGINT; res, i, before, cells: INTEGER; saved: POINTER TO ARRAY OF INTEGER; tmpName: ARRAY 40 OF SHORTCHAR;
+	BEGIN
+		Make(cars, 5); Run(steps); cells := Map.profCells;
+		NEW(saved, LEN(Map.prof^)); FOR i := 0 TO LEN(Map.prof^) - 1 DO saved[i] := (Map.prof[i] + 5) DIV 10 * 10 END;
+		Map.SaveProfile("obx-traffic-profile.test", res); UnitAssert.EqualInt(Map.ok, res, "таблица записана");
+		Map.ResetProfile; UnitAssert.EqualInt(0, Map.profCells, "таблица очищена");
+		Map.LoadProfile("obx-traffic-profile.test", res); UnitAssert.EqualInt(Map.ok, res, "таблица прочитана");
+		UnitAssert.EqualInt(cells, Map.profCells, "ячеек столько же");
+		before := 0; FOR i := 0 TO LEN(Map.prof^) - 1 DO IF Map.prof[i] # saved[i] THEN INC(before) END END;
+		UnitAssert.EqualInt(0, before, "значения до десятых секунд сохранены");
+		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h1 := T.Hash();
+		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h2 := T.Hash();
+		Map.useProfile := FALSE;
+		tmpName := "obx-traffic-profile.test"; res := Libc.remove(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(tmpName)));
+		UnitAssert.True(h1 = h2, "в режиме прогноза хеш воспроизводится")
+	END TestForecastDeterministic;
+
 	PROCEDURE TestRouteConnected*;
 		VAR path: ARRAY 160 OF INTEGER; n, i, a, b, ok, tries: INTEGER; cur: INTEGER;
 	BEGIN
