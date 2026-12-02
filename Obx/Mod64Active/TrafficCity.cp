@@ -1,0 +1,313 @@
+MODULE ObxTrafficCity;
+(** Жители города едут по расписанию (ADR 0076). ObxCity держит жителей (виртуальные акторы ActorVGrain): пока житель дома или
+	на работе, он пассивен и лежит в хранилище (MemStore или FileStore, куски по ADR 0058/0059), к сроку ноги его будит
+	напоминание ActorVRemind. Нога между разными местами — поездка: житель зовёт Travel этого модуля, поездка берёт свободную
+	машину пула ObxTraffic и идёт по графу дорог в двух моделях (IDM у камеры, мезо вне её; ADR 0075), маршрут — A* по загрузке
+	участков. Приехавшая машина говорит NextArrival, житель получает Arrived и приходит в место назначения; машина свободна.
+
+	Час города t идёт так: ObxCity.BeginHour (напоминания будят жителей, поездки встают в ячейки минут часа со случайным
+	выездом внутри часа), затем 60 минут по 240 шагов ObxTraffic (в начале минуты поездки минуты берут свободные машины, в
+	конце забираются прибытия), затем ObxCity.EndHour (заражения в местах, выгрузка, ряды). Пока на дорогах никого нет и поездок
+	нет, час пропускается целиком (FastForward). Нет свободной машины — поездка ждёт в очереди (waited).
+
+	Место жителя — здание карты (ObxCityMap.bx, by); перекрёсток графа — ближайший к зданию (сетка 250 м). Карта города и граф
+	дорог в одной проекции с одним началом (юго-запад рамки), поэтому координаты сравнимы без пересчёта; вырезка карты (Crop)
+	сдвигает начало — сдвиг учитывается.
+
+	Пока житель в пути, он числится на прежнем месте (заражает и заражается там, если час кончился раньше приезда); при
+	приезде в течение часа место сменится до итога часа.
+
+	Не публичный интерфейс ядра: модуль примера. *)
+
+	IMPORT ActorV, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap, T := ObxTraffic, Map := ObxTrafficMap;
+
+	CONST
+		ok* = 0;
+		hourTicks = 14400; minTicks = 240; cell = 250;
+
+	TYPE
+		Ints = POINTER TO ARRAY OF INTEGER;
+
+	VAR
+		offX, offY, gw, gh, nPlaces, nCars, tCap, tFreeHead, qHead, qCount, nFree, inBuckets: INTEGER;
+		nodeOf, cellStart, cellNodes: Ints;
+		tWho, tFrom, tTo, tDep, tNext: Ints; bucket: ARRAY 60 OF INTEGER;
+		queue, freeCars: Ints;
+		ordered-, arrived-, waited-, inFlight-, peakRoad-, hours-, skipped-: INTEGER;
+		(** заказано поездок; приехало; ждали свободной машины; в пути сейчас; наибольшее число машин на дорогах в конце минуты;
+			часов проведено; часов пропущено целиком (дорога пуста) **)
+		ready, hourOpen: BOOLEAN;
+
+	(* --- ближайший перекрёсток --------------------------------------------------------------- *)
+
+	PROCEDURE CellOf (x, y: INTEGER): INTEGER;
+		VAR cx, cy: INTEGER;
+	BEGIN
+		cx := x DIV cell; cy := y DIV cell;
+		IF cx < 0 THEN cx := 0 ELSIF cx >= gw THEN cx := gw - 1 END;
+		IF cy < 0 THEN cy := 0 ELSIF cy >= gh THEN cy := gh - 1 END;
+		RETURN cy * gw + cx
+	END CellOf;
+
+	PROCEDURE BuildGrid;
+		VAR i, c: INTEGER; fill: Ints;
+	BEGIN
+		gw := Map.mapW DIV cell + 1; gh := Map.mapH DIV cell + 1;
+		NEW(cellStart, gw * gh + 1); NEW(cellNodes, Map.nn); NEW(fill, gw * gh);
+		FOR i := 0 TO gw * gh DO cellStart[i] := 0 END;
+		FOR i := 0 TO Map.nn - 1 DO
+			c := CellOf(Map.nx[i], Map.ny[i]); INC(cellStart[c + 1])
+		END;
+		FOR i := 1 TO gw * gh DO INC(cellStart[i], cellStart[i - 1]) END;
+		FOR i := 0 TO gw * gh - 1 DO fill[i] := cellStart[i] END;
+		FOR i := 0 TO Map.nn - 1 DO
+			c := CellOf(Map.nx[i], Map.ny[i]); cellNodes[fill[c]] := i; INC(fill[c])
+		END
+	END BuildGrid;
+
+	PROCEDURE Nearest (x, y: INTEGER): INTEGER;
+	(* Ближайший к (x, y), м, перекрёсток графа: кольца ячеек, пока найденный не ближе края следующего кольца. *)
+		VAR cx, cy, r, i, j, c, k, best: INTEGER; d, bd, lim: LONGINT; dx, dy: INTEGER;
+	BEGIN
+		cx := x DIV cell; cy := y DIV cell;
+		IF cx < 0 THEN cx := 0 ELSIF cx >= gw THEN cx := gw - 1 END;
+		IF cy < 0 THEN cy := 0 ELSIF cy >= gh THEN cy := gh - 1 END;
+		best := -1; bd := 0; r := 0;
+		WHILE r <= gw + gh DO
+			FOR j := cy - r TO cy + r DO
+				FOR i := cx - r TO cx + r DO
+					IF (j >= 0) & (j < gh) & (i >= 0) & (i < gw) & ((ABS(j - cy) = r) OR (ABS(i - cx) = r)) THEN
+						c := j * gw + i;
+						FOR k := cellStart[c] TO cellStart[c + 1] - 1 DO
+							dx := Map.nx[cellNodes[k]] - x; dy := Map.ny[cellNodes[k]] - y;
+							d := LONG(dx) * dx + LONG(dy) * dy;
+							IF (best < 0) OR (d < bd) OR ((d = bd) & (cellNodes[k] < best)) THEN best := cellNodes[k]; bd := d END
+						END
+					END
+				END
+			END;
+			IF best >= 0 THEN
+				lim := LONG(r) * cell;
+				IF bd <= lim * lim THEN RETURN best END
+			END;
+			INC(r)
+		END;
+		RETURN best
+	END Nearest;
+
+	PROCEDURE NodeOfPlace (u: INTEGER): INTEGER;
+		VAR b: INTEGER;
+	BEGIN
+		IF nodeOf[u] < 0 THEN
+			b := CMap.ubld[u];
+			nodeOf[u] := Nearest(CMap.bx[b] + offX, CMap.by[b] + offY)
+		END;
+		RETURN nodeOf[u]
+	END NodeOfPlace;
+
+	(* --- поездки ------------------------------------------------------------------------------ *)
+
+	PROCEDURE Grow;
+		VAR n, i: INTEGER; a, b, c, d, e: Ints;
+	BEGIN
+		n := tCap * 2; IF n < 1024 THEN n := 1024 END;
+		NEW(a, n); NEW(b, n); NEW(c, n); NEW(d, n); NEW(e, n);
+		FOR i := 0 TO tCap - 1 DO a[i] := tWho[i]; b[i] := tFrom[i]; c[i] := tTo[i]; d[i] := tDep[i]; e[i] := tNext[i] END;
+		FOR i := tCap TO n - 2 DO e[i] := i + 1 END;
+		e[n - 1] := tFreeHead; tFreeHead := tCap;
+		tWho := a; tFrom := b; tTo := c; tDep := d; tNext := e; tCap := n
+	END Grow;
+
+	PROCEDURE NewTrip (): INTEGER;
+		VAR k: INTEGER;
+	BEGIN
+		IF tFreeHead < 0 THEN Grow END;
+		k := tFreeHead; tFreeHead := tNext[k];
+		RETURN k
+	END NewTrip;
+
+	PROCEDURE Enqueue (k: INTEGER);
+		VAR n, i: INTEGER; q: Ints;
+	BEGIN
+		IF qCount = LEN(queue^) THEN
+			n := LEN(queue^) * 2; NEW(q, n);
+			FOR i := 0 TO qCount - 1 DO q[i] := queue[(qHead + i) MOD LEN(queue^)] END;
+			queue := q; qHead := 0
+		END;
+		queue[(qHead + qCount) MOD LEN(queue^)] := k; INC(qCount)
+	END Enqueue;
+
+	PROCEDURE Hook (who, from, to, hour: INTEGER): BOOLEAN;
+	(* ObxCity.Travel: поездка встаёт в ячейку минуты со случайным выездом внутри часа. *)
+		VAR a, b, k, dep, minute: INTEGER;
+	BEGIN
+		a := NodeOfPlace(from); b := NodeOfPlace(to);
+		IF a = b THEN RETURN FALSE END;
+		k := NewTrip();
+		dep := hour * hourTicks + City.Roll(who, hour, 61) MOD hourTicks;
+		tWho[k] := who; tFrom[k] := a; tTo[k] := b; tDep[k] := dep;
+		minute := (dep MOD hourTicks) DIV minTicks;
+		tNext[k] := bucket[minute]; bucket[minute] := k; INC(inBuckets); INC(inFlight);
+		RETURN TRUE
+	END Hook;
+
+	PROCEDURE Dispatch (minute: INTEGER);
+	(* Поездки минуты — в очередь на машину. *)
+		VAR k, nx: INTEGER;
+	BEGIN
+		k := bucket[minute]; bucket[minute] := -1;
+		WHILE k >= 0 DO nx := tNext[k]; Enqueue(k); DEC(inBuckets); k := nx END
+	END Dispatch;
+
+	PROCEDURE Assign;
+	(* Свободные машины — поездкам по очереди. *)
+		VAR k, car, dep: INTEGER; good: BOOLEAN;
+	BEGIN
+		WHILE (qCount > 0) & (nFree > 0) DO
+			k := queue[qHead]; qHead := (qHead + 1) MOD LEN(queue^); DEC(qCount);
+			DEC(nFree); car := freeCars[nFree];
+			dep := tDep[k];
+			IF dep <= T.tick THEN
+				IF dep < T.tick - minTicks THEN INC(waited) END;
+				dep := T.tick + 1
+			END;
+			good := T.OrderFor(car, tWho[k], tFrom[k], tTo[k], dep); ASSERT(good, 100);
+			INC(ordered);
+			tNext[k] := tFreeHead; tFreeHead := k
+		END
+	END Assign;
+
+	PROCEDURE Drain;
+	(* Прибытия: машина свободна, житель приходит в место назначения. *)
+		VAR car, who, n: INTEGER;
+	BEGIN
+		n := 0;
+		WHILE T.NextArrival(car, who) DO
+			freeCars[nFree] := car; INC(nFree);
+			City.Arrived(who); INC(arrived); DEC(inFlight); INC(n)
+		END;
+		IF n > 0 THEN n := City.Deliver() END
+	END Drain;
+
+	(* --- часы --------------------------------------------------------------------------------- *)
+
+	PROCEDURE Hour* (t: INTEGER);
+	(** Час города t: BeginHour, 60 минут движения, EndHour. Пред: t = ObxCity.now + 1; мир на границе часа (шаг ObxTraffic = t * 14400). *)
+		VAR m, k: INTEGER;
+	BEGIN
+		ASSERT(ready, 20); ASSERT(T.tick = t * hourTicks, 21);
+		City.BeginHour(t);
+		m := 0;
+		WHILE m < 60 DO
+			Dispatch(m); Assign;
+			IF (inFlight = 0) & (qCount = 0) & (inBuckets = 0) & T.FastForward((t + 1) * hourTicks) THEN
+				IF m = 0 THEN INC(skipped) END;
+				m := 60
+			ELSE
+				FOR k := 1 TO minTicks DO T.Step END;
+				IF T.onRoad > peakRoad THEN peakRoad := T.onRoad END;
+				Drain;
+				INC(m)
+			END
+		END;
+		City.EndHour(t); INC(hours)
+	END Hour;
+
+	(* --- мир ---------------------------------------------------------------------------------- *)
+
+	PROCEDURE Stats (OUT total, inTrip, asleep: INTEGER);
+	(* Для HUD: жителей всего, в поездке, спят (нет в памяти: пассивные, лежат в хранилище). *)
+		VAR pos, loaded: INTEGER; key: LONGINT;
+	BEGIN
+		pos := 0; loaded := 0;
+		WHILE VG.NextActive(City.persons, pos, key) DO INC(loaded) END;
+		total := City.pop; inTrip := inFlight; asleep := total - loaded
+	END Stats;
+
+	PROCEDURE Boundary*;
+	(** Работа на границе минуты и часа перед шагом мира: на границе часа — итог прошлого часа и BeginHour, на границе минуты —
+		прибытия, заказы и свободные машины. Пред: T.Idle(). **)
+		VAR k, h, m: INTEGER;
+	BEGIN
+		ASSERT(ready, 20);
+		k := T.tick;
+		IF k MOD minTicks = 0 THEN
+			h := k DIV hourTicks; m := (k MOD hourTicks) DIV minTicks;
+			Drain;
+			IF (m = 0) & (h < City.days * 24) THEN
+				IF hourOpen THEN City.EndHour(City.now); INC(hours) END;
+				City.BeginHour(h); hourOpen := TRUE
+			END;
+			Dispatch(m); Assign
+		END
+	END Boundary;
+
+	PROCEDURE Advance*;
+	(** Один шаг мира для окна (асинхронно, T.Launch). Пред: T.Idle(). **)
+	BEGIN
+		Boundary; T.Launch
+	END Advance;
+
+	PROCEDURE Open* (sd, cases, cars, idleTicks, days, half: INTEGER; OUT res: INTEGER);
+	(** Мир: карта города (ObxCityMap.defPath; half > 0 — квадрат 2 * half м вокруг центра тяжести жилых зданий, 0 — весь город), город ObxCity в режиме «карта»
+		(cases заразных, ряды на days суток, житель без писем idleTicks часов выгружается), граф дорог ObxTraffic с пулом из cars
+		машин и часами с полуночи, поездки жителей через Travel. Хранилище жителей — ObxCity.SetStore до первого Open.
+		Пост: res = ok или код ObxCityMap / ActorVGrain / ObxTraffic. **)
+		VAR i, cx, cy: INTEGER; sx, sy, sw: LONGINT;
+	BEGIN
+		ready := FALSE; res := ok;
+		CMap.Load(CMap.defPath, res); IF res # CMap.ok THEN RETURN END;
+		offX := 0; offY := 0;
+		IF half > 0 THEN
+			sx := 0; sy := 0; sw := 0;
+			FOR i := 0 TO CMap.nb - 1 DO
+				IF CMap.bkind[i] = CMap.kRes THEN
+					sx := sx + LONG(CMap.bx[i]) * CMap.bcap[i]; sy := sy + LONG(CMap.by[i]) * CMap.bcap[i]; sw := sw + CMap.bcap[i]
+				END
+			END;
+			cx := SHORT(sx DIV sw); cy := SHORT(sy DIV sw);
+			offX := MAX(0, cx - half); offY := MAX(0, cy - half);
+			CMap.Crop(offX, offY, offX + 2 * half, offY + 2 * half)
+		END;
+		CMap.Build(sd, CMap.defGrid, CMap.defCell, CMap.defWorkShare, CMap.defSchoolShare, CMap.defGravA, cases, -2, res);
+		IF res # CMap.ok THEN RETURN END;
+		City.InitMap(sd, idleTicks, days, City.defR0, City.defHome, City.defWork, City.defSchool, res);
+		IF res # VG.ok THEN RETURN END;
+		T.InitExternal(cars, sd, res);
+		IF res # T.ok THEN RETURN END;
+		T.SetStart(0);
+		BuildGrid;
+		nPlaces := City.nplaces; NEW(nodeOf, nPlaces); FOR i := 0 TO nPlaces - 1 DO nodeOf[i] := -1 END;
+		nCars := cars; NEW(freeCars, cars); FOR i := 0 TO cars - 1 DO freeCars[i] := i END; nFree := cars;
+		tCap := 0; tFreeHead := -1; tWho := NIL; Grow;
+		NEW(queue, 1024); qHead := 0; qCount := 0;
+		FOR i := 0 TO 59 DO bucket[i] := -1 END;
+		inBuckets := 0; ordered := 0; arrived := 0; waited := 0; inFlight := 0; peakRoad := 0; hours := 0; skipped := 0;
+		City.travel := Hook; T.residents := Stats; T.driver := Advance; T.boundary := Boundary; hourOpen := FALSE;
+		ready := TRUE
+	END Open;
+
+	PROCEDURE Close*;
+	(** Жители снова приходят в место сразу (ObxCity.travel = NIL). **)
+	BEGIN
+		City.travel := NIL; T.residents := NIL; T.driver := NIL; T.boundary := NIL; ready := FALSE
+	END Close;
+
+	PROCEDURE RunTo* (last: INTEGER);
+	(** Часы города до часа last включительно. **)
+		VAR t: INTEGER;
+	BEGIN
+		FOR t := City.now + 1 TO last DO Hour(t) END
+	END RunTo;
+
+	PROCEDURE Hash* (): LONGINT;
+	(** Хеш мира: сверка жителей ObxCity (состояние, место, нога), состояние машин ObxTraffic, счётчики поездок. **)
+		VAR total, atPl, badPl: INTEGER; by: ARRAY 4 OF INTEGER; h: LONGINT;
+	BEGIN
+		City.Audit(total, by, h, atPl, badPl);
+		h := ((h MOD 4294967296) * 16777619 + T.Hash()) MOD 4294967296;
+		h := (h * 16777619 + ordered) MOD 4294967296;
+		RETURN (h * 16777619 + arrived) MOD 2147483648	(* < 2^31: SHORT без ловушки на i386 *)
+	END Hash;
+
+END ObxTrafficCity.
