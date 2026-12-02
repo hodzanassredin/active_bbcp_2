@@ -1,0 +1,118 @@
+MODULE Gl3dWin;
+(**
+	Окно SDL2 с контекстом OpenGL, ввод и время — всё на ОДНОЙ (главной) нити процесса: SDL требует создавать окно и
+	качать события на одной нити. Состояние модуля — одно окно. Выделений памяти на кадре нет (Poll, Key, Mouse, Swap, Now).
+	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
+**)
+
+	IMPORT SYSTEM, Sdl := Gl3dSdl, Log;
+
+	VAR
+		win: Sdl.Handle; ctx: Sdl.Handle;
+		width-, height-: INTEGER;
+		quit-: BOOLEAN;	(* закрыто окно или нажат Esc *)
+		keys: Sdl.Keys;
+		freq: LONGINT;
+		ev: Sdl.Event;
+		pressed-: INTEGER;	(* scancode последней клавиши, нажатой на этом Poll (0 — нет) *)
+
+	PROCEDURE SdlError;
+		VAR t: Sdl.Text; s: ARRAY 256 OF CHAR; i: INTEGER;
+	BEGIN
+		t := Sdl.GetError(); i := 0;
+		IF t # NIL THEN WHILE (i < 255) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END;
+		s[i] := 0X; Log.String("SDL: " + s); Log.Ln
+	END SdlError;
+
+	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
+		VAR r: INTEGER; t: ARRAY 128 OF SHORTCHAR;
+	BEGIN
+		t := SHORT(title$);
+		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlError; RETURN FALSE END;
+		r := Sdl.GL_SetAttribute(Sdl.GL_DOUBLEBUFFER, 1);
+		r := Sdl.GL_SetAttribute(Sdl.GL_DEPTH_SIZE, 24);
+		IF core THEN
+			r := Sdl.GL_SetAttribute(Sdl.GL_CONTEXT_MAJOR_VERSION, 3);
+			r := Sdl.GL_SetAttribute(Sdl.GL_CONTEXT_MINOR_VERSION, 3);
+			r := Sdl.GL_SetAttribute(Sdl.GL_CONTEXT_PROFILE_MASK, Sdl.GL_CONTEXT_PROFILE_CORE)
+		END;
+		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w, h,
+			Sdl.WINDOW_OPENGL + Sdl.WINDOW_SHOWN);
+		IF win = 0 THEN SdlError; Sdl.Quit; RETURN FALSE END;
+		ctx := Sdl.GL_CreateContext(win);
+		IF ctx = 0 THEN SdlError; Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE END;
+		r := Sdl.GL_MakeCurrent(win, ctx);
+		IF vsync THEN r := Sdl.GL_SetSwapInterval(1) ELSE r := Sdl.GL_SetSwapInterval(0) END;
+		Sdl.GL_GetDrawableSize(win, width, height);
+		freq := Sdl.GetPerformanceFrequency();
+		keys := Sdl.GetKeyboardState(0);
+		quit := FALSE;
+		RETURN TRUE
+	END Open;
+
+	PROCEDURE Close*;
+	BEGIN
+		IF ctx # 0 THEN Sdl.GL_DeleteContext(ctx); ctx := 0 END;
+		IF win # 0 THEN Sdl.DestroyWindow(win); win := 0; Sdl.Quit END
+	END Close;
+
+	PROCEDURE IsOpen* (): BOOLEAN;
+	BEGIN
+		RETURN win # 0
+	END IsOpen;
+
+	PROCEDURE Swap*;
+	BEGIN
+		Sdl.GL_SwapWindow(win)
+	END Swap;
+
+	PROCEDURE Poll*;
+	(** Выбрать события; quit — окно закрыто или Esc; pressed — scancode клавиши, нажатой за этот вызов. *)
+		VAR type, sc: INTEGER;
+	BEGIN
+		pressed := 0;
+		WHILE Sdl.PollEvent(ev) = 1 DO
+			SYSTEM.GET(SYSTEM.ADR(ev), type);
+			IF type = Sdl.EV_QUIT THEN quit := TRUE
+			ELSIF type = Sdl.EV_KEYDOWN THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 16, sc);	(* SDL_KeyboardEvent.keysym.scancode *)
+				IF sc = Sdl.SC_ESCAPE THEN quit := TRUE ELSE pressed := sc END
+			END
+		END
+	END Poll;
+
+	PROCEDURE Key* (scancode: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN keys[scancode] # 0
+	END Key;
+
+	PROCEDURE Mouse* (OUT dx, dy: INTEGER; OUT buttons: INTEGER);
+	(** Смещение мыши с прошлого вызова (в режиме Relative) и маска кнопок. *)
+	BEGIN
+		buttons := Sdl.GetRelativeMouseState(dx, dy)
+	END Mouse;
+
+	PROCEDURE Relative* (on: BOOLEAN);
+		VAR r: INTEGER;
+	BEGIN
+		IF on THEN r := Sdl.SetRelativeMouseMode(1) ELSE r := Sdl.SetRelativeMouseMode(0) END
+	END Relative;
+
+	PROCEDURE Ticks* (): LONGINT;
+	(** Счётчик высокого разрешения. *)
+	BEGIN
+		RETURN Sdl.GetPerformanceCounter()
+	END Ticks;
+
+	PROCEDURE Ms* (ticks: LONGINT): REAL;
+	(** Длительность ticks в миллисекундах. *)
+	BEGIN
+		RETURN 1000.0 * ticks / freq
+	END Ms;
+
+	PROCEDURE Delay* (ms: INTEGER);
+	BEGIN
+		Sdl.Delay(ms)
+	END Delay;
+
+END Gl3dWin.

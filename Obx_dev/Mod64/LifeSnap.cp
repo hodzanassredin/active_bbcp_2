@@ -79,7 +79,7 @@ MODULE Obx_devLifeSnap;
 		GetPar("STEPS", steps); IF steps = "" THEN steps := "0,300,1000" END;
 		side := GetInt("G", 16); k := GetInt("K", 6); per := GetInt("PER", 16); sd := GetInt("SEED", 1);
 		size := GetInt("SIZE", 800); IF size > maxSize THEN size := maxSize END;
-		ObxLife.Init(side, k, per, sd, side * side * 40 + 100000, res); ASSERT(res = 0, 100);
+		ObxLife.Init(side, k, per, sd, res); ASSERT(res = 0, 100);
 		n := ObxLife.Run(0);
 		i := 0; t := 0; t0 := Services.Ticks();
 		WHILE steps[i] # 0X DO

@@ -91,7 +91,7 @@ MODULE ObxCity;
 	район каждого жителя (shownState, shownDist), суточные ряды, часовые
 	ряды S, E, I, R из счётчиков районов. *)
 
-	IMPORT Console, Strings, ActorV, VG := ActorVGrain, VR := ActorVRemind, VW := ActorVWindow, Map := ObxCityMap;
+	IMPORT Console, Strings, Services, ActorV, VG := ActorVGrain, VR := ActorVRemind, VW := ActorVWindow, Map := ObxCityMap;
 
 	CONST
 		kHome* = 0; kWork* = 1; kSchool* = 2; kShop* = 3;	(** виды мест *)
@@ -102,6 +102,7 @@ MODULE ObxCity;
 		base = 40000000H;	(* ключ = номер мира * base + номер в мире *)
 		noMove = 1; noDisease = 2; noWindow = 1;	(* номера напоминаний жителя и района *)
 		hotSlack = 16;
+		finished = 0; more = 1; parked = 2;	(* итоги Piece *)
 
 		(** порчи — только для тестов *)
 		mutDropLeave* = 0;	(** уходя, житель не шлёт Leave прежнему месту *)
@@ -145,6 +146,11 @@ MODULE ObxCity;
 
 		Ints = POINTER TO ARRAY OF INTEGER;
 
+		(** Письмо дирижёру часов (Launch). *)
+		Beat = RECORD (ActorV.Msg) pad, pad2: INTEGER END;
+		(** Дирижёр часов: актор, который ведёт мир письмами, без вложенного ActorV.Run. *)
+		Conductor = RECORD (ActorV.State) pad: INTEGER END;
+
 		Sum = RECORD (ActorV.Visitor) END;
 		One = RECORD (ActorV.Visitor) END;
 		Look = RECORD (ActorV.Visitor) END;
@@ -155,6 +161,11 @@ MODULE ObxCity;
 		persons-, places-, districts-, reports-: VG.Kind;
 		mutations*: SET;
 		closed-: SET;	(** закрытые виды мест: kWork, kSchool *)
+		pendClosed: SET; hasPend: BOOLEAN;	(* Close во время Launch: вступает на границе часа *)
+		conductors: ActorV.Kind; conductor: ActorV.Ref;
+		conducting: BOOLEAN; launchLimit: INTEGER;
+		cPhase, cI, cN: INTEGER;	(* фаза часа дирижёра, место в рассылке, мест с заразными *)
+		runGen, postedGen: INTEGER;	(* поколение мира; поколение, для которого поставлена работа Post *)
 		store: VG.Store; remStore: VG.MemStore;
 		compactions-: INTEGER;	(** сжатий хранилища напоминаний *)
 		clock: Hours;
@@ -349,10 +360,19 @@ MODULE ObxCity;
 
 	PROCEDURE Close* (kinds: SET);
 	(** Закрыть виды мест (kWork, kSchool): житель, которому в день закрытия идти туда, остаётся дома.
-		Идущие уже там возвращаются по распорядку. Звать между часами. *)
+		Идущие уже там возвращаются по распорядку. Звать между часами; во время Launch закрытие вступает
+		в начале следующего часа (на границе мир затих: письма прошлого часа разобраны). *)
 	BEGIN
-		closed := kinds * {kWork, kSchool}
+		IF conducting THEN pendClosed := kinds * {kWork, kSchool}; hasPend := TRUE
+		ELSE closed := kinds * {kWork, kSchool}
+		END
 	END Close;
+
+	PROCEDURE Closing* (): SET;
+	(** Пост: закрытые виды мест с учётом закрытия, ждущего границы часа (Launch). *)
+	BEGIN
+		IF hasPend THEN RETURN pendClosed ELSE RETURN closed END
+	END Closing;
 
 	PROCEDURE Key (i: INTEGER): LONGINT;
 	BEGIN
@@ -687,12 +707,117 @@ MODULE ObxCity;
 		IF t MOD 24 = 23 THEN Tidy END
 	END Hour1;
 
+
+	(* --- часы письмами (Launch) -------------------------------------------------------- *)
+
+	PROCEDURE Resume;
+	(* Дирижёр — следующее письмо (из главного цикла, не из обработчика). *)
+		VAR b: Beat; ok: BOOLEAN;
+	BEGIN
+		b.pad := 0; b.pad2 := 0; ok := ActorV.Tell(conductor, b)
+	END Resume;
+
+	PROCEDURE FireWork;
+	(* Работа главного цикла (Services.Post): ActorVRemind.Fire звать можно только вне обработчика. *)
+		VAR n: INTEGER;
+	BEGIN
+		IF postedGen # runGen THEN RETURN END;	(* мир сменили (Init) *)
+		n := VR.Fire(-1); cPhase := 3; Resume
+	END FireWork;
+
+	PROCEDURE EndWork;
+	(* Итог часа — там же, где Hour1: выгрузка, счётчики районов, ряды, уборка хранилища. *)
+		VAR n, s, e, ii, r: INTEGER;
+	BEGIN
+		IF postedGen # runGen THEN RETURN END;
+		IF idle > 0 THEN n := VG.Tick(persons, -1) END;
+		Counts(s, e, ii, r);
+		serS[now] := s; serE[now] := e; serI[now] := ii; serR[now] := r;
+		IF now MOD 24 = 23 THEN Tidy END;
+		cPhase := 0; Resume
+	END EndWork;
+
+	PROCEDURE Piece (): INTEGER;
+	(* Следующий кусок часа — те же фазы, что у Hour1, но послать письма и уйти: разбор писем — дело
+	   исполнителя, дирижёр ждёт, пока мир затихнет (Receive); то, что звать можно только вне обработчика
+	   (Fire, Tick), — работа Services.Post, после неё дирижёру приходит письмо. Пост: finished — мир дошёл
+	   до launchLimit; more — письмо себе; parked — продолжит работа Post. *)
+		CONST chunk = 4096;
+		VAR i, n: INTEGER; b: Begin; m: Hour; tmp: Ints;
+	BEGIN
+		CASE cPhase OF
+		| 0:	(* начало часа *)
+			IF now + 1 > launchLimit THEN RETURN finished END;
+			IF hasPend THEN closed := pendClosed; hasPend := FALSE END;
+			clock.t := now + 1; now := now + 1;
+			cI := 0; IF now = 0 THEN cPhase := 1 ELSE cPhase := 2 END
+		| 1:	(* житель получает Begin (только час 0) *)
+			b.a := 0; b.b := 0; n := cI + chunk; IF n > pop THEN n := pop END;
+			FOR i := cI TO n - 1 DO Send(persons, i, b) END;
+			cI := n; IF n >= pop THEN cPhase := 2 END
+		| 2:	(* напоминания *)
+			postedGen := runGen; Services.Post(FireWork); RETURN parked
+		| 3:	(* места с заразными: очередь часа *)
+			tmp := hotCur; hotCur := hotNext; hotNext := tmp;
+			cN := hotN; hotN := 0; cI := 0; cPhase := 4
+		| 4:	(* Hour местам *)
+			m.t := now; m.pad := 0; n := cI + chunk; IF n > cN THEN n := cN END;
+			FOR i := cI TO n - 1 DO Send(places, hotCur[i], m) END;
+			cI := n; IF n >= cN THEN cPhase := 5 END
+		| 5:	(* итог часа *)
+			postedGen := runGen; Services.Post(EndWork); RETURN parked
+		END;
+		RETURN more
+	END Piece;
+
+	PROCEDURE (VAR c: Conductor) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR ok: BOOLEAN; p: INTEGER;
+	BEGIN
+		WITH m: Beat DO
+			(* Остальные акторы с письмами идут раньше дирижёра: он снова в хвосте очереди, пока мир не затих. *)
+			IF ActorV.Ready() > 0 THEN ok := ActorV.Tell(self, m)
+			ELSE
+				p := Piece();
+				IF p = more THEN ok := ActorV.Tell(self, m)
+				ELSIF p = finished THEN conducting := FALSE
+				END
+			END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE Launch* (limit: INTEGER);
+	(** Как Run, но часы идут письмами дирижёра в исполнителе ActorV (Attach или Run вызывающего), без
+		вложенного ActorV.Run: можно звать из Receive и из окна, где разбор писем делает главный цикл.
+		Возвращает сразу; Idle — когда мир дошёл до часа limit. Повторный вызов поднимает limit.
+		Fire и Tick напоминаний и выгрузки звать нельзя из обработчика: эти куски идут работой Services.Post
+		(главный цикл, вне Run). Пред: мир создан Init — 20; limit < days * 24 — 21; блокирующий Run не звать,
+		пока не Idle — 22. *)
+		VAR b: Beat; c: Conductor; r: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
+	BEGIN
+		ASSERT((now >= -1) & (clock # NIL), 20); ASSERT(limit < days * 24, 21);
+		IF limit > launchLimit THEN launchLimit := limit END;
+		IF ~conducting THEN
+			IF conductors = NIL THEN
+				ActorV.RegisterKind(c, conductors, r); ASSERT(r = ActorV.ok, 22); ActorV.RegisterMsg(b, r); ASSERT(r = ActorV.ok, 22)
+			END;
+			IF ~ActorV.Alive(conductor) THEN ActorV.Clear(none); ok := ActorV.Spawn(conductors, none, conductor); ASSERT(ok, 22) END;
+			conducting := TRUE; b.pad := 0; b.pad2 := 0; ok := ActorV.Tell(conductor, b)
+		END
+	END Launch;
+
+	PROCEDURE Idle* (): BOOLEAN;
+	(** Пост: Launch не идёт (мир стоит на границе часа). *)
+	BEGIN
+		RETURN ~conducting
+	END Idle;
+
 	PROCEDURE Run* (limit: INTEGER): INTEGER;
 	(** Мир идёт часами до часа limit включительно (мир не начат — с часа 0; limit < текущего часа — ничего).
-		Пред: мир создан Init; 0 <= limit < days * 24 — 20. Пост: писем разобрано. *)
+		Пред: мир создан Init; 0 <= limit < days * 24 — 20; Launch не идёт — 21. Пост: писем разобрано. *)
 		VAR t: INTEGER; d0: LONGINT;
 	BEGIN
-		ASSERT((limit >= 0) & (limit < days * 24), 20);
+		ASSERT((limit >= 0) & (limit < days * 24), 20); ASSERT(~conducting, 21);
 		d0 := delivered;
 		FOR t := now + 1 TO limit DO Hour1(t) END;
 		RETURN SHORT(delivered - d0)
@@ -728,12 +853,13 @@ MODULE ObxCity;
 
 	PROCEDURE Open (caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
 	(* Общая часть Init и InitMap: массивы мира, виды акторов, часы и хранилище напоминаний. *)
-		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; r: INTEGER;
+		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; r: INTEGER; ok0: BOOLEAN;
 	BEGIN
 		res := VG.ok;
 		INC(gen);
 		cases := caseCount; idle := idleTicks; days := dayCount; now := -1;
-		closed := {};
+		closed := {}; hasPend := FALSE; conducting := FALSE; launchLimit := -1; cPhase := 0; INC(runGen);
+		IF ActorV.Alive(conductor) THEN ok0 := ActorV.Stop(conductor) END;	(* дирижёр прежнего мира *)
 		NEW(hotA, nplaces + hotSlack); NEW(hotB, nplaces + hotSlack);
 		hotCur := hotA; hotNext := hotB; hotN := 0;
 		NEW(shownState, pop); NEW(shownDist, pop);

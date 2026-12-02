@@ -1,9 +1,14 @@
 MODULE ObxLifeView;
 (** Окно Particle Life: мир ObxLife (виртуальные акторы — клетки поля)
 	считается в процессе окна, раз в кадр окно рисует снимок положений
-	частиц цветом вида. На кадр уходит не больше 25 мс счёта (столько
-	шагов, сколько успеет); в строке состояния — номер шага, шагов в
-	секунду и число частиц, которое не должно меняться.
+	частиц цветом вида. Кадр — актор ActorV и его таймер: письмо «Кадр»
+	приходит через frameMs мс (ActorV.After), актор, если мир замер на
+	шаге, снимает снимок, заказывает клеткам следующий шаг (ObxLife.Launch)
+	и перерисовывает окно; считают клетки в том же исполнителе ActorV
+	порциями по несколько мс между событиями GTK (ADR 0069), своих
+	действий Services и правок Loop.quantum у окна нет. В строке
+	состояния — номер шага, шагов в секунду и число частиц, которое не
+	должно меняться.
 
 	Команды:
 		ObxLifeView.Start	мир 12 x 12 клеток, 5 видов, 24 частицы на клетку, зерно 2 (клетки с оболочкой);
@@ -13,18 +18,18 @@ MODULE ObxLifeView;
 	Параметры командной строки BlackBox: --G клеток по стороне, --K видов,
 	--PER частиц на клетку, --SEED зерно — для команды Start. *)
 
-	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ObxLife;
+	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ActorV, ObxLife;
 
 	CONST
-		budgetMs = 25;	(* счёта на кадр *)
-		frameMs = 15;	(* пауза между кадрами *)
+		frameMs = 16;	(* между кадрами: около 60 в секунду *)
 
 	TYPE
 		View = POINTER TO RECORD (Views.View) END;
-		Timer = POINTER TO RECORD (Services.Action) END;
+		Beat = RECORD (ActorV.Msg) chain, pad: INTEGER END;	(* письмо «Кадр»; chain — поколение цепочки кадров *)
+		Painter = RECORD (ActorV.State) pad: INTEGER END;
 
 	VAR
-		view: View; timer: Timer; timerOn: BOOLEAN;
+		view: View; kind: ActorV.Kind; painter: ActorV.Ref; chain: INTEGER;
 		running: BOOLEAN;
 		g, k, per, seed: INTEGER;
 		step-: INTEGER;	(** номер шага мира *)
@@ -69,29 +74,48 @@ MODULE ObxLifeView;
 		END
 	END HandlePropMsg;
 
-	PROCEDURE Frame;
-	(* Счёт на отведённое время и новый снимок. *)
-		VAR t0, now: LONGINT; n, o, lo, hi: INTEGER; by: ARRAY ObxLife.maxK OF LONGINT; h1, h2: LONGINT;
+	PROCEDURE Tick (IN self: ActorV.Ref);
+	(* Кадр: мир замер на шаге — снимок и заказ следующего шага; потом окно и следующий кадр. *)
+		VAR now: LONGINT; o, lo, hi, id: INTEGER; by: ARRAY ObxLife.maxK OF LONGINT; h1, h2: LONGINT;
+			fresh, ok: BOOLEAN; b: Beat;
 	BEGIN
-		t0 := Services.Ticks();
-		REPEAT
-			INC(step); n := ObxLife.Run(step); now := Services.Ticks()
-		UNTIL now - t0 >= budgetMs;
-		ObxLife.Audit(total, by, h1, h2, o, lo, hi);
-		IF now - rateAt >= 1000 THEN
-			rate := SHORT((step - rateStep) * 1000 DIV (now - rateAt)); rateAt := now; rateStep := step
-		END
-	END Frame;
-
-	PROCEDURE (t: Timer) Do;
-	BEGIN
-		IF running THEN Frame END;
+		fresh := FALSE;
+		IF running & (ActorV.Ready() = 0) THEN
+			ObxLife.Audit(total, by, h1, h2, o, lo, hi);
+			step := lo; now := Services.Ticks();
+			IF now - rateAt >= 1000 THEN
+				rate := SHORT((step - rateStep) * 1000 DIV (now - rateAt)); rateAt := now; rateStep := step
+			END;
+			ObxLife.Launch(step + 1); fresh := TRUE
+		END;
 		IF (view # NIL) & (view.context # NIL) THEN
-			Views.Update(view, Views.keepFrames);
-			Services.DoLater(t, Services.Ticks() + frameMs)
-		ELSE timerOn := FALSE; running := FALSE
+			IF fresh THEN Views.Update(view, Views.keepFrames) END;
+			b.chain := chain; b.pad := 0; ok := ActorV.After(self, frameMs, b, id)
+		ELSE running := FALSE
 		END
-	END Do;
+	END Tick;
+
+	PROCEDURE (VAR s: Painter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+		WITH m: Beat DO
+			IF m.chain = chain THEN Tick(self) END	(* письмо прежней цепочки (Start заново) гаснет *)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE StartChain;
+	(* Одна цепочка кадров: новое поколение, прежняя гаснет на ближайшем письме. *)
+		VAR b: Beat; id, res: INTEGER; ok: BOOLEAN; none: ActorV.Ref; s: Painter;
+	BEGIN
+		IF kind = NIL THEN
+			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
+			ActorV.RegisterMsg(b, res); ASSERT(res = ActorV.ok, 101)
+		END;
+		IF ~ActorV.Alive(painter) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, painter); ASSERT(ok, 102) END;
+		INC(chain); b.chain := chain; b.pad := 0;
+		ActorV.Attach;
+		ok := ActorV.After(painter, frameMs, b, id)
+	END StartChain;
 
 	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
 		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
@@ -104,12 +128,12 @@ MODULE ObxLifeView;
 	PROCEDURE Create;
 		VAR res, n: INTEGER;
 	BEGIN
-		ObxLife.Init(g, k, per, seed, g * g * 16 * per + 4096, res); ASSERT(res = 0, 100);
+		ObxLife.Init(g, k, per, seed, res); ASSERT(res = 0, 100);
 		n := ObxLife.Run(0); step := 0; rate := 0; rateAt := Services.Ticks(); rateStep := 0;
 		ObxLife.Snapshot; total := ObxLife.snapN;
 		running := TRUE;
 		IF (view = NIL) OR (view.context = NIL) THEN NEW(view); Views.OpenAux(view, "ObxLife") END;
-		IF ~timerOn THEN NEW(timer); timerOn := TRUE; Services.DoLater(timer, Services.Ticks() + frameMs) END
+		StartChain
 	END Create;
 
 	PROCEDURE Start*;

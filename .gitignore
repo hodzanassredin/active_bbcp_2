@@ -7,3 +7,6 @@ OLD/
 .work/
 __pycache__/
 *.pyc
+# Привязки Gl3d написаны заново (docs/gl3d.md); сторонние пакеты Paket «Ogl» и «Sdl2» в репозиторий не кладём
+/Ogl/
+/Sdl2/

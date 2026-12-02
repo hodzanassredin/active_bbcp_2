@@ -15,12 +15,16 @@ MODULE Obx_devCityGui;
 
 	CONST
 		needHours = 48; moreHours = 72; needFrames = 10; limitMs = 240000;
+		windowMs = 5000;	(* окно замера кадров/с *)
+		minFpsX10 = 350;	(* порог: 35 кадров/с (после ADR 0069 исполнитель держит около 60) *)
+		minFpsMapX10 = 80;	(* карта: 325 тысяч жителей и до 12 тысяч точек на кадр, около 12 кадров/с; порог 8 *)
 
 	TYPE
 		Script = POINTER TO RECORD (Services.Action) END;
 
 	VAR
-		since: LONGINT; first: INTEGER; phase: INTEGER; closedAt, schoolBefore: LONGINT;
+		minFps: INTEGER; since: LONGINT; first: INTEGER; phase: INTEGER; closedAt, schoolBefore: LONGINT;
+		t0: LONGINT; frames0: INTEGER;
 
 	PROCEDURE Say (IN what: ARRAY OF CHAR; x: LONGINT);
 		VAR d: ARRAY 24 OF CHAR;
@@ -29,12 +33,18 @@ MODULE Obx_devCityGui;
 	END Say;
 
 	PROCEDURE Finish (ok: BOOLEAN; IN why: ARRAY OF CHAR);
-		VAR res: INTEGER;
+		VAR res, fps: INTEGER; now: LONGINT;
 	BEGIN
+		now := Services.Ticks();
+		IF t0 # 0 THEN fps := (ObxCityView.frames - frames0) * 10000 DIV SHORT(now - t0) ELSE fps := 0 END;
 		Say("hours", ObxCityView.hour); Say("frames", ObxCityView.frames); Say("residents", ObxCityView.total);
+		Say("fps_x10", fps);
 		Say("school_arrivals_after_closing", ObxCity.arrivals[ObxCity.kSchool] - schoolBefore);
 		Dialog.Call("ObxCityView.Stop", "", res);
-		IF ok THEN Console.WriteStr("ObxCityGui: ok=1") ELSE Console.WriteStr("ObxCityGui: ok=0 " + why) END;
+		IF ok & (fps < minFps) THEN Console.WriteStr("ObxCityGui: ok=0 slow"); ok := FALSE
+		ELSIF ok THEN Console.WriteStr("ObxCityGui: ok=1")
+		ELSE Console.WriteStr("ObxCityGui: ok=0 " + why)
+		END;
 		Console.WriteLn;
 		IF ok THEN Kernel.Quit(0) ELSE Kernel.Quit(1) END
 	END Finish;
@@ -44,16 +54,22 @@ MODULE Obx_devCityGui;
 	BEGIN
 		now := Services.Ticks();
 		IF first = 0 THEN first := ObxCityView.total END;
+		IF (t0 = 0) & (ObxCityView.frames >= needFrames) THEN t0 := now; frames0 := ObxCityView.frames END;
 		IF now - since > limitMs THEN Finish(FALSE, "timeout")
 		ELSIF phase = 0 THEN
 			IF (ObxCityView.hour >= needHours) & (ObxCityView.frames >= needFrames) THEN
-				schoolBefore := ObxCity.arrivals[ObxCity.kSchool];
-				IF schoolBefore = 0 THEN Finish(FALSE, "nobody went to school") END;
+				IF ObxCity.arrivals[ObxCity.kSchool] = 0 THEN Finish(FALSE, "nobody went to school") END;
 				Dialog.Call("ObxCityView.CloseSchools", "", res);
-				closedAt := ObxCityView.hour; phase := 1
+				phase := 1
 			END;
 			Services.DoLater(a, now + 100)
-		ELSIF ObxCityView.hour >= closedAt + moreHours THEN
+		ELSIF phase = 1 THEN
+			(* Закрытие вступает на границе часа (Launch): отсчёт приходов — с этого часа. *)
+			IF ObxCity.kSchool IN ObxCity.closed THEN
+				schoolBefore := ObxCity.arrivals[ObxCity.kSchool]; closedAt := ObxCityView.hour; phase := 2
+			END;
+			Services.DoLater(a, now + 100)
+		ELSIF (ObxCityView.hour >= closedAt + moreHours) & (now - t0 >= windowMs) THEN
 			IF ~(ObxCity.kSchool IN ObxCity.closed) THEN Finish(FALSE, "schools not closed")
 			ELSIF ObxCity.arrivals[ObxCity.kSchool] # schoolBefore THEN Finish(FALSE, "arrivals at closed schools")
 			ELSIF ObxCityView.total # first THEN Finish(FALSE, "residents lost")
@@ -63,23 +79,23 @@ MODULE Obx_devCityGui;
 		END
 	END Do;
 
-	PROCEDURE Go (IN start: ARRAY OF CHAR);
+	PROCEDURE Go (IN start: ARRAY OF CHAR; fpsLimit: INTEGER);
 		VAR a: Script; res: INTEGER;
 	BEGIN
 		Dialog.Call(start, "", res);
 		IF res # 0 THEN Console.WriteStr("ObxCityGui: ok=0 command failed"); Console.WriteLn; Kernel.Quit(1) END;
-		since := Services.Ticks(); first := 0; phase := 0;
+		minFps := fpsLimit; since := Services.Ticks(); first := 0; phase := 0; t0 := 0;
 		NEW(a); Services.DoLater(a, Services.Ticks() + 100)
 	END Go;
 
 	PROCEDURE Run*;
 	BEGIN
-		Go("ObxCityView.Start")
+		Go("ObxCityView.Start", minFpsX10)
 	END Run;
 
 	PROCEDURE RunMap*;
 	BEGIN
-		Go("ObxCityView.StartMap")
+		Go("ObxCityView.StartMap", minFpsMapX10)
 	END RunMap;
 
 END Obx_devCityGui.

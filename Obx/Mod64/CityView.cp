@@ -6,8 +6,11 @@ MODULE ObxCityView;
 	вспышки район снова тёмный; точки — выборка жителей там, где
 	они сейчас: днём они стягиваются в районы работы и школ, ночью возвращаются
 	домой; цвет точки — состояние (зелёный S, жёлтый E, красный I, синий R).
-	На кадр уходит не больше 25 мс счёта (столько модельных часов, сколько
-	успеет); сверху — сутки и час, число жителей и болеющих сейчас, закрыты ли
+	Кадр — актор ActorV и его таймер (ActorV.After, 16 мс): каждый кадр актор,
+	если мир стоит на границе часа, заказывает следующий час (ObxCity.Launch),
+	читает счётчики и перерисовывает окно; считают дирижёр часов и акторы мира в
+	том же исполнителе ActorV порциями по несколько мс между событиями GTK
+	(ADR 0069), своих действий Services и правок Loop.quantum у окна нет; сверху — сутки и час, число жителей и болеющих сейчас, закрыты ли
 	школы и работы, и легенда цветов S, E, I, R; под картой — подпись цвета
 	района, у осей графика — «сутки» и «% жителей».
 
@@ -30,21 +33,21 @@ MODULE ObxCityView;
 	внизу карты — атрибуция «© OpenStreetMap contributors, ODbL». Кривая и
 	легенда — как в синтетическом городе. *)
 
-	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ObxCity, Map := ObxCityMap;
+	IMPORT Dialog, Strings, Views, Ports, Properties, Fonts, ActorV, ObxCity, Map := ObxCityMap;
 
 	CONST
-		budgetMs = 25;	(* счёта на кадр *)
-		frameMs = 15;	(* пауза между кадрами *)
+		frameMs = 16;	(* между кадрами: около 60 в секунду *)
 		maxDots = 6000;	(* точек жителей на карте *)
 		heatSynth = 300; heatMap = 100;	(* доля болеющих сейчас в тысячных, при которой район красный до предела *)
 		maxMapDots = 9000;	(* точек зданий на карте *)
 
 	TYPE
 		View = POINTER TO RECORD (Views.View) END;
-		Timer = POINTER TO RECORD (Services.Action) END;
+		Beat = RECORD (ActorV.Msg) chain, pad: INTEGER END;	(* письмо «Кадр»; chain — поколение цепочки кадров *)
+		Painter = RECORD (ActorV.State) pad: INTEGER END;
 
 	VAR
-		view: View; timer: Timer; timerOn: BOOLEAN;
+		view: View; kind: ActorV.Kind; painter: ActorV.Ref; chain: INTEGER;
 		running: BOOLEAN;
 		side, pd, seed, cases, days: INTEGER;
 		hour-: INTEGER;	(** модельный час мира *)
@@ -237,29 +240,45 @@ MODULE ObxCityView;
 		END
 	END HandlePropMsg;
 
-	PROCEDURE Frame;
-	(* Счёт на отведённое время. *)
-		VAR t0, now: LONGINT; n, s, e, i, r: INTEGER;
+	PROCEDURE Tick (IN self: ActorV.Ref);
+	(* Кадр: если мир стоит на границе часа — заказать следующий час (ObxCity.Launch; считают дирижёр и
+	   акторы мира в исполнителе между событиями GTK), прочитать счётчики, перерисовать окно, заказать кадр. *)
+		VAR s, e, i, r, id: INTEGER; b: Beat; ok: BOOLEAN;
 	BEGIN
-		t0 := Services.Ticks();
-		REPEAT
-			IF ObxCity.now + 1 < days * 24 THEN n := ObxCity.Run(ObxCity.now + 1) ELSE running := FALSE END;
-			now := Services.Ticks()
-		UNTIL ~running OR (now - t0 >= budgetMs);
+		IF running & ObxCity.Idle() THEN
+			IF ObxCity.now + 1 < days * 24 THEN ObxCity.Launch(ObxCity.now + 1) ELSE running := FALSE END
+		END;
 		hour := ObxCity.now;
 		ObxCity.Counts(s, e, i, r);
-		infected := e + i; total := s + e + i + r
-	END Frame;
-
-	PROCEDURE (t: Timer) Do;
-	BEGIN
-		IF running THEN Frame END;
+		infected := e + i; total := s + e + i + r;
 		IF (view # NIL) & (view.context # NIL) THEN
 			Views.Update(view, Views.keepFrames);
-			Services.DoLater(t, Services.Ticks() + frameMs)
-		ELSE timerOn := FALSE; running := FALSE
+			b.chain := chain; b.pad := 0; ok := ActorV.After(self, frameMs, b, id)
+		ELSE running := FALSE
 		END
-	END Do;
+	END Tick;
+
+	PROCEDURE (VAR s: Painter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+		WITH m: Beat DO
+			IF m.chain = chain THEN Tick(self) END	(* письмо прежней цепочки (Start заново) гаснет *)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE StartChain;
+	(* Одна цепочка кадров: новое поколение, прежняя гаснет на ближайшем письме. *)
+		VAR b: Beat; id, res: INTEGER; ok: BOOLEAN; none: ActorV.Ref; s: Painter;
+	BEGIN
+		IF kind = NIL THEN
+			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
+			ActorV.RegisterMsg(b, res); ASSERT(res = ActorV.ok, 101)
+		END;
+		IF ~ActorV.Alive(painter) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, painter); ASSERT(ok, 102) END;
+		INC(chain); b.chain := chain; b.pad := 0;
+		ActorV.Attach;
+		ok := ActorV.After(painter, frameMs, b, id)
+	END StartChain;
 
 	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
 		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
@@ -283,7 +302,7 @@ MODULE ObxCityView;
 		n := ObxCity.Run(0); hour := 0; frames := 0;
 		running := TRUE;
 		IF (view = NIL) OR (view.context = NIL) THEN NEW(view); Views.OpenAux(view, "ObxCity") END;
-		IF ~timerOn THEN NEW(timer); timerOn := TRUE; Services.DoLater(timer, Services.Ticks() + frameMs) END
+		StartChain
 	END Start;
 
 	PROCEDURE StartMap*;
@@ -298,7 +317,7 @@ MODULE ObxCityView;
 		n := ObxCity.Run(0); hour := 0; frames := 0;
 		running := TRUE;
 		IF (view = NIL) OR (view.context = NIL) THEN NEW(view); Views.OpenAux(view, "ObxCity") END;
-		IF ~timerOn THEN NEW(timer); timerOn := TRUE; Services.DoLater(timer, Services.Ticks() + frameMs) END
+		StartChain
 	END StartMap;
 
 	PROCEDURE Stop*;
@@ -309,13 +328,13 @@ MODULE ObxCityView;
 	PROCEDURE CloseSchools*;
 	(** Школы закрыты: школьники остаются дома. *)
 	BEGIN
-		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.closed + {ObxCity.kSchool}) END
+		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.Closing() + {ObxCity.kSchool}) END
 	END CloseSchools;
 
 	PROCEDURE CloseWork*;
 	(** Работы закрыты: работающие остаются дома. *)
 	BEGIN
-		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.closed + {ObxCity.kWork}) END
+		IF ObxCity.now >= 0 THEN ObxCity.Close(ObxCity.Closing() + {ObxCity.kWork}) END
 	END CloseWork;
 
 	PROCEDURE OpenAll*;

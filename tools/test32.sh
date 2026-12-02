@@ -45,6 +45,7 @@ Dev_devOpenArr||180
 Dev_devPtrInit|proc|180
 Dev_devPushInt||180
 Dev_devCCallVar||180
+Dev_devCFloat||180
 System_devCoTests|proc|300
 System_devUnloadGuard|proc|300
 Async_devStm|proc|300
@@ -61,7 +62,7 @@ Kv_devTasks|proc|300'
 # Модули, общие с tools/test.sh: пометки, таймаут и зависимости для
 # компиляции берутся из tools/tests.txt (столбцы 2–4), чтобы списки двух
 # миров не расходились. Порядок — как здесь.
-SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
+SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread System_devThreadHeap Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
 Crypto_devCiphers Crypto_devGcm Crypto_devBigNumbers Crypto_devDH Crypto_devRSA
 Crypto_devX25519 Crypto_devX509 Crypto_devPKCS1 Crypto_devTLS13 Crypto_devPRF
 Crypto_devEC Crypto_devECDSA Crypto_devChaCha20 Crypto_devEd25519 Crypto_devPSS
@@ -97,12 +98,12 @@ done
 # компутонов (компилируются с фильтром Mod64, см. compile_dev32); строки
 # манифеста — из tools/tests.txt.
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
-ObxLife Obx_devLife ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
+ObxLife Obx_devLife Obx_devLifeFile ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
 System_devUnloadCode System_devUnload
 Async_devStacks Async_devBench"
-for m in Obx_devEvents Obx_devCluster Obx_devLife Obx_devCity Obx_devCityFile Obx_devCityMap Async_devWorkers Async_devComputons \
+for m in Obx_devEvents Obx_devCluster Obx_devLife Obx_devLifeFile Obx_devCity Obx_devCityFile Obx_devCityMap Async_devWorkers Async_devComputons \
 		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
 		System_devUnload Async_devBench; do
 	MANIFEST="$MANIFEST
@@ -138,7 +139,7 @@ compile_dev32() {
 			System_devSupport System_devCRaw System_devCo \
 			System_devBasic System_devGcStack System_devTrapStack \
 			System_devCoTests System_devTasks \
-			Lin_devFiles Dev_devOpenArr Dev_devPtrInit Dev_devPushInt Dev_devCCallVar \
+			Lin_devFiles Dev_devOpenArr Dev_devPtrInit Dev_devPushInt Dev_devCCallVar Dev_devCFloat \
 			System_devUnloadGuardCode System_devUnloadGuard \
 			AsyncProto AsyncSelect AsyncChan Async_devStm \
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \

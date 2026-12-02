@@ -12,6 +12,8 @@ System_devStackDirs|proc|600|
 System_devSchedTrap|proc|300|
 # Главная нить ОС: NEW и сборка на рабочей нити — трап, трап рабочей нити — её обработчику (ADR 0047).
 System_devWorkerThread|proc|300|
+# Куча для рабочих нитей ОС: реестр нитей, замок, остановка мира, стеки задач (ADR 0065).
+System_devThreadHeap|proc|900|
 # Заворот умножения LONGINT (Int64: System/Mod i386, System/Mod64 amd64).
 System_devInt64||180|Int64
 Unit_devMain||180|Unit_devProbe Unit_devBadSetup Unit_devCyr
@@ -20,9 +22,11 @@ Check_devMain|proc|600|CheckMath64 CheckRealFormat64 CheckCCallAlias
 Dev_devOpenArr||180|
 # Обнуление локальных указателей при входе (и указателей, и OUT-параметров).
 Dev_devPtrInit|proc|180|
-# Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10).
+# Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10),
+# вещественные аргументы [ccall] — SHORTREAL, девятый и далее, вариадические (А11).
 Dev_devPushInt||180|
 Dev_devCCallVar||180|
+Dev_devCFloat||180|
 # Конвертер справки .md → .odc: атрибуты разметки, ссылки, запись и чтение .odc.
 Dev_devOdcTest||180|Dev_devOdc
 # .odc консольного Documents открывается StdDocuments — так его читает окно Help.
@@ -114,8 +118,10 @@ Async_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent
 Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5
 # Счёт и координатор ObxCluster: границы Fits, снимок 128 номеров, повтор операции.
 Obx_devCluster||180|ObxCluster ActorCore
-# Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; порчи LIFE_MUT.
+# Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; выгрузка клеток в MemStore (в покое и посреди счёта) не меняет итог; порчи LIFE_MUT.
 Obx_devLife|proc|300|ActorV ActorVGrain ObxLife
+# Клетки ObxLife в FileStore: выгрузка и подъём каждые 3 шага, хеш равен золотому (без выгрузки).
+Obx_devLifeFile|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal ObxLife
 # Город и эпидемия ObxCity на виртуальных акторах (жители, места, районы, напоминания ActorVRemind, окна ActorVWindow): число жителей и S + E + I + R постоянны каждый час, детерминизм по зерну, равенство простому последовательному счёту, выгрузка жителей итог не меняет, закрытие школ и работ, кривая SIR, хеш одинаков на i386 и amd64, час без выделений; порчи CITY_MUT.
 Obx_devCity|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCity
 # Жители ObxCity в FileStore (выгрузка на каждом часу): хеш тот же, что без выгрузки.
