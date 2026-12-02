@@ -54,7 +54,15 @@ MODULE Gl3dTrafficGui;
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
-		View.Close; IF T.residents # NIL THEN TC.Close; City.Close({}) END;
+		IF T.residents # NIL THEN
+			IF measure THEN
+				s := "Gl3dTrafficGui: Residents, часов "; Num(TC.hours, s); s := s + ", поездок заказано "; Num(TC.ordered, s);
+				s := s + ", приехало "; Num(TC.arrived, s); s := s + ", в пути "; Num(TC.inFlight, s);
+				Console.WriteStr(s); Console.WriteLn
+			END;
+			TC.Close; City.Close({})
+		END;
+		View.Close;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
@@ -98,21 +106,24 @@ MODULE Gl3dTrafficGui;
 		RETURN x
 	END GetInt;
 
-	PROCEDURE Start (meas, residents: BOOLEAN);
+	PROCEDURE Start (meas, residents: BOOLEAN; level: INTEGER);
 		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		measure := meas; frames := 0; slow := 0; worst := 0;
 		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
 		IF residents THEN
 			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
-			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98)
+			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98);
+			IF meas THEN TC.Prepare(8, 8)	(* 07:59:58: через 2 с модельного граница часа и утренние поездки *)
+			ELSIF GetInt("START", 7) > 0 THEN TC.Prepare(GetInt("START", 7), 0)
+			END
 		ELSE T.Init(cars, 1, res); ASSERT(res = 0, 99)
 		END;
 		IF ~View.Open("Gl3dTraffic (GUI)", TRUE) THEN
-			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
+			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL (драйвер GL не создаёт контекст? запуск через tools/traffic-gui.sh берёт программный Mesa)"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
 		END;
-		IF meas THEN View.SetView(FALSE); View.SetSpeed(3) ELSE View.Sound END;
+		IF meas THEN View.SetView(FALSE); View.SetSpeed(level) ELSE View.Sound END;
 		IF kind = NIL THEN
 			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
 			ActorV.RegisterMsg(f, res); ASSERT(res = ActorV.ok, 101)
@@ -124,9 +135,10 @@ MODULE Gl3dTrafficGui;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 
-	PROCEDURE Run*; BEGIN Start(FALSE, FALSE) END Run;
-	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE) END Residents;
-	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE) END Fast60;
-	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE) END FastResidents;
+	PROCEDURE Run*; BEGIN Start(FALSE, FALSE, 1) END Run;
+	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE, 1) END Residents;
+	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE, 3) END Fast60;
+	PROCEDURE FastPace*; BEGIN Start(TRUE, FALSE, 1) END FastPace;	(* x1: за 8 с реального 8 +- 0,5 с модельного, шагов мира 4/с *)
+	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE, 3) END FastResidents;
 
 END Gl3dTrafficGui.

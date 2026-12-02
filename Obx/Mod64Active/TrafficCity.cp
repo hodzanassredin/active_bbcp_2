@@ -36,7 +36,7 @@ MODULE ObxTrafficCity;
 		ordered-, arrived-, waited-, inFlight-, peakRoad-, hours-, skipped-: INTEGER;
 		(** заказано поездок; приехало; ждали свободной машины; в пути сейчас; наибольшее число машин на дорогах в конце минуты;
 			часов проведено; часов пропущено целиком (дорога пуста) **)
-		ready, hourOpen: BOOLEAN;
+		ready, hourOpen: BOOLEAN; openHour: INTEGER;
 
 	(* --- ближайший перекрёсток --------------------------------------------------------------- *)
 
@@ -242,10 +242,36 @@ MODULE ObxTrafficCity;
 		END
 	END Boundary;
 
-	PROCEDURE Advance*;
-	(** Один шаг мира для окна (асинхронно, T.Launch). Пред: T.Idle(). **)
+	PROCEDURE DrainSoft;
+	(* Прибытия без разбора писем: из обработчика ActorV.Run звать нельзя, письма Done разберёт исполнитель. *)
+		VAR car, who: INTEGER;
 	BEGIN
-		Boundary; T.Launch
+		WHILE T.NextArrival(car, who) DO
+			freeCars[nFree] := car; INC(nFree);
+			City.Arrived(who); INC(arrived); DEC(inFlight)
+		END
+	END DrainSoft;
+
+	PROCEDURE Advance* (): BOOLEAN;
+	(** Один шаг мира для окна (письмами, T.Launch; из обработчика кадра, без вложенного ActorV.Run). Граница часа идёт письмами дирижёра
+		города (City.FinishHour и StartHour): пока он работает, шаг не заказывается (FALSE), часы мира стоят. Граница минуты:
+		прибытия, заказы, свободные машины. Пред: T.Idle(). Пост: TRUE — шаг заказан. **)
+		VAR k, h, m: INTEGER;
+	BEGIN
+		ASSERT(ready, 20);
+		IF City.Busy() THEN RETURN FALSE END;
+		k := T.tick;
+		IF k MOD minTicks = 0 THEN
+			h := k DIV hourTicks; m := (k MOD hourTicks) DIV minTicks;
+			IF (m = 0) & (h < City.days * 24) THEN
+				IF hourOpen & (openHour # h) THEN City.FinishHour; hourOpen := FALSE; INC(hours); RETURN FALSE
+				ELSIF ~hourOpen THEN City.StartHour(h); hourOpen := TRUE; openHour := h; RETURN FALSE
+				END
+			END;
+			DrainSoft; Dispatch(m); Assign
+		END;
+		T.Launch;
+		RETURN TRUE
 	END Advance;
 
 	PROCEDURE Open* (sd, cases, cars, idleTicks, days, half: INTEGER; OUT res: INTEGER);
@@ -299,6 +325,18 @@ MODULE ObxTrafficCity;
 	BEGIN
 		FOR t := City.now + 1 TO last DO Hour(t) END
 	END RunTo;
+
+	PROCEDURE Prepare* (hour, lead: INTEGER);
+	(** Окно с жителями стартует не с полуночи: города доведены блокирующе до часа hour - 2, час hour - 1 начат (BeginHour), мир стоит за lead
+		шагов до hour:00 (нужно, чтобы машин на дорогах не было — час начала без поездок). Звать после Open и до первого кадра. **)
+		VAR ok: BOOLEAN;
+	BEGIN
+		ASSERT(ready & (hour >= 1) & (lead >= 0) & (lead < hourTicks), 20);
+		IF hour >= 2 THEN RunTo(hour - 2) END;
+		City.BeginHour(hour - 1); hourOpen := TRUE; openHour := hour - 1;
+		ok := T.FastForward(hour * hourTicks - lead); ASSERT(ok, 21)
+	END Prepare;
+
 
 	PROCEDURE Hash* (): LONGINT;
 	(** Хеш мира: сверка жителей ObxCity (состояние, место, нога), состояние машин ObxTraffic, счётчики поездок. **)
