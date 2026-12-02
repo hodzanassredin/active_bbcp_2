@@ -14,7 +14,7 @@ MODULE Gl3dTraffic;
 
 	Камера свободного полёта: WASD — по взгляду и вбок, Space и LShift — вверх и вниз, Q — в четыре раза быстрее,
 		курс и наклон, колесо — приближение вдоль взгляда; скорость растёт с высотой. Клавиши 1, 2, 3 — скорость времени (шаг
-	мира каждый 4-й, 2-й, каждый кадр: 3,75, 7,5 и 15 модельных секунд на секунду), H — подсветка дорог, Esc — отпустить захват мыши, F10 или закрытие окна — выход.
+	мира каждый 4-й, 2-й, каждый кадр: 3,75, 7,5 и 15 модельных секунд на секунду), H — подсветка дорог, N — звук (гул, моторы, гудки, птицы, ветер; Gl3dAudio), Esc — отпустить захват мыши, F10 или закрытие окна — выход.
 
 	Команды (консольная версия, нужен экран или SDL_VIDEODRIVER=offscreen, главная нить):
 	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин; число — --CARS);
@@ -24,7 +24,7 @@ MODULE Gl3dTraffic;
 **)
 
 	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Lc := ObxTrafficLc, T := ObxTraffic;
+		Sdl := Gl3dSdl, Aud := Gl3dAudio, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST
 		latDeg = 54.513; lonDeg = 36.261;	(* Калуга *)
@@ -128,6 +128,7 @@ MODULE Gl3dTraffic;
 		speedLevel-: INTEGER;	(* 1, 2, 3 *)
 		frame: INTEGER;
 		nCarsDrawn-: INTEGER;
+		aCars: ARRAY 12 OF Aud.Car; aIdx: ARRAY 12 OF INTEGER; aN: INTEGER;	(* звук: ближайшие машины (Gl3dAudio) *)
 		sx, sz: ARRAY 262 OF REAL;	(* ломаная ребра в мировых координатах *)
 
 	(* --- вершины ----------------------------------------------------------------------- *)
@@ -631,7 +632,7 @@ MODULE Gl3dTraffic;
 		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
 		IF helpOn THEN
 			hy := 108;
-			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 14 + 4) * u, 0.03, 0.04, 0.08);
+			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 15 + 4) * u, 0.03, 0.04, 0.08);
 			Text(14 * u, hy * u, 2 * u, "ПОМОЩЬ", 1.0, 0.95, 0.7);
 			Text(14 * u, (hy + 18) * u, 2 * u, "W A S D  ЛЕТАТЬ", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 36) * u, 2 * u, "ПРОБЕЛ  ВВЕРХ  SHIFT  ВНИЗ", 0.85, 0.9, 1.0);
@@ -645,7 +646,8 @@ MODULE Gl3dTraffic;
 			Text(14 * u, (hy + 180) * u, 2 * u, "M  ДВЕ МОДЕЛИ ДВИЖЕНИЯ", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 198) * u, 2 * u, "F11  НА ВЕСЬ ЭКРАН", 0.85, 0.9, 1.0);
 			Text(14 * u, (hy + 216) * u, 2 * u, "F1  ЭТА ПОДСКАЗКА", 0.85, 0.9, 1.0);
-			Text(14 * u, (hy + 234) * u, 2 * u, "ESC ИЛИ F10  ВЫХОД", 0.85, 0.9, 1.0)
+			Text(14 * u, (hy + 234) * u, 2 * u, "N  ЗВУК ВКЛ И ВЫКЛ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 252) * u, 2 * u, "ESC ИЛИ F10  ВЫХОД", 0.85, 0.9, 1.0)
 		END;
 		emis := FALSE
 	END Hud;
@@ -872,6 +874,7 @@ MODULE Gl3dTraffic;
 
 	PROCEDURE Close*;
 	BEGIN
+		Aud.Close;
 		IF built THEN
 			Glx.DeleteBuffers(1, SYSTEM.ADR(sta.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(sta.vao));
 			IF hasLc THEN Gl.DeleteTextures(1, SYSTEM.ADR(lcTex)); hasLc := FALSE END;
@@ -971,6 +974,44 @@ MODULE Gl3dTraffic;
 		Gl.Enable(Gl.GL_DEPTH_TEST)
 	END Draw;
 
+	PROCEDURE Sound*;
+	(** Включить звук (Gl3dAudio); нет звуковой карты — молча без звука. Клавиша N — выключить и включить. *)
+	BEGIN
+		IF Aud.Init() THEN END
+	END Sound;
+
+	PROCEDURE AudioTick (dt: REAL);
+	(* Звук (Gl3dAudio): раз в 4 кадра ищем 12 ближайших к камере машин (не дальше 170 м), на каждом кадре обновляем
+		их положение и скорость и отдаём камеру, взгляд, машины и высоту солнца. Выделений нет. *)
+		VAR i, k, j, c: INTEGER; px, py, dx, dy, d2: REAL; best: ARRAY 12 OF REAL;
+	BEGIN
+		IF frame MOD 4 = 0 THEN
+			aN := 0;
+			FOR i := 0 TO T.nc - 1 DO
+				IF T.cEdge[i] >= 0 THEN
+					T.CarPos(i, px, py, dx, dy);
+					dx := px - cx; dy := -py - cz; d2 := dx * dx + dy * dy;
+					IF d2 < 170.0 * 170.0 THEN
+						IF aN < 12 THEN k := aN; INC(aN) ELSIF d2 < best[11] THEN k := 11 ELSE k := -1 END;
+						IF k >= 0 THEN
+							WHILE (k > 0) & (best[k - 1] > d2) DO best[k] := best[k - 1]; aIdx[k] := aIdx[k - 1]; DEC(k) END;
+							best[k] := d2; aIdx[k] := i
+						END
+					END
+				END
+			END
+		END;
+		c := 0;
+		FOR j := 0 TO aN - 1 DO
+			i := aIdx[j];
+			IF T.cEdge[i] >= 0 THEN
+				T.CarPos(i, px, py, dx, dy);
+				aCars[c].id := i; aCars[c].x := px; aCars[c].z := -py; aCars[c].v := T.cSpd[i] / 1000.0; INC(c)
+			END
+		END;
+		Aud.Update(cx, cy, cz, Math.Sin(yaw), -Math.Cos(yaw), aCars, c, elevDeg, dt)
+	END AudioTick;
+
 	PROCEDURE Step* (dt: REAL; input, sim: BOOLEAN);
 	(** Один кадр: события и ввод (input), заказ шага мира (sim: если мир затих и подошёл кадр), камера, рисование, Swap.
 		Выделений из кучи нет. *)
@@ -992,6 +1033,7 @@ MODULE Gl3dTraffic;
 			ELSIF Win.pressed = Sdl.SC_F1 THEN helpOn := ~helpOn	(* F1: подсказка *)
 			ELSIF Win.pressed = Sdl.SC_F11 THEN Win.Fullscreen(~Win.fullscreen)	(* F11: на весь экран и обратно; вьюпорт и проекция идут от Win.width и Win.height *)
 			ELSIF Win.pressed = 16 THEN T.SetMeso(~T.mesoOn)	(* M: вторая модель движения вне зоны камеры *)
+			ELSIF Win.pressed = Sdl.SC_N THEN Aud.Toggle	(* N: звук вкл и выкл *)
 			ELSIF Win.pressed = 23 THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
 			ELSIF Win.pressed = 25 THEN	(* V: вертикальный масштаб 1 <-> 3; камеру пересаживаем так, чтобы высота над землёй осталась *)
 				IF vz < 2 THEN cy := Ground(cx, cz) * 3 + (cy - Ground(cx, cz)); vz := 3 ELSE cy := Ground(cx, cz) + (cy - Ground(cx, cz) * 3); vz := 1 END
@@ -1004,6 +1046,7 @@ MODULE Gl3dTraffic;
 		END;
 		INC(frame);
 		Draw;
+		IF Aud.Active() & ~Aud.muted THEN AudioTick(dt) END;
 		Win.Swap
 	END Step;
 
@@ -1014,6 +1057,7 @@ MODULE Gl3dTraffic;
 	BEGIN
 		T.Init(5000, 1, res); ASSERT(res = 0, 100);
 		IF ~Open("Gl3dTraffic", TRUE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
+		Sound;
 		t0 := Win.Ticks();
 		WHILE ~Win.quit DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
@@ -1021,6 +1065,22 @@ MODULE Gl3dTraffic;
 		END;
 		Close
 	END Run;
+
+	PROCEDURE Listen*;
+	(** Низкий вид над улицей со звуком на 30 секунд (проверка на слух; запись — SDL_AUDIODRIVER=disk, см. Gl3dAudio). *)
+		VAR t0, t1, start: LONGINT; dt: REAL; res: INTEGER;
+	BEGIN
+		T.Init(5000, 1, res); ASSERT(res = 0, 100);
+		IF ~Open("Gl3dTraffic listen", TRUE) THEN Log.String("Gl3dTraffic.Listen: нет окна"); Log.Ln; RETURN END;
+		Sound; SetView(FALSE); SetClock(9 * 60);
+		t0 := Win.Ticks(); start := t0;
+		WHILE ~Win.quit & (Win.Ms(t0 - start) < 30000) DO
+			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
+			T.Step; Step(dt, TRUE, FALSE)
+		END;
+		Log.String("Listen: машин рядом "); Log.Int(aN); Log.String(" звук "); IF Aud.Active() THEN Log.String("есть") ELSE Log.String("нет") END; Log.Ln;
+		Close
+	END Listen;
 
 	PROCEDURE Probe*;
 	(** Проверка ввода (tools/test-traffic-input.sh): окно на 20 с, раз в секунду строка с камерой, захватом мыши и выходом. *)

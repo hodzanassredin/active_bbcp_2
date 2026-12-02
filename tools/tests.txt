@@ -186,3 +186,5 @@ Comm_devFixes|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
+Gl3d_devAudio||180|Gl3dAudioSynth
