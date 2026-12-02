@@ -24,6 +24,8 @@ Check_devMain|proc|600|CheckMath64 CheckRealFormat64 CheckCCallAlias
 Dev_devOpenArr||180|
 # Обнуление локальных указателей при входе (и указателей, и OUT-параметров).
 Dev_devPtrInit|proc|180|
+# Отбор файлов при @sel: суффикс __<sel> равен sel целиком (ADR 0070, «Разрезы»).
+Dev_devSelect||180|DevCompiler64
 # Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10),
 # вещественные аргументы [ccall] — SHORTREAL, девятый и далее, вариадические (А11).
 Dev_devPushInt||180|

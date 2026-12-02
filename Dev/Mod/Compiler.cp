@@ -539,10 +539,22 @@ MODULE DevCompiler;
 		END
 	END MakeFile;
 
+	(* Отбор файла при @sel (ADR 0070, «Разрезы»): имя без «__» берётся всегда; имя вида
+	   <Модуль>__<суффикс> — только если суффикс (всё после первого «__») РАВЕН sel.
+	   Раньше достаточно было начаться с sel, и «@Lin» брал бы <Модуль>__LinActive. *)
+	PROCEDURE Selected* (IN name, sel: ARRAY OF CHAR): BOOLEAN;
+		VAR pos: INTEGER; suffix: ARRAY 64 OF CHAR;
+	BEGIN
+		IF sel = "" THEN RETURN TRUE END;
+		Strings.Find(name, "__", 1, pos);
+		IF pos < 0 THEN RETURN TRUE END;
+		Strings.Extract(name, pos + 2, LEN(name$), suffix);
+		RETURN suffix = sel
+	END Selected;
+
 	PROCEDURE MakeSubsystemDir (subList: NameNode; VAR fileList: NameNode;
 												IN sub, dir: ARRAY OF CHAR);
 		VAR loc: Files.Locator; files: Files.FileInfo; importPath: NameNode;
-			pos1, pos2: INTEGER;
 	BEGIN
 		loc := Files.dir.This(sub + "/" + dir);
 		files := Files.dir.FileList(loc);
@@ -553,16 +565,8 @@ MODULE DevCompiler;
 				importPath := NIL;
 				IF select = "" THEN
 					MakeFile(subList, importPath, fileList, loc, sub, files.name)
-				ELSE
-					Strings.Find(files.name, "__", 1, pos1);
-					IF pos1 > 0 THEN
-						Strings.Find(files.name, select, pos1 + 2, pos2);
-						IF pos2 = pos1 + 2 THEN
-							MakeFile(subList, importPath, fileList, loc, sub, files.name)
-						END
-					ELSE
-						MakeFile(subList, importPath, fileList, loc, sub, files.name)
-					END
+				ELSIF Selected(files.name, select) THEN
+					MakeFile(subList, importPath, fileList, loc, sub, files.name)
 				END;
 			(* ELSE ignore e.g. temporary files *)
 			END;
