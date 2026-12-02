@@ -14,6 +14,7 @@ MODULE Gl3dWin;
 		keys: Sdl.Keys;
 		freq: LONGINT;
 		ev: Sdl.Event;
+		wheel-: INTEGER;	(* прокрутка колеса за этот Poll (SDL_MouseWheelEvent.y: вверх > 0) *)
 		pressed-: INTEGER;	(* scancode последней клавиши, нажатой на этом Poll (0 — нет) *)
 
 	PROCEDURE SdlError;
@@ -70,10 +71,12 @@ MODULE Gl3dWin;
 	(** Выбрать события; quit — окно закрыто или Esc; pressed — scancode клавиши, нажатой за этот вызов. *)
 		VAR type, sc: INTEGER;
 	BEGIN
-		pressed := 0;
+		pressed := 0; wheel := 0;
 		WHILE Sdl.PollEvent(ev) = 1 DO
 			SYSTEM.GET(SYSTEM.ADR(ev), type);
 			IF type = Sdl.EV_QUIT THEN quit := TRUE
+			ELSIF type = Sdl.EV_WHEEL THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 20, sc); INC(wheel, sc)	(* SDL_MouseWheelEvent.y *)
 			ELSIF type = Sdl.EV_KEYDOWN THEN
 				SYSTEM.GET(SYSTEM.ADR(ev) + 16, sc);	(* SDL_KeyboardEvent.keysym.scancode *)
 				IF sc = Sdl.SC_ESCAPE THEN quit := TRUE ELSE pressed := sc END
