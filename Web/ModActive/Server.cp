@@ -452,6 +452,14 @@ MODULE WebServer;
 		IF ~c.inHandler THEN c.Pump END
 	END Upgrade;
 
+	PROCEDURE (c: Conn) CloseAfterFlush*, NEW;
+		(** Закрыть, когда записан весь накопленный вывод (последний кадр Close и т. п.). *)
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		c.closeAfter := TRUE;
+		IF ~c.inHandler THEN c.Pump END
+	END CloseAfterFlush;
+
 	PROCEDURE (c: Conn) PutRaw* (IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
 		(** Сырые байты в вывод (после Upgrade). *)
 	BEGIN
