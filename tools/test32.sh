@@ -41,7 +41,7 @@ System_devUnloadGuard|proc|300'
 # Модули, общие с tools/test.sh: пометки, таймаут и зависимости для
 # компиляции берутся из tools/tests.txt (столбцы 2–4), чтобы списки двух
 # миров не расходились. Порядок — как здесь.
-SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread System_devThreadHeap'
+SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread System_devThreadHeap System_devTryTrap Comm_devFixes Lin_devForeignNew'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {

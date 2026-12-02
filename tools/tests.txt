@@ -38,3 +38,8 @@ System_devTasksObj|proc|300|||active
 # Случайные расписания задач: модель буфера, инварианты монитора, сборщик.
 System_devTasksSim|proc slow|300|||active
 System_devUnloadGuard|proc|300|System_devUnloadGuardCode||active
+# Исправления ядра std (FIXES.md): А6 и А7 (CommTCP), А3 (трап внутри Try), А4 (цепочка кадров в отчёте о трапе), Б10 (NEW на чужой нити).
+Comm_devFixes|proc|300|
+System_devTryTrap|proc|180|
+Lin_devTrapChain|proc|300|
+Lin_devForeignNew|proc|300|

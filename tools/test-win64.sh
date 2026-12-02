@@ -6,7 +6,7 @@
 # Собирает @Win-подсистемы в build/BB64WIN, линкует консольный PE
 # (WinIntInit), переключает подсистему PE с GUI на console (линкер
 # пишет 2, правим заголовок на 3) и гоняет Unit_devMain, System_devWinTasks,
-# Dev_devOpenArr и Dev_devPtrInit.
+# Dev_devOpenArr, Dev_devPtrInit и Dev_devCFloatWin.
 # Каталог wine — .work/wine64 (WINEARCH=win64), экран пользователя не
 # используется. Нет wine — тест пропускается с причиной.
 set -u
@@ -50,7 +50,7 @@ if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
 fi
 
 # 2. Unit, Tasks (System/Mod64), пул нитей и Win-тесты задач.
-printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevLibrarian.DisableDevLib\n" \
+printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevCompiler64.CompileThis Dev_devCFloatWinUcrt\nDevCompiler64.CompileThis Dev_devCFloatWinCrt\nDevCompiler64.CompileThis Dev_devCFloatWin\nDevLibrarian.DisableDevLib\n" \
 	| timeout 600 "$DEV0" >"$OUT/unit-build.log" 2>&1 || {
 		echo "test-win64: компиляция Unit/Tasks не удалась:" >&2
 		tail -30 "$OUT/unit-build.log" >&2; exit 1; }
@@ -100,4 +100,6 @@ grep -q "TestFailRu.*провал" "$OUT/run-Unit_devMain.out" || {
 run System_devWinTasks proc "passed 5"
 run Dev_devOpenArr "" "passed 8"
 run Dev_devPtrInit proc "passed 7"
+# А12: [ms64] с вещественными аргументами и результатом (ucrtbase.dll, msvcrt.dll под wine).
+run Dev_devCFloatWin "" "passed 5"
 exit 0
