@@ -22,9 +22,6 @@ DEV0="$BB/dev0Linux"
 #   MOD64P_FILTER — фильтр переносимых модулей Mod64 при компиляции в i386
 #                  ("Mod64" | "Mod64Active:Mod64").
 # BB64INSTALL и BB32INSTALL по-прежнему перекрывают каталоги установки.
-# Подсистемы целиком только для active: им нужны задачи (Tasks/Taskarch) и
-# расширения ядра. std-сборка их не берёт (ADR 0070).
-ACTIVE_ONLY_SUBS="Async Robust Kv Actor Raft Demo"
 ACTIVE_MOD_FILTER=ModActive:Mod
 # ModActive в цепочке amd64: переносимые модули только для active (Tasks, Poller,
 # Pace, ...) лежат в <Sub>/ModActive; одноимённый файл Mod64 без пары в
@@ -66,7 +63,7 @@ unset _kn _ka _kpend
 
 # Подсистемы, которые собираются по умолчанию (порядок как у Ивана; Cas —
 # до Obx: её импортируют примеры ObxCas).
-DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Crypto Cas Obx Xhtml Sql Paket Unit Demo"
+DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Crypto Cas Obx Xhtml Sql Paket Unit Async Robust Kv Actor Raft Demo"
 
 # Запуск консольного 64-битного BlackBox из каталога установки: StdLoader
 # ищет <Подсистема>/Code рядом с процессом.

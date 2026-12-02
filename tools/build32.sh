@@ -29,13 +29,16 @@ for a in "$@"; do
 	esac
 done
 
-SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto"
+SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
 MOD64_PORTABLE="LinThreads LinNative AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
 
 [ -x "$DEV0" ] || { echo "build32: нет $DEV0" >&2; exit 2; }
 clean_host_temp
 mkdir -p "$INSTALL"
+# Сборка всегда с чистой установки: старые .ocf/.osf подсистем, которых это
+# ядро не видит, давали ложный зелёный (ADR 0070); сборка — секунды.
+clean=1
 if [ "$clean" -eq 1 ]; then
 	echo "build32: стираю .ocf/.osf в $INSTALL"
 	find "$INSTALL" \( -name '*.ocf' -o -name '*.osf' \) -delete
@@ -65,18 +68,6 @@ echo "build32: компиляция подсистем"
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	echo "DevCompiler.CompileSubs @Lin $SUBS"
-	# Задачи и их потребители — только для ядра active (ADR 0070).
-	if [ "$BB_KERNEL" = active ]; then
-	echo "DevCompiler.CompileThis Taskarch"
-	echo "DevCompiler.CompileThis Tasks"
-	# Async/Mod (каналы, выбор, события, Once, IO, Stm) собирается после Tasks.
-	echo "DevCompiler.CompileSubs @Lin Async"
-	# Kv использует Tasks (очередь писателей), поэтому собирается после них.
-	echo "DevCompiler.CompileSubs @Lin Kv"
-	# Actor (в т. ч. ActorNetTls поверх Crypto) и Raft — после Async и Kv.
-	echo "DevCompiler.CompileSubs @Lin Actor"
-	echo "DevCompiler.CompileSubs @Lin Raft"
-	fi
 	echo 'DevLibrarian.DisableDevLib'
 	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
 	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,
@@ -85,11 +76,12 @@ echo "build32: компиляция подсистем"
 	# фасад RobustParallel. Фильтр 'Mod64' меняет только выбор исходника:
 	# компилятор и установка остаются i386. AsyncMpi не собирается — ему
 	# нужна C-библиотека MPI (tools/bbmpi.c, tools/test-mpi.sh).
-	if [ "$BB_KERNEL" = active ]; then
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
-	for m in $MOD64_PORTABLE; do echo "DevCompiler.CompileThis $m"; done
+	for m in $MOD64_PORTABLE; do
+		# Для std этих модулей нет (Mod64Active): CompileThis дал бы «sourcefile not found».
+		[ "$BB_KERNEL" = active ] && echo "DevCompiler.CompileThis $m"
+	done
 	echo 'DevLibrarian.DisableDevLib'
-	fi
 } > "$LOG.cmd"
 # BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf.
 if ! "$DEV0" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then

@@ -54,6 +54,33 @@ probe() { # <мир> <ядро>
 	esac
 }
 
+# Правило заслонения (ADR 0070): подсистема Kprobe_dev — модуль A в Mod и его
+# версия в ModActive, модуль B только в ModActive. Обход подсистемы берёт Mod плюс
+# каталоги *Active цепочки: std видит A из Mod и не видит B; active — обе
+# active-версии. Подсистема собирается CompileSubs, как настоящие.
+subsys() { # <мир> <ядро>
+	w="$1"; k="$2"
+	if [ "$w" = 64 ]; then
+		inst=$(BB_KERNEL=$k; . "$BB/tools/env.sh"; echo "$INSTALL:$MOD64_FILTER"); comp=DevCompiler64
+	else
+		inst=$(BB_KERNEL=$k; . "$BB/tools/env.sh"; echo "$BB32DIR:$MOD_FILTER"); comp=DevCompiler
+	fi
+	dir=${inst%%:*}; filt=${inst#*:}
+	rm -f "$dir"/Kprobe_dev/Code/*.ocf "$dir"/Kprobe_dev/Sym/*.osf
+	printf '%s\n' "$comp.InitLogMarks" "DevLibrarian.EnableDevLib('$dir', '$filt')" "$comp.CompileSubs @Lin Kprobe_dev" 'DevLibrarian.DisableDevLib' \
+		| (cd "$BB" && "$DEV0" >/dev/null 2>&1)
+	if [ "$w" = 64 ]; then run() { printf '%s\n' "$1" | "$BB/tools/run64.sh" --kernel "$k" 2>&1; }
+	else run() { printf '%s\n' "$1" | (cd "$dir" && LD_LIBRARY_PATH="$dir" ./blackbox-console) 2>&1; }; fi
+	a=$(run 'Kprobe_devA.Show'); b=$(run 'Kprobe_devB.Show')
+	if [ "$k" = std ]; then
+		case "$a" in *"Kprobe_devA: std"*) ok "подсистема $w/std: A из Mod";; *) fail "подсистема $w/std: A: $a";; esac
+		case "$b" in *"not found"*|*CodeFileNotFound*) ok "подсистема $w/std: B, которого нет в Mod, не виден";; *) fail "подсистема $w/std: B виден: $b";; esac
+	else
+		case "$a" in *"Kprobe_devA: active"*) ok "подсистема $w/active: A заслонён версией ModActive";; *) fail "подсистема $w/active: A: $a";; esac
+		case "$b" in *"only active, with Kprobe_devA: active"*) ok "подсистема $w/active: B только из ModActive виден";; *) fail "подсистема $w/active: B: $b";; esac
+	fi
+}
+
 # Копия дерева (dev0Linux — копией) с испорченным Kernel.cp варианта active: верхние каталоги —
 # ссылки на репозиторий, System/<Sub> — ссылки на содержимое, кроме варианта.
 corrupt_root() { # <мир> -> путь
@@ -98,6 +125,8 @@ else fail "цепочка amd64: ModActive заслоняет Mod64 у:$shadow";
 for w in $WORLDS; do
 	probe "$w" std
 	probe "$w" active
+	subsys "$w" std
+	subsys "$w" active
 	if "$BB/tools/check-kernel-superset.sh" --world "$w" >/dev/null 2>&1; then
 		ok "сверка интерфейсов $w: зелёная на дереве как есть"
 	else
