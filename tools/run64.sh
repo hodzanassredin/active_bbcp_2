@@ -16,7 +16,7 @@ if [ "${1:-}" = --gui ]; then
 		case "$a" in --BB_RUN=*)
 			m=${a#--BB_RUN=}; m=${m%%.*}; m=${m#\"}
 			sub=$(printf '%s' "$m" | sed -E 's/^([A-Z][a-z0-9]*).*/\1/'); rest=${m#"$sub"}
-			if [ -n "$m" ] && ! ls "$INSTALL"/*/Code/"$m".ocf "$INSTALL/$sub/Code/$rest.ocf" >/dev/null 2>&1; then
+			if [ -n "$m" ] && ! ls "$INSTALL"/*/Code/"$m".ocf >/dev/null 2>&1 && ! ls "$INSTALL/$sub/Code/$rest.ocf" >/dev/null 2>&1; then
 				echo "run64: в установке $INSTALL нет модуля $m" >&2
 				[ "$BB_KERNEL" = active ] || echo "run64: примеры на задачах и акторах — только на ядре active: tools/build64.sh --kernel active, затем tools/run64.sh --gui --active ..." >&2
 				exit 2
