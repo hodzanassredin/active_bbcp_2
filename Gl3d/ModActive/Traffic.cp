@@ -24,7 +24,7 @@ MODULE Gl3dTraffic;
 **)
 
 	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Lc := ObxTrafficLc, T := ObxTraffic;
+		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Sky := Gl3dSky, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST
 		latDeg = 54.513; lonDeg = 36.261;	(* Калуга *)
@@ -117,7 +117,7 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; fpsN, fpsShown, msTenths, resTot, resTrip, resSleep, carEx, carMeso, carPark: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; utDays: REAL; fpsN, fpsShown, msTenths, resTot, resTrip, resSleep, carEx, carMeso, carPark: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
 		emis: BOOLEAN; hudFirst: INTEGER;
 		extraMin-: REAL;	(* прибавка к часам клавишей T, минуты *)
 		clockMin-: REAL;	(* часы модели: минуты от местной полуночи начального дня *)
@@ -473,7 +473,7 @@ MODULE Gl3dTraffic;
 	BEGIN
 		ld := day - 2440588;
 		Sun.Zone(latDeg, lonDeg, ld, tz, approx, nm);
-		u := ld + (minLocal - tz) / 1440;
+		u := ld + (minLocal - tz) / 1440; utDays := u;
 		Sun.Position(latDeg, lonDeg, u, azim, g);
 		elev := g + Sun.Refraction(g)
 	END SunPos;
@@ -517,11 +517,12 @@ MODULE Gl3dTraffic;
 			ce := Math.Cos(e * Pi / 180);
 			lx := Math.Sin(azimDeg * Pi / 180) * ce; ly := Math.Sin(e * Pi / 180); lz := -Math.Cos(azimDeg * Pi / 180) * ce;
 			IF ly < 0.04 THEN ly := 0.04 END
-		ELSE lx := 0.3; ly := 0.8; lz := 0.4	(* ночью — фиксированная «луна» *)
+		ELSE lx := Sky.moonDir[0]; ly := Sky.moonDir[1]; lz := Sky.moonDir[2]; IF ly < 0.3 THEN ly := 0.3 END	(* ночью свет — от Луны, не ниже 17 градусов *)
 		END;
 		l := 1 / Math.Sqrt(lx * lx + ly * ly + lz * lz);
 		light[0] := SHORT(lx * l); light[1] := SHORT(ly * l); light[2] := SHORT(lz * l);
-		FOR i := 0 TO 2 DO IF sunCol[i] > 1.2 THEN sunCol[i] := 1.2 END END
+		FOR i := 0 TO 2 DO IF sunCol[i] > 1.2 THEN sunCol[i] := 1.2 END END;
+		Sky.Update(utDays, latDeg, lonDeg, azimDeg, elevDeg, sky, T.tick * 0.25)
 	END UpdateSky;
 
 	PROCEDURE SetClock* (min: REAL);
@@ -878,7 +879,7 @@ MODULE Gl3dTraffic;
 		VAR res: INTEGER;
 	BEGIN
 		IF ~Win.Open(title, W, H, TRUE, vsync) THEN RETURN FALSE END;
-		IF ~Glx.Load() OR ~Glx.BuildProgram(VS, FS, prog) OR ~Glx.BuildProgram(VSI, FS, progI) OR ~Glx.BuildProgram(VSP, FSP, progP) THEN Win.Close; RETURN FALSE END;
+		IF ~Glx.Load() OR ~Sky.Init() OR ~Glx.BuildProgram(VS, FS, prog) OR ~Glx.BuildProgram(VSI, FS, progI) OR ~Glx.BuildProgram(VSP, FSP, progP) THEN Win.Close; RETURN FALSE END;
 		Dem.Load(Dem.defPath, res); hasDem := res = Dem.ok; vz := 1;
 		IF hasDem THEN BuildTerrain ELSE Log.String("Gl3dTraffic: рельефа нет (Obx/Rsrc/Traffic/kaluga.dem)"); Log.Ln END;
 		BuildStatic;
@@ -954,6 +955,7 @@ MODULE Gl3dTraffic;
 		Glf.ClearColor(sky[0], sky[1], sky[2], 1);
 		Gl.Viewport(0, 0, Win.width, Win.height);
 		Gl.Clear(Gl.GL_COLOR_BUFFER_BIT + Gl.GL_DEPTH_BUFFER_BIT);
+		Sky.Draw(yaw, pitch, Win.width / Win.height, 70);
 		Glx.UseProgram(prog);
 		Glx.UniformMatrix4fv(locVP, 1, FALSE, SYSTEM.ADR(vp));
 		Glx.Uniform3fv(locLight, 1, SYSTEM.ADR(light)); Glx.Uniform3fv(locEye, 1, SYSTEM.ADR(eye));
@@ -1124,6 +1126,13 @@ MODULE Gl3dTraffic;
 		SetClock(8 * 60 + 55); SetView(FALSE); yaw := 2.25; pitch := -0.08; Draw; City.SavePPM("traffic-dawn"); Win.Swap;
 		SetClock(18 * 60 + 30); SetView(FALSE); Draw; City.SavePPM("traffic-night"); Win.Swap;
 		SetClock(19 * 60); SetView(TRUE); Draw; City.SavePPM("traffic-night-high"); Win.Swap;
+		SetClock(12 * 60 + 30); SetView(FALSE); pitch := 0.45; Draw; City.SavePPM("sky-day"); Win.Swap;
+		SetClock(15 * 60 + 50); SetView(FALSE); yaw := 3.3; pitch := 0.15; Draw; City.SavePPM("sky-sunset"); Win.Swap;
+		SetClock(16 * 60 + 40); SetView(FALSE); yaw := 3.4; pitch := 0.25; Draw; City.SavePPM("sky-dusk"); Win.Swap;
+		SetClock(21 * 60); SetView(FALSE); yaw := 3.14; pitch := 0.5; Draw; City.SavePPM("sky-night"); Win.Swap;
+		SetClock(3 * 60 + 30); SetView(FALSE); Draw; Win.Swap;
+		Log.String("Moon az "); Log.Int(ENTIER(Sky.moonAz)); Log.String(" alt "); Log.Int(ENTIER(Sky.moonAlt)); Log.String(" phase% "); Log.Int(ENTIER(Sky.moonPhase * 100)); Log.Ln;
+		yaw := Sky.moonAz * Pi / 180; pitch := Sky.moonAlt * Pi / 180 - 0.05; Draw; City.SavePPM("sky-night2"); Win.Swap;
 		fpsShown := 62; msTenths := 162; helpOn := TRUE; SetView(FALSE); Draw; City.SavePPM("traffic-help"); Win.Swap; helpOn := FALSE;
 		T.residents := SnapRes; resTot := 324989; resTrip := 18204; resSleep := 301377; carEx := 812; carMeso := 3790; carPark := 4398;
 		SetView(FALSE); Draw; City.SavePPM("traffic-residents"); Win.Swap; helpOn := TRUE; Draw; City.SavePPM("traffic-residents-help"); Win.Swap; helpOn := FALSE; T.residents := NIL;
