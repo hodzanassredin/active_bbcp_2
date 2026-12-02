@@ -132,6 +132,7 @@ Events
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../Mod64/Cluster.cp)		accounts in a cluster: virtual actors, a transfer saga, a lost node
 [ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../Mod64/Ants.cp)		ants in a cluster: herds as virtual actors, moves between nodes, a million ants
 [ObxLife](Life.md)  [docu](Life.md)/[sources](../Mod64/Life.cp)		Particle Life: a field cell is a virtual actor, neighbours exchange the halo and passed particles by letters; window ObxLifeView
+[ObxCity](City.md)  [docu](City.md)/[sources](../Mod64/City.cp)		City and epidemic: places and residents are virtual actors, the schedule is reminders on a model clock, daily district windows; window ObxCityView
 [ObxBank0](Bank0.md)  [docu](Bank0.md)/[sources](../Mod64/Bank0.cp)		tutorial: an action and a task do one job
 [ObxBank1](Bank1.md)  [docu](Bank1.md)/[sources](../Mod64/Bank1.cp)		tutorial: cashiers, Join, Sleep, cancellation, group
 [ObxBank2](Bank2.md)  [docu](Bank2.md)/[sources](../Mod64/Bank2.cp)		tutorial: waiting for money without a monitor and with a monitor object
