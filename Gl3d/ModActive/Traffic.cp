@@ -24,9 +24,10 @@ MODULE Gl3dTraffic;
 **)
 
 	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Lc := ObxTrafficLc, T := ObxTraffic;
+		Sdl := Gl3dSdl, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST
+		latDeg = 54.513; lonDeg = 36.261;	(* Калуга *)
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
@@ -464,33 +465,24 @@ MODULE Gl3dTraffic;
 	END FromDayNumber;
 
 	PROCEDURE SunPos (day: INTEGER; minLocal: REAL; OUT elev, azim: REAL);
-	(* ЗАГЛУШКА до ObxSun (расчёт солнца — отдельный агент, алгоритм NOAA): учебная формула склонения и часового угла без уравнения
-		времени, с поправкой на долготу Калуги и пояс UTC+3. Точность около четверти часа; заменить вызовом ObxSun.Position. *)
-		VAR y, m, d, doy: INTEGER; decl, ha, sl, cl, cz, z, az, solarMin: REAL;
+	(* Положение Солнца (ObxSun, NOAA) на местные минуты дня day (юлианское число); рефракция входит в высоту.
+		Пояс берёт ObxSun.Zone по координатам Калуги. *)
+		VAR ld, tz: INTEGER; u, g: REAL; approx: BOOLEAN; nm: ARRAY 32 OF CHAR;
 	BEGIN
-		FromDayNumber(day, y, m, d); doy := day - DayNumber(y, 1, 1) + 1;
-		decl := -23.44 * Math.Cos(2 * Pi * (doy + 10) / 365.0) * Pi / 180;
-		solarMin := minLocal - 180 + 36.261 * 4;	(* UTC + долгота * 4 мин *)
-		ha := (solarMin / 4 - 180) * Pi / 180;
-		sl := Math.Sin(54.513 * Pi / 180); cl := Math.Cos(54.513 * Pi / 180);
-		cz := sl * Math.Sin(decl) + cl * Math.Cos(decl) * Math.Cos(ha);
-		IF cz > 1 THEN cz := 1 ELSIF cz < -1 THEN cz := -1 END;
-		z := Math.ArcCos(cz); elev := 90 - z * 180 / Pi;
-		az := Math.ArcCos((sl * cz - Math.Sin(decl)) / (cl * Math.Sin(z) + 1.0E-9));
-		azim := az * 180 / Pi; IF Math.Sin(ha) > 0 THEN azim := 360 - azim END
+		ld := day - 2440588;
+		Sun.Zone(latDeg, lonDeg, ld, tz, approx, nm);
+		u := ld + (minLocal - tz) / 1440;
+		Sun.Position(latDeg, lonDeg, u, azim, g);
+		elev := g + Sun.Refraction(g)
 	END SunPos;
 
 	PROCEDURE SunRiseSet (day: INTEGER; OUT rise, set: REAL);
-	(* ЗАГЛУШКА до ObxSun: перебор минут по SunPos (высота -0,833 градуса). *)
-		VAR t, e, a, prev: REAL; first: BOOLEAN;
+	(* Восход и закат местной даты (ObxSun.Times, зенит 90,833 градуса). *)
+		VAR ld, tz, kind: INTEGER; noon: REAL; approx: BOOLEAN; nm: ARRAY 32 OF CHAR;
 	BEGIN
-		rise := 0; set := 0; first := TRUE; prev := -90; t := 0;
-		WHILE t < 1440 DO
-			SunPos(day, t, e, a);
-			IF (prev < -0.833) & (e >= -0.833) THEN rise := t END;
-			IF (prev >= -0.833) & (e < -0.833) & ~first THEN set := t END;
-			prev := e; first := FALSE; t := t + 1
-		END
+		ld := day - 2440588;
+		Sun.Zone(latDeg, lonDeg, ld, tz, approx, nm);
+		Sun.Times(latDeg, lonDeg, ld, tz, rise, noon, set, kind)
 	END SunRiseSet;
 
 	PROCEDURE Clamp01 (x: REAL): REAL;
@@ -919,6 +911,7 @@ MODULE Gl3dTraffic;
 		ortho[0] := SHORT(2.0 / Win.width); ortho[5] := SHORT(-2.0 / Win.height); ortho[10] := 1; ortho[12] := -1; ortho[13] := 1; ortho[15] := 1;
 		Glx.UniformMatrix4fv(locVP, 1, FALSE, SYSTEM.ADR(ortho));
 		Gl.Disable(Gl.GL_DEPTH_TEST);
+		Glx.BindVertexArray(dyn.vao);
 		Gl.DrawArrays(Gl.GL_TRIANGLES, hudFirst, dyn.nVerts - hudFirst);
 		Gl.Enable(Gl.GL_DEPTH_TEST)
 	END Draw;
