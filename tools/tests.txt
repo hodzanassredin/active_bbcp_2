@@ -46,6 +46,8 @@ Async_devCtxSleep|proc|600|AsyncSelect AsyncChan||active
 Async_devCtxChan|proc|600|AsyncSelect AsyncChan||active
 # Ввод-вывод задач поверх неблокирующих потоков Comm.
 Async_devIO|proc|600|AsyncIO AsyncSelect AsyncChan||active
+# Poller на epoll: много ожидающих (>4096), одноразовость, два на дескриптор, Remove, повтор из Ready, обрыв, файл, повторный номер.
+Async_devPoller|proc|300|||active
 # Рабочие нити ОС и компутоны.
 Async_devWorkers|proc|300|LinThreads LinNative AsyncWork AsyncWorkLin||active
 Async_devComputons|proc|600|AsyncComputon AsyncIO AsyncSelect AsyncChan LinNative LinThreads||active
@@ -191,5 +193,17 @@ Comm_devFixes|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
+Web_devHttp||180|WebHttp||active
+# Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
+Web_devServer|proc|300|WebHttp WebServer WebStatic||active
+Web_devSse|proc|300|WebHttp WebServer WebSse||active
+Web_devClient|proc|300|WebHttp WebServer WebClient||active
+Web_devWs||180|WebWs CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devJson||180|WebJson JsonWrite||active
+Web_devJsonPkg||180|JsonNative JsonWrite||active
+Web_devWsServer|proc|300|WebHttp WebServer WebWs WebWsServer CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devWsClient|proc|300|WebHttp WebServer WebWs WebWsServer WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devWsActor|proc|300|WebHttp WebServer WebWs WebWsServer WebWsActor ActorCore ActorSup ActorRun CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth

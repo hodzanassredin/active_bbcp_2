@@ -2411,6 +2411,12 @@ MODULE Kernel;
 		RETURN best
 	END StackOf;
 
+	PROCEDURE StackRegistered* (s: Stack): BOOLEAN;
+	(** Запись s сейчас в реестре стеков: за O(1), без обхода (StackOf — линейный). *)
+	BEGIN
+		RETURN (s # NIL) & ((s.prev # NIL) OR (stacks = s))
+	END StackRegistered;
+
 	PROCEDURE NewStack (lo, hi: S.ADDRESS; signal: BOOLEAN): Stack;
 		VAR s: Stack;
 	BEGIN
