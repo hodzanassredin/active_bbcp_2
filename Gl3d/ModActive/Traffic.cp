@@ -31,7 +31,7 @@ MODULE Gl3dTraffic;
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
-		MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 30000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
+		MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
 		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
 		DrawDist = 3000.0;
 		Pi = 3.14159265358979;
@@ -117,7 +117,7 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 32 OF CHAR; fontTab: ARRAY 320 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; locAmb, locSunCol, locSky, locNight: INTEGER;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; fpsN, fpsShown, msTenths: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
 		emis: BOOLEAN; hudFirst: INTEGER;
 		extraMin-: REAL;	(* прибавка к часам клавишей T, минуты *)
 		clockMin-: REAL;	(* часы модели: минуты от местной полуночи начального дня *)
@@ -535,16 +535,35 @@ MODULE Gl3dTraffic;
 		IF (c >= "0") & (c <= "9") THEN RETURN ORD(c) - 48 ELSE RETURN ORD(c) - 55 END
 	END HexVal;
 
+	PROCEDURE Fold (ch: CHAR): CHAR;
+	(* Строчные — в прописные (латиница, кириллица, ё), русские буквы, похожие на латинские, — в латинские: шрифт 5 x 7 один на оба алфавита. *)
+		VAR c: INTEGER;
+	BEGIN
+		c := ORD(ch);
+		IF (c >= 97) & (c <= 122) THEN RETURN CHR(c - 32) END;
+		IF c = 1105 THEN c := 1045 ELSIF c = 1025 THEN c := 1045 ELSIF (c >= 1072) & (c <= 1103) THEN c := c - 32 END;
+		CASE c OF
+			1040: RETURN "A" | 1042: RETURN "B" | 1045: RETURN "E" | 1050: RETURN "K" | 1052: RETURN "M" | 1053: RETURN "H"
+		| 1054: RETURN "O" | 1056: RETURN "P" | 1057: RETURN "C" | 1058: RETURN "T" | 1061: RETURN "X"
+		ELSE RETURN CHR(c)
+		END
+	END Fold;
+
 	PROCEDURE GlyphRow (ch: CHAR; row: INTEGER): INTEGER;
 	(* Строка row (0..6) символа ch: пять бит, старший — левый столбец; нет символа — 0. *)
 		VAR i: INTEGER;
 	BEGIN
-		IF fontChars[0] = 0X THEN fontChars := "0123456789:.-ВОСХДЗАКТ"; fontTab := "0E11131519110E040C040404040E0E11010204081F1F02040201110E" +
-				"02060A121F02021F101E0101110E0608101E11110E1F010204080808" +
-				"0E11110E11110E0E11110F01020C0004040004040000000000000C0C" +
-				"0000001F0000001E11111E11111E0E11111111110E0E11101010110E" +
-				"11110A040A11110F090909091F110E11010601110E0E11111F111111" +
-				"111214181412111F040404040404" END;
+		ch := Fold(ch);
+		IF fontChars[0] = 0X THEN fontChars := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.,-+/()=!?БГДЖЗИЙЛПУФЦЧШЩЪЫЬЭЮЯ"; fontTab := "0E11111F1111111E11111E11111E0E11101010110E1E11111111111E1F10101E10101F1F10101E1010100E11101711110F" +
+				"1111111F1111110E04040404040E0702020202120C111214181412111010101010101F111B151511111111191513111111" +
+				"0E11111111110E1E11111E1010100E11111115120D1E11111E1412110F10100E01011E1F0404040404041111111111110E" +
+				"11111111110A0411111115151B1111110A040A111111110A040404041F01020408101F0E11131519110E040C040404040E" +
+				"0E11010204081F1E01010E01011E02060A121F02021F101E0101110E0608101E11110E1F0102040808080E11110E11110E" +
+				"0E11110F01020C000C0C000C0C0000000000000C0C000000000C04080000001F0000000004041F04040001020204080810" +
+				"020408080804020804020202040800001F001F0000040404040400040E1101020400041F10101E11111E1F101010101010" +
+				"0F090909091F111515150E1515151E01010E01011E111113151911110A111315191111070909090909111F111111111111" +
+				"1111110F01110E040E1515150E0412121212121F011111110F0101011515151515151F15151515151F011808080E09090E" +
+				"1111111D15151D1010101E11111E0E11010701110E1215151D1515120F11110F050911" END;
 		i := 0;
 		WHILE (i < LEN(fontChars$)) & (fontChars[i] # ch) DO INC(i) END;
 		IF i >= LEN(fontChars$) THEN RETURN 0 END;
@@ -579,11 +598,22 @@ MODULE Gl3dTraffic;
 		s[at] := CHR(48 + v DIV 10 MOD 10); s[at + 1] := CHR(48 + v MOD 10)
 	END Two;
 
+	PROCEDURE Num (VAR s: ARRAY OF CHAR; at, width, v: INTEGER);
+	(* Число v в поле из width цифр, ведущие пробелы. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := width - 1 TO 0 BY -1 DO
+			IF (v > 0) OR (i = width - 1) THEN s[at + i] := CHR(48 + v MOD 10); v := v DIV 10 ELSE s[at + i] := " " END
+		END
+	END Num;
+
 	PROCEDURE Hud;
-	(* Часы модели, дата, восход и закат; вершины пикселей экрана идут в конец динамического буфера. *)
-		VAR l1, l2: ARRAY 40 OF CHAR; hh, mm, y, m, d: INTEGER; r1, s1: INTEGER;
+	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
+		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
+		VAR l1, l2, l3, l4: ARRAY 40 OF CHAR; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
+		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
 		FromDayNumber(DayNumber(2026, 12, 2) + dayOff, y, m, d);
 		hh := SHORT(ENTIER(clockMin / 60)); mm := SHORT(ENTIER(clockMin)) MOD 60;
 		l1 := "00:00  00.00.0000";
@@ -591,9 +621,32 @@ MODULE Gl3dTraffic;
 		r1 := SHORT(ENTIER(riseMin)); s1 := SHORT(ENTIER(setMin));
 		l2 := "ВОСХОД 00:00  ЗАКАТ 00:00";
 		Two(l2, 7, r1 DIV 60); Two(l2, 10, r1 MOD 60); Two(l2, 20, s1 DIV 60); Two(l2, 23, s1 MOD 60);
-		Rect(8, 8, 8 + 6 * 3 * 17 + 8, 8 + 7 * 3 + 7 * 2 + 20, 0.03, 0.04, 0.08);
-		Text(14, 12, 3, l1, 1.0, 0.95, 0.7);
-		Text(14, 12 + 7 * 3 + 6, 2, l2, 0.75, 0.85, 1.0);
+		l3 := "КАДР/С 000  00.0 МС";
+		Num(l3, 7, 3, fpsShown); Num(l3, 12, 2, msTenths DIV 10); l3[15] := CHR(48 + msTenths MOD 10);
+		l4 := "F1 ПОМОЩЬ  F11 ЭКРАН";
+		Rect(8 * u, 8 * u, (8 + 6 * 3 * 17 + 8) * u, 98 * u, 0.03, 0.04, 0.08);
+		Text(14 * u, 12 * u, 3 * u, l1, 1.0, 0.95, 0.7);
+		Text(14 * u, 39 * u, 2 * u, l2, 0.75, 0.85, 1.0);
+		Text(14 * u, 57 * u, 2 * u, l3, 0.7, 1.0, 0.75);
+		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
+		IF helpOn THEN
+			hy := 108;
+			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 14 + 4) * u, 0.03, 0.04, 0.08);
+			Text(14 * u, hy * u, 2 * u, "ПОМОЩЬ", 1.0, 0.95, 0.7);
+			Text(14 * u, (hy + 18) * u, 2 * u, "W A S D  ЛЕТАТЬ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 36) * u, 2 * u, "ПРОБЕЛ  ВВЕРХ  SHIFT  ВНИЗ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 54) * u, 2 * u, "Q  БЫСТРЕЕ, ПОКА ЗАЖАТА", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 72) * u, 2 * u, "КОЛЕСО  ВПЕРЕД И НАЗАД", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 90) * u, 2 * u, "ПРАВАЯ КНОПКА  ПОВОРОТ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 108) * u, 2 * u, "1 2 3  СКОРОСТЬ МИРА", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 126) * u, 2 * u, "T  ЧАС ВПЕРЕД", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 144) * u, 2 * u, "H  ПОДСВЕТКА ЗАТОРОВ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 162) * u, 2 * u, "V  РЕЛЬЕФ В 1 ИЛИ 3 РАЗА", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 180) * u, 2 * u, "M  ДВЕ МОДЕЛИ ДВИЖЕНИЯ", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 198) * u, 2 * u, "F11  НА ВЕСЬ ЭКРАН", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 216) * u, 2 * u, "F1  ЭТА ПОДСКАЗКА", 0.85, 0.9, 1.0);
+			Text(14 * u, (hy + 234) * u, 2 * u, "ESC ИЛИ F10  ВЫХОД", 0.85, 0.9, 1.0)
+		END;
 		emis := FALSE
 	END Hud;
 
@@ -811,6 +864,7 @@ MODULE Gl3dTraffic;
 		locSky := Glx.GetUniformLocation(prog, "uSky"); locNight := Glx.GetUniformLocation(prog, "uNight");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
+		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0;
 		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
 		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
 		RETURN TRUE
@@ -922,10 +976,21 @@ MODULE Gl3dTraffic;
 		Выделений из кучи нет. *)
 		VAR every: INTEGER;
 	BEGIN
+		IF dt > 0 THEN
+			fpsT := fpsT + dt; INC(fpsN);
+			IF fpsT >= 0.5 THEN
+				fpsShown := SHORT(ENTIER(fpsN / fpsT + 0.5)); msTenths := SHORT(ENTIER(fpsT * 10000 / fpsN + 0.5));
+				IF msTenths > 999 THEN msTenths := 999 END;
+				IF fpsShown > 999 THEN fpsShown := 999 END;
+				fpsT := 0; fpsN := 0
+			END
+		END;
 		IF input THEN
 			Win.Poll;
 			IF Win.pressed = 30 THEN speedLevel := 1 ELSIF Win.pressed = 31 THEN speedLevel := 2 ELSIF Win.pressed = 32 THEN speedLevel := 3
 			ELSIF Win.pressed = 11 THEN heat := ~heat	(* H *)
+			ELSIF Win.pressed = Sdl.SC_F1 THEN helpOn := ~helpOn	(* F1: подсказка *)
+			ELSIF Win.pressed = Sdl.SC_F11 THEN Win.Fullscreen(~Win.fullscreen)	(* F11: на весь экран и обратно; вьюпорт и проекция идут от Win.width и Win.height *)
 			ELSIF Win.pressed = 16 THEN T.SetMeso(~T.mesoOn)	(* M: вторая модель движения вне зоны камеры *)
 			ELSIF Win.pressed = 23 THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
 			ELSIF Win.pressed = 25 THEN	(* V: вертикальный масштаб 1 <-> 3; камеру пересаживаем так, чтобы высота над землёй осталась *)
@@ -991,6 +1056,9 @@ MODULE Gl3dTraffic;
 		SetClock(8 * 60 + 55); SetView(FALSE); yaw := 2.25; pitch := -0.08; Draw; City.SavePPM("traffic-dawn"); Win.Swap;
 		SetClock(18 * 60 + 30); SetView(FALSE); Draw; City.SavePPM("traffic-night"); Win.Swap;
 		SetClock(19 * 60); SetView(TRUE); Draw; City.SavePPM("traffic-night-high"); Win.Swap;
+		fpsShown := 62; msTenths := 162; helpOn := TRUE; SetView(FALSE); Draw; City.SavePPM("traffic-help"); Win.Swap; helpOn := FALSE;
+		Win.Fullscreen(TRUE); Draw; Log.String("Gl3dTraffic: на весь экран "); IF Win.fullscreen THEN Log.String("да") ELSE Log.String("нет (драйвер не дал)") END;
+		Log.String(", окно "); Log.Int(Win.width); Log.String(" x "); Log.Int(Win.height); Log.Ln; Win.Fullscreen(FALSE); Draw;
 		Log.String("Gl3dTraffic: вершин статических "); Log.Int(sta.nVerts); Log.String(", динамических "); Log.Int(dyn.nVerts);
 		Log.String(", машин нарисовано "); Log.Int(nCarsDrawn); Log.String(", glGetError "); Log.Int(Gl.GetError()); Log.Ln;
 		Close
