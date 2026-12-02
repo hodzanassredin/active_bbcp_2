@@ -195,5 +195,7 @@ Lin_devForeignNew|proc|300|
 Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
 Web_devServer|proc|300|WebHttp WebServer WebStatic||active
+Web_devSse|proc|300|WebHttp WebServer WebSse||active
+Web_devClient|proc|300|WebHttp WebServer WebClient||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
