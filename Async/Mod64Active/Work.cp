@@ -5,11 +5,11 @@ MODULE AsyncWork;
 	ResolveJob) не зависит от платформы. Реализацию ставит делегат:
 
 	- AsyncWorkLin — pthread, pipe готовности и Poller (Linux);
-	- AsyncWorkWin — CreateThread, CRITICAL_SECTION, событие и действие
+	- WinAsyncWork — CreateThread, CRITICAL_SECTION, событие и действие
 	  Services (Windows x64).
 
 	Делегат ставится лениво при первом Execute или Submit: AsyncWork.Ensure
-	зовёт Dialog.Call для AsyncWorkLin.Install, затем AsyncWorkWin.Install.
+	зовёт Dialog.Call для AsyncWorkLin.Install, затем WinAsyncWork.Install.
 	Пока делегат не поставлен, Done, Result и Release трапают.
 
 	Форматы запросов и заданий общие, поэтому записи объявлены здесь, а
@@ -70,7 +70,7 @@ MODULE AsyncWork;
 	BEGIN
 		IF impl = NIL THEN
 			Dialog.Call("AsyncWorkLin.Install", "", callRes);
-			IF impl = NIL THEN Dialog.Call("AsyncWorkWin.Install", "", callRes) END;
+			IF impl = NIL THEN Dialog.Call("WinAsyncWork.Install", "", callRes) END;
 			ASSERT(impl # NIL, 22)
 		END
 	END Ensure;

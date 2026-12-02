@@ -1,4 +1,4 @@
-MODULE AsyncWorkWin;
+MODULE WinAsyncWork;
 (** Рабочие нити ОС для блокирующих вызовов: Windows x64.
 
 	Делегат фасада AsyncWork. Пул из 4 нитей CreateThread; задания и
@@ -304,4 +304,4 @@ CLOSE
 		A.LeaveCriticalSection(sync.cs);
 		IF A.SetEvent(sync.workEvent) # 0 THEN END
 	END
-END AsyncWorkWin.
+END WinAsyncWork.

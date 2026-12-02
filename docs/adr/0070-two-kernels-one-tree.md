@@ -149,7 +149,7 @@ file» (экспорт пропал), «is redefined» (отпечаток из�
 (только amd64) и заслоняет **только этот модуль**; остальные берутся из `Mod`. Модуль, которого в `Mod` нет, видит только active.
 Подсистема целиком только для active — это подсистема, у которой `Mod` нет вовсе: `Async`, `Robust`, `Kv`, `Actor`, `Raft`, `Demo` и
 примеры `Obx` на задачах и акторах (`Obx/Mod64Active`), `Gl3d/ModActive/City0Gui.cp`. Деление на переносимое и amd64 сохранено:
-бывшее `Mod` → `ModActive`, бывшее `Mod64` → `Mod64Active`. Исключение — модули Windows (`AsyncWinSock`, `AsyncWorkWin`,
+бывшее `Mod` → `ModActive`, бывшее `Mod64` → `Mod64Active`. Исключение — модули Windows (`AsyncWinSock`,
 `DemoFixCFloatWin*`) и общие демо без задач (`DemoMD5`, `DemoParameters`, `DemoExternalVariable`): они в `Mod64` — на Linux их по-прежнему не собирают
 обходом, на Windows находят по имени. System: `System/ModActive/{Tasks,Taskarch,Poller}.cp`, `System/Mod64Active/Taskarch.cp`; Lin:
 `Lin/ModActive/{Pace,Console,Init}.cp`, `Lin/Mod64Active/{Native,Threads}.cp` (`Console` и `Init` — версии, которые зовут `Poller` и `LinPace`;
@@ -188,5 +188,44 @@ std 38 из 38 (amd64) и 35 этапов (i386), active — см. отчёт в
 допускает `redefined` только для имён из `KERNEL_SUPERSET_ALLOW` (по умолчанию `Platform`); любое иное изменение, пропавший экспорт — красное.
 Остальное — 21 новый экспорт active (`Stack`, `StackDesc`, `StackOf`, `SwitchSave`, `SwitchRestore`, `Threads`, ...), допустимо.
 
-**Не сделано / открыто.** Windows: `Win/Mod64/Kernel.cp` из fixes стоит в std, но Windows-часть задач и сборка `@Win` для std не разделены и под wine не
-прогонялись. Крючки в основном ядре (раздел выше) — следующий шаг: их появление в std позволит ставить `Tasks` расширением. BSD — потом.
+**Не сделано / открыто.** Windows — см. раздел «Windows» ниже. Крючки в основном ядре (раздел выше) — следующий шаг: их появление в std позволит ставить `Tasks` расширением. BSD — потом.
+
+## Windows (сделано 02.12.2026)
+
+**Раскладка.** Те же правила, что у Linux. Цепочка поиска std — `Mod64`; active — `Mod64Active:ModActive:Mod64` (и затем `Mod`, как всегда):
+`ACTIVE_MOD64_FILTER` в `tools/env.sh` одна на Linux и Windows. Ядро: `Win/Mod64/Kernel.cp` (модуль `WinKernel`, из fixes) — std,
+`Win/Mod64Active/Kernel.cp` — active. `Kernel` — общий с Linux: `System/Mod64/Kernel.cp` и `System/Mod64Active/Kernel.cp`.
+Windows-особые модули, зависящие от задач (`Tasks`), — только для active:
+
+| Было | Стало | Заметка |
+|---|---|---|
+| `Async/Mod64/WorkWin.cp` (`AsyncWorkWin`) | `Win/Mod64Active/AsyncWork.cp` (**`WinAsyncWork`**) | пул нитей `CreateThread`; делегат фасада `AsyncWork` (`Dialog.Call("WinAsyncWork.Install")`) |
+| `System_dev/Mod64/WinTasks.cp` | `System_dev/Mod64Active/WinTasks.cp` | тест задач на Windows |
+| `Async_dev/Mod64/WinWorkers.cp` | `Async_dev/Mod64Active/WinWorkers.cp` | тест пула нитей |
+
+Остались там, где были: `Async/Mod64/WinSock.cp` (`AsyncWinSock`; задач не касается), `Demo/Mod64/FixCFloatWin*.cp` и общие демо.
+
+Почему `WinAsyncWork` лежит в `Win`, а не в `Async/Mod64Active`: обход `CompileSubs` берёт модули всех каталогов цепочки, оканчивающихся на
+`Active`. Linux-сборка зовёт `CompileSubs Async` и подхватила бы Windows-модуль, который не собирается без `WinApi` (проверено: «symbol file of
+imported module not found» на `AsyncWorkWin`). Подсистема `Win` на Linux не собирается вовсе, так что модуль там невидим. Цена — имя
+`WinAsyncWork` вместо `AsyncWorkWin`: файл `Win/Mod64Active/AsyncWork.cp` ищется по имени модуля (подсистема `Win`, остаток `AsyncWork`).
+Остальные Windows-подсистемы (`Mdi` и т. п.) задач не используют.
+
+**Установки.** std — `build/BB64WIN`, active — `build/BB64WIN-active`; выбор `--kernel std|active` у `tools/test-win64.sh` и `tools/fix-examples-win.sh`
+(`env.sh` отдаёт цепочку). Состав `@Win`-обхода: std — `Win System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket`;
+active — то же без `Obx` (его `Mod64Active` — примеры на акторах, подсистем `Actor` и `Async` в Windows-обходе нет: `Async` целиком собрать нельзя,
+в нём `AsyncWorkLin`). Перед обходом `Win` active собирает `AsyncWork` и `AsyncWinSock` вызовом `CompileThis` (с импортами до `Dialog`):
+`WinAsyncWork` импортирует их, а обход `Win` идёт раньше `Async`.
+
+**Тесты.** `tools/tests-win.txt`: `<модуль>|<marks>|<итог>|<модули для компиляции>|<ядро>`; колонка «ядро» берётся из `tools/tests.txt`, если модуль там есть
+(`Async_devStm` — active), иначе из пятой колонки файла (`System_devWinTasks`, `Async_devWinWorkers` — active). std: `Unit_devMain`, `Dev_devOpenArr`,
+`Dev_devPtrInit`; active — они же и `System_devWinTasks`, `Async_devWinWorkers`, `Async_devStm`. Прогон под wine с нуля (`build/BB64WIN*` стёрты): std 3 из 3,
+active 6 из 6. База до правок (чистый da800981, `tools/test-win64.sh` как есть, и std, и `--active`): 0 из 6 — после разделения `Tasks`, `Taskarch` и
+`Async` лежат в `*Active`, и сценарий их не находил («file Taskarch.odc not found»; `--active`: ошибка `ObxActor0` в обходе `Obx`).
+
+**Сверка интерфейсов.** `tools/check-kernel-superset.sh --world win` копирует `build/BB64WIN` (std), компилирует в копию `Kernel` и `WinKernel` из цепочки
+active и применяет то же правило (`Platform` — допустимое исключение): зелёная, 19 новых экспортов. Проба механизма `tools/test-kernel-variants.sh` Windows не
+охватывает (нужна установка под wine); сверка — отдельным вызовом.
+
+**Не сделано.** GUI-приложения Windows (`blackbox.exe`, `blackboxMDI.exe`) под wine для active не собирались и не запускались — прогоны консольные.
+Примеры `Obx` на задачах и акторах в Windows-мире active не собираются (нужен Windows-обход `Actor`/`Async` без модулей Linux).
