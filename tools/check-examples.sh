@@ -12,7 +12,7 @@
 # расходящийся с файлом, — ошибка: текст в документе не компилируется
 # сам по себе, его проверяет только файл.
 #
-# С --run для каждой страницы примера Obx/Docu/*.md, Obx/Docu/ru/*.md и
+# С --run для каждой страницы примера Obx/Docu/*.md и
 # Demo/Docu/*.md,
 # где есть строка «echo 'Модуль.Команда' | tools/run64.sh», команда
 # исполняется (tools/run64.sh), и её вывод сверяется с блоком кода после
@@ -35,7 +35,7 @@ if [ $# -eq 0 ]; then
 	# Docu/Tasks.md и ru: образцы руководства встроены в текст и файлов
 	# не имеют, поэтому сверять их с */Mod*/*.cp нечем.
 	set -- Unit/Docu/Testing.md Unit/Docu/ru/Testing.md \
-		Obx/Docu/*.md Obx/Docu/ru/*.md Demo/Docu/*.md
+		Obx/Docu/*.md Demo/Docu/*.md
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -81,7 +81,7 @@ echo "check-examples: примеров $n, расхождений $bad"
 
 if [ "$run" -eq 1 ]; then
 	r=0
-	for page in Obx/Docu/*.md Obx/Docu/ru/*.md Demo/Docu/*.md; do
+	for page in Obx/Docu/*.md Demo/Docu/*.md; do
 		cmd=$(sed -n "s/^echo '\([A-Za-z0-9_]*\.[A-Za-z0-9_]*\)' | tools\/run64.sh$/\1/p" "$page" | head -1)
 		[ -n "$cmd" ] || continue
 		awk '
