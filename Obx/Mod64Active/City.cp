@@ -87,7 +87,7 @@ MODULE ObxCity;
 
 	TYPE
 		Person = RECORD (VG.State)
-			born, cls, day, leg, st, since, loc, pad: INTEGER
+			born, cls, day, leg, st, since, loc, dest: INTEGER	(* dest: место назначения в пути + 1, 0 — не в пути (Travel) *)
 		END;
 
 		Place = RECORD (VG.State)
@@ -110,7 +110,13 @@ MODULE ObxCity;
 		Leave = RECORD (ActorV.Msg) who, pad: INTEGER END;
 		Change = RECORD (ActorV.Msg) who, st: INTEGER END;
 		Hour = RECORD (ActorV.Msg) t, pad: INTEGER END;
+		Done = RECORD (ActorV.Msg) a, b: INTEGER END;	(* жителю: поездка кончилась, прийти в место назначения *)
 		Trans = RECORD (ActorV.Msg) from, to, t, pad: INTEGER END;
+
+		(** Поездка жителя: звать при уходе на ногу распорядка между разными местами (код места откуда и куда, час).
+			TRUE — поездку берёт внешний мир (ObxTrafficCity): житель остаётся на прежнем месте, пока ему не придёт Arrived;
+			FALSE — житель приходит сразу, как всегда. **)
+		Travel* = PROCEDURE (who, from, to, hour: INTEGER): BOOLEAN;
 
 		Hours = POINTER TO RECORD (VR.Clock) t: LONGINT END;
 
@@ -130,6 +136,7 @@ MODULE ObxCity;
 	VAR
 		persons-, places-, districts-, reports-: VG.Kind;
 		mutations*: SET;
+		travel*: Travel;	(** NIL — жители приходят в место сразу (по умолчанию) **)
 		closed-: SET;	(** закрытые виды мест: kWork, kSchool *)
 		pendClosed: SET; hasPend: BOOLEAN;	(* Close во время Launch: вступает на границе часа *)
 		conductors: ActorV.Kind; conductor: ActorV.Ref;
@@ -419,12 +426,16 @@ MODULE ObxCity;
 	END GoTo;
 
 	PROCEDURE Move (VAR s: Person; IN self: VG.Id; t: INTEGER);
-		VAR who, h, k: INTEGER;
+		VAR who, h, k, loc: INTEGER;
 	BEGIN
 		who := SHORT(self.key MOD base);
+		IF s.dest > 0 THEN GoTo(s, who, s.dest - 1); s.dest := 0 END;	(* прежняя поездка не кончилась к новой ноге: считать приехавшим *)
 		IF Leg(s.cls, who, s.day, s.leg, h, k) THEN
 			IF (k # kHome) & (k IN closed) THEN k := kHome END;
-			GoTo(s, who, PlaceCode(who, k));
+			loc := PlaceCode(who, k);
+			IF (loc # s.loc) & (travel # NIL) & travel(who, s.loc, loc, t) THEN s.dest := loc + 1
+			ELSE GoTo(s, who, loc)
+			END;
 			INC(s.leg)
 		END;
 		Schedule(s, self, who, t)
@@ -473,6 +484,8 @@ MODULE ObxCity;
 			END
 		| m: Infect DO
 			Infected(s, self, m.t)
+		| m: Done DO
+			IF s.dest > 0 THEN GoTo(s, SHORT(self.key MOD base), s.dest - 1); s.dest := 0 END
 		ELSE
 		END
 	END Handle;
@@ -657,10 +670,13 @@ MODULE ObxCity;
 		END
 	END Tidy;
 
-	PROCEDURE Hour1 (t: INTEGER);
-	(* Один модельный час. *)
-		VAR i, n: INTEGER; b: Begin; s, e, ii, r: INTEGER;
+	PROCEDURE BeginHour* (t: INTEGER);
+	(** Первая половина часа t (Hour1 без итога): часы на t, в час 0 жители получают Begin, ActorVRemind.Fire будит
+		жителей, чьи ноги и сроки болезни настали, письма разобраны. Между BeginHour и EndHour внешний мир (ObxTrafficCity)
+		ведёт поездки: Travel, затем Arrived. Пред: t = now + 1; блокирующий режим (Launch не идёт). **)
+		VAR i, n: INTEGER; b: Begin;
 	BEGIN
+		ASSERT(~conducting, 20);
 		clock.t := t; now := t;
 		IF t = 0 THEN
 			b.a := 0; b.b := 0;
@@ -669,12 +685,38 @@ MODULE ObxCity;
 				IF i MOD 4096 = 4095 THEN INC(delivered, Settle()) END
 			END
 		END;
-		n := VR.Fire(-1); INC(delivered, Settle());
+		n := VR.Fire(-1); INC(delivered, Settle())
+	END BeginHour;
+
+	PROCEDURE Arrived* (who: INTEGER);
+	(** Поездка жителя who кончилась: ему идёт Done, он приходит в место назначения. Разобрать — Deliver. **)
+		VAR d: Done;
+	BEGIN
+		d.a := 0; d.b := 0; Send(persons, who, d)
+	END Arrived;
+
+	PROCEDURE Deliver* (): INTEGER;
+	(** Разобрать все письма. Возвращает число разобранных. **)
+		VAR n: INTEGER;
+	BEGIN
+		n := Settle(); INC(delivered, n); RETURN n
+	END Deliver;
+
+	PROCEDURE EndHour* (t: INTEGER);
+	(** Вторая половина часа t: заражения в местах, выгрузка простоявших жителей, счётчики и ряды. **)
+		VAR n, s, e, ii, r: INTEGER;
+	BEGIN
 		Exposure(t); INC(delivered, Settle());
 		IF idle > 0 THEN n := VG.Tick(persons, -1) END;
 		Counts(s, e, ii, r);
 		serS[t] := s; serE[t] := e; serI[t] := ii; serR[t] := r;
 		IF t MOD 24 = 23 THEN Tidy END
+	END EndHour;
+
+	PROCEDURE Hour1 (t: INTEGER);
+	(* Один модельный час. *)
+	BEGIN
+		BeginHour(t); EndHour(t)
 	END Hour1;
 
 
@@ -823,7 +865,7 @@ MODULE ObxCity;
 
 	PROCEDURE Open (caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
 	(* Общая часть Init и InitMap: массивы мира, виды акторов, часы и хранилище напоминаний. *)
-		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; r: INTEGER; ok0: BOOLEAN;
+		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; dn: Done; r: INTEGER; ok0: BOOLEAN;
 	BEGIN
 		res := VG.ok;
 		INC(gen);
@@ -849,7 +891,7 @@ MODULE ObxCity;
 			IF res # VG.ok THEN RETURN END;
 			ActorV.RegisterMsg(m, r); ActorV.RegisterMsg(n, r); ActorV.RegisterMsg(inf, r);
 			ActorV.RegisterMsg(ar, r); ActorV.RegisterMsg(lv, r); ActorV.RegisterMsg(ch, r);
-			ActorV.RegisterMsg(hr, r); ActorV.RegisterMsg(tr, r)
+			ActorV.RegisterMsg(hr, r); ActorV.RegisterMsg(tr, r); ActorV.RegisterMsg(dn, r)
 		END;
 		VG.SetIdle(persons, idleTicks);
 		IF clock = NIL THEN NEW(clock) END;
