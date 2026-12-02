@@ -7,13 +7,17 @@ MODULE Actor_devVNode;
 
 	Каталог прогона: узел пишет ROLE.ready, ROLE.recv (писем принято),
 	ROLE.audit (ключей и сумма у узла), ROLE.moved (снимков принято),
-	ROLE.width (ширина адреса узлов, принятых в рукопожатии). Команды —
+	ROLE.width (ширина адреса узлов, принятых в рукопожатии), ROLE.rreg
+	(напоминаний зарегистрировано), ROLE.rfired (писем Reminder пришло),
+	ROLE.rin (записей напоминаний принято переездом). Команды —
 	файлы: «send» — N0 шлёт LETTERS писем случайным ключам кластера (KEYS
 	ключей), в конце — Fin каждому узлу; «join» — все считают последний
 	узел живым и делают Rebalance; «audit» — узел пишет сумму своих ключей;
+	«remind» — узел ставит разовое напоминание (через RDELAY мс) каждому
+	своему ключу из 1..RKEYS (ActorVRemind, корзина 100 мс);
 	«stop» — выход. *)
 
-	IMPORT SYSTEM, Dialog, Strings, Services, Libc := LinLibc, ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp;
+	IMPORT SYSTEM, Dialog, Strings, Services, Libc := LinLibc, ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp, VR := ActorVRemind;
 
 	TYPE
 		Acc = RECORD (VG.State) n, sum: INTEGER END;
@@ -26,13 +30,14 @@ MODULE Actor_devVNode;
 		idx, n, base, letters, keys: INTEGER;
 		accs: VG.Kind; sample: Acc; none: VG.NoTemp;
 		w: VT.Wire;
-		got, fins: INTEGER;
+		got, fins, rfired, rkeys, rdelay: INTEGER;
 		finKey: LONGINT;
 
 	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Add DO INC(s.n); INC(s.sum, m.x); INC(got)
 		| m: Fin DO INC(fins)
+		| m: VR.Reminder DO INC(rfired)
 		ELSE
 		END
 	END Handle;
@@ -98,8 +103,18 @@ MODULE Actor_devVNode;
 	BEGIN
 		k := VT.Poll(w, ms);
 		REPEAT k := ActorV.Run(-1) UNTIL ActorV.Ready() = 0;
-		ok := VG.Flush(); k := VN.Flush()
+		ok := VG.Flush(); k := VN.Flush(); k := VR.Fire(-1)
 	END Pass;
+
+	PROCEDURE Remind;
+		VAR key: LONGINT; id: VG.Id; c: INTEGER;
+	BEGIN
+		c := 0;
+		FOR key := 1 TO rkeys DO
+			IF VN.Here(key) THEN VG.IdOf(accs, key, id); IF VR.Register(id, 1, rdelay, 0) THEN INC(c) END END
+		END;
+		PutInt(role + ".rreg", c)
+	END Remind;
 
 	PROCEDURE Send;
 	(* LETTERS писем ключам 1..KEYS пачками по 10 000; затем Fin каждому узлу *)
@@ -143,11 +158,13 @@ MODULE Actor_devVNode;
 	END Audit;
 
 	PROCEDURE Run*;
-		VAR res, i, last, joined: INTEGER; adr, host: ARRAY 64 OF CHAR; nm: VN.Name; d: ARRAY 12 OF CHAR; ch, sent, aud: BOOLEAN; t0, t1, lastMoved: LONGINT; lastWidth: INTEGER;
+		VAR res, i, last, joined, lastR: INTEGER; rem: BOOLEAN; lastIn: LONGINT; adr, host: ARRAY 64 OF CHAR; nm: VN.Name; d: ARRAY 12 OF CHAR; ch, sent, aud: BOOLEAN; t0, t1, lastMoved: LONGINT; lastWidth: INTEGER;
 	BEGIN
 		GetPar("DIR", dir); GetPar("ROLE", role); GetPar("HOST", host); IF host = "" THEN host := "127.0.0.1" END;
 		idx := GetInt("IDX", 0); n := GetInt("N", 2); base := GetInt("BASE", 7100);
 		letters := GetInt("LETTERS", 100000); keys := GetInt("KEYS", 10000); joined := GetInt("JOIN", 0);
+		rkeys := GetInt("RKEYS", 10000); rdelay := GetInt("RDELAY", 5000);
+		VR.SetWheel(100, 2); VR.Open(VG.NewMemStore(), NIL);
 		VG.RegisterKind("vnode-acc", sample, none, VG.NewMemStore(), accs, res); ASSERT(res = VG.ok, 100);
 		Strings.IntToString(base + idx, d); adr := host + ":" + d;
 		VT.New(adr, w, res); ASSERT(res = 0, 101);
@@ -161,6 +178,7 @@ MODULE Actor_devVNode;
 		END;
 		res := VN.Rebalance();
 		Put(role + ".ready", "1");
+		rem := FALSE; lastR := -1; lastIn := 0;
 		sent := FALSE; aud := FALSE; last := -1; lastMoved := 0; lastWidth := 0; t0 := Services.Ticks();
 		WHILE ~Exists("stop") & (Services.Ticks() - t0 < 600000) DO
 			Pass(1);
@@ -176,6 +194,9 @@ MODULE Actor_devVNode;
 			IF fins > 0 THEN PutInt(role + ".fin", got); fins := 0 END;
 			IF VN.movedIn # lastMoved THEN lastMoved := VN.movedIn; PutInt(role + ".moved", lastMoved) END;
 			IF ORD(w.widths) # lastWidth THEN lastWidth := ORD(w.widths); PutInt(role + ".width", lastWidth) END;
+			IF ~rem & Exists("remind") THEN rem := TRUE; Remind END;
+			IF rfired # lastR THEN lastR := rfired; PutInt(role + ".rfired", rfired) END;
+			IF VN.remindIn # lastIn THEN lastIn := VN.remindIn; PutInt(role + ".rin", lastIn) END;
 			IF ~aud & Exists("audit") THEN aud := TRUE; Audit END;
 			IF aud & ~Exists("audit") THEN aud := FALSE END
 		END;

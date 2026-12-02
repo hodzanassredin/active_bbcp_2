@@ -34,7 +34,8 @@ MODULE ActorVNet;
 	которых ушла к другому члену, выгружаются (снимок), байты снимков
 	уходят кадром снимков новому владельцу (ActorVGrain.TakeOut / PutIn):
 	диапазон ключей — копией байтов. Вид без хранилища просто забывает
-	ушедших.
+	ушедших. Напоминания ушедших ключей (ActorVRemind, если открыт) уходят
+	своим кадром (вид кадра reminders) и встают у нового владельца.
 
 	Без выделений на горячем пути: пачки — массивы, взятые при первом
 	письме узлу; разбор кадра — на месте, письмо — через буфер вне кучи.
@@ -43,7 +44,7 @@ MODULE ActorVNet;
 	Провод — абстрактный Wire (ActorVNetTcp — TCP); доставка «не более
 	одного раза». Request и Ask между узлами не сделаны (ActorVGrain.remote). *)
 
-	IMPORT S := SYSTEM, Kernel, Libc := LinLibc, ActorCore, ActorV, ActorVGrain, ActorHash, ActorGrain;
+	IMPORT S := SYSTEM, Kernel, Libc := LinLibc, ActorCore, ActorV, ActorVGrain, ActorVRemind, ActorHash, ActorGrain;
 
 	CONST
 		maxNodes* = 32;
@@ -52,7 +53,7 @@ MODULE ActorVNet;
 		nameLen* = 64;
 
 		(** вид кадра *)
-		letters* = 0; snapshots* = 1;
+		letters* = 0; snapshots* = 1; reminders* = 2;
 
 		(** порчи для тестов *)
 		mutNoLayoutCheck* = 0;	(** отпечаток типа в словаре кадра не сверяется *)
@@ -65,6 +66,7 @@ MODULE ActorVNet;
 		mutNoHelloCheck* = 7;	(** отпечаток рукопожатия не сверяется *)
 		mutCountOff* = 8;	(** в заголовке кадра на запись меньше *)
 		mutIgnoreDead* = 9;	(** таблица корзин считается и по мёртвым членам *)
+		mutNoRemindMove* = 10;	(** Rebalance не переносит напоминания ушедших ключей *)
 
 		fHead = 16; recHead = 16;
 		frameMagic = 564E4631H;	(* "VNF1" *)
@@ -92,7 +94,7 @@ MODULE ActorVNet;
 		Member = RECORD
 			name: Name;
 			alive: BOOLEAN;
-			p, s: Pack	(* письма и снимки *)
+			p, s, r: Pack	(* письма, снимки, напоминания *)
 		END;
 
 		Router = POINTER TO RECORD (ActorVGrain.Router) END;
@@ -112,6 +114,7 @@ MODULE ActorVNet;
 		dropped-: LONGINT;	(** писем потеряно: провод не принял кадр, кадр испорчен, вид неизвестен *)
 		forwarded-: LONGINT;	(** принятых писем, ушедших дальше (состав разошёлся) *)
 		movedOut-, movedIn-: LONGINT;	(** снимков ушло и принято при переезде *)
+		remindOut-, remindIn-: LONGINT;	(** записей напоминаний ушло и принято при переезде (ActorVRemind) *)
 		refusedPeers-: LONGINT;	(** рукопожатий отвергнуто *)
 		rebalances-: INTEGER;
 
@@ -122,7 +125,7 @@ MODULE ActorVNet;
 		rkinds: ARRAY maxBk + 1 OF ActorVGrain.Kind;
 		rtypes: ARRAY maxBt + 1 OF Kernel.Type;
 		rscr: S.ADDRESS;
-		snap: Bytes;
+		snap, rbuf: Bytes;
 		keys: Keys;
 		msgBase: Kernel.Type; startedSample: ActorV.Started;
 		inDeliver: BOOLEAN;
@@ -186,7 +189,7 @@ MODULE ActorVNet;
 	BEGIN
 		ASSERT(n < maxNodes, 21);
 		m[n].name := name$; m[n].alive := TRUE;
-		m[n].p.b := NIL; m[n].s.b := NIL; INC(n);
+		m[n].p.b := NIL; m[n].s.b := NIL; m[n].r.b := NIL; INC(n);
 		RETURN n - 1
 	END AddMember;
 
@@ -419,6 +422,12 @@ MODULE ActorVNet;
 					INC(got);
 					IF ki <= maxBk THEN k := rkinds[ki] ELSE k := NIL END;
 					IF k = NIL THEN INC(dropped)
+					ELSIF kind = reminders THEN
+						IF ln > LEN(rbuf) THEN INC(dropped)
+						ELSE
+							IF ln > 0 THEN S.MOVE(a + pos + recHead, S.ADR(rbuf[0]), ln) END;
+							IF ActorVRemind.PutIn(k, key, rbuf^, ln) THEN INC(remindIn) ELSE INC(dropped) END
+						END
 					ELSIF kind = snapshots THEN
 						IF ln > LEN(snap) THEN INC(dropped)
 						ELSE
@@ -582,7 +591,7 @@ MODULE ActorVNet;
 		узла, ушедшие к другим членам, выгружаются, их снимки уходят новому
 		владельцу кадрами снимков (диапазоны ключей — копией байтов).
 		Пред: не из обработчика — 20. Пост: ключей отдано. *)
-		VAR i, c, j, len, ver, ki, kx, moved: INTEGER; k: ActorVGrain.Kind; okw: BOOLEAN;
+		VAR i, c, j, len, ver, ki, kx, moved, pos: INTEGER; k: ActorVGrain.Kind; okw: BOOLEAN; key: LONGINT;
 	BEGIN
 		ASSERT(~ActorV.Running(), 20);
 		IF ~(mutStaleRoute IN mutations) THEN Recompute END;
@@ -603,8 +612,28 @@ MODULE ActorVNet;
 				END
 			END
 		END;
+		IF (ActorVRemind.store # NIL) & ~(mutNoRemindMove IN mutations) THEN
+			okw := ActorVRemind.Flush();	(* правки по разобранным письмам — до переезда *)
+			FOR i := 1 TO ActorVGrain.KindCount() DO
+				k := ActorVGrain.KindAt(i);
+				c := 0; pos := 0;
+				WHILE ActorVRemind.NextKey(k, pos, key) DO IF ~Here(key) THEN AddKey(key, c) END END;
+				FOR j := 0 TO c - 1 DO
+					IF ActorVRemind.TakeOut(k, keys[j], rbuf^, len) THEN
+						ki := owner[Bucket(keys[j])] MOD 256;
+						Ensure(m[ki].r); m[ki].r.kindOf := reminders;
+						Room(ki, m[ki].r, recHead + len + recHead + 4 + 512 + 8);
+						kx := KindIdx(m[ki].r, k);
+						IF len > 0 THEN S.MOVE(S.ADR(rbuf[0]), S.ADR(m[ki].r.b[m[ki].r.n + recHead]), len) END;
+						PutRec(m[ki].r, keys[j], kx * 65536, len);
+						INC(m[ki].r.count); INC(remindOut)
+					END
+				END
+			END
+		END;
 		FOR j := 0 TO n - 1 DO
-			IF (m[j].s.b # NIL) & (m[j].s.count > 0) THEN okw := Ship(j, m[j].s) END
+			IF (m[j].s.b # NIL) & (m[j].s.count > 0) THEN okw := Ship(j, m[j].s) END;
+			IF (m[j].r.b # NIL) & (m[j].r.count > 0) THEN okw := Ship(j, m[j].r) END
 		END;
 		RETURN moved
 	END Rebalance;
@@ -616,7 +645,7 @@ MODULE ActorVNet;
 		FOR i := 0 TO buckets - 1 DO owner[i] := 0 END;
 		rscr := Libc.mmap(0, ActorV.maxMsg + 4096, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
 		ASSERT(rscr # Libc.MAP_FAILED, 100);
-		NEW(snap, 1000000H); NEW(keys, 1024);
+		NEW(snap, 1000000H); NEW(rbuf, ActorVRemind.maxPerActor * 24); NEW(keys, 1024);
 		msgBase := Kernel.TypeOf(startedSample).base[0]
 	END Init;
 

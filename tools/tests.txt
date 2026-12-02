@@ -65,12 +65,16 @@ Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec
 Actor_devDense|proc|300|ActorDense
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
 Actor_devV|proc|300|ActorV
+# Надзор ActorV (пункт 6а, ADR 0052): остановка ждёт детей, oneForAll/restForOne, задержка перезапуска, мёртвая почта письмом, Failed; порчи VSUP_MUT.
+Actor_devVSup|proc|300|ActorV
 # Виртуальные акторы ActorVGrain поверх ActorV (опытный модуль): подъём, выгрузка, снимок с версией, «чужие».
 Actor_devVGrain|proc|300|ActorV ActorVGrain
 # Журнал пачками виртуальных акторов: подъём из журнала, файловые хранилище и журнал, порчи VGRAIN_MUT/VJ_MUT.
 Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal
 # Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
-Actor_devVNet|proc|300|ActorV ActorVGrain ActorVNet
+Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet
+# Напоминания виртуальных акторов (шаг 6, ADR 0050): корзины времени, подъём, «хотя бы раз», переезд; таймер After выгруженному; порчи VREMIND_MUT, VGRAIN_MUT=21, VNET_MUT=10.
+Actor_devVRemind|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet
 # Муравьи на виртуальных акторах (шаг 7): ход, еда, феромон, выгрузка в FileStore, ход без выделений; порчи VANTS_MUT.
 Actor_devVAntsTest|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal Actor_devVAnts
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
