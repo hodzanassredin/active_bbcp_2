@@ -47,6 +47,7 @@ MODULE Web_devWsEcho;
 		ep.pingMs := Env("WS_PING", 30000);
 		srv.Handle("/", WebServer.allMethods, FALSE, ep);
 		srv.SetLimits(1100000, 8192, 16384, 1048576);
+		srv.SetTimeouts(Env("WS_IDLE", 60000), Env("WS_IO", 120000));	(* медленный читатель Autobahn на 16 МиБ *)
 		Strings.IntToString(Env("WEB_PORT", 19001), addr);
 		IF srv.Listen(addr) THEN Console.WriteStr("Web_devWsEcho: ready"); Console.WriteLn
 		ELSE Console.WriteStr("Web_devWsEcho: нет listener"); Console.WriteLn END

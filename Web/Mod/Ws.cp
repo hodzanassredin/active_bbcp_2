@@ -130,9 +130,8 @@ MODULE WebWs;
 		RETURN pos - p0
 	END PutHeader;
 
-	PROCEDURE ValidUtf8* (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
-		(** Строгий UTF-8: без «длинных» форм, суррогатов и значений выше U+10FFFF. *)
-		VAR i, e, c, c1, n: INTEGER;
+	PROCEDURE Utf8Check (IN b: ARRAY OF BYTE; beg, len: INTEGER; partial: BOOLEAN): BOOLEAN;
+		VAR i, e, c, c1, n, k: INTEGER;
 	BEGIN
 		i := beg; e := beg + len;
 		WHILE i < e DO
@@ -143,20 +142,59 @@ MODULE WebWs;
 				ELSIF (c >= 0E0H) & (c <= 0EFH) THEN n := 2
 				ELSIF (c >= 0F0H) & (c <= 0F4H) THEN n := 3
 				ELSE RETURN FALSE END;
-				IF i + n >= e THEN RETURN FALSE END;
-				c1 := b[i + 1] MOD 256;
-				IF (c1 < 80H) OR (c1 > 0BFH) THEN RETURN FALSE END;
-				IF (c = 0E0H) & (c1 < 0A0H) THEN RETURN FALSE END;
-				IF (c = 0EDH) & (c1 > 9FH) THEN RETURN FALSE END;
-				IF (c = 0F0H) & (c1 < 90H) THEN RETURN FALSE END;
-				IF (c = 0F4H) & (c1 > 8FH) THEN RETURN FALSE END;
-				IF n >= 2 THEN IF (b[i + 2] MOD 256 < 80H) OR (b[i + 2] MOD 256 > 0BFH) THEN RETURN FALSE END END;
-				IF n >= 3 THEN IF (b[i + 3] MOD 256 < 80H) OR (b[i + 3] MOD 256 > 0BFH) THEN RETURN FALSE END END;
+				IF i + n >= e THEN
+					IF ~partial THEN RETURN FALSE END
+				END;
+				(* имеющиеся продолжающие байты проверяются и у оборванной в конце последовательности *)
+				IF i + 1 < e THEN
+					c1 := b[i + 1] MOD 256;
+					IF (c1 < 80H) OR (c1 > 0BFH) THEN RETURN FALSE END;
+					IF (c = 0E0H) & (c1 < 0A0H) THEN RETURN FALSE END;
+					IF (c = 0EDH) & (c1 > 9FH) THEN RETURN FALSE END;
+					IF (c = 0F0H) & (c1 < 90H) THEN RETURN FALSE END;
+					IF (c = 0F4H) & (c1 > 8FH) THEN RETURN FALSE END
+				END;
+				k := 2;
+				WHILE (k <= n) & (i + k < e) DO
+					IF (b[i + k] MOD 256 < 80H) OR (b[i + k] MOD 256 > 0BFH) THEN RETURN FALSE END;
+					INC(k)
+				END;
 				INC(i, n + 1)
 			END
 		END;
 		RETURN TRUE
+	END Utf8Check;
+
+	PROCEDURE ValidUtf8* (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+		(** Строгий UTF-8: без «длинных» форм, суррогатов и значений выше U+10FFFF. *)
+	BEGIN
+		RETURN Utf8Check(b, beg, len, FALSE)
 	END ValidUtf8;
+
+	PROCEDURE ValidUtf8Prefix* (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+		(** Начало допустимого UTF-8: не оборванная последовательность в конце допускается
+			(для быстрого отказа на фрагментах текстового сообщения). *)
+	BEGIN
+		RETURN Utf8Check(b, beg, len, TRUE)
+	END ValidUtf8Prefix;
+
+	PROCEDURE Utf8Tail* (IN b: ARRAY OF BYTE; beg, len: INTEGER): INTEGER;
+		(** Сколько байтов в конце оборванной последовательности (0, если текст оканчивается на границе знака;
+			границу ищем не дальше трёх байтов назад). *)
+		VAR k, c, n: INTEGER;
+	BEGIN
+		k := 1;
+		WHILE (k <= 3) & (k <= len) DO
+			c := b[beg + len - k] MOD 256;
+			IF c >= 0C0H THEN
+				IF c >= 0F0H THEN n := 4 ELSIF c >= 0E0H THEN n := 3 ELSE n := 2 END;
+				IF n > k THEN RETURN k ELSE RETURN 0 END
+			ELSIF c < 80H THEN RETURN 0
+			END;
+			INC(k)
+		END;
+		RETURN 0
+	END Utf8Tail;
 
 	PROCEDURE ValidCloseCode* (code: INTEGER): BOOLEAN;
 		(** Код, который можно получить в кадре Close. *)

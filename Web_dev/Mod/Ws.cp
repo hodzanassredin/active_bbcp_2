@@ -110,6 +110,27 @@ MODULE Web_devWs;
 		UnitAssert.True(~V(2, 0C3H, 28H, 0, 0), "не продолжение")
 	END TestUtf8;
 
+	PROCEDURE TestUtf8Prefix*;
+		VAR b: ARRAY 8 OF BYTE;
+	BEGIN
+		b[0] := S.VAL(BYTE, 0E2H); b[1] := S.VAL(BYTE, 82H);
+		UnitAssert.True(WebWs.ValidUtf8Prefix(b, 0, 2), "обрыв трёхбайтной последовательности допустим");
+		UnitAssert.True(~WebWs.ValidUtf8(b, 0, 2), "а целиком — нет");
+		b[1] := S.VAL(BYTE, 41H);
+		UnitAssert.True(~WebWs.ValidUtf8Prefix(b, 0, 2), "плохой продолжающий байт виден сразу");
+		b[0] := S.VAL(BYTE, 0F4H); b[1] := S.VAL(BYTE, 90H);
+		UnitAssert.True(~WebWs.ValidUtf8Prefix(b, 0, 2), "выше U+10FFFF виден по второму байту")
+	END TestUtf8Prefix;
+
+	PROCEDURE TestUtf8Tail*;
+		VAR b: ARRAY 8 OF BYTE;
+	BEGIN
+		b[0] := S.VAL(BYTE, 61H); UnitAssert.EqualInt(0, WebWs.Utf8Tail(b, 0, 1), "ASCII на границе");
+		b[1] := S.VAL(BYTE, 0E2H); UnitAssert.EqualInt(1, WebWs.Utf8Tail(b, 0, 2), "лидер без продолжения");
+		b[2] := S.VAL(BYTE, 82H); UnitAssert.EqualInt(2, WebWs.Utf8Tail(b, 0, 3), "лидер и один байт");
+		b[3] := S.VAL(BYTE, 0ACH); UnitAssert.EqualInt(0, WebWs.Utf8Tail(b, 0, 4), "знак закончен")
+	END TestUtf8Tail;
+
 	PROCEDURE TestCloseCodes*;
 	BEGIN
 		UnitAssert.True(WebWs.ValidCloseCode(1000), "1000");
