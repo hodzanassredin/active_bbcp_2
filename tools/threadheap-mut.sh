@@ -60,7 +60,7 @@ for f in ('System/Mod64/Kernel.cp', 'System/Mod/Kernel.cp'):
     if muts[m] == 'regex':
         s, n1 = re.subn(r"\t*res := S\.ADR\(b\.last\);\t\(\*[^\n]*\*\)\n", "", s)
         s, n2 = re.subn(r"(StopSelf\(i\) END;\n\t+)RETURN res", r"\1RETURN S.ADR(b.last)", s)
-        if n1 != 2 or n2 != 2:
+        if n1 != 2 or n2 < 2:
             sys.exit('нет места порчи %s в %s (%d, %d)' % (m, f, n1, n2))
     else:
       for old, new in muts[m]:

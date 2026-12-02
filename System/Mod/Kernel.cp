@@ -1387,24 +1387,34 @@ MODULE Kernel;
 		ok := hookSignal(thr[i].tcb)
 	END StopSelf;
 
-	PROCEDURE^ NewBlockFit (size: INTEGER): Block;
+	PROCEDURE^ NewBlockFit (size: INTEGER; erase: BOOLEAN): Block;
 
-	PROCEDURE TlabBlock (i, tsize: INTEGER): Block;
-	(* Новый запас нити i и блок tsize из него; NIL — памяти на запас нет (вызывающий выделяет поштучно).
-	   Pre: замок взят этой нитью, запаса не хватило. Старый хвост возвращается куче до выделения: сборка внутри
-	   NewBlock не должна видеть его сырым. Запас стирается целиком (NewBlock), поэтому блоки из него нулевые.
-	   Запас берётся из готовых свободных блоков: tlabSize, а при дроблении кучи — вдвое, вчетверо меньше (до
-	   tlabMin), чтобы живые объекты, рассыпанные по куче, не заставляли её расти из-за непрерывных 64 КБ.
-	   Сборка и рост кучи — только если подходящего свободного блока нет совсем (NewBlock). *)
-		VAR b: Block; sz: INTEGER;
+	PROCEDURE TlabTake (i: INTEGER; OUT sz: INTEGER): Block;
+	(* Новый запас нити i, не стёртый: готовый свободный блок размера sz (tlabSize, а при дроблении кучи — вдвое,
+	   вчетверо меньше, до tlabMin, чтобы живые объекты, рассыпанные по куче, не заставляли её расти из-за
+	   непрерывных 64 КБ); NIL — готового блока нет совсем. Pre: замок взят этой нитью. Старый хвост возвращается
+	   куче до выделения: сборка не должна видеть его сырым. *)
+		VAR b: Block;
 	BEGIN
 		CloseTlab(i);
 		sz := tlabSize;
 		REPEAT
-			b := NewBlockFit(sz - 4);
+			b := NewBlockFit(sz - 4, FALSE);
 			IF b = NIL THEN sz := sz DIV 2 END
 		UNTIL (b # NIL) OR (sz < tlabMin);
-		IF b = NIL THEN sz := tlabSize; b := NewBlock(sz - 4) END;
+		RETURN b
+	END TlabTake;
+
+	PROCEDURE TlabBlock (i, tsize: INTEGER): Block;
+	(* Новый запас нити i и блок tsize из него, всё под замком (вложенный NEW); NIL — памяти на запас нет
+	   (вызывающий выделяет поштучно). Запас стирается целиком, поэтому блоки из него нулевые. Готового блока нет —
+	   NewBlock: сборка и рост кучи. *)
+		VAR b: Block; sz: INTEGER;
+	BEGIN
+		b := TlabTake(i, sz);
+		IF b # NIL THEN Erase(S.ADR(b.last), (sz - 4 + 3) DIV 4)
+		ELSE sz := tlabSize; b := NewBlock(sz - 4)
+		END;
 		IF b = NIL THEN RETURN NIL END;
 		thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
 		INC(thr[i].cnt);
@@ -1445,7 +1455,7 @@ MODULE Kernel;
 	END NewRec;
 
 	PROCEDURE NewRecMT (typ: S.ADDRESS): S.ADDRESS;	(* NEW(ptr) при включённом многонитевом режиме *)
-		VAR size, tsize, i: INTEGER; b: Block; tag: Type; l: FList; res, me, cur, nxt: S.ADDRESS; small: BOOLEAN;
+		VAR size, tsize, i, sz: INTEGER; b: Block; tag: Type; l: FList; res, me, cur, nxt: S.ADDRESS; small: BOOLEAN;
 	BEGIN
 		(* Быстрый путь: запись без финализатора и интерфейсных указателей, небольшая, нить в реестре. Выдача из запаса
 		   нити без замка и без вызовов: сдвиг cur. busy закрывает окно между выдачей и записью тега (сигнал остановки
@@ -1478,6 +1488,21 @@ MODULE Kernel;
 		END;
 		EnterHeap;	(* замок кучи; нить вне реестра — трап *)
 		res := 0;
+		IF small & (lockDepth = 1) THEN	(* новый запас: под замком только выдача блока, стирает его сама нить *)
+			b := TlabTake(i, sz);
+			IF b # NIL THEN
+				thr[i].busy := TRUE;	(* блок ещё сырой: до конца выдачи сборка нить не остановит *)
+				Unlock;
+				Erase(S.ADR(b.last), (sz - 4 + 3) DIV 4);
+				thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
+				INC(thr[i].cnt);
+				b.tag := tag;
+				res := S.ADR(b.last);
+				thr[i].busy := FALSE;
+				IF thr[i].pending THEN StopSelf(i) END;
+				RETURN res
+			END
+		END;
 		IF ODD(typ) THEN	(* record contains interface pointers *)
 			tag := S.VAL(Type, typ - 1);
 			b := NewBlock(tag.size);
@@ -1509,7 +1534,7 @@ MODULE Kernel;
 	PROCEDURE NewArrMT (eltyp, size, headSize: INTEGER; fin: BOOLEAN): S.ADDRESS;
 	(* NEW(ptr, ...) при включённом многонитевом режиме: eltyp — описатель элемента, size — размер данных с заголовком.
 	   Быстрый путь — как у NewRecMT, для массива без финализатора. *)
-		VAR b: Block; t: Type; l: FList; res, me, cur, nxt: S.ADDRESS; tsize, i: INTEGER; small: BOOLEAN;
+		VAR b: Block; t: Type; l: FList; res, me, cur, nxt: S.ADDRESS; tsize, i, sz: INTEGER; small: BOOLEAN;
 	BEGIN
 		t := S.VAL(Type, eltyp);
 		small := FALSE; i := -1; tsize := 0;
@@ -1537,6 +1562,23 @@ MODULE Kernel;
 		END;
 		EnterHeap;	(* замок кучи; нить вне реестра — трап *)
 		res := 0;
+		IF small & (lockDepth = 1) THEN	(* новый запас: см. NewRecMT *)
+			b := TlabTake(i, sz);
+			IF b # NIL THEN
+				thr[i].busy := TRUE;
+				Unlock;
+				Erase(S.ADR(b.last), (sz - 4 + 3) DIV 4);
+				thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
+				INC(thr[i].cnt);
+				b.tag := S.VAL(Type, eltyp + 2);	(* tag + array mark *)
+				b.last := S.ADR(b.last) + size - t.size;	(* pointer to last elem *)
+				b.first := S.ADR(b.last) + headSize;	(* pointer to first elem *)
+				res := S.ADR(b.last);
+				thr[i].busy := FALSE;
+				IF thr[i].pending THEN StopSelf(i) END;
+				RETURN res
+			END
+		END;
 		IF small THEN b := TlabBlock(i, tsize) ELSE b := NIL END;
 		IF b = NIL THEN b := NewBlock(size) END;
 		IF b # NIL THEN
@@ -3000,8 +3042,9 @@ MODULE Kernel;
 		fb := b
 	END MakeFreeMulticluster;
 
-	PROCEDURE NewBlockFit (size: INTEGER): Block;
-	(* Как NewBlock, но только из готовых списков свободных блоков: без сборки и без роста кучи; NIL — нет блока. *)
+	PROCEDURE NewBlockFit (size: INTEGER; erase: BOOLEAN): Block;
+	(* Как NewBlock, но только из готовых списков свободных блоков: без сборки и без роста кучи; NIL — нет блока.
+	   erase = FALSE — память не стирается (запас нити стирает сама нить вне замка, см. TlabTake). *)
 		VAR tsize, a: INTEGER; b: FreeBlock;
 	BEGIN
 		tsize := (size + 19) DIV 16 * 16;
@@ -3009,7 +3052,7 @@ MODULE Kernel;
 		IF b # NIL THEN
 			a := b.size + 4 - tsize;
 			IF a > 0 THEN Insert(S.VAL(FreeBlock, S.VAL(INTEGER, b) + tsize), a) END;
-			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
+			IF erase & (size > 0) THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
 			INC(allocated, tsize); INC(allocCount)
 		END;
 		RETURN S.VAL(Block, b)
