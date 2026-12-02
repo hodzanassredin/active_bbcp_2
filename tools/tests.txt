@@ -20,9 +20,11 @@ Check_devMain|proc|600|CheckMath64 CheckRealFormat64 CheckCCallAlias
 Dev_devOpenArr||180|
 # Обнуление локальных указателей при входе (и указателей, и OUT-параметров).
 Dev_devPtrInit|proc|180|
-# Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10).
+# Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10),
+# вещественные аргументы [ccall] — SHORTREAL, девятый и далее, вариадические (А11).
 Dev_devPushInt||180|
 Dev_devCCallVar||180|
+Dev_devCFloat||180|
 # Конвертер справки .md → .odc: атрибуты разметки, ссылки, запись и чтение .odc.
 Dev_devOdcTest||180|Dev_devOdc
 # .odc консольного Documents открывается StdDocuments — так его читает окно Help.

@@ -2,11 +2,11 @@
 # tools/fix-examples-win.sh — проверка Windows x64 под wine: DemoFixCFloatWin (А12, вещественные аргументы [ms64]).
 #
 # Использование (из любого места; сценарий сам переходит в корень репозитория):
-#   tools/fix-examples-win.sh            собрать консоль x64 (tools/fix-examples.sh), PE-приложение, запустить под wine
-#   tools/fix-examples-win.sh --no-build не пересобирать консоль, взять build/BB64LIN/blackbox-console
+#   tools/fix-examples-win.sh            собрать консоль x64 (tools/build64.sh), PE-приложение, запустить под wine
+#   tools/fix-examples-win.sh --no-build не пересобирать консоль, взять .work/BB64LIN/blackbox-console
 #
-# Шаги: 1) консоль Linux из исходников ветки (с текущим генератором DevCPCamd64) — tools/fix-examples.sh;
-# 2) рабочий каталог .work/win/ws: копия build/BB64LIN (код компилятора) и ссылки на исходники подсистем;
+# Шаги: 1) консоль Linux из исходников ветки (с текущим генератором DevCPCamd64) — tools/build64.sh;
+# 2) рабочий каталог .work/win/ws: копия .work/BB64LIN (код компилятора) и ссылки на исходники подсистем;
 # 3) консоль компилирует модули Windows (Kernel WinKernel ... DemoFixCFloatWin) в .work/win/out и
 #    линкует DevLinker1.LinkPeExe64 test.exe; 4) wine запускает test.exe со своим префиксом .work/wineprefix,
 #    без окон (WINEDEBUG=-all, консольное приложение, графика не нужна). По окончании — wineserver -k префикса.
@@ -14,11 +14,11 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 2
-if [ "${1:-}" != --no-build ]; then tools/fix-examples.sh >/dev/null 2>&1 || { echo "tools/fix-examples.sh красный"; exit 1; }; fi
-[ -x build/BB64LIN/blackbox-console ] || { echo "нет build/BB64LIN/blackbox-console"; exit 1; }
+if [ "${1:-}" != --no-build ]; then tools/iso.sh tools/build64.sh --no-help >/dev/null 2>&1 || { echo "tools/build64.sh красный"; exit 1; }; fi
+[ -x .work/BB64LIN/blackbox-console ] || { echo "нет .work/BB64LIN/blackbox-console"; exit 1; }
 WORK="$ROOT/.work/win"
 rm -rf "$WORK/ws" "$WORK/out"; mkdir -p "$WORK/out"
-cp -a build/BB64LIN "$WORK/ws"
+cp -a .work/BB64LIN "$WORK/ws"
 for d in "$ROOT"/*/; do
 	n=$(basename "$d"); [ -d "$d/Mod" ] || continue
 	mkdir -p "$WORK/ws/$n"

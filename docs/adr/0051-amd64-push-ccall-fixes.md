@@ -62,3 +62,30 @@ SHA-256: было `efd9ce6a…581a` (2 047 669 Б), стало `b412d0a3…5508`
 исполняемые). В чистой копии (git worktree без bootstrap) `Dev_devPushInt` и `Dev_devCCallVar`
 зелёные. После правки `Dev/Mod` `dev0Linux` перепаковывают и коммитят; `Dev_devPushInt` стоит в
 обязательном наборе `tools/test.sh` и `tools/test32.sh`.
+
+## Дополнение: А11, вещественные аргументы `[ccall]` (02.12.2026)
+
+Третья правка того же генератора, `Dev/Mod/CPCamd64.cp` (ветка `fixes`, `892f4265`, перенесена `cherry-pick -x`
+в ветку `cfloat-obx`). `SysVPreCall` клал в xmm только `REAL`; `SHORTREAL` шёл в целый регистр, xmm0..7
+оставались с мусором (`glTranslatef`, `sqrtf`, `fmaf` и др.). Заодно: девятый и следующие вещественные аргументы
+идут на стек, а не в `rdi..r9`; перед вызовом `mov eax, <число xmm>` вместо `xor eax, eax` (вариадическая
+`snprintf("%f")` печатала нули); слот дальше 127 байт читается с `disp32`. Windows x64 (`Ms64PreCall`) не тронут,
+i386 и возврат `SHORTREAL` из xmm0 были верны.
+
+- Тест `Dev_devCFloat` (libm и libc через `LinDl`: `sqrtf`, `fabsf`, `fmaxf`, `fmaf`, `ldexpf`, `jnf`, `pow`,
+  `ldexp`, `snprintf` с десятью `REAL` и со смесью `INTEGER`/`REAL`) добавлен в `tools/tests.txt` и
+  `tools/test32.sh`. Пример ветки `fixes` — `Demo/Mod/FixCFloat.cp` (`f656eab6`); в форке проверкой служит тест.
+  На старом компиляторе (`dev0Linux` `b412d0a3…5508`, без `Dev/Code`) красными были все 5 тестов модуля, на новом
+  зелёные; i386 зелёный и до правки.
+- `dev0Linux` перепакован `tools/pack-dev0-linux.sh` (порядок — как в дополнении выше): проходы B и C совпали
+  побайтно (98 файлов), проход D (новый `dev0Linux` без `Dev/Code`) совпал с B; повторная упаковка даёт тот же
+  файл. SHA-256: было `b412d0a3…5508` (2 049 309 Б), стало `7b52d407…5847` (2 049 883 Б) — после А11 и А12 одной упаковкой.
+
+### А12: вещественные аргументы `[ms64]` (Windows x64)
+
+Четвёртая правка того же файла (ветка `fixes`, `62801ac4`, `cherry-pick -x`): `Ms64PreCall` не умел вещественных
+(ошибка компиляции 200). Теперь `float`/`double` идут в xmm0..3 по номеру позиции, дублируются в целый регистр
+(вариадические `_snprintf`), остальные — на стек; результат — xmm0. Описание — `Dev/Docu/Compiler64-Windows-ABI.md`.
+Проверка — `tools/fix-examples-win.sh` под wine (пример `Demo/Mod/FixCFloatWin*.cp`; свой префикс `.work/wineprefix`,
+в конце `wineserver -k`; консоль берётся из `tools/build64.sh`, а не из `tools/fix-examples.sh`, которого в
+`main-obx` нет): 18 строк `ok`, `all ok`. Linux-сборка модули `DemoFixCFloatWin*` не берёт.
