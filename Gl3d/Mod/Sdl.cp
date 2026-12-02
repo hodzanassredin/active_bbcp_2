@@ -12,7 +12,9 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	IMPORT SYSTEM;
 
 	CONST
-		INIT_VIDEO* = 20H; INIT_EVENTS* = 4000H;
+		INIT_VIDEO* = 20H; INIT_EVENTS* = 4000H; INIT_AUDIO* = 10H;
+		AUDIO_S16* = 8010H;	(* AUDIO_S16LSB: 16 бит со знаком, порядок байт x86 *)
+		SpecSize* = 32;	(* SDL_AudioSpec на amd64: freq 0, format 4, channels 6, silence 7, samples 8, size 12, callback 16, userdata 24 *)
 		WINDOW_OPENGL* = 2; WINDOW_SHOWN* = 4; WINDOW_RESIZABLE* = 20H;
 		WINDOW_FULLSCREEN_DESKTOP* = 1001H;	(* SDL_WINDOW_FULLSCREEN_DESKTOP: на весь экран без смены режима *)
 		WINDOWPOS_UNDEFINED* = 1FFF0000H;
@@ -25,7 +27,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 		EV_WINDOW* = 200H; EV_MOUSEDOWN* = 401H; EV_MOUSEUP* = 402H; WIN_FOCUS_LOST* = 13; WIN_SIZE_CHANGED* = 6;
 		EventSize* = 56;
 		(* SDL_Scancode *)
-		SC_A* = 4; SC_D* = 7; SC_E* = 8; SC_M* = 16; SC_P* = 19; SC_Q* = 20; SC_S* = 22; SC_W* = 26;
+		SC_A* = 4; SC_D* = 7; SC_E* = 8; SC_M* = 16; SC_N* = 17; SC_P* = 19; SC_Q* = 20; SC_S* = 22; SC_W* = 26;
 		SC_ESCAPE* = 41; SC_SPACE* = 44; SC_LSHIFT* = 225; SC_F10* = 67; SC_F1* = 58; SC_F11* = 68;
 		(* SDL_BUTTON_LMASK, SDL_BUTTON_RMASK *)
 		BUTTON_LMASK* = 1; BUTTON_RMASK* = 4;
@@ -33,6 +35,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	TYPE
 		Handle* = SYSTEM.ADDRESS;	(* SDL_Window*, SDL_GLContext *)
 		Event* = ARRAY [untagged] 56 OF BYTE;
+		AudioSpec* = ARRAY [untagged] 32 OF BYTE;
 		Keys* = POINTER [untagged] TO ARRAY [untagged] OF BYTE;	(* SDL_GetKeyboardState: 1 — нажата *)
 		Text* = POINTER [untagged] TO ARRAY [untagged] OF SHORTCHAR;
 
@@ -61,6 +64,15 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	PROCEDURE [ccall] GetTicks* ["SDL_GetTicks"] (): INTEGER;
 	PROCEDURE [ccall] GetPerformanceCounter* ["SDL_GetPerformanceCounter"] (): LONGINT;
 	PROCEDURE [ccall] GetPerformanceFrequency* ["SDL_GetPerformanceFrequency"] (): LONGINT;
+	(* звук: очередь вместо обратного вызова — нить SDL не входит в код Component Pascal *)
+	PROCEDURE [ccall] InitSubSystem* ["SDL_InitSubSystem"] (flags: INTEGER): INTEGER;
+	PROCEDURE [ccall] QuitSubSystem* ["SDL_QuitSubSystem"] (flags: INTEGER);
+	PROCEDURE [ccall] OpenAudioDevice* ["SDL_OpenAudioDevice"] (name: SYSTEM.ADDRESS; capture: INTEGER; VAR want, have: AudioSpec; allowed: INTEGER): INTEGER;
+	PROCEDURE [ccall] CloseAudioDevice* ["SDL_CloseAudioDevice"] (dev: INTEGER);
+	PROCEDURE [ccall] PauseAudioDevice* ["SDL_PauseAudioDevice"] (dev, pause: INTEGER);
+	PROCEDURE [ccall] QueueAudio* ["SDL_QueueAudio"] (dev: INTEGER; data: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
+	PROCEDURE [ccall] GetQueuedAudioSize* ["SDL_GetQueuedAudioSize"] (dev: INTEGER): INTEGER;
+	PROCEDURE [ccall] ClearQueuedAudio* ["SDL_ClearQueuedAudio"] (dev: INTEGER);
 	PROCEDURE [ccall] Delay* ["SDL_Delay"] (ms: INTEGER);
 
 END Gl3dSdl.
