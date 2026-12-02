@@ -77,7 +77,7 @@ fi
 (
 	cd "$INSTALL" &&
 	env SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-offscreen}" XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dTrafficGui.$CMD" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-5000}"
+		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dTrafficGui.$CMD" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-5000}" --HALF="${HALF:-0}"
 ) >"$work/out" 2>&1
 rc=$?
 
@@ -100,5 +100,16 @@ if [ "$CMD" = FastPace ]; then
 	if [ -z "$sps" ] || [ "$sps" -lt 38 ] || [ "$sps" -gt 42 ]; then
 		echo "test-gui: $MOD — ход x1: шагов мира/с ${sps:-нет числа} десятых, ждали 3,8 - 4,2" >&2; exit 1
 	fi
+fi
+# Жители в окне (FastResidents; CARS=1500 HALF=400): граница часа идёт письмами дирижёра города, без вложенного ActorV.Run из обработчика
+# кадра (TRAP 22). Старт 07:59:58, за 8 с проходит граница 8:00 и утренние поездки.
+if [ "$CMD" = FastResidents ]; then
+	grep -E "^Gl3dTrafficGui: Residents" "$work/out" || true
+	h=$(sed -n 's/^Gl3dTrafficGui: Residents, часов \([0-9]*\), поездок заказано \([0-9]*\).*/\1 \2/p' "$work/out" | head -1)
+	set -- $h
+	if [ -z "$h" ] || [ "$1" -lt 8 ] || [ "$2" -lt 1 ]; then
+		echo "test-gui: $MOD — жители: часов и поездок ${h:-нет строки Residents}, ждали часов не меньше 8 (7 до границы + граница 8:00) и поездок не меньше 1" >&2; exit 1
+	fi
+	if grep -q "TRAP" "$work/out"; then echo "test-gui: $MOD — ловушка в выводе" >&2; exit 1; fi
 fi
 exit 0

@@ -75,3 +75,17 @@ tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 Пересобрать данные из OpenStreetMap и Copernicus: `python3 -I tools/traffic-osm-fetch.py [--buildings] [--from-cache]`,
 `tools/traffic-lc-fetch.py`, `tools/traffic-dem-fetch.py` (кэш `.work/traffic-osm/`).
 Порча для проверки тестов — `TRAFFIC_MUT`: 0 — машина не тормозит, 1 — въезд без места, 2 — красный не виден.
+
+## Окно в процессе BlackBox: GL-контекст и граница часа жителей
+
+**GL-контекст.** GTK4 в GUI-процессе BlackBox держит свой GL-контекст, и GLX-контекст SDL не становился текущим («SDL: Could not make GL
+context current: BadAccess», «нет окна SDL/OpenGL»), обходом было `GSK_RENDERER=cairo` (и вдвое меньше кадров: 28 против 60 в Xephyr).
+Теперь `Gl3dWin.Open` перед `SDL_Init` ставит подсказку `SDL_VIDEO_X11_FORCE_EGL=1`: контекст SDL идёт через EGL, переменная окружения не нужна;
+`SDL_VIDEO_X11_FORCE_EGL=0` в окружении отключает. Проверка: `tools/test-traffic-gui-x11.sh` (Xephyr, `GDK_BACKEND=x11`).
+
+**Граница часа с жителями.** В обработчике кадра `ActorV.Run` вызывать нельзя (TRAP 22), поэтому в окне границу часа ведёт дирижёр города письмами:
+`ObxCity.FinishHour` (итог часа) и `StartHour` (рассылка часа, `Fire`, поездки) вместо блокирующих `EndHour` и `BeginHour`; дирижёр встаёт в середине
+часа (`Busy` = FALSE). `ObxTrafficCity.Advance` возвращает FALSE, пока дирижёр занят, и часы мира стоят; прибытия без разбора писем (`Done`
+доставляет исполнитель). Окно стартует в 7:00 (`--START`, час; 0 — с полуночи): города до этого часа доводятся блокирующе до первого кадра (`ObxTrafficCity.Prepare`),
+на весь город это десятки секунд. Тест окна с жителями — `tools/test-traffic3d.sh FastResidents` (`CARS=1500 HALF=400`): старт 07:59:58, граница 8:00 и утренние
+поездки за 8 с; до этого `FastResidents` ни в одном сценарии не запускался, поэтому ловушку граница часа не показала.

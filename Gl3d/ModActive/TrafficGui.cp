@@ -54,7 +54,15 @@ MODULE Gl3dTrafficGui;
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
-		View.Close; IF T.residents # NIL THEN TC.Close; City.Close({}) END;
+		IF T.residents # NIL THEN
+			IF measure THEN
+				s := "Gl3dTrafficGui: Residents, часов "; Num(TC.hours, s); s := s + ", поездок заказано "; Num(TC.ordered, s);
+				s := s + ", приехало "; Num(TC.arrived, s); s := s + ", в пути "; Num(TC.inFlight, s);
+				Console.WriteStr(s); Console.WriteLn
+			END;
+			TC.Close; City.Close({})
+		END;
+		View.Close;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
@@ -105,7 +113,10 @@ MODULE Gl3dTrafficGui;
 		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
 		IF residents THEN
 			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
-			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98)
+			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98);
+			IF meas THEN TC.Prepare(8, 8)	(* 07:59:58: через 2 с модельного граница часа и утренние поездки *)
+			ELSIF GetInt("START", 7) > 0 THEN TC.Prepare(GetInt("START", 7), 0)
+			END
 		ELSE T.Init(cars, 1, res); ASSERT(res = 0, 99)
 		END;
 		IF ~View.Open("Gl3dTraffic (GUI)", TRUE) THEN

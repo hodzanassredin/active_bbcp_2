@@ -84,7 +84,7 @@ MODULE ObxTraffic;
 		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
 		eMeso-, mesoN-, mesoCap, lastOut, nextExit, eFlip: Ints;	(** участок: 1 — мезо; машин в очереди; вместимость; запланированный выход; наименьший такт следующего выхода *)
 		boundary*: PROCEDURE;	(** то же, что driver, без Launch: границы минут и часов жителей перед синхронным T.Step **)
-		driver*: PROCEDURE;	(** NIL — окно само заказывает шаг (Launch); иначе зовёт driver (жители: границы минут и часов, затем Launch) **)
+		driver*: PROCEDURE (): BOOLEAN;	(** NIL — окно само заказывает шаг (Launch); иначе зовёт driver: TRUE — шаг заказан, FALSE — мир занят границей часа (жители), шаг позже **)
 		residents*: Residents;	(** NIL — жителей нет (машины ездят по генератору); задаёт ObxTrafficCity **)
 		startTod-: INTEGER;	(** время суток модели на шаге 0, секунды (по умолчанию 07:30; SetStart) **)
 		external-: BOOLEAN;	(** поездки только извне (Trip с who >= 0): генератора нет **)
