@@ -811,6 +811,7 @@ MODULE Gl3dTraffic;
 		locSky := Glx.GetUniformLocation(prog, "uSky"); locNight := Glx.GetUniformLocation(prog, "uNight");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
+		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
 		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
 		RETURN TRUE
 	END Open;
@@ -925,6 +926,7 @@ MODULE Gl3dTraffic;
 			Win.Poll;
 			IF Win.pressed = 30 THEN speedLevel := 1 ELSIF Win.pressed = 31 THEN speedLevel := 2 ELSIF Win.pressed = 32 THEN speedLevel := 3
 			ELSIF Win.pressed = 11 THEN heat := ~heat	(* H *)
+			ELSIF Win.pressed = 16 THEN T.SetMeso(~T.mesoOn)	(* M: вторая модель движения вне зоны камеры *)
 			ELSIF Win.pressed = 23 THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
 			ELSIF Win.pressed = 25 THEN	(* V: вертикальный масштаб 1 <-> 3; камеру пересаживаем так, чтобы высота над землёй осталась *)
 				IF vz < 2 THEN cy := Ground(cx, cz) * 3 + (cy - Ground(cx, cz)); vz := 3 ELSE cy := Ground(cx, cz) + (cy - Ground(cx, cz) * 3); vz := 1 END
@@ -933,7 +935,7 @@ MODULE Gl3dTraffic;
 		END;
 		IF sim THEN
 			IF speedLevel = 1 THEN every := 4 ELSIF speedLevel = 2 THEN every := 2 ELSE every := 1 END;
-			IF (frame MOD every = 0) & T.Idle() THEN T.Launch END
+			IF (frame MOD every = 0) & T.Idle() THEN T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz))); T.Launch END
 		END;
 		INC(frame);
 		Draw;

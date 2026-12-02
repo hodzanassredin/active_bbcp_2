@@ -7,7 +7,7 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
+	IMPORT SYSTEM, Math, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 
@@ -324,17 +324,131 @@ MODULE Obx_devTraffic;
 		Make(cars, 5); Run(steps); Strings.IntToString(T.Hash(), num); Console.WriteStr("hash " + num); Console.WriteLn
 	END PrintHash;
 
-	PROCEDURE BenchN (nCars, nSteps: INTEGER);
-		VAR t0, t1: LONGINT; res: INTEGER; s: ARRAY 400 OF CHAR; num: ARRAY 24 OF CHAR; sec: REAL;
+	(* --- две модели движения: IDM в зоне, очередь на участках вне её (ADR 0075) --- *)
+
+	PROCEDURE Focus (node, r: INTEGER);
+	BEGIN
+		T.SetMeso(TRUE); T.SetFocus(Map.nx[node], Map.ny[node]); T.SetZone(r)
+	END Focus;
+
+	PROCEDURE TestMesoGoldenHash*;
+	(* Золотой хеш двух моделей (800 машин, зерно 3, зона 1000 м вокруг середины списка перекрёстков, 480 шагов): один на i386 и amd64. *)
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480);
+		UnitAssert.EqualInt(2016206839, SHORT(T.Hash()), "золотой хеш двух моделей")
+	END TestMesoGoldenHash;
+
+	PROCEDURE TestMesoDeterministic*;
+		VAR h1, h2: LONGINT; ex, me, ga: INTEGER;
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480); h1 := T.Hash();
+		T.Counts(ex, me, ga);
+		UnitAssert.True(me > 0, "есть машины в мезо");
+		UnitAssert.True(T.converted > 0, "машины меняли модель");
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480); h2 := T.Hash();
+		UnitAssert.True(h1 = h2, "тот же хеш при том же зерне и зоне")
+	END TestMesoDeterministic;
+
+	PROCEDURE MesoHash*;
+		VAR s: ARRAY 60 OF CHAR; num: ARRAY 24 OF CHAR;
+	BEGIN
+		Make(800, 3); Focus(Map.nn DIV 2, 1000); Run(480);
+		Strings.IntToString(SHORT(T.Hash()), num); s := "MesoHash "; s := s + num; Console.WriteStr(s); Console.WriteLn
+	END MesoHash;
+
+	PROCEDURE TestMesoConserved*;
+		VAR ex, me, ga, e, sum: INTEGER;
+	BEGIN
+		Make(800, 4); Focus(Map.nn DIV 2, 800); Run(600);
+		T.Counts(ex, me, ga);
+		UnitAssert.EqualInt(800, ex + me + ga, "машин по моделям и гаражам столько же");
+		sum := 0; FOR e := 0 TO Map.ne - 1 DO sum := sum + T.mesoN[e] END;
+		UnitAssert.EqualInt(me, sum, "очереди участков сходятся с машинами мезо");
+		UnitAssert.True(T.trips > 0, "поездки заканчиваются")
+	END TestMesoConserved;
+
+	PROCEDURE Sweep (OUT worst: REAL; OUT jumps: INTEGER);
+	(* Зона ползёт по карте на 20 м за такт: участки и машины меняют модель в обе стороны. Наибольший сдвиг машины за такт, м. *)
+		VAR i, k, n0: INTEGER; x, y, dx, dy, d: REAL; px, py: POINTER TO ARRAY OF REAL; was: POINTER TO ARRAY OF BOOLEAN;
+	BEGIN
+		Make(1500, 5); n0 := Map.nn DIV 3; Focus(n0, 700);
+		NEW(px, 1500); NEW(py, 1500); NEW(was, 1500);
+		Run(40);
+		FOR i := 0 TO 1499 DO was[i] := FALSE END;
+		worst := 0; jumps := 0;
+		FOR k := 1 TO 480 DO
+			T.SetFocus(Map.nx[n0] + 20 * k, Map.ny[n0] + 10 * k);
+			T.Step;
+			FOR i := 0 TO 1499 DO
+				IF T.cEdge[i] >= 0 THEN
+					T.CarPos(i, x, y, dx, dy);
+					IF was[i] THEN
+						d := Math.Sqrt((x - px[i]) * (x - px[i]) + (y - py[i]) * (y - py[i]));
+						IF d > worst THEN worst := d END;
+						IF d > 60 THEN INC(jumps) END
+					END;
+					px[i] := x; py[i] := y; was[i] := TRUE
+				ELSE was[i] := FALSE
+				END
+			END
+		END
+	END Sweep;
+
+	PROCEDURE TestMesoNoTeleport*;
+		VAR worst: REAL; jumps: INTEGER;
+	BEGIN
+		Sweep(worst, jumps);
+		UnitAssert.True(T.converted > 100, "модель менялась на ходу");
+		UnitAssert.True(worst < 120, "машина не прыгает больше чем на 120 м за такт (250 мс)")
+	END TestMesoNoTeleport;
+
+	PROCEDURE SweepReport*;
+		VAR worst: REAL; jumps: INTEGER; s: ARRAY 160 OF CHAR; num: ARRAY 24 OF CHAR;
+	BEGIN
+		Sweep(worst, jumps);
+		s := "ObxTraffic.Sweep: наибольший сдвиг за такт м "; Strings.IntToString(ENTIER(worst), num); s := s + num;
+		s := s + ", сдвигов больше 60 м "; Strings.IntToString(jumps, num); s := s + num;
+		s := s + ", смен модели машин "; Strings.IntToString(T.converted, num); s := s + num;
+		s := s + ", смен участков "; Strings.IntToString(T.flips, num); s := s + num;
+		Console.WriteStr(s); Console.WriteLn
+	END SweepReport;
+
+	PROCEDURE TestMesoJournal*;
+		VAR k, car, e, a, b, bad: INTEGER;
+	BEGIN
+		Make(800, 6); Focus(Map.nn DIV 2, 600); Run(600);
+		UnitAssert.True(T.jN > 500, "журнал пополняется");
+		bad := 0;
+		FOR k := MAX(0, T.jN - 500) TO T.jN - 1 DO
+			T.JournalAt(k, car, e, a, b);
+			IF (car < 0) OR (car >= 800) OR (e < 0) OR (e >= Map.ne) OR (b < a) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "интервалы «машина, участок, вошла, вышла» верны")
+	END TestMesoJournal;
+
+	PROCEDURE TestMesoThroughput*;
+	(* Все участки мезо (зона у края карты): поток того же порядка, что в точной модели. *)
+		VAR t0, t1: INTEGER;
+	BEGIN
+		Make(800, 7); Run(1200); t0 := T.trips;
+		Make(800, 7); T.SetMeso(TRUE); T.SetFocus(-100000, -100000); T.SetZone(100); Run(1200); t1 := T.trips;
+		UnitAssert.True(t0 > 20, "точная модель закончила поездки");
+		UnitAssert.True((t1 * 2 > t0) & (t1 < t0 * 2), "мезо: поездок того же порядка")
+	END TestMesoThroughput;
+
+	PROCEDURE BenchM (nCars, nSteps, zone, warm: INTEGER);
+	(* zone = 0 — точная модель везде; иначе зона радиуса zone м вокруг середины карты, дальше мезо (ADR 0075). *)
+		VAR t0, t1: LONGINT; res, ex, me, ga, w0, p0: INTEGER; s: ARRAY 400 OF CHAR; num: ARRAY 24 OF CHAR; sec: REAL;
 	BEGIN
 		T.Init(nCars, 1, res);
-		Run(40);
+		IF zone > 0 THEN Focus(Map.nn DIV 2, zone) END;
+		Run(warm); w0 := T.woken; p0 := T.plans;
 		t0 := Services.Ticks(); Run(nSteps); t1 := Services.Ticks();
 		sec := (t1 - t0) / 1000.0;
-		s := "ObxTraffic.Bench: машин "; Strings.IntToString(nCars, num); s := s + num;
+		s := "ObxTraffic.Bench: зона м "; Strings.IntToString(zone, num); s := s + num; s := s + ", мезо машин "; T.Counts(ex, me, ga); Strings.IntToString(me, num); s := s + num; s := s + ", машин "; Strings.IntToString(nCars, num); s := s + num;
 		s := s + ", на дорогах "; Strings.IntToString(T.onRoad, num); s := s + num;
 		s := s + ", шагов "; Strings.IntToString(nSteps, num); s := s + num;
-		s := s + ", шагов/с "; Strings.IntToString(ENTIER(nSteps / sec), num); s := s + num;
+		s := s + ", писем Move на шаг "; Strings.IntToString((T.woken - w0) DIV nSteps, num); s := s + num; s := s + ", маршрутов на шаг "; Strings.IntToString((T.plans - p0) * 10 DIV nSteps, num); s := s + num; s := s + " (x0,1)"; s := s + ", шагов/с "; Strings.IntToString(ENTIER(nSteps / sec), num); s := s + num;
 		s := s + ", наездов "; Strings.IntToString(T.collisions, num); s := s + num;
 		s := s + ", поездок "; Strings.IntToString(T.trips, num); s := s + num;
 		s := s + ", перекрёстков со светофором проехано "; Strings.IntToString(T.crossings, num); s := s + num;
@@ -342,10 +456,29 @@ MODULE Obx_devTraffic;
 		s := s + ", средняя скорость км/ч "; Strings.IntToString(T.MeanSpeed() * 36 DIV 10000, num); s := s + num;
 		s := s + ", наименьший зазор мм "; Strings.IntToString(T.minGap, num); s := s + num;
 		Console.WriteStr(s); Console.WriteLn
+	END BenchM;
+
+	PROCEDURE BenchN (nCars, nSteps: INTEGER);
+	BEGIN
+		BenchM(nCars, nSteps, 0, 40)
 	END BenchN;
+
 
 	PROCEDURE Bench*; BEGIN BenchN(5000, 1200) END Bench;
 	PROCEDURE Bench1k*; BEGIN BenchN(1000, 1200) END Bench1k;
 	PROCEDURE Bench20k*; BEGIN BenchN(20000, 600) END Bench20k;
+	PROCEDURE Bench50k*; BEGIN BenchN(50000, 400) END Bench50k;
+	PROCEDURE BenchW20k*; BEGIN BenchM(20000, 600, 0, 400) END BenchW20k;
+	PROCEDURE BenchWMeso20k*; BEGIN BenchM(20000, 600, 1500, 400) END BenchWMeso20k;
+	PROCEDURE BenchW50k*; BEGIN BenchM(50000, 400, 0, 400) END BenchW50k;
+	PROCEDURE BenchWMeso50k*; BEGIN BenchM(50000, 400, 1500, 400) END BenchWMeso50k;
+	PROCEDURE BenchW100k*; BEGIN BenchM(100000, 300, 0, 400) END BenchW100k;
+	PROCEDURE BenchWMeso100k*; BEGIN BenchM(100000, 300, 1500, 400) END BenchWMeso100k;
+	PROCEDURE Bench100*; BEGIN BenchN(100, 1200) END Bench100;
+	PROCEDURE Bench100k*; BEGIN BenchN(100000, 300) END Bench100k;
+	PROCEDURE BenchMeso5k*; BEGIN BenchM(5000, 1200, 1500, 40) END BenchMeso5k;
+	PROCEDURE BenchMeso20k*; BEGIN BenchM(20000, 600, 1500, 40) END BenchMeso20k;
+	PROCEDURE BenchMeso50k*; BEGIN BenchM(50000, 400, 1500, 40) END BenchMeso50k;
+	PROCEDURE BenchMeso100k*; BEGIN BenchM(100000, 300, 1500, 40) END BenchMeso100k;
 
 END Obx_devTraffic.
