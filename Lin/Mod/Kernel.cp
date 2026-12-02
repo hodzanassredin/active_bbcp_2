@@ -40,6 +40,8 @@ MODULE LinKernel;
 		
 		trapReturn = 1; (* Return value for sigsetjmp given from siglongjmp *)
 
+		stopSignal = 35;	(* остановка нитей для сборщика: SIGRTMIN + 1, glibc берёт 32 и 33 себе, SIGRTMIN = 34 *)
+
 	TYPE
 		TryContext = POINTER TO Libc.sigjmp_buf;
 
@@ -49,6 +51,8 @@ MODULE LinKernel;
 			сигнала на стеке рабочей нити; кучу не трогает и не возвращается (siglongjmp в точку
 			восстановления нити). Вернулся — краткий отчёт и выход процесса с кодом 3. *)
 		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val: S.ADDRESS);
+		PthreadKill = PROCEDURE [ccall] (thread: S.ADDRESS; sig: INTEGER): INTEGER;
+		SchedYield = PROCEDURE [ccall] (): INTEGER;
 
 		ErrLog = RECORD
 			string: PROCEDURE (IN string: ARRAY OF CHAR);
@@ -58,6 +62,7 @@ MODULE LinKernel;
 		
 	VAR
 		baseStack: INTEGER;	(* received from Kernel thru InitPlatform *)
+		pthreadKill: PthreadKill; schedYield: SchedYield;	(* для остановки нитей, находятся при Kernel.AllowThreads *)
 		err, pc, sp, fp, val, sig: INTEGER;
 		argc-: INTEGER;
 		argv-: Libc.StrArray;
@@ -559,6 +564,64 @@ MODULE LinKernel;
 		ExitGroup
 	END WorkerTrapped;
 
+	(* --------------------- остановка нитей для сборщика (FIXES.md, Б11) --------------------- *)
+	(* Kernel.AllowThreads включает режим; сигнал остановки ставится тогда же. pthread_kill и sched_yield
+	   берутся через dlsym при включении: libc старше 2.34 держит их в libpthread, а привязка LinLibc
+	   с отсутствующим именем не загрузилась бы вовсе. *)
+
+	PROCEDURE [ccall] StopHandler (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	(* Работает на стеке остановленной нити без SA_ONSTACK: кадр сигнала с регистрами нити остаётся выше
+	   вершины, которую запишет Kernel.ThreadStopped, и попадёт в просмотр сборщика. *)
+	BEGIN
+		Kernel.ThreadStopped
+	END StopHandler;
+
+	PROCEDURE Sym (h: Dl.HANDLE; IN name: ARRAY OF SHORTCHAR): S.ADDRESS;
+		VAR s: ARRAY 64 OF SHORTCHAR;
+	BEGIN
+		s := name$;
+		RETURN Dl.dlsym(h, s)
+	END Sym;
+
+	PROCEDURE FindSyms;
+		VAR h: Dl.HANDLE; s: ARRAY 32 OF SHORTCHAR;
+	BEGIN
+		pthreadKill := NIL; schedYield := NIL;
+		h := Dl.dlopen(NIL, Dl.RTLD_LAZY);
+		IF h # Dl.NULL THEN
+			pthreadKill := S.VAL(PthreadKill, Sym(h, "pthread_kill"));
+			schedYield := S.VAL(SchedYield, Sym(h, "sched_yield"))
+		END;
+		IF pthreadKill = NIL THEN
+			s := "libpthread.so.0";
+			h := Dl.dlopen(s, Dl.RTLD_LAZY);
+			IF h # Dl.NULL THEN pthreadKill := S.VAL(PthreadKill, Sym(h, "pthread_kill")) END
+		END
+	END FindSyms;
+
+	PROCEDURE InstallStop (): BOOLEAN;
+		VAR sa: Libc.sigaction_t; res: INTEGER;
+	BEGIN
+		FindSyms;
+		IF (pthreadKill = NIL) OR (schedYield = NIL) THEN RETURN FALSE END;
+		sa.sa_sigaction := StopHandler;
+		res := Libc.sigemptyset(S.ADR(sa.sa_mask));
+		sa.sa_flags := Libc.SA_SIGINFO + Libc.SA_RESTART;
+		RETURN Libc.sigaction(stopSignal, sa, NIL) = 0
+	END InstallStop;
+
+	PROCEDURE SignalThread (tcb: S.ADDRESS): BOOLEAN;
+	BEGIN
+		RETURN pthreadKill(tcb, stopSignal) = 0
+	END SignalThread;
+
+	PROCEDURE YieldCpu;
+		VAR res: INTEGER;
+	BEGIN
+		res := schedYield()
+	END YieldCpu;
+
+
 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
@@ -807,6 +870,7 @@ MODULE LinKernel;
 		(* Сигнальный стек — в общем реестре: MarkLocals должен уметь
 		   разобрать GC, запущенный в обработчике трапа. *)
 		sigStk := Kernel.RegisterSignalStack(sigStack, sigStack + sigStackSize);
+		Kernel.SetThreadHooks(InstallStop, SignalThread, YieldCpu);	(* рабочие нити: Kernel.AllowThreads *)
 	END Init;
 
 BEGIN Init
