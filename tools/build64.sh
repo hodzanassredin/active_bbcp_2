@@ -114,7 +114,8 @@ echo "build64: компиляция подсистем:$subs"
 	esac
 	echo 'DevLibrarian.DisableDevLib'
 } > "$LOG.cmd"
-if ! "$BB/dev0Linux" < "$LOG.cmd" > "$LOG" 2>&1; then
+# BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf (сравнение миров побайтно).
+if ! "$BB/dev0Linux" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then
 	echo "build64: dev0Linux завершился с ошибкой, лог: $LOG" >&2
 	tail -20 "$LOG" >&2; cp "$LOG" /tmp/build64-fail.log; exit 1
 fi

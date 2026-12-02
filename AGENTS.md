@@ -293,8 +293,10 @@ under wine.
 
 ### Limitations
 
-- `pack-dev0-linux` is absent from the snapshot; `dev0Linux` is a binary and is not rebuilt.
-  `tools/bootstrap.sh` rebuilds only the `Dev` subsystem.
+- `dev0Linux` is an i386 ELF kernel with packed `.ocf` files; only its `Dev/Code` part is rebuilt
+  (`tools/pack-dev0-linux.sh`, docs/building.md 7.1). The linked kernel and the packed `System`,
+  `Std`, `Text`, `Cons`, `Lin` files are not rebuilt. After changing `Dev/Mod`, repack and commit
+  `dev0Linux`.
 - No GUI test for Windows under wine.
 - The cluster index of the collector exists only in `Mod64`.
 - Deferred finalizers, preemption by signal, OS threads executing Component Pascal code, and a
