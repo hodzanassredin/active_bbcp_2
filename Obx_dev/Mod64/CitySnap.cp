@@ -6,15 +6,22 @@ MODULE Obx_devCitySnap;
 	--OUT каталог, --NAME начало имени файлов, --SIDE районов по стороне,
 	--PD жителей в районе, --SEED зерно, --CASES заразных в начале, --TOTAL суток ряда,
 	--DAYS сутки кадров через запятую, --HOUR час кадра в сутках (по умолчанию 13:
-	жители на работе и в школе), --SIZE ширина кадра в точках. *)
+	жители на работе и в школе), --SIZE ширина кадра в точках.
 
-	IMPORT S := SYSTEM, Dialog, Strings, Services, Console, Libc := LinLibc, ObxCity;
+	Режим «карта»: --MAP файл карты OpenStreetMap (город по ObxCity.OpenMap; --SIDE и --PD не нужны;
+	--CASES заразных в начале, по умолчанию 1/400 жителей; --AT район вспышки: -2 самый населённый,
+	-1 по всему городу). Кадр — как у окна ObxCityView в режиме «карта»: районы 1 км по доле болеющих
+	сейчас, точки зданий, атрибуция «© OpenStreetMap contributors, ODbL» (подпись «osm»). *)
 
-	CONST maxW = 1200; maxH = 2300; heatMax = 300;	(* карта краснеет до доли болеющих сейчас heatMax тысячных *)
+	IMPORT S := SYSTEM, Dialog, Strings, Services, Console, Libc := LinLibc, ObxCity, Map := ObxCityMap;
+
+	CONST maxW = 1200; maxH = 2300; heatSynth = 300; heatMap = 100; maxMapDots = 12000;
 
 	VAR
 		buf: ARRAY maxW * maxH * 3 OF BYTE;
 		cw, ch: INTEGER;	(* размер кадра *)
+		heatMax: INTEGER;	(* карта краснеет до доли болеющих сейчас heatMax тысячных *)
+		mapPh: INTEGER;	(* высота карты в кадре, точек: cw у синтетического города, по отношению сторон у карты *)
 		colors: ARRAY 4 OF ARRAY 3 OF INTEGER;
 		fs, rowH, bandH, capH, cy0, cy1: INTEGER;	(* размеры частей кадра, Geometry *)
 		lab: ARRAY 4096 OF CHAR;	(* подписи кадра для python, Lab *)
@@ -65,11 +72,18 @@ MODULE Obx_devCitySnap;
 	END Line;
 
 	PROCEDURE Heat (share: INTEGER; VAR r, g, b: INTEGER);
-	(* как ObxCityView.Heat: доля болеющих сейчас (E + I) в тысячных, насыщение при heatMax *)
-		VAR t: INTEGER;
+	(* как ObxCityView.Heat: доля болеющих сейчас (E + I) в тысячных, насыщение при heatMax; на карте — шкала
+		точек зданий синий, жёлтый, красный *)
+		VAR t, f, k: INTEGER;
 	BEGIN
 		t := share; IF t > heatMax THEN t := heatMax END;
-		r := 24 + t * 196 DIV heatMax; g := 30 + t * 8 DIV heatMax; b := 48 - t * 20 DIV heatMax
+		IF ObxCity.mapMode THEN
+			f := t * 100 DIV heatMax;
+			IF f < 50 THEN r := 50 + 190 * f DIV 50; g := 90 + 110 * f DIV 50; b := 170 - 110 * f DIV 50
+			ELSE k := f - 50; r := 240 - 5 * k DIV 50; g := 200 - 155 * k DIV 50; b := 60 - 15 * k DIV 50
+			END
+		ELSE r := 24 + t * 196 DIV heatMax; g := 30 + t * 8 DIV heatMax; b := 48 - t * 20 DIV heatMax
+		END
 	END Heat;
 
 	PROCEDURE Geometry;
@@ -78,7 +92,7 @@ MODULE Obx_devCitySnap;
 	BEGIN
 		fs := cw DIV 42; rowH := fs * 3 DIV 2;
 		bandH := 3 * rowH + cw DIV 100; capH := rowH + cw DIV 100;
-		cy0 := bandH + cw + capH + cw DIV 25; cy1 := cy0 + cw * 45 DIV 100;
+		cy0 := bandH + mapPh + capH + cw DIV 25; cy1 := cy0 + cw * 45 DIV 100;
 		ch := cy1 + cw DIV 14; IF ch > maxH THEN ch := maxH END
 	END Geometry;
 
@@ -94,14 +108,58 @@ MODULE Obx_devCitySnap;
 		lab := lab + 0AX
 	END Lab;
 
+	PROCEDURE DrawMap;
+	(* Карта: районы по доле болеющих, точки зданий (жилые — цветом района, светлее), атрибуция. *)
+		VAR d, gx, gy, x, y, x1, y1, share, s, e, inf, rr, i, step, dot, k, cr, cg, cb: INTEGER; w, h, cellM: LONGINT;
+			dr, dg, db: ARRAY 4096 OF INTEGER;
+	BEGIN
+		w := Map.mapW; h := Map.mapH; cellM := Map.defGrid;
+		FOR d := 0 TO ObxCity.nd - 1 DO
+			IF Map.distPop[d] > 0 THEN
+				ObxCity.DistCounts(d, s, e, inf, rr);
+				share := (e + inf) * 1000 DIV Map.distPop[d];
+				Heat(share, cr, cg, cb);
+				IF d < LEN(dr) THEN dr[d] := cr; dg[d] := cg; db[d] := cb END;
+				cr := 12 + (cr - 12) * 30 DIV 100; cg := 14 + (cg - 14) * 30 DIV 100; cb := 22 + (cb - 22) * 30 DIV 100;
+				gx := d MOD Map.gridW; gy := d DIV Map.gridW;
+				x := SHORT(LONG(gx) * cellM * cw DIV w); x1 := SHORT(LONG(gx + 1) * cellM * cw DIV w);
+				y := bandH + SHORT((h - LONG(gy + 1) * cellM) * mapPh DIV h); y1 := bandH + SHORT((h - LONG(gy) * cellM) * mapPh DIV h);
+				IF y < bandH THEN y := bandH END;
+				Rect(x + 1, y + 1, x1, y1, cr, cg, cb)
+			ELSIF d < LEN(dr) THEN dr[d] := 40; dg[d] := 44; db[d] := 58
+			END
+		END;
+		step := Map.nb DIV maxMapDots; IF step < 1 THEN step := 1 END;
+		dot := MAX(2, cw DIV 400);
+		i := 0;
+		WHILE i < Map.nb DO
+			k := Map.bkind[i];
+			IF (k = Map.kSchool) OR (i MOD step = 0) THEN
+				IF k = Map.kRes THEN
+					d := Map.bdist[i];
+					cr := dr[d]; cg := dg[d]; cb := db[d]
+				ELSIF k = Map.kSchool THEN cr := 120; cg := 220; cb := 255
+				ELSIF k = Map.kShop THEN cr := 150; cg := 140; cb := 90
+				ELSE cr := 110; cg := 118; cb := 135
+				END;
+				x := SHORT(LONG(Map.bx[i]) * cw DIV w); y := bandH + SHORT((h - Map.by[i]) * mapPh DIV h);
+				Rect(x, y, x + dot, y + dot, cr, cg, cb)
+			END;
+			INC(i)
+		END;
+		Rect(0, bandH + mapPh - fs * 3 DIV 2 - cw DIV 100, fs * 21, bandH + mapPh + fs DIV 3, 12, 14, 22);
+		Lab("osm", cw DIV 100, bandH + mapPh - fs - cw DIV 100, 0, 0, 0, 0)
+	END DrawMap;
+
 	PROCEDURE Draw (hour, total, infected: INTEGER);
 		VAR mapSide, cell, gap, dot, d, i, k, x, y, s, e, inf, rr, share, step, cx0, cx1, n, px, py, day, tick,
-			cr, cg, cb, sq, bx, bw: INTEGER;
+			cr, cg, cb, sq, bx, bw, dayStep: INTEGER;
 	BEGIN
 		lab := "";
 		Rect(0, 0, cw, ch, 12, 14, 22);
 		mapSide := cw;
 		cell := mapSide DIV ObxCity.side; gap := MAX(1, cw DIV 400); dot := MAX(2, cw DIV 200);
+		IF ObxCity.mapMode THEN DrawMap ELSE
 		FOR d := 0 TO ObxCity.nd - 1 DO
 			ObxCity.DistCounts(d, s, e, inf, rr);
 			share := (e + inf) * 1000 DIV ObxCity.pd;
@@ -118,6 +176,7 @@ MODULE Obx_devCitySnap;
 			k := ObxCity.shownState[i];
 			Rect(x, y, x + dot, y + dot, colors[k, 0], colors[k, 1], colors[k, 2]);
 			INC(i, step)
+		END
 		END;
 		(* верхняя полоса: строка 0 — сутки, час, числа; строки 1 и 2 — легенда цветов точек и кривых *)
 		Lab("title", cw DIV 40, cw DIV 200, hour DIV 24, hour MOD 24, total, infected);
@@ -128,8 +187,8 @@ MODULE Obx_devCitySnap;
 			Lab("leg", x + sq + sq DIV 2, y + (rowH - fs) DIV 2, k, 0, 0, 0)
 		END;
 		(* подпись цвета карты: градиент от 0 до heatMax *)
-		y := bandH + cw + cw DIV 200;
-		Lab("cap", cw DIV 40, y, 0, 0, 0, 0);
+		y := bandH + mapPh + cw DIV 200;
+		IF ObxCity.mapMode THEN Lab("cap", cw DIV 40, y, 1, 0, 0, 0) ELSE Lab("cap", cw DIV 40, y, 0, 0, 0, 0) END;
 		bx := cw * 11 DIV 20; bw := cw DIV 5;
 		FOR x := 0 TO bw - 1 DO
 			Heat(x * heatMax DIV bw, cr, cg, cb);
@@ -143,10 +202,13 @@ MODULE Obx_devCitySnap;
 		Lab("ytitle", cw DIV 200, cy0 - rowH - cw DIV 200, 0, 0, 0, 0);
 		Lab("xtitle", cw DIV 200, cy1 + cw DIV 100, 0, 0, 0, 0);
 		n := ObxCity.days * 24 - 1;
-		FOR day := 10 TO ObxCity.days - 1 BY 10 DO
+		dayStep := 10; IF ObxCity.days > 120 THEN dayStep := 20 END; IF ObxCity.days > 240 THEN dayStep := 50 END;
+		day := 10;
+		WHILE day < ObxCity.days DO
 			x := cx0 + day * 24 * (cx1 - cx0) DIV n;
 			Line(x, cy0, x, cy1, 1, 50, 56, 72);
-			Lab("num", x - fs, cy1 + cw DIV 100, day, 0, 0, 0)
+			Lab("num", x - fs, cy1 + cw DIV 100, day, 0, 0, 0);
+			INC(day, dayStep)
 		END;
 		FOR tick := 0 TO 2 DO
 			y := cy1 - tick * (cy1 - cy0) DIV 2;
@@ -197,7 +259,7 @@ MODULE Obx_devCitySnap;
 	END WriteFile;
 
 	PROCEDURE Run*;
-		VAR dir, name, list, path, ds: ARRAY 256 OF CHAR; side, pd, sd, cases, total, hourOfDay, i, n, res, a, t0: INTEGER;
+		VAR dir, name, list, path, ds: ARRAY 256 OF CHAR; mp: ARRAY 512 OF CHAR; side, pd, sd, cases, total, hourOfDay, i, n, res, a, t0: INTEGER;
 			s, e, inf, r: INTEGER; t1: LONGINT;
 	BEGIN
 		GetPar("OUT", dir); IF dir = "" THEN dir := "." END;
@@ -207,8 +269,15 @@ MODULE Obx_devCitySnap;
 		total := GetInt("TOTAL", 120); hourOfDay := GetInt("HOUR", 13);
 		cases := GetInt("CASES", side * side * pd DIV 400);
 		cw := GetInt("SIZE", 800); IF cw > maxW THEN cw := maxW END;
+		GetPar("MAP", mp);
+		IF mp # "" THEN
+			ObxCity.OpenMap(mp, sd, GetInt("CASES", -25), GetInt("AT", -2), 2, total, res); ASSERT(res = 0, 100);
+			heatMax := heatMap; mapPh := SHORT(LONG(cw) * Map.mapH DIV Map.mapW)
+		ELSE
+			heatMax := heatSynth; mapPh := cw;
+			ObxCity.Init(side, pd, sd, cases, 2, total, res); ASSERT(res = 0, 100)
+		END;
 		Geometry;
-		ObxCity.Init(side, pd, sd, cases, 2, total, res); ASSERT(res = 0, 100);
 		n := ObxCity.Run(0);
 		i := 0; t1 := Services.Ticks();
 		WHILE list[i] # 0X DO
@@ -232,6 +301,7 @@ MODULE Obx_devCitySnap;
 	END Run;
 
 BEGIN
+	heatMax := heatSynth; mapPh := 0;
 	colors[0, 0] := 70; colors[0, 1] := 210; colors[0, 2] := 110;
 	colors[1, 0] := 255; colors[1, 1] := 200; colors[1, 2] := 60;
 	colors[2, 0] := 255; colors[2, 1] := 70; colors[2, 2] := 70;
