@@ -27,6 +27,7 @@ exec unshare -rmnpf --mount-proc sh -c '
 	[ -n "$pid" ] || { echo "нет процесса сервера"; cat /tmp/srv.log; exit 1; }
 	for cfg in "/plaintext 256 16" "/plaintext 1024 16" "/plaintext 4096 16" "/plaintext 16384 16" "/json 16 1" "/json 64 1" "/json 256 1" "/json 512 1"; do
 		set -- $cfg
+		case "$1" in ${ONLY:-*}) ;; *) continue;; esac
 		r=0; while [ $r -lt $reps ]; do
 			.work/web-load -addr 127.0.0.1:18080 -path $1 -c $2 -pipe $3 -d $secs -warm 2 -pid $pid -label "$kind-$procs" -srcips 4
 			r=$((r+1))

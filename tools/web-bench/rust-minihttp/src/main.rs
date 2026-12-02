@@ -1,6 +1,12 @@
 // TechEmpower plaintext и json на may-minihttp (Rust; сопрограммы, как в TFB).
 use may_minihttp::{HttpServer, HttpService, Request, Response};
+use serde::Serialize;
 use std::io;
+
+#[derive(Serialize)]
+struct Msg {
+    message: &'static str,
+}
 
 #[derive(Clone)]
 struct Bench;
@@ -12,8 +18,8 @@ impl HttpService for Bench {
                 rsp.header("Content-Type: text/plain").body("Hello, World!");
             }
             "/json" => {
-                rsp.header("Content-Type: application/json")
-                    .body("{\"message\":\"Hello, World!\"}");
+                let v = serde_json::to_vec(&Msg { message: "Hello, World!" }).unwrap();
+                rsp.header("Content-Type: application/json").body_vec(v);
             }
             _ => {
                 rsp.status_code(404, "Not Found");
