@@ -21,7 +21,10 @@
 #    узла = принятым переездом; трапов нет.
 # Перед прогоном — tools/build64.sh (и tools/build32.sh для --mixed).
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 NODES=3; LETTERS=200000; KEYS=20000; MIXED=0; KEEP=0; BASE=7300; RKEYS=10000; RDELAY=6000
 while [ $# -gt 0 ]; do
@@ -43,7 +46,7 @@ fi
 ip link set lo up 2>/dev/null || true
 [ "$RKEYS" -gt "$KEYS" ] && RKEYS=$KEYS
 
-I32="${BB32INSTALL:-$BB/build/BB32LIN}"
+I32="${BB32INSTALL:-$BB32DIR}"
 MODS="ActorV ActorVGrain ActorVRemind ActorHash ActorGrain ActorVNet ActorVNetTcp Actor_devVNode"
 "$BB/tools/go64.sh" $MODS > /tmp/vcluster-compile.log 2>&1 || { tail -20 /tmp/vcluster-compile.log; exit 1; }
 if [ "$MIXED" = 1 ]; then

@@ -14,7 +14,10 @@
 # PNG собирает python3 из PPM.
 # Перед запуском — tools/build64.sh.
 set -eu
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 OUT="$BB/.work/plife"; G=16; K=6; PER=16; SEED=1; STEPS=0,300,1000; SIZE=800; NAME=""; KEEP=0
 while [ $# -gt 0 ]; do

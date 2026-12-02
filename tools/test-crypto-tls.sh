@@ -60,7 +60,7 @@ while [ $# -gt 0 ]; do
 done
 case "$WORLD" in
 	64) ;;
-	32) INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"; INTERP="$INSTALL/blackbox-console";;
+	32) INSTALL="${BB32INSTALL:-$BB32DIR}"; INTERP="$INSTALL/blackbox-console";;
 	*) echo "test-crypto-tls: --world 32 или 64, а не '$WORLD'" >&2; exit 2;;
 esac
 if [ ! -x "$INTERP" ]; then

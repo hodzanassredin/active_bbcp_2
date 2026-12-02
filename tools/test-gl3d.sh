@@ -8,7 +8,10 @@
 # 3. Gl3dTest.Floats — SHORTREAL-функции через обход (Gl3dGlf): матрица и ClearColor;
 # 4. Gl3dCity0.Bench — выделений из кучи за все кадры = 0.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 [ -n "${DISPLAY:-}" ] || { echo "SKIP Gl3d: нет DISPLAY"; exit 0; }
 ldconfig -p 2>/dev/null | grep -q 'libSDL2-2.0.so.0' || { echo "SKIP Gl3d: нет libSDL2-2.0.so.0 (apt: libsdl2-2.0-0)"; exit 0; }
 ldconfig -p 2>/dev/null | grep -q 'libGL.so.1' || { echo "SKIP Gl3d: нет libGL.so.1 (apt: libgl1)"; exit 0; }

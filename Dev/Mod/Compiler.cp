@@ -13,7 +13,7 @@ MODULE DevCompiler;
 **)
 
 	IMPORT Kernel,
-		Files, Strings, Views, Dialog, Controls, Utf, Librarian, Converters,
+		Files, Strings, Views, Dialog, Controls, Utf, Librarian, DevLibrarian, Converters,
 		TextModels, TextMappers, TextViews, TextControllers,
 		StdLog,
 		DevMarkers, DevCommanders, DevSelectors,
@@ -539,12 +539,12 @@ MODULE DevCompiler;
 		END
 	END MakeFile;
 
-	PROCEDURE MakeSubsystem(subList: NameNode; VAR fileList: NameNode;
-												IN sub: ARRAY OF CHAR);
+	PROCEDURE MakeSubsystemDir (subList: NameNode; VAR fileList: NameNode;
+												IN sub, dir: ARRAY OF CHAR);
 		VAR loc: Files.Locator; files: Files.FileInfo; importPath: NameNode;
 			pos1, pos2: INTEGER;
 	BEGIN
-		loc := Files.dir.This(sub + "/Mod");
+		loc := Files.dir.This(sub + "/" + dir);
 		files := Files.dir.FileList(loc);
 		WHILE files # NIL DO
 			IF (files.type = Files.docType) OR (files.type = "cp") THEN
@@ -567,6 +567,20 @@ MODULE DevCompiler;
 			(* ELSE ignore e.g. temporary files *)
 			END;
 			files := files.next
+		END
+	END MakeSubsystemDir;
+
+	(* modules of a subsystem: <sub>/Mod plus the variant directories of the librarian
+	   chain that end in "Active" (ADR 0070); a module found twice is made once,
+	   its source is chosen by Librarian.lib.GetSpec *)
+	PROCEDURE MakeSubsystem(subList: NameNode; VAR fileList: NameNode;
+												IN sub: ARRAY OF CHAR);
+		VAR i: INTEGER; dir: ARRAY 64 OF CHAR;
+	BEGIN
+		MakeSubsystemDir(subList, fileList, sub, "Mod");
+		i := 0;
+		WHILE DevLibrarian.ActiveDir(i, dir) DO
+			MakeSubsystemDir(subList, fileList, sub, dir); INC(i)
 		END
 	END MakeSubsystem;
 

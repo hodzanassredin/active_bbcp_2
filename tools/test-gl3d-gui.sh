@@ -7,7 +7,10 @@
 # Команда --BB_RUN исполняется на главной нити внутри окна BlackBox и заводит действие-кадр (Services.DoLater); итог — строка
 # «Gl3dCity0Gui: … кадр/с …» в выводе. Подробности — docs/gl3d.md, раздел 6. SKIP без gtk4-broadwayd.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 MOD=Gl3dCity0Gui
 TMO=90

@@ -26,7 +26,7 @@ MARK=$(mktemp)
 trap 'rm -f "$MARK" "$LOG" "$LOG.cmd"' EXIT
 : > "$LOG.cmd"
 echo 'DevCompiler64.InitLogMarks' >> "$LOG.cmd"
-echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')" >> "$LOG.cmd"
+echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64_FILTER')" >> "$LOG.cmd"
 for m in "$@"; do
 	# Модуль с суффиксом опций: Dev_devYield^ -> CompileThis Dev_devYield ^
 	opt=""

@@ -42,7 +42,10 @@
 # Перед прогоном нужна собранная установка: tools/build64.sh --no-help.
 # Сам сценарий компилирует Actor_devCluster с зависимостями в установку.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 RUNS=20
 QUICK=0
@@ -1138,7 +1141,7 @@ skip() {
 
 case "$WORLD" in
 	64) ;;
-	32) INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"; INTERP="$INSTALL/blackbox-console";;
+	32) INSTALL="${BB32INSTALL:-$BB32DIR}"; INTERP="$INSTALL/blackbox-console";;
 	*) echo "test-cluster: --world 32 или 64, а не '$WORLD'" >&2; exit 2;;
 esac
 [ -x "$INTERP" ] || { echo "test-cluster: нет $INTERP — соберите tools/build$WORLD.sh" >&2; exit 2; }

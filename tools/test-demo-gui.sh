@@ -11,7 +11,10 @@
 # 1000 муравьёв, окно ~1000×650 px. Мышь не эмулируется, DISPLAY
 # пользователя не используется.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 MOD=DemoAnts
 TMO=120
