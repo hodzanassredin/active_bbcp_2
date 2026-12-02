@@ -134,6 +134,9 @@ Obx_devCityFile|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJour
 Obx_devCityMap|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCity||active
 # Машины-акторы на графе дорог Калуги (ObxTraffic, ObxTrafficMap): граф и A* (маршрут связный, обход затора по текущим временам проезда), детерминизм по зерну, машины в гаражах и на дорогах постоянны, наездов нет, светофоры держат, вход на участок только при месте, участки копят время проезда, поездка Trip извне; хеш одинаков на i386 и amd64; порчи TRAFFIC_MUT (0 машина не тормозит, 1 вход без места, 2 красный не виден).
 Obx_devTraffic|proc|600|ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic||active
+# Жители едут по расписанию (ObxTrafficCity, ADR 0076): ObxCity в режиме «карта» + поездки по графу дорог ObxTraffic, пул машин, пассивные жители в хранилище.
+Obx_devTrafficCity|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic ObxTrafficCity||active
+Obx_devTrafficCityFile|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJournal ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic ObxTrafficCity Obx_devTrafficCity||active
 # Положение Солнца, восход/закат, часовой пояс (ObxSun, ADR 0074): эталон — tools/sun_ref.py и api.sunrise-sunset.org.
 Obx_devSun||180|ObxSun
 # Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
