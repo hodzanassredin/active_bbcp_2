@@ -57,3 +57,11 @@
 - `ActorVGrain` получил экспорт `ReadPending`, `ActorSeq` — `FromPending`.
 - Порчи `VSTREAM_MUT` 0..6 (`mutNoDedup`, `mutNoCatchUp`, `mutNoOverflow`, `mutUnsubKeep`,
   `mutPosCounter`, `mutReplayPos`, `mutNoPending`) — каждую ловит тест `Actor_devVStream`.
+
+## Дополнение 02.12.2026 (i386)
+
+На i386 переполнение `LONGINT` в умножении и сложении — трап. Ключ страницы «ключ потока × простое +
+страница» трапил в обработчике потока, и поток терял подписчиков. Теперь у страницы своё имя записи
+`"ActorVStream.subs.<номер>"`, ключ — ключ потока без арифметики. Та же причина у `ActorRx.Distinct`
+(хеш 64 бита умножением) и у края `ActorSeq.Range` (`next + step` у `MAX(LONGINT)`): хеш считается
+двумя 32-битными (`INTEGER` переполняется без трапа), `Range` не считает шаг за `hi`.

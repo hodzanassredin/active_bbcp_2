@@ -10,7 +10,8 @@ MODULE ActorVStream;
 	Event. Поток раздаёт копию письма подписчикам (VG.Tell), поставив в неё
 	свой адрес и номер позиции pos. Подписка — письмами Sub/Unsub по Id;
 	первые inline подписчиков — в состоянии потока, остальные — страницами
-	во внешнем хранилище вида (Store, имя записи "ActorVStream.subs").
+	во внешнем хранилище вида (Store, записи "ActorVStream.subs.<страница>"
+	по ключу потока).
 
 	Два вида потока:
 	- надёжный — вид с хранилищем при заданном журнале ActorVGrain (SetLog):
@@ -121,21 +122,23 @@ MODULE ActorVStream;
 		RETURN t
 	END FindType;
 
-	PROCEDURE PageKey (key: LONGINT; page: INTEGER): LONGINT;
+	PROCEDURE PageNo (k: VG.Kind; page: INTEGER): INTEGER;
+	(* номер записи хранилища для страницы page: своё имя на страницу, ключ —
+	   ключ потока (без арифметики над ключом: на i386 переполнение LONGINT — трап) *)
+		VAR name: ARRAY 40 OF CHAR; i, d: INTEGER;
 	BEGIN
-		RETURN key * 1000003 + page + 1
-	END PageKey;
-
-	PROCEDURE PageNo (k: VG.Kind): INTEGER;
-	BEGIN
-		RETURN k.store.TypeNo("ActorVStream.subs")
+		name := "ActorVStream.subs."; i := 18; d := 1;
+		WHILE page DIV d >= 10 DO d := d * 10 END;
+		WHILE d > 0 DO name[i] := CHR(ORD("0") + page DIV d MOD 10); INC(i); d := d DIV 10 END;
+		name[i] := 0X;
+		RETURN k.store.TypeNo(name)
 	END PageNo;
 
 	PROCEDURE GetPage (k: VG.Kind; key: LONGINT; p: INTEGER): BOOLEAN;
 		VAR len: INTEGER; b: PageBytes;
 	BEGIN
 		b := S.VAL(PageBytes, S.ADR(pg));
-		IF ~k.store.Get(PageNo(k), PageKey(key, p), b^, len) OR (len # pageBytes) OR (pg.key # key) OR (pg.page # p) THEN
+		IF ~k.store.Get(PageNo(k, p), key, b^, len) OR (len # pageBytes) OR (pg.key # key) OR (pg.page # p) THEN
 			pg.key := key; pg.page := p; pg.n := 0; RETURN FALSE
 		END;
 		RETURN TRUE
@@ -145,7 +148,7 @@ MODULE ActorVStream;
 		VAR b: PageBytes;
 	BEGIN
 		b := S.VAL(PageBytes, S.ADR(pg));
-		IF k.store.Put(PageNo(k), PageKey(pg.key, pg.page), b^, pageBytes) THEN RETURN TRUE END;
+		IF k.store.Put(PageNo(k, pg.page), pg.key, b^, pageBytes) THEN RETURN TRUE END;
 		INC(pageFailures); RETURN FALSE
 	END PutPage;
 
