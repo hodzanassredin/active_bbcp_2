@@ -2,7 +2,10 @@
 
 **3D-город Калуги с машинами-акторами запускается тремя командами из корня репозитория на Linux amd64, ядро active.**
 
-- Нужны `libSDL2-2.0.so.0` и `libGL.so.1`. Данные карты, зданий, рельефа и покрова уже лежат в `Obx/Rsrc/Traffic/`.
+- Нужны системные библиотеки `libSDL2-2.0.so.0` и `libGL.so.1` (amd64). Ставятся пакетом:
+  Debian/Ubuntu — `sudo apt install libsdl2-2.0-0 libgl1`; Fedora — `sudo dnf install SDL2 mesa-libGL`;
+  Arch — `sudo pacman -S sdl2 mesa`. Проверка: `ldconfig -p | grep -E 'libSDL2-2.0.so.0|libGL.so.1'`.
+- Данные карты, зданий, рельефа и покрова уже лежат в `Obx/Rsrc/Traffic/`, скачивать ничего не нужно.
 - Решения — ADR 0071 (трафик), 0075 (две модели движения), 0076 (жители), 0074 (солнце). Замеры — `measurements.md` §43.
 
 ## Запуск
