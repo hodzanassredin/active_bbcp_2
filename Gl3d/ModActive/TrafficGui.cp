@@ -120,7 +120,7 @@ MODULE Gl3dTrafficGui;
 		ELSE T.Init(cars, 1, res); ASSERT(res = 0, 99)
 		END;
 		IF ~View.Open("Gl3dTraffic (GUI)", TRUE) THEN
-			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
+			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL (драйвер GL не создаёт контекст? запуск через tools/traffic-gui.sh берёт программный Mesa)"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
 		END;
 		IF meas THEN View.SetView(FALSE); View.SetSpeed(level) ELSE View.Sound END;
