@@ -11,7 +11,7 @@ MODULE Gl3dAudioSynth;
 	                мощность); голос закреплён за машиной по id, поэтому фаза и тон не рвутся, когда порядок списка меняется;
 	  гудки       — когда рядом (до 120 м) стоят не менее трёх машин (скорость меньше 0,8 м/с), редко (в среднем раз в 8 с,
 	                не чаще раза в 1,5 с) одна из стоящих гудит один-два раза двумя тонами 400 и 500 Гц;
-	  птицы       — днём, ниже 250 м: щебет из 2–4 коротких свистов с подъёмом или спадом тона, в случайной панораме;
+	  птицы       — днём и на рассвете (солнце выше -8 градусов), ниже 250 м: щебет из 2–4 коротких свистов с подъёмом или спадом тона, в случайной панораме;
 	  ветер       — полосовой шум с порывами; сильнее с высотой, тише ночью.
 	Дневной свет — от высоты солнца (ObxSun, как у неба в Gl3dTraffic): ночью (солнце ниже -6 градусов) птиц нет, ветер и гул тише.
 
@@ -51,7 +51,9 @@ MODULE Gl3dAudioSynth;
 		humG, humT, windG, windT, gustPh, swellPh, birdIn, hornIn: REAL;
 		busy-: REAL;	(** 0..1: сколько машин рядом, как её слышит гул (для проверок) *)
 		day-: REAL;	(** 0..1: дневной свет по высоте солнца *)
-		voicesOn-, hornsOn-, birdsOn-: INTEGER;	(** занято голосов, гудков и птиц сейчас *)
+		nearest-: REAL;	(** расстояние до ближайшей машины в списке последнего Scene, м (1000, если машин нет) *)
+	engine-: REAL;	(** наибольшая цель громкости мотора последнего Scene, 0..1 (для HUD) *)
+	voicesOn-, hornsOn-, birdsOn-: INTEGER;	(** занято голосов, гудков и птиц сейчас *)
 		hornsStarted-, birdsStarted-: INTEGER;	(** сколько запущено с Reset *)
 
 	PROCEDURE Noise (): REAL;
@@ -108,7 +110,7 @@ MODULE Gl3dAudioSynth;
 			hA[i] := 0; hB[i] := 0; wA[i] := 0; wB[i] := 0
 		END;
 		humG := 0; humT := 0; windG := 0; windT := 0; gustPh := 0; swellPh := 0;
-		birdIn := 1.0; hornIn := 2.0; busy := 0; day := 0;
+		birdIn := 1.0; hornIn := 2.0; busy := 0; day := 0; nearest := 1000; engine := 0;
 		voicesOn := 0; hornsOn := 0; birdsOn := 0; hornsStarted := 0; birdsStarted := 0
 	END Reset;
 
@@ -120,7 +122,7 @@ MODULE Gl3dAudioSynth;
 	PROCEDURE EngineGain (d, v, dayK: REAL): REAL;
 	(* громкость мотора: 1 / (1 + (d / 12)^2), на холостом вдвое тише, к 160 м — в ноль, ночью тише *)
 	BEGIN
-		RETURN 0.12 / (1 + (d / 12) * (d / 12)) * (1 - d / Reach) * (0.5 + 0.5 * dayK) * (0.45 + 0.55 * v / (v + 6))
+		RETURN 0.9 / (1 + (d / 12) * (d / 12)) * (1 - d / Reach) * (0.5 + 0.5 * dayK) * (0.45 + 0.55 * v / (v + 6))
 	END EngineGain;
 
 	PROCEDURE StartHorn (dx, dz, d, rx, rz: REAL; dayK: REAL);
@@ -132,7 +134,7 @@ MODULE Gl3dAudioSynth;
 		hd := Math.Sqrt(dx * dx + dz * dz) + 0.001;
 		p := (dx * rx + dz * rz) / hd * (hd / (hd + 4));
 		Pan(p, l, r);
-		h := 0.5 / (1 + (d / 12) * (d / 12)) * (1 - d / Reach) * (0.6 + 0.4 * dayK);
+		h := 0.9 / (1 + (d / 12) * (d / 12)) * (1 - d / Reach) * (0.6 + 0.4 * dayK);
 		ho[k].on := TRUE; ho[k].p1 := 0; ho[k].p2 := 0;
 		ho[k].f1 := 400 + 40 * Rnd(); ho[k].f2 := ho[k].f1 * 1.25;
 		ho[k].gl := h * l; ho[k].gr := h * r; ho[k].n := 0;
@@ -155,7 +157,7 @@ MODULE Gl3dAudioSynth;
 	END StartBird;
 
 	PROCEDURE Scene* (cx, cy, cz, fx, fz: REAL; IN cars: ARRAY OF Car; n: INTEGER; sunElev, dt: REAL);
-	(** Цели на кадр. (cx, cy, cz) — камера (м), (fx, fz) — единичный взгляд по горизонту (вправо от него — (-fz, fx)),
+	(** Цели на кадр. (cx, cy, cz) — камера (м; cy — высота над землёй, машины на земле), (fx, fz) — единичный взгляд по горизонту (вправо от него — (-fz, fx)),
 		cars[0..n-1] — ближайшие машины (первые MaxCars), sunElev — высота солнца, градусы, dt — секунды с прошлого вызова. *)
 		VAR i, j, k, near, stopped, pend, npend: INTEGER; dx, dy, dz, d, hd, a, p, l, r, rx, rz, alt, birdK: REAL;
 			seen: ARRAY Voices OF BOOLEAN; pending: ARRAY MaxCars OF INTEGER; stoppedIdx: ARRAY MaxCars OF INTEGER;
@@ -167,10 +169,11 @@ MODULE Gl3dAudioSynth;
 		alt := 1 / (1 + cy / 120);
 		rx := -fz; rz := fx;
 		FOR j := 0 TO Voices - 1 DO seen[j] := FALSE END;
-		near := 0; stopped := 0; npend := 0;
+		near := 0; stopped := 0; npend := 0; nearest := 1000; engine := 0;
 		FOR i := 0 TO n - 1 DO
 			dx := cars[i].x - cx; dz := cars[i].z - cz; dy := cy - 0.7;
 			hd := Math.Sqrt(dx * dx + dz * dz); d := Math.Sqrt(hd * hd + dy * dy);
+			IF d < nearest THEN nearest := d END;
 			IF d < Reach THEN
 				INC(near);
 				IF (cars[i].v < JamSpeed) & (d < HornDist) THEN stoppedIdx[stopped] := i; INC(stopped) END;
@@ -181,6 +184,7 @@ MODULE Gl3dAudioSynth;
 					a := EngineGain(d, cars[i].v, day);
 					p := (dx * rx + dz * rz) / (hd + 0.001) * (hd / (hd + 4));
 					Pan(p, l, r);
+					IF a > engine THEN engine := a END;
 					vo[k].tl := a * l; vo[k].tr := a * r; vo[k].ft := 40 + 3.5 * cars[i].v;
 					vo[k].ta := 0.5 * cars[i].v / (cars[i].v + 8)
 				ELSE pending[npend] := i; INC(npend)
@@ -201,6 +205,7 @@ MODULE Gl3dAudioSynth;
 				a := EngineGain(d, cars[i].v, day);
 				p := (dx * rx + dz * rz) / (hd + 0.001) * (hd / (hd + 4));
 				Pan(p, l, r);
+				IF a > engine THEN engine := a END;
 				vo[k].tl := a * l; vo[k].tr := a * r; vo[k].ft := vo[k].f; vo[k].ta := 0.5 * cars[i].v / (cars[i].v + 8)
 			END
 		END;
@@ -227,7 +232,8 @@ MODULE Gl3dAudioSynth;
 			StartHorn(dx, dz, d, rx, rz, day); hornIn := 1.5
 		END;
 		(* птицы: днём и пока камера низко *)
-		birdK := day * (1 - cy / 250);
+		birdK := (0.25 + 0.75 * day) * (1 - cy / 250);
+		IF sunElev < -8 THEN birdK := 0 END;
 		IF birdK > 0.1 THEN
 			birdIn := birdIn - dt;
 			IF birdIn <= 0 THEN StartBird(0.07 * birdK); birdIn := (0.8 + 3.0 * Rnd()) / birdK END

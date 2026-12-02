@@ -7,7 +7,7 @@ MODULE Gl3d_devAudio;
 
 	CONST
 		Chunk = 367; FrameDt = 1.0 / 60;
-		Golden = 3637865285;	(* хеш 10 секунд (измеряемая часть) сцены TestGoldenHash *)
+		Golden = 2939604094;	(* хеш 10 секунд (измеряемая часть) сцены TestGoldenHash *)
 
 	VAR
 		buf: ARRAY 2 * Chunk OF SHORTINT;
@@ -105,6 +105,18 @@ MODULE Gl3d_devAudio;
 		UnitAssert.EqualInt(0, S.voicesOn, "дальше 160 м мотора нет")
 	END TestDistance;
 
+	PROCEDURE TestEngineAudible*;
+	(* регресс «слышен только гул»: рядом с машиной мотор явно громче фона; высота камеры — над землёй *)
+		VAR bg, withCar: REAL;
+	BEGIN
+		S.Reset(21); Run(5, 3, 0, 20); bg := Level();
+		SetCar(0, 1, 8, -4, 12);
+		S.Reset(21); Run(5, 3, 1, 20); withCar := Level();
+		UnitAssert.True(withCar > bg * 3, "мотор в 9 м громче фона втрое");
+		UnitAssert.True(S.nearest < 10, "ближайшая машина сосчитана");
+		UnitAssert.True(S.engine > 0.3, "цель громкости мотора рядом заметна")
+	END TestEngineAudible;
+
 	PROCEDURE TestPan*;
 	(* взгляд на север: справа — восток (+x) *)
 	BEGIN
@@ -163,6 +175,8 @@ MODULE Gl3d_devAudio;
 		UnitAssert.True(S.birdsStarted >= 3, "днём низко — щебет");
 		S.Reset(6); Run(30, 5, 0, -20);
 		UnitAssert.EqualInt(0, S.birdsStarted, "ночью птиц нет");
+		S.Reset(6); Run(40, 5, 0, -4);
+		UnitAssert.True(S.birdsStarted >= 1, "на рассвете (солнце -4 градуса) птицы уже есть");
 		S.Reset(6); Run(30, 300, 0, 30);
 		UnitAssert.EqualInt(0, S.birdsStarted, "с высоты 300 м птиц нет")
 	END TestBirds;

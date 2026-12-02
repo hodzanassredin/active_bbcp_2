@@ -611,7 +611,7 @@ MODULE Gl3dTraffic;
 	PROCEDURE Hud;
 	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
 		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
-		VAR l1, l2, l3, l4: ARRAY 40 OF CHAR; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
+		VAR l1, l2, l3, l4, l5: ARRAY 40 OF CHAR; ne, ee: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
 		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
@@ -625,13 +625,22 @@ MODULE Gl3dTraffic;
 		l3 := "КАДР/С 000  00.0 МС";
 		Num(l3, 7, 3, fpsShown); Num(l3, 12, 2, msTenths DIV 10); l3[15] := CHR(48 + msTenths MOD 10);
 		l4 := "F1 ПОМОЩЬ  F11 ЭКРАН";
-		Rect(8 * u, 8 * u, (8 + 6 * 3 * 17 + 8) * u, 98 * u, 0.03, 0.04, 0.08);
+		IF Aud.Active() THEN
+			l5 := "МАШ 00 БЛИЖ 000М МОТ 000 СОЛ +00";
+			Num(l5, 4, 2, aN); ne := SHORT(ENTIER(Aud.Nearest())); IF ne > 999 THEN ne := 999 END; Num(l5, 12, 3, ne);
+			ee := SHORT(ENTIER(Aud.Engine() * 100)); Num(l5, 21, 3, ee);
+			IF elevDeg < 0 THEN l5[29] := "-" END; Two(l5, 30, SHORT(ENTIER(ABS(elevDeg))));
+			IF Aud.muted THEN l5 := "ЗВУК ВЫКЛЮЧЕН (N)" END;
+			Rect(8 * u, 8 * u, (8 + 6 * 2 * 34 + 8) * u, 118 * u, 0.03, 0.04, 0.08);
+			Text(14 * u, 95 * u, 2 * u, l5, 1.0, 0.8, 0.5)
+		ELSE Rect(8 * u, 8 * u, (8 + 6 * 3 * 17 + 8) * u, 98 * u, 0.03, 0.04, 0.08)
+		END;
 		Text(14 * u, 12 * u, 3 * u, l1, 1.0, 0.95, 0.7);
 		Text(14 * u, 39 * u, 2 * u, l2, 0.75, 0.85, 1.0);
 		Text(14 * u, 57 * u, 2 * u, l3, 0.7, 1.0, 0.75);
 		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
 		IF helpOn THEN
-			hy := 108;
+			hy := 108; IF Aud.Active() THEN hy := 128 END;
 			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 15 + 4) * u, 0.03, 0.04, 0.08);
 			Text(14 * u, hy * u, 2 * u, "ПОМОЩЬ", 1.0, 0.95, 0.7);
 			Text(14 * u, (hy + 18) * u, 2 * u, "W A S D  ЛЕТАТЬ", 0.85, 0.9, 1.0);
@@ -982,7 +991,7 @@ MODULE Gl3dTraffic;
 
 	PROCEDURE AudioTick (dt: REAL);
 	(* Звук (Gl3dAudio): раз в 4 кадра ищем 12 ближайших к камере машин (не дальше 170 м), на каждом кадре обновляем
-		их положение и скорость и отдаём камеру, взгляд, машины и высоту солнца. Выделений нет. *)
+		их положение и скорость и отдаём камеру (высота — над землёй: машины на земле, рельеф Калуги — около 90 м над нулём), взгляд, машины и высоту солнца. Выделений нет. *)
 		VAR i, k, j, c: INTEGER; px, py, dx, dy, d2: REAL; best: ARRAY 12 OF REAL;
 	BEGIN
 		IF frame MOD 4 = 0 THEN
@@ -1009,7 +1018,7 @@ MODULE Gl3dTraffic;
 				aCars[c].id := i; aCars[c].x := px; aCars[c].z := -py; aCars[c].v := T.cSpd[i] / 1000.0; INC(c)
 			END
 		END;
-		Aud.Update(cx, cy, cz, Math.Sin(yaw), -Math.Cos(yaw), aCars, c, elevDeg, dt)
+		Aud.Update(cx, cy - Ground(cx, cz) * vz, cz, Math.Sin(yaw), -Math.Cos(yaw), aCars, c, elevDeg, dt)
 	END AudioTick;
 
 	PROCEDURE Step* (dt: REAL; input, sim: BOOLEAN);
@@ -1067,16 +1076,27 @@ MODULE Gl3dTraffic;
 	END Run;
 
 	PROCEDURE Listen*;
-	(** Низкий вид над улицей со звуком на 30 секунд (проверка на слух; запись — SDL_AUDIODRIVER=disk, см. Gl3dAudio). *)
-		VAR t0, t1, start: LONGINT; dt: REAL; res: INTEGER;
+	(** Камера у дороги (рядом с едущей машиной, 3 м над землёй, 11:00) со звуком на 30 секунд (проверка на слух; запись — SDL_AUDIODRIVER=disk, см. Gl3dAudio). *)
+		VAR t0, t1, start: LONGINT; dt, px, py, dx, dy: REAL; res, i, last: INTEGER;
 	BEGIN
 		T.Init(5000, 1, res); ASSERT(res = 0, 100);
 		IF ~Open("Gl3dTraffic listen", TRUE) THEN Log.String("Gl3dTraffic.Listen: нет окна"); Log.Ln; RETURN END;
-		Sound; SetView(FALSE); SetClock(9 * 60);
-		t0 := Win.Ticks(); start := t0;
+		Sound; SetView(FALSE); SetClock(11 * 60);
+		FOR i := 1 TO 1200 DO T.Step END;
+		Log.String("Listen: на дорогах "); Log.Int(T.onRoad); Log.Ln;
+		i := 0; WHILE (i < T.nc) & ((T.cEdge[i] < 0) OR (T.cSpd[i] < 4000)) DO INC(i) END;
+		IF i < T.nc THEN	(* камера у дороги: рядом с едущей машиной, в трёх метрах над землёй *)
+			T.CarPos(i, px, py, dx, dy); cx := px + 6; cz := -py; cy := Ground(cx, cz) * vz + 3; yaw := 0; pitch := 0
+		END;
+		t0 := Win.Ticks(); start := t0; last := 0;
 		WHILE ~Win.quit & (Win.Ms(t0 - start) < 30000) DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
-			T.Step; Step(dt, TRUE, FALSE)
+			T.Step; Step(dt, TRUE, FALSE);
+			IF Win.Ms(t0 - start) >= (last + 1) * 3000 THEN
+				INC(last); Log.String("Listen t="); Log.Int(last * 3); Log.String(" машин "); Log.Int(aN);
+				Log.String(" ближайшая "); Log.Int(SHORT(ENTIER(Aud.Nearest()))); Log.String(" м, мотор "); Log.Int(SHORT(ENTIER(Aud.Engine() * 100)));
+				Log.String(", солнце "); Log.Int(SHORT(ENTIER(elevDeg))); Log.String(" кам "); Log.Int(SHORT(ENTIER(cx))); Log.String(" "); Log.Int(SHORT(ENTIER(cz))); Log.String(" высота "); Log.Int(SHORT(ENTIER(cy))); Log.Ln
+			END
 		END;
 		Log.String("Listen: машин рядом "); Log.Int(aN); Log.String(" звук "); IF Aud.Active() THEN Log.String("есть") ELSE Log.String("нет") END; Log.Ln;
 		Close
