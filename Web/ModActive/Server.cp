@@ -675,7 +675,7 @@ MODULE WebServer;
 
 	PROCEDURE (c: Conn) Pump*, NEW;
 		(** Продвинуть соединение: сбросить вывод, разобрать ввод, прочитать сокет. *)
-		VAR loops: INTEGER; w: Work; any: BOOLEAN;
+		VAR loops, k: INTEGER; w: Work; any: BOOLEAN;
 	BEGIN
 		loops := 0;
 		LOOP
@@ -689,8 +689,8 @@ MODULE WebServer;
 			IF c.state = sStream THEN
 				(* клиент в потоке не шлёт; читаем, чтобы заметить закрытие *)
 				IF c.ReadMore() THEN
-					IF c.session # NIL THEN c.session.Data(c, c.w.in^, c.w.inBeg, c.w.inEnd - c.w.inBeg) END;
-					c.w.inBeg := c.w.inEnd
+					w := c.w; k := w.inBeg; w.inBeg := w.inEnd;	(* сначала съесть: Data может вызвать Pump вложенно *)
+					IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END
 				END;
 				IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
 				RETURN
@@ -698,16 +698,15 @@ MODULE WebServer;
 			IF c.state = sUpgraded THEN
 				w := c.w;
 				IF (w # NIL) & (w.inEnd > w.inBeg) & (c.session # NIL) THEN
-					c.session.Data(c, w.in^, w.inBeg, w.inEnd - w.inBeg); w.inBeg := w.inEnd
+					k := w.inBeg; w.inBeg := w.inEnd; c.session.Data(c, w.in^, k, w.inEnd - k)
 				END;
 				IF c.state = sClosed THEN RETURN END;
 				IF ~c.ReadMore() THEN
 					IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
 					RETURN
 				END;
-				w := c.w;
-				IF c.session # NIL THEN c.session.Data(c, w.in^, w.inBeg, w.inEnd - w.inBeg) END;
-				w.inBeg := w.inEnd;
+				w := c.w; k := w.inBeg; w.inBeg := w.inEnd;
+				IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END;
 				INC(loops);
 				IF loops > 8 THEN Poller.Add(c.fd, Poller.In, c); RETURN END
 			ELSE
