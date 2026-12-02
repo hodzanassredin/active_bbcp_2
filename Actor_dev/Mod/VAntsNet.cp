@@ -48,7 +48,8 @@ MODULE Actor_devVAntsNet;
 		maxN = 8; places = 8; deposit = 32; runMax = 20000; runCap = 4000;
 		maxZ = 64; tabR = 12; buckets = VN.buckets;
 		fCarry = 0; fBorn = 1; fGone = 2;
-		mutDrop = 0; mutNoGone = 1; mutNoAdopt = 2; mutNoFence = 3;
+		mutDrop = 0; mutNoGone = 1; mutNoAdopt = 2; mutNoFence = 3; mutNoDetect = 4; mutNoStop = 5;
+		opPulse = 0; opVerdict = 1;
 		extBase = 40000000H; antHi = 4294967296; kindName = "vantn"; typeName = "Actor_devVAntsNet.Ant";
 		(* состояние восстановления *)
 		rcIdle = 0; rcWaitShip = 1; rcWaitUpd = 2; rcDone = 3;
@@ -61,6 +62,7 @@ MODULE Actor_devVAntsNet;
 		END;
 		Go = RECORD (ActorV.Msg) round: INTEGER END;
 		Resume = RECORD (ActorV.Msg) tag: INTEGER END;
+		Pulse = RECORD (ActorV.Msg) from, op, dead: INTEGER END;	(* сердцебиение узла и приговор решающего *)
 		Arrive = RECORD (ActorV.Msg) x, y, dir, flags, place, seed, steps, brought, round: INTEGER END;
 		Get = RECORD (ActorV.Visitor) a: Ant END;
 
@@ -100,6 +102,10 @@ MODULE Actor_devVAntsNet;
 		paused: BOOLEAN; rc, deadIdx, adopter: INTEGER; tNotice, recMs: LONGINT;
 		kickKeys, pend: Keys; npend: INTEGER; why: INTEGER;
 		tPoll, tRun, tFlush: LONGINT;
+		(* обнаружение отказа (DETECT > 0, FAIL=1): сердцебиение письмами, приговор решающего, вынос *)
+		detectMs, pulseMs: INTEGER; heard: ARRAY maxN OF LONGINT; down: ARRAY maxN OF BOOLEAN;
+		pid: ARRAY maxN OF VG.Id; lastBeat, prevTop: LONGINT; vDead, vFrom: INTEGER;
+		selfFenced: BOOLEAN; fenceName: ARRAY 32 OF CHAR; pulsesIn, gapMs: LONGINT;
 		cntFd: INTEGER;	(* ROLE.cnt: ходы узла, 8 байт на месте, обновляются каждый проход (читает тест) *)
 
 	(* --- хранилище из двух слоёв ------------------------------------------------------ *)
@@ -412,6 +418,9 @@ MODULE Actor_devVAntsNet;
 				IF m.steps < rounds THEN g.round := m.steps; ok := VG.Tell(self, g); IF ~ok THEN INC(refused) END END
 			ELSE INC(stale)
 			END
+		| m: Pulse DO
+			IF (m.from >= 0) & (m.from < n) THEN heard[m.from] := Services.Ticks(); INC(pulsesIn) END;
+			IF m.op = opVerdict THEN vFrom := m.from; vDead := m.dead END
 		| m: Resume DO
 			IF s.flags = 0 THEN
 			ELSIF fGone IN BITS(s.flags MOD 256) THEN
@@ -514,9 +523,19 @@ MODULE Actor_devVAntsNet;
 		IF Libc.lseek64(cntFd, 0, Libc.SEEK_SET) = 0 THEN k := Libc.write(cntFd, SYSTEM.ADR(moves), 8) END
 	END WriteCnt;
 
+	PROCEDURE Fenced (): BOOLEAN;
+	(* Вынос: решающий пишет файл fence<узел> до приговора. Узел, нашедший его, исключён: ходов и писем
+	   больше не делает (остановился бы и без файла по провалу в часах, но файл — токен хранилища:
+	   приходит и к узлу, которого остальные считают мёртвым, а он жив). *)
+	BEGIN
+		IF (detectMs > 0) & ~selfFenced & (mut # mutNoStop) & Exists(fenceName) THEN selfFenced := TRUE END;
+		RETURN selfFenced
+	END Fenced;
+
 	PROCEDURE Pass (ms: INTEGER);
 		VAR k, cap: INTEGER; ok: BOOLEAN; t0, t1: LONGINT;
 	BEGIN
+		IF Fenced() THEN RETURN END;	(* исключённый узел ничего не разбирает и не шлёт *)
 		t0 := Services.Ticks();
 		k := VT.Poll(w, ms);
 		IF paused THEN RETURN END;	(* восстановление: письма принимаются, ход не идёт *)
@@ -525,6 +544,7 @@ MODULE Actor_devVAntsNet;
 		k := ActorV.Run(cap);
 		IF cntFd >= 0 THEN WriteCnt END;	(* счёт — до снимков: он не меньше ходов, попавших в снимки *)
 		t0 := Services.Ticks(); INC(tRun, t0 - t1);
+		IF Fenced() THEN RETURN END;	(* проверка — прямо перед записью снимков и писем на провод *)
 		ok := VG.Flush(); k := VN.Flush();
 		INC(tFlush, Services.Ticks() - t0)	(* журнал и снимки — потом письма на провод *)
 	END Pass;
@@ -732,9 +752,76 @@ MODULE Actor_devVAntsNet;
 		END
 	END CheckDead;
 
+	(* --- обнаружение отказа --------------------------------------------------------------- *)
+
+	PROCEDURE Decider (j: INTEGER): INTEGER;
+	(* Кто объявляет узел j погибшим: младший из остальных. Он же усыновитель (Notice): решает тот,
+	   кто и будет поднимать муравьёв; остальные приговор принимают, сами не объявляют. *)
+	BEGIN
+		IF j = 0 THEN RETURN 1 ELSE RETURN 0 END
+	END Decider;
+
+	PROCEDURE InitPulse;
+	(* Ячейка-приёмник сердцебиения у каждого узла: ключ муравья ants + k в зоне, которой владеет k *)
+		VAR k, z: INTEGER; o: VN.Name; ok: BOOLEAN;
+	BEGIN
+		FOR k := 0 TO n - 1 DO
+			down[k] := FALSE; heard[k] := Services.Ticks();
+			IF k # idx THEN
+				FOR z := zones - 1 TO 0 BY -1 DO
+					VN.OwnerOf(zkey[z], o); IF o = names[k] THEN ok := HomeZ(ants + k, z, pid[k]) END
+				END
+			END
+		END;
+		vDead := -1; selfFenced := FALSE; lastBeat := 0; prevTop := Services.Ticks();
+		fenceName := "fence" + role
+	END InitPulse;
+
+	PROCEDURE Beat (op, dead: INTEGER);
+	(* Пульс (или приговор о dead) каждому живому узлу, кроме себя и погибшего; кадр — сразу *)
+		VAR k: INTEGER; pm: Pulse; ok: BOOLEAN;
+	BEGIN
+		pm.from := idx; pm.op := op; pm.dead := dead;
+		FOR k := 0 TO n - 1 DO
+			IF (k # idx) & (k # dead) & ~down[k] THEN ok := VG.Tell(pid[k], pm) END
+		END;
+		k := VN.Flush()
+	END Beat;
+
+	PROCEDURE Declare (j: INTEGER; silent: LONGINT);
+	(* Решающий: вынос (файл) — до приговора, приговор — остальным выжившим, потом своё восстановление *)
+		VAR f: ARRAY 32 OF CHAR;
+	BEGIN
+		f := "fence" + names[j]; Put(f, "1");
+		Beat(opVerdict, j);
+		PutInt(role + ".verdict", silent);
+		Notice(j); down[j] := TRUE
+	END Declare;
+
+	PROCEDURE Detect;
+		VAR k: INTEGER; now: LONGINT;
+	BEGIN
+		now := Services.Ticks();
+		IF now - prevTop > detectMs DIV 2 THEN	(* сам стоял (SIGSTOP, долгий проход): чужую тишину не считаем *)
+			gapMs := now - prevTop;
+			FOR k := 0 TO n - 1 DO heard[k] := now END
+		END;
+		prevTop := now;
+		IF now - lastBeat >= pulseMs THEN lastBeat := now; Beat(opPulse, -1) END;
+		IF vDead >= 0 THEN
+			k := vDead; vDead := -1;
+			IF k = idx THEN selfFenced := TRUE; RETURN END;
+			IF vFrom = Decider(k) THEN down[k] := TRUE; Notice(k); RETURN END
+		END;
+		IF mut = mutNoDetect THEN RETURN END;
+		FOR k := 0 TO n - 1 DO
+			IF (k # idx) & (Decider(k) = idx) & (now - heard[k] > detectMs) THEN Declare(k, now - heard[k]); RETURN END
+		END
+	END Detect;
+
 	PROCEDURE Run*;
 		VAR res, i, c: INTEGER; nm: VN.Name; d: ARRAY 12 OF CHAR; adr, host: ARRAY 64 OF CHAR; s: ARRAY 256 OF CHAR; ch, started, aud: BOOLEAN;
-			t0, tStart, tLast, tWrite, lastMoves, wrMoves, allocs, a0, passes: LONGINT; gm: Go; am: Arrive; rm: Resume;
+			t0, tStart, tLast, tWrite, lastMoves, wrMoves, allocs, a0, passes: LONGINT; gm: Go; am: Arrive; rm: Resume; pm: Pulse;
 			st: VG.Store; path: ARRAY 512 OF CHAR; cp: ARRAY 512 OF SHORTCHAR;
 	BEGIN
 		GetPar("DIR", dir); GetPar("ROLE", role); GetPar("HOST", host); IF host = "" THEN host := "127.0.0.1" END;
@@ -742,6 +829,8 @@ MODULE Actor_devVAntsNet;
 		i := GetInt("BASE", 7500); side := GetInt("SIDE", 512); rounds := GetInt("ROUNDS", 100);
 		ants := GetInt("ANTS", 10000); mut := GetInt("MUT", -1);
 		fail := GetInt("FAIL", 0) = 1; zk := GetInt("ZK", 8);
+		detectMs := GetInt("DETECT", 0); IF ~fail THEN detectMs := 0 END;
+		pulseMs := MAX(5, MIN(50, detectMs DIV 10)); gapMs := 0; pulsesIn := 0; selfFenced := FALSE; vDead := -1;
 		width := (side + n - 1) DIV n; nest := side DIV 2;
 		IF fail THEN
 			ASSERT((ants < 65535) & (n * zk <= maxZ), 22);
@@ -769,6 +858,7 @@ MODULE Actor_devVAntsNet;
 		VN.Declare(gm, res); ASSERT(res = ActorV.ok, 102);
 		VN.Declare(am, res); ASSERT(res = ActorV.ok, 103);
 		VN.Declare(rm, res); ASSERT(res = ActorV.ok, 104);
+		VN.Declare(pm, res); ASSERT(res = ActorV.ok, 105);
 		FOR c := 0 TO n - 1 DO NodeName(c, names[c]) END;
 		Strings.IntToString(i + idx, d); adr := host + ":" + d;
 		VT.New(adr, w, res); ASSERT(res = 0, 101);
@@ -782,15 +872,16 @@ MODULE Actor_devVAntsNet;
 		res := VN.Rebalance();
 		IF fail THEN BuildZones END;
 		UpdateLocal;
+		IF detectMs > 0 THEN InitPulse END;
 		Put(role + ".ready", "1");
 		started := FALSE; aud := FALSE; tStart := 0; tLast := 0; tWrite := 0; lastMoves := 0; wrMoves := -1;
 		allocs := 0; passes := 0; t0 := Services.Ticks();
-		WHILE ~Exists("stop") & (Services.Ticks() - t0 < 600000) DO
+		WHILE ~Exists("stop") & ~selfFenced & (Services.Ticks() - t0 < 600000) DO
 			a0 := Kernel.AllocCount();
 			IF ~paused & (ActorV.Ready() > 0) THEN Pass(0) ELSE Pass(1) END;
 			INC(allocs, Kernel.AllocCount() - a0); INC(passes);
 			IF fail & started THEN
-				IF rc = rcIdle THEN CheckDead
+				IF rc = rcIdle THEN IF detectMs > 0 THEN Detect ELSE CheckDead END
 				ELSIF rc = rcWaitShip THEN WaitShip
 				ELSIF rc = rcWaitUpd THEN CheckUpd
 				END
@@ -798,6 +889,7 @@ MODULE Actor_devVAntsNet;
 			IF moves # lastMoves THEN lastMoves := moves; tLast := Services.Ticks() END;
 			IF ~started & Exists("go") THEN
 				started := TRUE; tStart := Services.Ticks(); tLast := tStart;
+				IF detectMs > 0 THEN InitPulse END;
 				Start
 			END;
 			IF (moves # wrMoves) & (Services.Ticks() - tWrite >= 200) THEN
@@ -812,6 +904,9 @@ MODULE Actor_devVAntsNet;
 				Put(role + ".stat", s);
 				PutInt(role + ".width", ORD(w.widths))
 			END
+		END;
+		IF selfFenced THEN
+			s := ""; Cat(s, moves); Cat(s, gapMs); Cat(s, pulsesIn); Put(role + ".fenced", s)
 		END;
 		VT.Shutdown(w);
 		Put(role + ".done", "1")
