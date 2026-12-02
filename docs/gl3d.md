@@ -17,7 +17,7 @@ echo 'Gl3dCity0.Snap'  | DISPLAY=:0 tools/run64.sh   # кадры .work/BB64LIN/
 echo 'Gl3dCity0.Bench' | DISPLAY=:0 tools/run64.sh   # мс на кадр города, выделения на кадре
 echo 'Gl3dBench.Run'   | DISPLAY=:0 tools/run64.sh   # мс на кадр от числа треугольников (10k, 100k, 1M)
 tools/test-gl3d.sh                                    # проверки: константы, привязки, шейдер+VBO, обход float, ноль выделений
-tools/test-gl3d-gui.sh [Baseline|Fast|Fast60]         # 60 кадров/с в GUI-версии (раздел 6)
+tools/test-gl3d-gui.sh [Fast|Fast60]                  # 60 кадров/с в GUI-версии (раздел 6)
 python3 tools/ppm2png.py .work/BB64LIN/Gl3d/city-path.ppm кадр.png
 ```
 
@@ -99,6 +99,12 @@ FALSE, если какого-то нет (имя печатается в жур�
 `Gl3dTest.Raw` печатает «дыра есть» или «исправлен»; `Gl3dTest.Floats` зелёная в обоих состояниях.
 
 ## 6. 60 кадров/с в GUI-версии
+
+**С ADR 0069 механизм ниже заменён.** Демо больше не заводит свой таймер GLib, не ставит `Loop.quantum` и не держит действие
+`Services`: кадр — письмо «Кадр» актору `ActorV` с таймером `After(16 мс)`, а исполнитель `ActorV` сам будит главный цикл точно по сроку
+(`LinPace`, `Hurry`; `docs/adr/0069-actorv-gui-executor.md`, `Actor/Docu/ru/Actors.md`, раздел 17.2). `Baseline` снята. Замер после:
+`Fast60` 60,1–62,3 кадр/с (три прогона подряд на загруженной машине), `Fast` 144 (скорость экрана); процессор простоя прежний.
+Ниже — прежнее решение и замеры «до», как они были.
 
 Проба показала ~20 кадров/с, когда кадр — действие `Services.Action` (`Services.DoLater`). Причина найдена: главный цикл `Loop`
 запускает действия не чаще раза в `Loop.quantum` миллисекунд, а `LinInit` ставит `quantum := Dialog.idlePeriod = 50` и таймер GLib с

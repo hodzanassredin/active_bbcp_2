@@ -33,16 +33,18 @@ MODULE Loop;
 	END Collect;
 
 	PROCEDURE Loop;
-		VAR exit: BOOLEAN; now, itstime: LONGINT;
+		VAR exit, stepped: BOOLEAN; now, lastStep: LONGINT;
 	BEGIN
 		(*
 			immediates are executed as part of current command;
 			the current command ends with window validation (delayed restore mechanism);
 			actions marked Services.now or set for specific time are executed as soon as possible
 			after the current command, but no sooner than quantum milliseconds
-			after a previous actions invocation
+			after a previous actions invocation; quantum is checked against the time since the previous
+			invocation each time round (not fixed when that invocation ran), so lowering Loop.quantum
+			takes effect at once: the ActorV executor relies on it (ADR 0069)
 		*)
-		itstime := 0;
+		stepped := FALSE; lastStep := 0;
 		REPEAT
 			Services.actionHook.Loop; (* immediates *)
 			IF Validate # NIL THEN Validate END;
@@ -59,8 +61,8 @@ MODULE Loop;
 				gc := gcCycle
 			END;
 			now := Kernel.Time();
-			IF now >= itstime THEN 
-				itstime := now + quantum;
+			IF ~stepped OR (now - lastStep >= quantum) THEN
+				stepped := TRUE; lastStep := now;
 				IF ~Log.synch THEN Log.FlushBuf END;
 				Services.actionHook.Step;
 				IF Validate # NIL THEN Validate ELSE DEC(gc) END;
