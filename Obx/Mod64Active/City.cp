@@ -141,6 +141,7 @@ MODULE ObxCity;
 		pendClosed: SET; hasPend: BOOLEAN;	(* Close во время Launch: вступает на границе часа *)
 		conductors: ActorV.Kind; conductor: ActorV.Ref;
 		conducting: BOOLEAN; launchLimit: INTEGER;
+		stopPhase: INTEGER;	(* -1 — дирижёр идёт до launchLimit; иначе встаёт, дойдя до этой фазы часа (StartHour: середина часа, FinishHour: конец) *)
 		cPhase, cI, cN: INTEGER;	(* фаза часа дирижёра, место в рассылке, мест с заразными *)
 		runGen, postedGen: INTEGER;	(* поколение мира; поколение, для которого поставлена работа Post *)
 		store: VG.Store; remStore: VG.MemStore;
@@ -788,6 +789,7 @@ MODULE ObxCity;
 		WITH m: Beat DO
 			(* Остальные акторы с письмами идут раньше дирижёра: он снова в хвосте очереди, пока мир не затих. *)
 			IF ActorV.Ready() > 0 THEN ok := ActorV.Tell(self, m)
+			ELSIF cPhase = stopPhase THEN conducting := FALSE
 			ELSE
 				p := Piece();
 				IF p = more THEN ok := ActorV.Tell(self, m)
@@ -798,7 +800,7 @@ MODULE ObxCity;
 		END
 	END Receive;
 
-	PROCEDURE Launch* (limit: INTEGER);
+	PROCEDURE LaunchStop (limit, stop: INTEGER);
 	(** Как Run, но часы идут письмами дирижёра в исполнителе ActorV (Attach или Run вызывающего), без
 		вложенного ActorV.Run: можно звать из Receive и из окна, где разбор писем делает главный цикл.
 		Возвращает сразу; Idle — когда мир дошёл до часа limit. Повторный вызов поднимает limit.
@@ -808,6 +810,7 @@ MODULE ObxCity;
 		VAR b: Beat; c: Conductor; r: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		ASSERT((now >= -1) & (clock # NIL), 20); ASSERT(limit < days * 24, 21);
+		stopPhase := stop;
 		IF limit > launchLimit THEN launchLimit := limit END;
 		IF ~conducting THEN
 			IF conductors = NIL THEN
@@ -816,7 +819,41 @@ MODULE ObxCity;
 			IF ~ActorV.Alive(conductor) THEN ActorV.Clear(none); ok := ActorV.Spawn(conductors, none, conductor); ASSERT(ok, 22) END;
 			conducting := TRUE; b.pad := 0; b.pad2 := 0; ok := ActorV.Tell(conductor, b)
 		END
+	END LaunchStop;
+
+	PROCEDURE Launch* (limit: INTEGER);
+	(** Как Run, но часы идут письмами дирижёра в исполнителе ActorV (Attach или Run вызывающего), без
+		вложенного ActorV.Run: можно звать из Receive и из окна, где разбор писем делает главный цикл.
+		Возвращает сразу; Idle — когда мир дошёл до часа limit. Повторный вызов поднимает limit.
+		Fire и Tick напоминаний и выгрузки звать нельзя из обработчика: эти куски идут работой Services.Post
+		(главный цикл, вне Run). Пред: мир создан Init — 20; limit < days * 24 — 21; блокирующий Run не звать,
+		пока не Idle — 22. *)
+	BEGIN
+		LaunchStop(limit, -1)
 	END Launch;
+
+	PROCEDURE StartHour* (t: INTEGER);
+	(** Первая половина часа t письмами (BeginHour без вложенного ActorV.Run: из обработчика и из окна): часы на t, Fire будит жителей,
+		дирижёр встаёт в середине часа (Busy = FALSE) — дальше внешний мир ведёт поездки, затем FinishHour. Пред: t = now + 1; Busy = FALSE. **)
+	BEGIN
+		ASSERT(~conducting, 20); ASSERT(t = now + 1, 21);
+		LaunchStop(t, 3)
+	END StartHour;
+
+	PROCEDURE FinishHour*;
+	(** Вторая половина часа письмами (EndHour: заражения в местах, выгрузка простоявших, счётчики, ряды). Пред: StartHour дошёл до середины
+		часа или блокирующий BeginHour, Busy = FALSE — 20. **)
+	BEGIN
+		ASSERT(~conducting & (now >= 0), 20);
+		cPhase := 3;	(* середина часа: после StartHour или блокирующего BeginHour *)
+		LaunchStop(now, 0)
+	END FinishHour;
+
+	PROCEDURE Busy* (): BOOLEAN;
+	(** Пост: дирижёр ещё работает над StartHour, FinishHour или Launch. *)
+	BEGIN
+		RETURN conducting
+	END Busy;
 
 	PROCEDURE Idle* (): BOOLEAN;
 	(** Пост: Launch не идёт (мир стоит на границе часа). *)
@@ -870,7 +907,7 @@ MODULE ObxCity;
 		res := VG.ok;
 		INC(gen);
 		cases := caseCount; idle := idleTicks; days := dayCount; now := -1;
-		closed := {}; hasPend := FALSE; conducting := FALSE; launchLimit := -1; cPhase := 0; INC(runGen);
+		closed := {}; hasPend := FALSE; conducting := FALSE; launchLimit := -1; cPhase := 0; stopPhase := -1; INC(runGen);
 		IF ActorV.Alive(conductor) THEN ok0 := ActorV.Stop(conductor) END;	(* дирижёр прежнего мира *)
 		NEW(hotA, nplaces + hotSlack); NEW(hotB, nplaces + hotSlack);
 		hotCur := hotA; hotNext := hotB; hotN := 0;

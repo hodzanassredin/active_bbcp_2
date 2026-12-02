@@ -1029,8 +1029,11 @@ MODULE Gl3dTraffic;
 		IF speedLevel = 0 THEN debt := 0 END;
 		IF allowStep & (debt >= StepSec) & T.Idle() THEN
 			T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+			IF T.driver # NIL THEN
+				IF ~T.driver() THEN RETURN FALSE END	(* граница часа жителей идёт письмами: шаг позже, долг не списан *)
+			ELSE T.Launch
+			END;
 			debt := debt - StepSec; INC(stepsN);
-			IF T.driver # NIL THEN T.driver ELSE T.Launch END;
 			RETURN TRUE
 		END;
 		RETURN FALSE

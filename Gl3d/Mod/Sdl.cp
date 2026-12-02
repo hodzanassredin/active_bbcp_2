@@ -39,6 +39,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 		Keys* = POINTER [untagged] TO ARRAY [untagged] OF BYTE;	(* SDL_GetKeyboardState: 1 — нажата *)
 		Text* = POINTER [untagged] TO ARRAY [untagged] OF SHORTCHAR;
 
+	PROCEDURE [ccall] SetHint* ["SDL_SetHint"] (IN name, value: ARRAY [untagged] OF SHORTCHAR): INTEGER;
 	PROCEDURE [ccall] Init* ["SDL_Init"] (flags: INTEGER): INTEGER;
 	PROCEDURE [ccall] Quit* ["SDL_Quit"];
 	PROCEDURE [ccall] GetError* ["SDL_GetError"] (): Text;
