@@ -61,12 +61,31 @@ MODULE ActorV;
 		noMemory* = 4;	(** система не дала памяти *)
 		deadActor* = 5;	(** адресат не жив или останавливается *)
 		mailboxFull* = 6;	(** ящик адресата полон (capacity) *)
+		lateReply* = 7;	(** причина DeadLetter: ответ пришёл после тайм-аута запроса *)
+		remoteLost* = 8;	(** причина DeadLetter: письмо другому узлу не ушло (Undelivered из сети) *)
 
 		(** стратегии надзора: что делать с ребёнком после трапа в Receive *)
 		resume* = 1;	(** письмо потеряно, состояние как было *)
 		restart* = 2;	(** состояние обнуляется, снова Started и аргумент создания *)
 		stop* = 3;	(** актор останавливается *)
 		escalate* = 4;	(** ребёнок останавливается, отказ переходит к родителю *)
+		oneForAll* = 5;	(** перезапускаются отказавший и все его братья *)
+		restForOne* = 6;	(** перезапускаются отказавший и братья, созданные после него *)
+
+		(** порчи — только для тестов (mutation) *)
+		mutStopNoWait* = 0;	(** Stop родителя не ждёт Stopping детей *)
+		mutNoStopLimit* = 1;	(** ожидание детей без предела времени *)
+		mutAllOnlyOne* = 2;	(** oneForAll перезапускает только отказавшего *)
+		mutRestAll* = 3;	(** restForOne перезапускает и старших братьев *)
+		mutNoBackoff* = 4;	(** перезапуск сразу, без задержки *)
+		mutNoGrowth* = 5;	(** задержка не растёт *)
+		mutNoReset* = 6;	(** задержка не сбрасывается после окна *)
+		mutNoDeadLetter* = 7;	(** мёртвые письма не идут наблюдателю *)
+		mutNoDeadLimit* = 8;	(** у писем DeadLetter нет предела частоты *)
+		mutOneReason* = 9;	(** причина DeadLetter всегда deadActor *)
+		mutBackoffDeliver* = 10;	(** письма разбираются и во время задержки перед перезапуском *)
+		mutIgnoreFailed* = 11;	(** Failed не зовёт надзор *)
+		mutKidsFirstLost* = 12;	(** Stopping родителю не приходит, когда дети кончились *)
 
 		quantum* = 32;	(** писем одному актору подряд, потом очередь следующего *)
 		maxMsg* = 4096 - 32;	(** наибольшая запись письма, байт *)
@@ -82,9 +101,12 @@ MODULE ActorV;
 
 		(* флаги ячейки *)
 		fReady = 0; fRunning = 1; fStopping = 2;
+		fWaitKids = 3;	(* остановлен, ждёт Stopping детей: свои письма не разбирает *)
+		fBackoff = 4;	(* ждёт перезапуска (задержка): писем не разбирает *)
+		ms30 = 40000000H;	(* мс по модулю 2^30: разность верна в окне до 12 суток *)
 
 		(* виды слотов таймера *)
-		sFree = 0; sTimer = 1; sRequest = 2;
+		sFree = 0; sTimer = 1; sRequest = 2; sStopWait = 3; sRestart = 4;
 
 	TYPE
 		(** Адрес актора: узел (0 — этот процесс), вид, ячейка, поколение.
@@ -102,6 +124,10 @@ MODULE ActorV;
 		Stopping* = RECORD (Msg) END;	(** последнее письмо: после него ячейка освобождается *)
 		Terminated* = RECORD (Msg) who-: Ref END;	(** наблюдаемый актор кончился *)
 		Timeout* = RECORD (Msg) id-: INTEGER END;	(** запрос id остался без ответа в срок *)
+		(** Мёртвое письмо (SetDeadLetters): адресат to, отправитель from, тип
+			письма — номер в словаре типов (TypeName), причина — deadActor,
+			mailboxFull, lateReply, remoteLost. *)
+		DeadLetter* = RECORD (Msg) to-, from-: Ref; mtype-, reason-: INTEGER END;
 
 		(** Состояние актора. Новое состояние заполнено нулями. *)
 		State* = ABSTRACT RECORD END;
@@ -121,6 +147,8 @@ MODULE ActorV;
 			hi-: INTEGER;	(** номера ячеек меньше hi *)
 			delivered-, failed-, restarts-: LONGINT;
 			strategy-, maxFailures-, withinMs-: INTEGER;	(** надзор за детьми акторов этого вида *)
+			stopWaitMs-: INTEGER;	(** Stop актора этого вида ждёт Stopping детей не дольше, мс; 0 — без предела *)
+			boMin-, boMax-, boFactor-, boReset-: INTEGER;	(** задержка перед перезапуском детей (SetBackoff); boMin = 0 — сразу *)
 			typ: Kernel.Type;
 			size, sstride: INTEGER;
 			hdr, sts: Addrs;	(* куски заголовков и состояний (адреса первых элементов) *)
@@ -149,7 +177,8 @@ MODULE ActorV;
 		Cell = POINTER [untagged] TO CellRec;
 
 		ExtRec = RECORD
-			pk, pi, pg, cap, fails, wh, ch, ab, xh, xt, wfails, since: INTEGER	(* 48 байт: блок 64 *)
+			pk, pi, pg, cap, fails, wh, ch, ab, xh, xt, wfails, since: INTEGER;
+			wt, bo, bt, lf: INTEGER	(* таймер ожидания детей, задержка, таймер перезапуска, время отказа: 64 байта — блок 64 *)
 		END;
 		Ext = POINTER [untagged] TO ExtRec;
 
@@ -177,6 +206,11 @@ MODULE ActorV;
 		full-: LONGINT;	(** отказов Tell: ящик полон *)
 		late-: LONGINT;	(** ответов, пришедших после тайм-аута *)
 		refused-: LONGINT;	(** отказов: нет памяти, тип письма *)
+		stopTimeouts-: LONGINT;	(** Stop родителя не дождался детей в срок (stopWaitMs) *)
+		delayed-: LONGINT;	(** перезапусков отложено задержкой (SetBackoff) *)
+		deadLetters-: LONGINT;	(** писем DeadLetter послано наблюдателю *)
+		deadDropped-: LONGINT;	(** мёртвых писем сверх предела частоты: без письма *)
+		mutations*: SET;	(** порчи для тестов *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
 		slabs-: INTEGER;	(** участков по 1 МБ взято *)
 
@@ -196,6 +230,9 @@ MODULE ActorV;
 		names: ARRAY 256 OF Name;
 
 		rootStrategy, rootMax, rootWithin: INTEGER;
+		rootBoMin, rootBoMax, rootBoFactor, rootBoReset: INTEGER;
+		dlWatcher: Ref; dlPerSec, dlN, dlStart: INTEGER; dlBusy: BOOLEAN; tDead: INTEGER;
+		curOuter: INTEGER;	(* Replay: блок письма, внутри которого идёт проигрыш *)
 
 		running: BOOLEAN; runMax, runN: INTEGER; runDone: BOOLEAN;
 		curK: Kind; curI, curBlk: INTEGER; curStashed: BOOLEAN; curRef: Ref;
@@ -679,7 +716,7 @@ MODULE ActorV;
 	(** Новый вид акторов с состоянием типа sample. Тип без указателей —
 		состояния вне кучи, с указателями — в массивах кучи (heap = TRUE).
 		Пост: res = ok, k — пустой вид; стратегия надзора за детьми —
-		restart, предел отказов 3. *)
+		restart, предел отказов 3, без задержки; Stop ждёт детей до 5 с. *)
 		VAR t: Kernel.Type; nk: POINTER TO ARRAY OF Kind; i: INTEGER;
 	BEGIN
 		t := Kernel.TypeOf(sample);
@@ -689,7 +726,7 @@ MODULE ActorV;
 		IF k.heap THEN k.sstride := t.size; NEW(k.hsts, 16); NEW(k.objs, 16) END;
 		IF k.sstride = 0 THEN k.sstride := 8 END;
 		NEW(k.hdr, 16); NEW(k.sts, 16); k.nch := 0; k.free := -1;
-		k.strategy := restart; k.maxFailures := 3;
+		k.strategy := restart; k.maxFailures := 3; k.stopWaitMs := 5000;
 		IF nKinds = LEN(kinds) THEN
 			NEW(nk, 2 * nKinds); FOR i := 0 TO nKinds - 1 DO nk[i] := kinds[i] END; kinds := nk
 		END;
@@ -700,9 +737,12 @@ MODULE ActorV;
 	PROCEDURE SetStrategy* (k: Kind; strategy, maxFailures: INTEGER);
 	(** Надзор за детьми акторов вида k: стратегия и предел отказов ребёнка,
 		после которого он останавливается.
-		Пред: k # NIL — 20; resume <= strategy <= escalate — 21. *)
+		oneForAll и restForOne перезапускают группу братьев (дети одного
+		родителя; «младшие» — созданные позже); группе сверх предела —
+		остановка всей группы.
+		Пред: k # NIL — 20; resume <= strategy <= restForOne — 21. *)
 	BEGIN
-		ASSERT(k # NIL, 20); ASSERT((strategy >= resume) & (strategy <= escalate), 21);
+		ASSERT(k # NIL, 20); ASSERT((strategy >= resume) & (strategy <= restForOne), 21);
 		k.strategy := strategy; k.maxFailures := maxFailures
 	END SetStrategy;
 
@@ -715,6 +755,36 @@ MODULE ActorV;
 		ASSERT(k # NIL, 20); ASSERT(withinMs >= 0, 21);
 		k.withinMs := withinMs
 	END SetWindow;
+
+	PROCEDURE SetBackoff* (k: Kind; minMs, maxMs, factor, resetMs: INTEGER);
+	(** Задержка перед перезапуском детей акторов вида k (стратегии restart,
+		oneForAll, restForOne): первый перезапуск — через minMs, каждый
+		следующий — задержка * factor, не больше maxMs; отказ позже resetMs
+		после прошлого — снова minMs. Пока задержка идёт, актор писем не
+		разбирает (они копятся в ящике); Stop в это время — Stopping сразу.
+		minMs = 0 — перезапуск сразу (по умолчанию). Таймеры — ActorV, без выделений.
+		Пред: k # NIL — 20; 0 <= minMs <= maxMs — 21; factor >= 1 — 22; resetMs >= 0 — 23. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT((minMs >= 0) & (minMs <= maxMs), 21); ASSERT(factor >= 1, 22); ASSERT(resetMs >= 0, 23);
+		k.boMin := minMs; k.boMax := maxMs; k.boFactor := factor; k.boReset := resetMs
+	END SetBackoff;
+
+	PROCEDURE SetRootBackoff* (minMs, maxMs, factor, resetMs: INTEGER);
+	(** То же для акторов без родителя. Пред: как SetBackoff — 21..23. *)
+	BEGIN
+		ASSERT((minMs >= 0) & (minMs <= maxMs), 21); ASSERT(factor >= 1, 22); ASSERT(resetMs >= 0, 23);
+		rootBoMin := minMs; rootBoMax := maxMs; rootBoFactor := factor; rootBoReset := resetMs
+	END SetRootBackoff;
+
+	PROCEDURE SetStopWait* (k: Kind; ms: INTEGER);
+	(** Stop актора вида k с детьми: дети останавливаются первыми, родитель
+		получает Stopping, когда кончился последний из них, но не позже чем
+		через ms мс (stopTimeouts); 0 — ждать без предела.
+		Пред: k # NIL — 20; ms >= 0 — 21. *)
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT(ms >= 0, 21);
+		k.stopWaitMs := ms
+	END SetStopWait;
 
 	PROCEDURE SetRootWindow* (withinMs: INTEGER);
 	(** То же для акторов без родителя. Пред: withinMs >= 0 — 21. *)
@@ -829,9 +899,28 @@ MODULE ActorV;
 		END
 	END Wake;
 
+	PROCEDURE SysOk (c: Cell): BOOLEAN;
+	(* Служебные письма разбираются: не ждёт перезапуска или уже останавливается. *)
+		VAR f: SET;
+	BEGIN
+		f := BITS(c.flags);
+		RETURN ~(fBackoff IN f) OR (fStopping IN f) OR (mutBackoffDeliver IN mutations)
+	END SysOk;
+
+	PROCEDURE MailOk (c: Cell): BOOLEAN;
+	(* Письма ящика разбираются: не ждёт перезапуска и не ждёт детей. *)
+	BEGIN
+		RETURN (BITS(c.flags) * {fBackoff, fWaitKids} = {}) OR (mutBackoffDeliver IN mutations) & ~(fWaitKids IN BITS(c.flags))
+	END MailOk;
+
+	PROCEDURE Runnable (c: Cell): BOOLEAN;
+	BEGIN
+		RETURN (c.sh # 0) & SysOk(c) OR (c.mh # 0) & MailOk(c)
+	END Runnable;
+
 	PROCEDURE MakeReady (k: Kind; i: INTEGER; c: Cell);
 	BEGIN
-		IF BITS(c.flags) * {fReady, fRunning} = {} THEN
+		IF (BITS(c.flags) * {fReady, fRunning} = {}) & Runnable(c) THEN
 			c.flags := ORD(BITS(c.flags) + {fReady}); PushReady(k.id, i); Wake
 		END
 	END MakeReady;
@@ -897,6 +986,84 @@ MODULE ActorV;
 		IF curK # NIL THEN r := curRef ELSE Clear(r) END
 	END Self;
 
+	(* --- мёртвая почта письмом --------------------------------------------------- *)
+
+	PROCEDURE Report (mtype, reason: INTEGER; IN to, from: Ref);
+	(* Письмо DeadLetter наблюдателю мёртвой почты: без выделений (блок из
+	   пула), не чаще dlPerSec в секунду; письмо, не ушедшее самому
+	   наблюдателю, не сообщается. *)
+		VAR dl: DeadLetter; none: Ref; now, n: INTEGER; k: Kind; c: Cell; e: Ext;
+	BEGIN
+		IF (dlWatcher.kind = 0) OR (mutNoDeadLetter IN mutations) OR Same(to, dlWatcher) THEN RETURN END;
+		IF ~Occupied(dlWatcher, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN END;
+		now := SHORT(Services.Ticks() MOD ms30);
+		IF (now - dlStart) MOD ms30 >= 1000 THEN dlStart := now; dlN := 0 END;
+		IF (dlN >= dlPerSec) & ~(mutNoDeadLimit IN mutations) THEN INC(deadDropped); RETURN END;
+		IF c.ext # 0 THEN
+			e := S.VAL(Ext, BlockAdr(c.ext));
+			IF (e.cap > 0) & (c.count >= e.cap) THEN INC(deadDropped); RETURN END
+		END;
+		INC(dlN);
+		dl.to := to; dl.from := from; dl.mtype := mtype; dl.reason := reason;
+		IF mutOneReason IN mutations THEN dl.reason := deadActor END;
+		Clear(none);
+		n := MakeBlock(tDead, S.ADR(dl), SIZE(DeadLetter), none, 0);
+		IF n = 0 THEN INC(refused); RETURN END;
+		AppendMail(c, n); MakeReady(k, dlWatcher.i, c);
+		INC(deadLetters)
+	END Report;
+
+	PROCEDURE SetDeadLetters* (IN watcher: Ref; perSec: INTEGER);
+	(** Наблюдатель мёртвой почты: каждое недоставленное письмо (адресат не
+		жив, ящик полон, ответ после тайм-аута, письма в ящике кончившегося
+		актора, таймер мёртвому, Undelivered) приходит ему письмом
+		DeadLetter — не больше perSec в секунду, остальные считаются в
+		deadDropped. Счётчики dead, full, late не меняются. Пустой watcher —
+		писем нет. Пред: perSec > 0 — 20. *)
+	BEGIN
+		ASSERT(perSec > 0, 20);
+		dlWatcher := watcher; dlPerSec := perSec; dlN := 0; dlStart := SHORT(Services.Ticks() MOD ms30)
+	END SetDeadLetters;
+
+	PROCEDURE Undelivered* (IN to: Ref; IN m: Msg; reason: INTEGER);
+	(** Сообщает наблюдателю мёртвой почты о письме m, которое не дошло до to
+		вне этого модуля (сеть: reason = remoteLost). Без выделений, кроме
+		первой встречи типа. *)
+		VAR me: Ref; res, no: INTEGER; t: Kernel.Type;
+	BEGIN
+		t := Kernel.TypeOf(m); no := TypeNo(t);
+		IF no = 0 THEN no := Learn(t, res) END;
+		Self(me);
+		Report(no, reason, to, me)
+	END Undelivered;
+
+	PROCEDURE TypeName* (mtype: INTEGER; OUT name: ARRAY OF CHAR);
+	(** Имя типа письма по номеру словаря (DeadLetter.mtype): «Модуль.Тип»;
+		неизвестный номер — пустая строка. Без выделений. *)
+		VAR mn, tn: Kernel.Name; i, j: INTEGER; t: Kernel.Type;
+	BEGIN
+		name[0] := 0X;
+		IF (mtype <= 0) OR (mtype >= nTypes) THEN RETURN END;
+		t := types[mtype].typ;
+		Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
+		j := 0; i := 0;
+		WHILE (mn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := mn[i]; INC(i); INC(j) END;
+		IF j < LEN(name) - 1 THEN name[j] := "."; INC(j) END;
+		i := 0; WHILE (tn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := tn[i]; INC(i); INC(j) END;
+		name[j] := 0X
+	END TypeName;
+
+	PROCEDURE DropMail (n: INTEGER; IN to: Ref);
+	(* Блоки цепочки писем кончившегося актора: в dead и наблюдателю, свободны. *)
+		VAR nx: INTEGER; b: BH;
+	BEGIN
+		WHILE n # 0 DO
+			b := S.VAL(BH, BlockAdr(n)); nx := b.next;
+			Report(b.mtype, deadActor, to, b.from);
+			Free(n); INC(dead); n := nx
+		END
+	END DropMail;
+
 	PROCEDURE Send (IN to: Ref; IN m: Msg; rid: INTEGER; IN from: Ref): BOOLEAN;
 		VAR k: Kind; c: Cell; e: Ext; t: Kernel.Type; no, n, res: INTEGER;
 	BEGIN
@@ -905,10 +1072,10 @@ MODULE ActorV;
 			no := Learn(t, res);
 			IF no = 0 THEN lastRes := res; INC(refused); RETURN FALSE END
 		END;
-		IF ~Occupied(to, k, c) OR (fStopping IN BITS(c.flags)) THEN lastRes := deadActor; INC(dead); RETURN FALSE END;
+		IF ~Occupied(to, k, c) OR (fStopping IN BITS(c.flags)) THEN lastRes := deadActor; INC(dead); Report(no, deadActor, to, from); RETURN FALSE END;
 		IF c.ext # 0 THEN
 			e := S.VAL(Ext, BlockAdr(c.ext));
-			IF (e.cap > 0) & (c.count >= e.cap) THEN lastRes := mailboxFull; INC(full); RETURN FALSE END
+			IF (e.cap > 0) & (c.count >= e.cap) THEN lastRes := mailboxFull; INC(full); Report(no, mailboxFull, to, from); RETURN FALSE END
 		END;
 		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), from, rid);
 		IF n = 0 THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
@@ -1009,19 +1176,48 @@ MODULE ActorV;
 		RETURN SpawnX(k, parent, S.ADR(arg), Kernel.TypeOf(arg), obj, r)
 	END SpawnWith;
 
+	PROCEDURE ^ NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
+	PROCEDURE ^ Cancel* (id: INTEGER): BOOLEAN;
+
 	PROCEDURE Stop* (IN r: Ref): BOOLEAN;
-	(** Останавливает актор: письма ему больше не принимаются, он получает
-		Stopping (раньше своих писем, но после текущего), затем ячейка
-		освобождается: оставшиеся письма — в dead, наблюдатели получают
-		Terminated, дети останавливаются.
+	(** Останавливает актор: письма ему больше не принимаются. Без детей он
+		получает Stopping (раньше своих писем, но после текущего). С детьми —
+		сначала останавливаются дети (каждый так же, со своими детьми), сам
+		актор своих писем больше не разбирает и получает Stopping, когда
+		кончился последний ребёнок, но не позже stopWaitMs своего вида
+		(SetStopWait; stopTimeouts). После Stopping ячейка освобождается:
+		оставшиеся письма — в dead (и наблюдателю мёртвой почты), наблюдатели
+		получают Terminated.
 		Пост: TRUE — актор был жив и останавливается; FALSE — уже нет. *)
-		VAR k: Kind; c: Cell;
+		VAR k: Kind; c: Cell; e: Ext; n, nx, id: INTEGER; ln: Link;
 	BEGIN
 		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
 		c.flags := ORD(BITS(c.flags) + {fStopping});
-		Sys(k, r.i, c, tStopping, 0, 0);
+		e := ExtOf(c, FALSE);
+		IF (e # NIL) & (e.ch # 0) & ~(mutStopNoWait IN mutations) THEN
+			c.flags := ORD(BITS(c.flags) + {fWaitKids});
+			n := e.ch;
+			WHILE n # 0 DO
+				ln := S.VAL(Link, BlockAdr(n)); nx := ln.next;
+				IF Stop(ln.r) THEN END;
+				n := nx
+			END;
+			e := ExtOf(c, FALSE);
+			IF (k.stopWaitMs > 0) & ~(mutNoStopLimit IN mutations) & NewTimer(sStopWait, 0, r, k.stopWaitMs, id) THEN e.wt := id END
+		ELSE
+			Sys(k, r.i, c, tStopping, 0, 0)
+		END;
 		RETURN TRUE
 	END Stop;
+
+	PROCEDURE KidsDone (k: Kind; i: INTEGER; c: Cell; e: Ext);
+	(* Дети остановленного актора кончились (или срок вышел): ему Stopping. *)
+		VAR okc: BOOLEAN;
+	BEGIN
+		c.flags := ORD(BITS(c.flags) - {fWaitKids});
+		IF e.wt # 0 THEN okc := Cancel(e.wt); e.wt := 0 END;
+		Sys(k, i, c, tStopping, 0, 0)
+	END KidsDone;
 
 	PROCEDURE Unlink (VAR head: INTEGER; IN r: Ref);
 	(* Убирает из цепочки связей первую с адресом r. *)
@@ -1044,11 +1240,13 @@ MODULE ActorV;
 	BEGIN
 		c := CellOf(k, i);
 		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
-		INC(dead, FreeChain(c.mh)); c.mh := 0; c.mt := 0; c.count := 0;
+		DropMail(c.mh, me); c.mh := 0; c.mt := 0; c.count := 0;
 		n := FreeChain(c.sh); c.sh := 0; c.st := 0;
 		IF c.ext # 0 THEN
 			e := S.VAL(Ext, BlockAdr(c.ext));
-			INC(dead, FreeChain(e.xh)); Free(e.ab);
+			DropMail(e.xh, me); e.xh := 0; Free(e.ab);
+			IF e.wt # 0 THEN IF Cancel(e.wt) THEN END; e.wt := 0 END;
+			IF e.bt # 0 THEN IF Cancel(e.bt) THEN END; e.bt := 0 END;
 			term.who := me;
 			n := e.wh;
 			WHILE n # 0 DO
@@ -1066,7 +1264,8 @@ MODULE ActorV;
 			END;
 			pr.node := 0; pr.kind := e.pk; pr.i := e.pi; pr.gen := e.pg;
 			IF (e.pk # 0) & Occupied(pr, pk, wc) & (wc.ext # 0) THEN
-				pe := S.VAL(Ext, BlockAdr(wc.ext)); Unlink(pe.ch, me)
+				pe := S.VAL(Ext, BlockAdr(wc.ext)); Unlink(pe.ch, me);
+				IF (fWaitKids IN BITS(wc.flags)) & (pe.ch = 0) & ~(mutKidsFirstLost IN mutations) THEN KidsDone(pk, pr.i, wc, pe) END
 			END;
 			Free(c.ext); c.ext := 0
 		END;
@@ -1118,6 +1317,16 @@ MODULE ActorV;
 		e := ExtOf(c, FALSE); IF e = NIL THEN RETURN 0 END;
 		RETURN e.fails
 	END Failures;
+
+	PROCEDURE Backoff* (IN r: Ref): INTEGER;
+	(** Пост: задержка последнего перезапуска актора r, мс (0 — не было или
+		сразу); -1 — не жив. *)
+		VAR k: Kind; c: Cell; e: Ext;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN -1 END;
+		e := ExtOf(c, FALSE); IF e = NIL THEN RETURN 0 END;
+		RETURN e.bo
+	END Backoff;
 
 	(* --- наблюдение ---------------------------------------------------------------- *)
 
@@ -1292,7 +1501,7 @@ MODULE ActorV;
 		VAR t: Kernel.Type; no, n, res: INTEGER; me: Ref;
 	BEGIN
 		id := 0; Self(me);
-		IF ~Alive(to) THEN lastRes := deadActor; INC(dead); RETURN FALSE END;
+		IF ~Alive(to) THEN lastRes := deadActor; INC(dead); Report(TypeNo(Kernel.TypeOf(m)), deadActor, to, me); RETURN FALSE END;
 		t := Kernel.TypeOf(m); no := TypeNo(t);
 		IF no = 0 THEN no := Learn(t, res); IF no = 0 THEN lastRes := res; INC(refused); RETURN FALSE END END;
 		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), me, 0);
@@ -1339,15 +1548,17 @@ MODULE ActorV;
 		b := S.VAL(BH, BlockAdr(curBlk));
 		IF b.rid # 0 THEN
 			s := SlotOf(b.rid);
-			IF s < 0 THEN INC(late); RETURN FALSE END;
+			IF s < 0 THEN INC(late); Self(me); Report(TypeNo(Kernel.TypeOf(answer)), lateReply, b.from, me); RETURN FALSE END;
 			DropSlot(s)
 		END;
 		Self(me);
 		RETURN Send(b.from, answer, b.rid, me)
 	END Reply;
 
+	PROCEDURE ^ Restart (k: Kind; i: INTEGER; c: Cell);
+
 	PROCEDURE FireTimers;
-		VAR now: LONGINT; s, n: INTEGER; p: TS; k: Kind; c: Cell; to: Ref; t: Timeout; none: Ref;
+		VAR now: LONGINT; s, n: INTEGER; p: TS; k: Kind; c: Cell; to: Ref; t: Timeout; none: Ref; b: BH; e: Ext;
 	BEGIN
 		IF thCount = 0 THEN RETURN END;
 		now := Services.Ticks();
@@ -1356,7 +1567,18 @@ MODULE ActorV;
 			IF p.what = sTimer THEN
 				n := p.blk;
 				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN AppendMail(c, n); MakeReady(k, to.i, c)
-				ELSE Free(n); INC(dead)
+				ELSE b := S.VAL(BH, BlockAdr(n)); Report(b.mtype, deadActor, to, b.from); Free(n); INC(dead)
+				END
+			ELSIF p.what = sStopWait THEN
+				IF Occupied(to, k, c) & (fWaitKids IN BITS(c.flags)) THEN
+					e := ExtOf(c, FALSE); e.wt := 0; INC(stopTimeouts);
+					KidsDone(k, to.i, c, e)
+				END
+			ELSIF p.what = sRestart THEN
+				IF Occupied(to, k, c) & (fBackoff IN BITS(c.flags)) & ~(fStopping IN BITS(c.flags)) THEN
+					e := ExtOf(c, FALSE); e.bt := 0;
+					c.flags := ORD(BITS(c.flags) - {fBackoff});
+					Restart(k, to.i, c); MakeReady(k, to.i, c)
 				END
 			ELSE
 				t.id := s * 256 + p.gen; Clear(none);
@@ -1402,9 +1624,49 @@ MODULE ActorV;
 		n := chain; c.sh := n
 	END Restart;
 
+	PROCEDURE RestartLater (k: Kind; i: INTEGER; c: Cell; bmin, bmax, bf, breset: INTEGER);
+	(* Перезапуск сразу или после задержки: она растёт в bf раз до bmax и
+	   сбрасывается к bmin, если с прошлого отказа прошло больше breset мс. *)
+		VAR e: Ext; now, id: INTEGER; me: Ref;
+	BEGIN
+		e := ExtOf(c, TRUE);
+		IF (bmin <= 0) OR (e = NIL) OR (mutNoBackoff IN mutations) THEN Restart(k, i, c); RETURN END;
+		now := SHORT(Services.Ticks() MOD ms30);
+		IF (e.bo = 0) OR ((now - e.lf) MOD ms30 > breset) & ~(mutNoReset IN mutations) THEN e.bo := bmin
+		ELSIF ~(mutNoGrowth IN mutations) THEN
+			IF e.bo > bmax DIV bf THEN e.bo := bmax ELSE e.bo := MIN(e.bo * bf, bmax) END
+		END;
+		e.lf := now;
+		IF e.bt # 0 THEN IF Cancel(e.bt) THEN END; e.bt := 0 END;
+		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
+		IF ~NewTimer(sRestart, 0, me, e.bo, id) THEN Restart(k, i, c); RETURN END;
+		e.bt := id; c.flags := ORD(BITS(c.flags) + {fBackoff}); INC(delayed)
+	END RestartLater;
+
+	PROCEDURE Group (pk: Kind; pc: Cell; IN failed: Ref; st: INTEGER; stopAll: BOOLEAN);
+	(* oneForAll / restForOne: дети родителя pc. Список детей — новые первыми:
+	   младшие братья отказавшего стоят перед ним. *)
+		VAR pe: Ext; n: INTEGER; ln: Link; k: Kind; c: Cell; r: Ref; reached: BOOLEAN;
+	BEGIN
+		pe := ExtOf(pc, FALSE); IF pe = NIL THEN RETURN END;
+		n := pe.ch; reached := FALSE;
+		WHILE (n # 0) & ~reached DO
+			ln := S.VAL(Link, BlockAdr(n)); r := ln.r; n := ln.next;
+			IF Same(r, failed) THEN reached := (st = restForOne) & ~(mutRestAll IN mutations)
+			ELSIF (mutAllOnlyOne IN mutations) & (st = oneForAll) THEN r.gen := 0
+			END;
+			IF Occupied(r, k, c) & ~(fStopping IN BITS(c.flags)) THEN
+				IF stopAll THEN IF Stop(r) THEN END
+				ELSIF ~(fBackoff IN BITS(c.flags)) THEN
+					RestartLater(k, r.i, c, pk.boMin, pk.boMax, pk.boFactor, pk.boReset); MakeReady(k, r.i, c)
+				END
+			END
+		END
+	END Group;
+
 	PROCEDURE Fail (k: Kind; i: INTEGER);
-	(* Актор ячейки i вида k отказал (трап в Receive). *)
-		VAR c, pc: Cell; e: Ext; pk: Kind; pr, me: Ref; st, max, within, now: INTEGER;
+	(* Актор ячейки i вида k отказал (трап в Receive или Failed). *)
+		VAR c, pc: Cell; e: Ext; pk: Kind; pr, me: Ref; st, max, within, now, bmin, bmax, bf, breset: INTEGER;
 	BEGIN
 		c := CellOf(k, i); INC(k.failed);
 		IF ~ODD(c.gen) OR (fStopping IN BITS(c.flags)) THEN RETURN END;
@@ -1414,20 +1676,70 @@ MODULE ActorV;
 		INC(e.fails);
 		pr.node := 0; pr.kind := e.pk; pr.i := e.pi; pr.gen := e.pg;
 		IF (e.pk # 0) & Occupied(pr, pk, pc) & ~(fStopping IN BITS(pc.flags)) THEN
-			st := pk.strategy; max := pk.maxFailures; within := pk.withinMs
-		ELSE st := rootStrategy; max := rootMax; within := rootWithin; e.pk := 0
+			st := pk.strategy; max := pk.maxFailures; within := pk.withinMs;
+			bmin := pk.boMin; bmax := pk.boMax; bf := pk.boFactor; breset := pk.boReset
+		ELSE
+			st := rootStrategy; max := rootMax; within := rootWithin; e.pk := 0;
+			bmin := rootBoMin; bmax := rootBoMax; bf := rootBoFactor; breset := rootBoReset
 		END;
-		now := SHORT(Services.Ticks() MOD 40000000H);	(* мс по модулю 2^30: разность верна в окне до 12 суток *)
-		IF (within > 0) & ((e.wfails = 0) OR ((now - e.since) MOD 40000000H > within)) THEN e.wfails := 0; e.since := now END;
+		now := SHORT(Services.Ticks() MOD ms30);
+		IF (within > 0) & ((e.wfails = 0) OR ((now - e.since) MOD ms30 > within)) THEN e.wfails := 0; e.since := now END;
 		INC(e.wfails);
+		IF (st = oneForAll) OR (st = restForOne) THEN Group(pk, pc, me, st, e.wfails > max); RETURN END;
 		IF e.wfails > max THEN st := stop END;
 		CASE st OF
 		| resume:
-		| restart: Restart(k, i, c)
+		| restart: RestartLater(k, i, c, bmin, bmax, bf, breset)
 		| stop: IF Stop(me) THEN END
 		| escalate: IF Stop(me) THEN END; IF e.pk # 0 THEN Fail(pk, pr.i) END
-		END
+		END;
+		IF ODD(c.gen) THEN MakeReady(k, i, c) END	(* не текущий (Failed, escalate): Started в очередь *)
 	END Fail;
+
+	PROCEDURE Failed* (IN r: Ref): BOOLEAN;
+	(** Отказ актора r, случившийся вне его Receive (работа на рабочей нити
+		ОС, внешняя проверка): решает стратегия родителя (или корня), как
+		после трапа; письмо не теряется — его не было. Зовётся на главной
+		нити (из Receive другого актора или снаружи).
+		Пред: r — не актор, чьё письмо сейчас разбирается — 20.
+		Пост: TRUE — r был жив, надзор отработал; FALSE — r не жив или
+		останавливается. *)
+		VAR k: Kind; c: Cell;
+	BEGIN
+		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
+		ASSERT((curK # k) OR (curI # r.i), 20);
+		IF mutIgnoreFailed IN mutations THEN RETURN TRUE END;
+		Fail(k, r.i);
+		RETURN TRUE
+	END Failed;
+
+	PROCEDURE ^ Deliver (VAR s: State; IN self: Ref; IN m: Msg);
+
+	PROCEDURE Replay* (IN self: Ref; IN m: Msg);
+	(** Проигрыш: письмо m (копия из журнала) разбирается актором self сразу,
+		внутри текущего письма, как письмо без отправителя и без номера
+		запроса (Sender пуст, RequestId = 0). Пока идёт, Replaying() = TRUE.
+		Трап внутри — отказ self, как трап его письма.
+		Пред: вызов из Receive актора self — 20; тип письма допустим — 21. *)
+		VAR t: Kernel.Type; no, n, res, save: INTEGER; none: Ref; k: Kind;
+	BEGIN
+		ASSERT((curK # NIL) & Same(self, curRef) & (curOuter = 0), 20);
+		t := Kernel.TypeOf(m); no := TypeNo(t);
+		IF no = 0 THEN no := Learn(t, res); ASSERT(no # 0, 21) END;
+		Clear(none);
+		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), none, 0);
+		IF n = 0 THEN INC(refused); RETURN END;
+		k := curK; save := curBlk; curOuter := save; curBlk := n;
+		Deliver(S.THISRECORD(StateAdr(k, curI), S.VAL(S.ADDRESS, k.typ)), self,
+			S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, t)));
+		Free(n); curBlk := save; curOuter := 0
+	END Replay;
+
+	PROCEDURE Replaying* (): BOOLEAN;
+	(** Пост: идёт Replay. *)
+	BEGIN
+		RETURN curOuter # 0
+	END Replaying;
 
 	(* --- исполнитель ----------------------------------------------------------------- *)
 
@@ -1447,7 +1759,7 @@ MODULE ActorV;
 	BEGIN
 		c := CellOf(k, i);
 		c.flags := ORD(BITS(c.flags) - {fRunning});
-		IF ODD(c.gen) & ((c.sh # 0) OR (c.mh # 0)) THEN MakeReady(k, i, c) END
+		IF ODD(c.gen) THEN MakeReady(k, i, c) END
 	END PutBack;
 
 	PROCEDURE Done (stopped: BOOLEAN);
@@ -1480,8 +1792,8 @@ MODULE ActorV;
 		Hold(k, i);
 		q := 0;
 		WHILE (q < budget) & ODD(c.gen) & (c.gen = curRef.gen) DO
-			IF c.sh # 0 THEN n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
-			ELSIF c.mh # 0 THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; DEC(c.count)
+			IF (c.sh # 0) & SysOk(c) THEN n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
+			ELSIF (c.mh # 0) & MailOk(c) THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; DEC(c.count)
 			ELSE q := budget; n := 0
 			END;
 			IF n # 0 THEN
@@ -1530,6 +1842,7 @@ MODULE ActorV;
 		k := curK; i := curI;
 		IF k = NIL THEN RETURN END;
 		c := CellOf(k, i);
+		IF curOuter # 0 THEN Free(curBlk); curBlk := curOuter; curOuter := 0 END;	(* трап в Replay *)
 		stopping := (curBlk # 0) & (MTypeAt(BlockAdr(curBlk)) = tStopping);
 		Done(stopping);
 		Release(k, i); curK := NIL;
@@ -1664,7 +1977,7 @@ MODULE ActorV;
 	END Unregister;
 
 	PROCEDURE Init;
-		VAR st: Started; sp: Stopping; tm: Terminated; to: Timeout; res: INTEGER;
+		VAR st: Started; sp: Stopping; tm: Terminated; to: Timeout; dl: DeadLetter; res: INTEGER;
 	BEGIN
 		NEW(kinds, 16); nKinds := 1;
 		NEW(types, 16); nTypes := 1;
@@ -1675,7 +1988,8 @@ MODULE ActorV;
 		tStarted := Learn(Kernel.TypeOf(st), res); ASSERT(res = ok, 100);
 		tStopping := Learn(Kernel.TypeOf(sp), res); ASSERT(res = ok, 100);
 		tTerminated := Learn(Kernel.TypeOf(tm), res); ASSERT(res = ok, 100);
-		tTimeout := Learn(Kernel.TypeOf(to), res); ASSERT(res = ok, 100)
+		tTimeout := Learn(Kernel.TypeOf(to), res); ASSERT(res = ok, 100);
+		tDead := Learn(Kernel.TypeOf(dl), res); ASSERT(res = ok, 100)
 	END Init;
 
 BEGIN

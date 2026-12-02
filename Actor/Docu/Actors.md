@@ -2883,6 +2883,42 @@ END ObxActor13.
 
 The output is on the page [ObxActor13](../../Obx/Docu/Actor13.md).
 
+### 17.1. Supervision: stopping, groups, backoff, dead letters (experimental)
+
+Decision — ADR 0052 (Russian). A parent owns its children: a connection server and its parsers, an
+account and its transfers. When the parent goes, its children must finish before it. When one child
+fails, sometimes more than that child must restart. And a child that fails right after each restart
+only burns the processor if it is restarted at once.
+
+- *Stopping.* `Stop(r)` of an actor with children stops the children first (and theirs). The actor
+  itself takes no more mailbox letters and receives `Stopping` when its last child has finished, but
+  no later than `SetStopWait(k, ms)` of its kind (5 s by default; 0 — no limit). On the deadline
+  `Stopping` comes without the children and `stopTimeouts` grows. Letters left in the mailbox
+  become dead letters.
+- *Groups.* `SetStrategy(k, oneForAll, n)` restarts the failed child and all its siblings;
+  `restForOne` — the failed child and the siblings created after it. Only the failed child counts a
+  failure. More than `n` failures (in the `SetWindow` window) stop the whole group.
+- *Backoff.* `SetBackoff(k, min, max, factor, reset)`: the first restart of a child comes after
+  `min` ms, each next one `factor` times later, at most `max`. A failure more than `reset` ms after
+  the previous one starts again from `min`. While the delay runs, the actor takes no letters; they
+  wait in the mailbox for the new state. `Stop` during the delay gives `Stopping` at once. For
+  actors without a parent — `SetRootBackoff`. `Backoff(r)` is the last delay.
+- *Dead letters.* `SetDeadLetters(w, perSec)`: each undelivered letter comes to actor `w` as a
+  letter `DeadLetter` — receiver `to`, sender `from`, type number `mtype` (the name comes from
+  `TypeName`) and reason: `deadActor`, `mailboxFull`, `lateReply`, `remoteLost`. At most `perSec`
+  letters a second; the rest are counted in `deadDropped`. The counters `dead`, `full`, `late`
+  stay.
+- *Failure outside `Receive`.* `Failed(r)` decides the actor's fate as a trap in its `Receive`
+  would. Work on OS worker threads uses it: `LinKernel.SetWorkerTrap` catches the worker's trap, the
+  main thread gets a "failed" answer and calls `Failed` (experiment `tools/vworkers-probe.sh`).
+- *Restart of a journaled virtual actor* (`ActorVGrain`) loads the snapshot and replays the tail:
+  the key's letters from the journal after the snapshot and from the unflushed batch, in order,
+  right after `Started` (`ActorV.Replay`). Letters sent from handlers during the tail are not sent,
+  and the tail is not written to the batch again.
+
+The backoff and the wait for children are `ActorV` timers, a dead letter is a pool block: these
+paths allocate nothing (`Actor_devVSup.TestProcSupervisionNoAllocations`). Tests — `Actor_devVSup`.
+
 ## 18. Virtual actors without allocations (experimental)
 
 The module `ActorVGrain` is experimental: its interface is not agreed with the owner and may change
