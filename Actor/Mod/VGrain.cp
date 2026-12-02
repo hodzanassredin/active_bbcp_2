@@ -1433,6 +1433,22 @@ MODULE ActorVGrain;
 		END
 	END ReplayTail;
 
+	PROCEDURE ReadPending* (r: LogReader): BOOLEAN;
+	(** Несброшенная пачка (письма, разобранные после последнего Flush) —
+		приёмнику r одной записью с номером lastSeq + 1, в формате записи
+		журнала; пустая пачка — r не зовётся. Нужна тому, кто читает журнал
+		до «сейчас» (догоняющий подписчик потока, ActorVStream). Пред: r # NIL — 20.
+		Пост: TRUE (ответ r.Batch — «читать дальше» — не нужен: запись одна). *)
+		VAR go: BOOLEAN;
+	BEGIN
+		ASSERT(r # NIL, 20);
+		IF (bb # NIL) & (bn > bHead) THEN
+			S.PUT(S.ADR(bb[0]), batchMagic); S.PUT(S.ADR(bb[4]), bcount);
+			go := r.Batch(lastSeq + 1, bb^, bn)
+		END;
+		RETURN TRUE
+	END ReadPending;
+
 	PROCEDURE Recover* (OUT res: INTEGER);
 	(** Подъём после падения процесса: записи журнала по порядку; письмо
 		ключа из записи новее его снимка снова кладётся в ящик (актор

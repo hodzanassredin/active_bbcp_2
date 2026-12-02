@@ -3075,6 +3075,8 @@ WHILE s.Next(out) DO ... END	(* s.res = Seq.ok, иначе ошибка сбор
 - Источники: `Range` (`SetRange`), `Array` (`Over(a, arr[0], n)`), `Keys` (`OverKind` — ключи со
   снимком, `OverActive` — поднятые, `OverStore` — ключи хранилища), `Journal` (`FromLog(j, log,
   after)` — письма журнала пачек после записи `after`; элемент `Letter`, тело — `Body(l, m)`).
+  `FromPending(j)` — письма несброшенной пачки (`ActorVGrain.ReadPending`); с `Concat` — журнал до
+  «сейчас».
 - `Seq` — сам источник: цепочку можно вложить в другую.
 
 Проверки: `Actor_devSeq` (тесты, порчи `SEQ_MUT`), `Actor_devSeq.Bench` (замер, measurements §31).
@@ -3139,3 +3141,27 @@ ADR 0055. Между акторами-стадиями элементы идут
   границы.
 
 Проверки: `Actor_devFlow` (тесты, порчи `FLOW_MUT`), `Actor_devFlow.Bench` (measurements §31.3).
+
+### 19.4. Потоки `ActorVStream` (как Orleans Streams)
+
+ADR 0056. Поток — виртуальный актор; подписчики — виртуальные акторы по `Id`.
+
+```
+TYPE Temp = RECORD (VS.Event) celsius, pad: INTEGER END;	(* событие: stream и pos ставит поток *)
+VS.NewKind("sensors", store, k, res);	(* store # NIL при VG.SetLog — надёжный; NIL — лёгкий *)
+VS.StreamId(k, "sensors", "room-1", s);
+ok := VS.Subscribe(s, me, 0);	(* me — VG.Id подписчика; 0 — только новое *)
+e.celsius := 21; ok := VS.Publish(s, e);
+
+(* подписчик: Cursor — в его состоянии *)
+| m: Temp DO IF VS.Accept(st.cur, m) THEN (* новое, m.pos *) END	(* FALSE — повтор *)
+| m: ActorV.Started DO ok := VS.Resume(st.cur, s, self)	(* после подъёма: догнать с cur.pos + 1 *)
+```
+
+- Подписчиков сверх 8 поток держит страницами в хранилище своего вида.
+- Надёжный поток: позиция = запись журнала × 2^20 + номер события в записи; догоняние читает журнал
+  и несброшенную пачку. Догнать можно то, что журнал ещё хранит (до `Checkpoint`).
+- Лёгкий поток: позиция — счётчик, догоняния нет, выгрузка забывает подписчиков.
+- В кластере поток живёт у владельца корзины своего ключа; письма ему и от него идут кадрами.
+
+Проверки: `Actor_devVStream` (тесты, порчи `VSTREAM_MUT`), `Actor_devVStream.Bench` (measurements §31.4).

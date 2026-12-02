@@ -131,6 +131,7 @@ MODULE ActorSeq;
 			берётся при первом чтении и растёт до наибольшей записи. *)
 		Journal* = RECORD (Source)
 			log: VG.Log; rd: Reader;
+			pend, pendRead: BOOLEAN;	(* FromPending: одна запись — несброшенная пачка *)
 			seq-: LONGINT;	(** номер текущей записи *)
 			pos, no: INTEGER;
 			kinds: ARRAY maxDict OF INTEGER;
@@ -410,11 +411,20 @@ MODULE ActorSeq;
 		запись, не на письмо). *)
 	BEGIN
 		ASSERT(log # NIL, 20);
-		j.log := log; IF j.rd = NIL THEN NEW(j.rd) END;
+		j.log := log; j.pend := FALSE; IF j.rd = NIL THEN NEW(j.rd) END;
 		j.rd.want := after; j.rd.got := after; j.rd.have := FALSE; j.rd.len := 0;
 		IF mutJournalAll IN mutations THEN j.rd.want := 0; j.rd.got := 0 END;
 		j.seq := after; j.pos := 0; j.no := 0
 	END FromLog;
+
+	PROCEDURE FromPending* (VAR j: Journal);
+	(** Письма несброшенной пачки ActorVGrain (ReadPending): одна запись с
+		номером lastSeq + 1. Вместе с FromLog (Concat) — журнал до «сейчас». *)
+	BEGIN
+		j.log := NIL; j.pend := TRUE; j.pendRead := FALSE; IF j.rd = NIL THEN NEW(j.rd) END;
+		j.rd.want := MIN(LONGINT); j.rd.got := MIN(LONGINT); j.rd.have := FALSE; j.rd.len := 0;
+		j.seq := 0; j.pos := 0; j.no := 0
+	END FromPending;
 
 	PROCEDURE GetName (a: S.ADDRESS; n: INTEGER; OUT s: ARRAY OF CHAR);
 		VAR i: INTEGER; c: CHAR;
@@ -435,7 +445,12 @@ MODULE ActorSeq;
 		VAR i, magic: INTEGER;
 	BEGIN
 		j.rd.have := FALSE; j.rd.want := j.rd.got;
-		IF ~j.log.Read(j.rd) OR ~j.rd.have THEN RETURN FALSE END;
+		IF j.pend THEN
+			IF j.pendRead THEN RETURN FALSE END;
+			j.pendRead := TRUE;
+			IF ~VG.ReadPending(j.rd) OR ~j.rd.have THEN RETURN FALSE END
+		ELSIF ~j.log.Read(j.rd) OR ~j.rd.have THEN RETURN FALSE
+		END;
 		j.seq := j.rd.got; j.pos := bHead; j.no := 0;
 		FOR i := 0 TO maxDict - 1 DO j.kinds[i] := 0; j.types[i] := "" END;
 		IF j.rd.len < bHead THEN j.pos := j.rd.len; RETURN TRUE END;
@@ -446,7 +461,7 @@ MODULE ActorSeq;
 	PROCEDURE (VAR j: Journal) Next* (VAR x: Item): BOOLEAN;
 		VAR a: S.ADDRESS; key: LONGINT; kt, n, ki, ti: INTEGER; name: ARRAY 64 OF CHAR;
 	BEGIN
-		IF (j.log = NIL) OR (j.rd = NIL) THEN RETURN FALSE END;
+		IF (j.log = NIL) & ~j.pend OR (j.rd = NIL) THEN RETURN FALSE END;
 		WITH x: Letter DO
 			LOOP
 				IF ~j.rd.have OR (j.pos + recHead > j.rd.len) THEN
