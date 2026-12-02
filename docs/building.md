@@ -136,6 +136,10 @@ tools/run64.sh --gui --active --BB_RUN=ObxCityView.Start          # город; 
 tools/test-city-gui.sh [--map]                                    # то же без экрана (broadway), сам берёт active
 ```
 
+Правило заслонения: общее лежит в `<Sub>/Mod`, версия для active — в `<Sub>/ModActive` (`Mod64Active` для amd64) и заслоняет только свой
+модуль; подсистема без `Mod` (`Async`, `Actor`, `Kv`, `Raft`, `Robust`, `Demo`) видна только active. `CompileSubs` обходит `<Sub>/Mod` и каталоги
+цепочки с именем на `Active`. Полная сборка всегда начинает с чистой установки (старые `.ocf` не дают ложного зелёного).
+
 Сценарии `test-*-gui.sh`, `test-cluster.sh`, `stress-*.sh`, `test-ants.sh` и другие на задачах и акторах по умолчанию берут ядро
 active, а с явным `--kernel std` отказывают с подсказкой «--active». `tools/run64.sh --gui` на std, если у команды `--BB_RUN` нет
 кода модуля в установке, отказывает с той же подсказкой.
