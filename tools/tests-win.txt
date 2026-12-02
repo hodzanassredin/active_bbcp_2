@@ -1,0 +1,11 @@
+# Тесты Windows x64 под wine (tools/test-win64.sh).
+# Формат: <модуль>|<marks>|<ожидаемая строка итога>|<доп. модули для компиляции>|<ядро>
+# Колонка «ядро» берётся из tools/tests.txt, если модуль там есть (active — только на active); для модулей,
+# которых там нет (только Windows), используется колонка 5; пусто — std (оба ядра).
+Unit_devMain||passed 7|Unit_devProbe Unit_devBadSetup Unit_devCyr|
+Dev_devOpenArr||passed 8||
+Dev_devPtrInit|proc|passed 7||
+Dev_devCFloatWin||passed 5|Dev_devCFloatWinUcrt Dev_devCFloatWinCrt|
+System_devWinTasks|proc|passed 5|Taskarch Tasks|active
+Async_devWinWorkers|proc|passed 4|AsyncWinSock AsyncWork WinAsyncWork|active
+Async_devStm|proc|passed 19|AsyncProto AsyncSelect AsyncChan AsyncStm|active

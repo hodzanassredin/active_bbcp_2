@@ -989,7 +989,7 @@ slot stays busy until `Release` frees it. There are 64 slots; without `Release` 
 later `Submit` and `Execute` return −1.
 
 The pool is installed on the first `Execute` or `Submit`: `AsyncWork` looks for the module
-`AsyncWorkLin`, then `AsyncWorkWin`. The pool exists on Linux AMD64 and Windows x64. On Linux
+`AsyncWorkLin`, then `WinAsyncWork`. The pool exists on Linux AMD64 and Windows x64. On Linux
 readiness arrives as a byte in an OS pipe, which `Poller` sees. On Windows readiness is picked up by a
 `Services` action that polls a counter every 5 ms; blocking console input stops such an action, and
 with it the delivery of readiness.
@@ -1246,7 +1246,7 @@ disturb the walk.
 
 ### 13.3. Worker Threads
 
-`AsyncWork` is the facade; `AsyncWorkLin` and `AsyncWorkWin` are the delegates. Linux: up to four
+`AsyncWork` is the facade; `AsyncWorkLin` and `WinAsyncWork` are the delegates. Linux: up to four
 pthreads, a static slot array under a mutex and a condition variable, a ring queue of 256 jobs, a
 byte in a pipe as the readiness signal. Windows: up to four `CreateThread` threads, slots under a
 `CRITICAL_SECTION`, a queue event; readiness is collected by a `Services` action that polls `done`
@@ -1707,7 +1707,7 @@ DEFINITION AsyncWork;
 END AsyncWork.
 ```
 
-`Impl` is the platform delegate; `AsyncWorkLin` and `AsyncWorkWin` install it. The delegate trap
+`Impl` is the platform delegate; `AsyncWorkLin` and `WinAsyncWork` install it. The delegate trap
 numbers are given for Linux and Windows; they coincide.
 
 **PROCEDURE Install (i: Impl)**

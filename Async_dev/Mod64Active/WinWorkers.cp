@@ -6,7 +6,7 @@ MODULE Async_devWinWorkers;
 	рабочей нити (задача ждёт, главный цикл делает шаги), запись и
 	чтение файла, getaddrinfo для localhost и число нитей пула.
 
-	Готовность забирает действие Services (AsyncWorkWin), поэтому шаги
+	Готовность забирает действие Services (WinAsyncWork), поэтому шаги
 	цикла здесь — Services.actionHook.Step, как и в Linux-тестах. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, Tasks, AsyncWork, A := WinApi,

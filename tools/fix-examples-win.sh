@@ -3,7 +3,9 @@
 #
 # Использование (из любого места; сценарий сам переходит в корень репозитория):
 #   tools/fix-examples-win.sh            собрать консоль x64 (tools/build64.sh), PE-приложение, запустить под wine
-#   tools/fix-examples-win.sh --no-build не пересобирать консоль, взять .work/BB64LIN/blackbox-console
+#   tools/fix-examples-win.sh --no-build не пересобирать консоль, взять консоль установки ядра
+#   --kernel std|active (или --active): ядро и цепочка поиска исходников ($MOD64_FILTER из tools/env.sh:
+#   std — Mod64, active — Mod64Active:ModActive:Mod64; ADR 0070, раздел «Windows»)
 #
 # Шаги: 1) консоль Linux из исходников ветки (с текущим генератором DevCPCamd64) — tools/build64.sh;
 # 2) рабочий каталог .work/win/ws: копия .work/BB64LIN (код компилятора) и ссылки на исходники подсистем;
@@ -14,20 +16,21 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 2
-if [ "${1:-}" != --no-build ]; then tools/iso.sh tools/build64.sh --no-help >/dev/null 2>&1 || { echo "tools/build64.sh красный"; exit 1; }; fi
-[ -x .work/BB64LIN/blackbox-console ] || { echo "нет .work/BB64LIN/blackbox-console"; exit 1; }
+. "$ROOT/tools/env.sh"
+if [ "${1:-}" != --no-build ]; then tools/iso.sh tools/build64.sh --kernel "$BB_KERNEL" --no-help >/dev/null 2>&1 || { echo "tools/build64.sh красный"; exit 1; }; fi
+[ -x "$INSTALL/blackbox-console" ] || { echo "нет $INSTALL/blackbox-console"; exit 1; }
 WORK="$ROOT/.work/win"
 rm -rf "$WORK/ws" "$WORK/out"; mkdir -p "$WORK/out"
-cp -a .work/BB64LIN "$WORK/ws"
+cp -a "$INSTALL" "$WORK/ws"
 for d in "$ROOT"/*/; do
-	n=$(basename "$d"); [ -d "$d/Mod" ] || continue
+	n=$(basename "$d"); ls -d "$d"/Mod* >/dev/null 2>&1 || continue
 	mkdir -p "$WORK/ws/$n"
-	for m in Mod Mod64 Rsrc; do
+	for m in Mod Mod64 ModActive Mod64Active Rsrc; do
 		[ -e "$d/$m" ] && { rm -f "$WORK/ws/$n/$m"; ln -s "$d/$m" "$WORK/ws/$n/$m"; }
 	done
 done
 OUT="$WORK/out"
-printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('%s', 'Mod64');\nDevCompiler64.CompileThis Kernel WinApi WinOle WinNtdll WinTrace WinKernel DemoFixCFloatWinUcrt DemoFixCFloatWinCrt DemoFixCFloatWin\nDevLinker1.LinkPeExe64 '%s/test.exe' := Kernel+ WinKernel DemoFixCFloatWin\$ ~\n" "$OUT" "$OUT" |
+printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('%s', '%s');\nDevCompiler64.CompileThis Kernel WinApi WinOle WinNtdll WinTrace WinKernel DemoFixCFloatWinUcrt DemoFixCFloatWinCrt DemoFixCFloatWin\nDevLinker1.LinkPeExe64 '%s/test.exe' := Kernel+ WinKernel DemoFixCFloatWin\$ ~\n" "$OUT" "$MOD64_FILTER" "$OUT" |
 	( cd "$WORK/ws" && timeout -k 10 300 ./blackbox-console ) > "$WORK/build.log" 2>&1
 if grep -qi 'error\|err \|failed\|not found' "$WORK/build.log" || [ ! -f "$OUT/test.exe" ]; then
 	cat "$WORK/build.log"; echo "ошибки компиляции или линковки Windows-примера"; exit 1

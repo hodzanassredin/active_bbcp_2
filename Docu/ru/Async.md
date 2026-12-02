@@ -976,7 +976,7 @@ ObxWork0: status=0
 `Execute` возвращают −1.
 
 Пул ставится при первом `Execute` или `Submit`: `AsyncWork` ищет модуль `AsyncWorkLin`, затем
-`AsyncWorkWin`. Пул есть на Linux AMD64 и Windows x64. На Linux готовность приходит байтом в канал
+`WinAsyncWork`. Пул есть на Linux AMD64 и Windows x64. На Linux готовность приходит байтом в канал
 ОС, его видит `Poller`. На Windows готовность забирает действие `Services`, которое опрашивает
 счётчик раз в 5 мс; блокирующий консольный ввод останавливает такое действие, а с ним и доставку
 готовности.
@@ -1228,7 +1228,7 @@ PROCEDURE Unload* (module: ARRAY OF CHAR);
 
 ### 13.3. Рабочие нити
 
-`AsyncWork` — фасад; `AsyncWorkLin` и `AsyncWorkWin` — делегаты. Linux: до четырёх pthread,
+`AsyncWork` — фасад; `AsyncWorkLin` и `WinAsyncWork` — делегаты. Linux: до четырёх pthread,
 статический массив слотов под мьютексом и условной переменной, кольцевая очередь на 256 заданий,
 байт в pipe как сигнал готовности. Windows: до четырёх `CreateThread`, слоты под
 `CRITICAL_SECTION`, событие очереди; готовность забирает действие `Services`, опрашивающее
@@ -1685,7 +1685,7 @@ DEFINITION AsyncWork;
 END AsyncWork.
 ```
 
-`Impl` — платформенный делегат; его ставят `AsyncWorkLin` и `AsyncWorkWin`. Номера трапов
+`Impl` — платформенный делегат; его ставят `AsyncWorkLin` и `WinAsyncWork`. Номера трапов
 делегата приведены для Linux и Windows; они совпадают.
 
 **PROCEDURE Install (i: Impl)**
