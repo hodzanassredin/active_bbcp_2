@@ -10,7 +10,10 @@
 # Строки — "VWORK phase=… ключ=значение"; код 0 — все ступени дошли до
 # phase=done ok=1.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 WORLD=64
 while [ $# -gt 0 ]; do
@@ -21,12 +24,12 @@ while [ $# -gt 0 ]; do
 done
 MODS="Actor_devAtomic Actor_devThreadsLibc Actor_devVWorkers"
 if [ "$WORLD" = 32 ]; then
-	INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+	INSTALL="${BB32INSTALL:-$BB32DIR}"
 	[ -x "$INSTALL/blackbox-console" ] || { echo "vworkers-probe: нет $INSTALL — tools/build32.sh" >&2; exit 2; }
 	cmd="${TMPDIR:-/tmp}/vw32-$$.cmd"
 	{
 		echo 'DevCompiler.InitLogMarks'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 		for m in ActorV $MODS; do echo "DevCompiler.CompileThis $m"; done
 		echo 'DevLibrarian.DisableDevLib'
 	} > "$cmd"

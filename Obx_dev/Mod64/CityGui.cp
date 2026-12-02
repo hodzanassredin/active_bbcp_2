@@ -6,20 +6,24 @@ MODULE Obx_devCityGui;
 	ObxCityView.CloseSchools закрывает школы, мир идёт ещё трое суток, и
 	проверяется, что в школы после закрытия никто не пришёл, а число
 	жителей в окне не менялось. Итог — строка «ObxCityGui: ok=1» и выход
-	из процесса. Мышь не эмулируется. *)
+	из процесса. Мышь не эмулируется.
+
+	Команда RunMap — то же в режиме «карта» (ObxCityView.StartMap, Калуга, Obx/Rsrc/City/kaluga.cmap):
+	окно рисует кадры карты, школы закрываются, в школы после закрытия никто не приходит. *)
 
 	IMPORT Kernel, Services, Dialog, Console, Strings, ObxCity, ObxCityView;
 
 	CONST
-		needHours = 48; moreHours = 72; needFrames = 10; limitMs = 90000;
+		needHours = 48; moreHours = 72; needFrames = 10; limitMs = 240000;
 		windowMs = 5000;	(* окно замера кадров/с *)
 		minFpsX10 = 350;	(* порог: 35 кадров/с (после ADR 0069 исполнитель держит около 60) *)
+		minFpsMapX10 = 80;	(* карта: 325 тысяч жителей и до 12 тысяч точек на кадр, около 12 кадров/с; порог 8 *)
 
 	TYPE
 		Script = POINTER TO RECORD (Services.Action) END;
 
 	VAR
-		since: LONGINT; first: INTEGER; phase: INTEGER; closedAt, schoolBefore: LONGINT;
+		minFps: INTEGER; since: LONGINT; first: INTEGER; phase: INTEGER; closedAt, schoolBefore: LONGINT;
 		t0: LONGINT; frames0: INTEGER;
 
 	PROCEDURE Say (IN what: ARRAY OF CHAR; x: LONGINT);
@@ -37,7 +41,7 @@ MODULE Obx_devCityGui;
 		Say("fps_x10", fps);
 		Say("school_arrivals_after_closing", ObxCity.arrivals[ObxCity.kSchool] - schoolBefore);
 		Dialog.Call("ObxCityView.Stop", "", res);
-		IF ok & (fps < minFpsX10) THEN Console.WriteStr("ObxCityGui: ok=0 slow"); ok := FALSE
+		IF ok & (fps < minFps) THEN Console.WriteStr("ObxCityGui: ok=0 slow"); ok := FALSE
 		ELSIF ok THEN Console.WriteStr("ObxCityGui: ok=1")
 		ELSE Console.WriteStr("ObxCityGui: ok=0 " + why)
 		END;
@@ -75,13 +79,23 @@ MODULE Obx_devCityGui;
 		END
 	END Do;
 
-	PROCEDURE Run*;
+	PROCEDURE Go (IN start: ARRAY OF CHAR; fpsLimit: INTEGER);
 		VAR a: Script; res: INTEGER;
 	BEGIN
-		Dialog.Call("ObxCityView.Start", "", res);
+		Dialog.Call(start, "", res);
 		IF res # 0 THEN Console.WriteStr("ObxCityGui: ok=0 command failed"); Console.WriteLn; Kernel.Quit(1) END;
-		since := Services.Ticks(); first := 0; phase := 0; t0 := 0;
+		minFps := fpsLimit; since := Services.Ticks(); first := 0; phase := 0; t0 := 0;
 		NEW(a); Services.DoLater(a, Services.Ticks() + 100)
+	END Go;
+
+	PROCEDURE Run*;
+	BEGIN
+		Go("ObxCityView.Start", minFpsX10)
 	END Run;
+
+	PROCEDURE RunMap*;
+	BEGIN
+		Go("ObxCityView.StartMap", minFpsMapX10)
+	END RunMap;
 
 END Obx_devCityGui.

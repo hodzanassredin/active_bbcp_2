@@ -21,7 +21,10 @@
 # равен золотому хешу Obx_devLife.TestGoldenHash. Печатает частиц-шагов в секунду кластера.
 # Перед прогоном — tools/build64.sh.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 NODES=3; G=6; K=4; PER=24; SEED=7; WARM=100; STEPS=100; LMUT=-1; NMUT=-1; KEEP=0; BASE=7600
 REF=1; REPEAT=2; TMO=60

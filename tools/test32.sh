@@ -22,6 +22,7 @@
 #   tools/test32.sh              # build32.sh, затем все модули
 #   tools/test32.sh System_devTasks  # только указанные модули (мир не собирается)
 #   tools/test32.sh --list
+#   tools/test32.sh --kernel active  # на build/BB32LIN-active (ADR 0070); по умолчанию std
 #
 # Каждый модуль — отдельный процесс blackbox-console (i386). Итог берётся
 # из отчёта UnitRunner («failed 0») и кода завершения. В конце
@@ -34,7 +35,7 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
-INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+INSTALL="${BB32INSTALL:-$BB32DIR}"
 INTERP32="$INSTALL/blackbox-console"
 
 # <модуль>|<marks>|<таймаут>
@@ -78,7 +79,19 @@ Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup 
 tests_line() {
 	grep "^$1|" "$BB/tools/tests.txt" | head -1
 }
+# Модуль только для ядра active (ADR 0070): колонка «ядро» tools/tests.txt и
+# служебные модули задач; на std-установке они не собираются и не гоняются.
+std_ok() {
+	[ "$BB_KERNEL" = active ] && return 0
+	case "$1" in
+		System_devTasks|System_devCoTests|System_devUnloadGuard*|System_devUnloadCode|System_devClock|System_devSupport|System_devCRaw|System_devCo|System_devBasic|System_devGcStack|System_devTrapStack) return 1;;
+		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxCluster|ObxLife|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap) return 1;;
+	esac
+	case "$(tests_line "$1")" in *"|active") return 1;; esac
+	return 0
+}
 for m in $SHARED; do
+	std_ok "$m" || continue
 	l=$(tests_line "$m")
 	[ -n "$l" ] || { echo "test32: $m нет в tools/tests.txt" >&2; exit 2; }
 	MANIFEST="$MANIFEST
@@ -89,6 +102,7 @@ done
 # повторная компиляция того же источника безвредна.
 SHARED_DEV=""
 for m in $SHARED; do
+	std_ok "$m" || continue
 	for d in $(tests_line "$m" | cut -d'|' -f4) "$m"; do
 		case " $SHARED_DEV " in *" $d "*) ;; *) SHARED_DEV="$SHARED_DEV $d";; esac
 	done
@@ -98,15 +112,16 @@ done
 # компутонов (компилируются с фильтром Mod64, см. compile_dev32); строки
 # манифеста — из tools/tests.txt.
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
-ObxLife Obx_devLife Obx_devLifeFile ObxCity Obx_devCity Obx_devCityFile
+ObxLife Obx_devLife Obx_devLifeFile ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
 ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTraffic Obx_devTraffic
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
 System_devUnloadCode System_devUnload
 Async_devStacks Async_devBench"
-for m in Obx_devEvents Obx_devCluster Obx_devLife Obx_devLifeFile Obx_devCity Obx_devCityFile Obx_devTraffic Async_devWorkers Async_devComputons \
+for m in Obx_devEvents Obx_devCluster Obx_devLife Obx_devLifeFile Obx_devCity Obx_devCityFile Obx_devCityMap Obx_devTraffic Async_devWorkers Async_devComputons \
 		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
 		System_devUnload Async_devBench; do
+	std_ok "$m" || continue
 	MANIFEST="$MANIFEST
 $(tests_line "$m" | cut -d'|' -f1-3)"
 done
@@ -135,7 +150,7 @@ compile_dev32() {
 	log="${TMPDIR:-/tmp}/compile32-$$.log"
 	{
 		echo 'DevCompiler.InitLogMarks'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 		for m in Unit_devProbe Unit_devBadSetup Unit_devCyr Unit_devMain System_devClock \
 			System_devSupport System_devCRaw System_devCo \
 			System_devBasic System_devGcStack System_devTrapStack \
@@ -146,6 +161,7 @@ compile_dev32() {
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \
 			Kv_devModel Kv_devBasic Kv_devTree Kv_devCrash Kv_devTasks \
 			$SHARED_DEV; do
+			std_ok "$m" || continue
 			echo "DevCompiler.CompileThis $m"
 		done
 		echo 'DevLibrarian.DisableDevLib'
@@ -155,8 +171,9 @@ compile_dev32() {
 		# компутонов. Фильтр 'Mod64' меняет только выбор исходника, компилятор
 		# и установка остаются i386, поэтому здесь — только явно перечисленные
 		# модули без машинных частей.
-		echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')"
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
 		for m in $DEV_MOD64; do
+			std_ok "$m" || continue
 			echo "DevCompiler.CompileThis $m"
 		done
 		echo 'DevLibrarian.DisableDevLib'
@@ -219,6 +236,7 @@ tmp_before=$(tmp_count)
 ok=0; bad=0; skipped=0; total=0
 while IFS='|' read -r mod marks tmo; do
 	[ -n "$mod" ] || continue
+	std_ok "$mod" || continue
 	if [ -n "$only" ]; then
 		case " $only " in *" $mod "*) ;; *) continue;; esac
 	fi
@@ -253,8 +271,10 @@ run_stacks() {
 	echo "test32: Async_devStacks — код $rc, DEPTH $d, BENCH $b" >&2; tail -15 "$out" >&2
 	rm -f "$out"; return 1
 }
+if std_ok Async_devStacks; then
 case " ${only:-Async_devStacks} " in
 	*" Async_devStacks "*)
+
 		echo "test32: Async_devStacks (Depth, LoadSmall)"
 		if [ "$have_lib" -eq 0 ]; then
 			echo "SKIP Async_devStacks: нет libtest32.so"; skipped=$((skipped + 1))
@@ -265,6 +285,7 @@ case " ${only:-Async_devStacks} " in
 			fi
 		fi;;
 esac
+fi
 
 # Проверка уборки: прогон не должен добавить имён odc + 9 цифр.
 left=$(find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' 2>/dev/null | wc -l)

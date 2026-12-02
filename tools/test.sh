@@ -4,8 +4,11 @@
 #   tools/test.sh                 # все модули из tools/tests.txt
 #   tools/test.sh System_devMain # только указанные модули
 #   tools/test.sh --list
+#   tools/test.sh --kernel active  # на установке .work/BB64LIN-active (ADR 0070);
+#                                  # по умолчанию std — .work/BB64LIN
 #
-# Формат tools/tests.txt: <модуль>|<marks>|<таймаут>|<доп. модули>.
+# Формат tools/tests.txt: <модуль>|<marks>|<таймаут>|<доп. модули>|<опции>|<ядро>;
+# модули с «ядро = active» на std-установке не гоняются.
 # Один модуль — один процесс (tools/unit.sh); итог берётся из отчёта
 # UnitRunner («failed 0») и кода завершения.
 set -u
@@ -35,8 +38,10 @@ tmp_count() {
 tmp_before=$(tmp_count)
 
 ok=0; bad=0; skipped=0; total=0; summary=""
-while IFS='|' read -r mod marks tmo deps opts; do
+while IFS='|' read -r mod marks tmo deps opts kern; do
 	case "$mod" in ''|\#*) continue;; esac
+	# Колонка «ядро»: active — модуль не для std (ADR 0070).
+	if [ "$kern" = active ] && [ "$BB_KERNEL" != active ]; then continue; fi
 	case "$tmo" in ''|*[!0-9]*) tmo=300;; esac
 	if [ -n "$only" ]; then
 		case " $only " in *" $mod "*) ;; *) continue;; esac

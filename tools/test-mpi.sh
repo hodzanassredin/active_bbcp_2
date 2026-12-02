@@ -9,7 +9,10 @@
 #
 # Нет mpich — тест пропускается с причиной (код 0), как и резолвер.
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 MOD=Async_devMpi
 MARKS=proc
