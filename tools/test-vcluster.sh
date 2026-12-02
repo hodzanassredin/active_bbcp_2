@@ -21,7 +21,10 @@
 #    узла = принятым переездом; трапов нет.
 # Перед прогоном — tools/build64.sh (и tools/build32.sh для --mixed).
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 NODES=3; LETTERS=200000; KEYS=20000; MIXED=0; KEEP=0; BASE=7300; RKEYS=10000; RDELAY=6000
 while [ $# -gt 0 ]; do

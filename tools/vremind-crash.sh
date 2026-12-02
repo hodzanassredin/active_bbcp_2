@@ -14,7 +14,10 @@
 #
 # Код 0 — все разовые пришли. Файлы — в .work/vremind-crash (не tmpfs).
 set -u
+# Задачи и акторы — только на ядре active (ADR 0070): оно по умолчанию.
+BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
+need_active
 
 KEYS=10000; KILLS=6; DELAY=3000
 while [ $# -gt 0 ]; do
