@@ -7,6 +7,6 @@ OLD/
 .work/
 __pycache__/
 *.pyc
-# Сторонние пакеты Paket «Ogl» и «Sdl2» (tools/paket-sdl.sh): в репозиторий не кладём (лицензия)
+# Привязки Gl3d написаны заново (docs/gl3d.md); сторонние пакеты Paket «Ogl» и «Sdl2» в репозиторий не кладём
 /Ogl/
 /Sdl2/
