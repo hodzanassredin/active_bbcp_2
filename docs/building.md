@@ -88,8 +88,9 @@ tools/build32.sh --kernel active          # build/BB32LIN-active (std — build/
 tools/run64.sh --active [команды.txt]     # консоль active; --gui — окно blackbox
 tools/test.sh --kernel active             # те же тесты на установке active
 tools/test32.sh --kernel active
-tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки)
+tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки); --world 64|32|win
 tools/test-kernel-variants.sh             # проба механизма и сверка, обе разрядности
+tools/test-win64.sh --kernel active       # Windows x64 под wine, build/BB64WIN-active (std — build/BB64WIN)
 ```
 
 ## 4. Запуск
@@ -270,16 +271,15 @@ gcc $FLAGS -shared -fPIC -O2 -o build/BB32LIN/libtest32.so tools/test64.c
 
 ```sh
 tools/build64.sh                       # нужен готовый мир x64
-tools/test-win64.sh                    # сборка @Win и прогоны
+tools/test-win64.sh [--kernel active]  # сборка @Win и прогоны
 tools/test-win64.sh --rebuild          # пересобрать каркас @Win
 ```
 
-Сценарий собирает подсистемы `@Win` в `build/BB64WIN`, компилирует `Unit`, `Taskarch`, `Tasks`,
-`AsyncWinSock`, `AsyncWork`, `AsyncWorkWin`, `WinIntInit`, `WinInit`, `WinKernel`, `AsyncProto`,
-`AsyncSelect`, `AsyncChan`, `AsyncStm` и тесты, линкует консольный PE
-`Kernel+ WinKernel Files WinFiles StdLoader WinIntInit` и переключает подсистему PE с GUI на
-console. Под wine идут `Unit_devMain` (7/7), `System_devWinTasks` (5/5), `Async_devWinWorkers`
-(4/4), `Async_devStm` (19/19), `Dev_devOpenArr` (8/8) и `Dev_devPtrInit` (7/7). Консоль
+Сценарий собирает подсистемы `@Win` в `build/BB64WIN` (std) или `build/BB64WIN-active` (`--kernel active`; цепочка
+`Mod64Active:ModActive:Mod64`, ADR 0070, раздел «Windows»), компилирует тесты из `tools/tests-win.txt` (колонка «ядро» — из
+`tools/tests.txt`), линкует консольный PE `Kernel+ WinKernel Files WinFiles StdLoader WinIntInit` и переключает подсистему PE с
+GUI на console. std: `Unit_devMain` (7/7), `Dev_devOpenArr` (8/8), `Dev_devPtrInit` (7/7). active — они же и `System_devWinTasks` (5/5),
+`Async_devWinWorkers` (4/4), `Async_devStm` (19/19). Консоль
 `WinConsole` пишет и читает UTF-8 (кодовая страница 65001), как консоль Linux; сценарий требует,
 чтобы намеренный провал `Unit_devCyr.TestFailRu` вышел строкой «провал», а не знаками вопроса.
 Нет wine — `SKIP`.

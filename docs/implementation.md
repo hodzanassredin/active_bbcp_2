@@ -361,7 +361,7 @@ interface-модулей загружает `WinKernel.WkResolve`. Под wine �
 `AsyncIO` регистрирует дескриптор в `Poller` и паркует задачу; главный цикл (`Console.WaitInput`)
 опрашивает зарегистрированные дескрипторы одним `poll`. Поток без дескриптора обслуживается
 повторными попытками с `Tasks.Sleep(1)`. `AsyncWork` — фасад пула рабочих нитей ОС: `AsyncWorkLin`
-на pthread с pipe готовности и `Poller`, `AsyncWorkWin` на `CreateThread`, `CRITICAL_SECTION` и
+на pthread с pipe готовности и `Poller`, `WinAsyncWork` на `CreateThread`, `CRITICAL_SECTION` и
 действии `Services`. Рабочая нить исполняет `[ccall]`-тело над статической памятью, не берёт кучу и
 не входит в `Kernel.Try`.
 
