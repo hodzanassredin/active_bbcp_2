@@ -36,6 +36,18 @@ MODULE Gl3dAudio;
 		RETURN dev # 0
 	END Active;
 
+	PROCEDURE Nearest* (): REAL;
+	(** Расстояние до ближайшей машины последнего Update, м (для строки HUD). *)
+	BEGIN
+		RETURN Syn.nearest
+	END Nearest;
+
+	PROCEDURE Engine* (): REAL;
+	(** Наибольшая цель громкости мотора последнего Update, 0..1 (для строки HUD). *)
+	BEGIN
+		RETURN Syn.engine
+	END Engine;
+
 	PROCEDURE Init* (): BOOLEAN;
 		VAR want, have: Sdl.AudioSpec; i: INTEGER;
 	BEGIN
