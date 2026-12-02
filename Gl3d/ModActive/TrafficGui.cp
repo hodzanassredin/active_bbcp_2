@@ -5,10 +5,12 @@ MODULE Gl3dTrafficGui;
 	между кадрами (шаг заказывается из кадра, когда мир затих). Свои действия Services, правки Loop.quantum и таймеры GLib не нужны.
 	Команды (главная нить GUI-процесса; запуск без окна просмотра — tools/test-traffic3d.sh):
 	  Gl3dTrafficGui.Run     — просмотр до F10 или закрытия окна (5000 машин, --CARS);
+	  Gl3dTrafficGui.Residents — то же с жителями города (ObxTrafficCity, ADR 0076): едут по расписанию дом-работа-дом, пассивные
+			лежат в хранилище; на HUD счётчики жителей и машин; параметры CARS (пул машин, 8000), HALF (полуширина куска карты, м; 0 — весь город), DAYS (30);
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
-	IMPORT Kernel, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, T := ObxTraffic, Dialog;
+	IMPORT Kernel, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Dialog;
 
 	CONST
 		FrameMs = 16;
@@ -51,7 +53,7 @@ MODULE Gl3dTrafficGui;
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
-		View.Close;
+		View.Close; IF T.residents # NIL THEN TC.Close; City.Close({}) END;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
@@ -84,12 +86,16 @@ MODULE Gl3dTrafficGui;
 		RETURN x
 	END GetInt;
 
-	PROCEDURE Start (meas: BOOLEAN);
+	PROCEDURE Start (meas, residents: BOOLEAN);
 		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		measure := meas; frames := 0; slow := 0; worst := 0;
 		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
-		T.Init(cars, 1, res); ASSERT(res = 0, 99);
+		IF residents THEN
+			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
+			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98)
+		ELSE T.Init(cars, 1, res); ASSERT(res = 0, 99)
+		END;
 		IF ~View.Open("Gl3dTraffic (GUI)", TRUE) THEN
 			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
@@ -106,7 +112,9 @@ MODULE Gl3dTrafficGui;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 
-	PROCEDURE Run*; BEGIN Start(FALSE) END Run;
-	PROCEDURE Fast60*; BEGIN Start(TRUE) END Fast60;
+	PROCEDURE Run*; BEGIN Start(FALSE, FALSE) END Run;
+	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE) END Residents;
+	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE) END Fast60;
+	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE) END FastResidents;
 
 END Gl3dTrafficGui.

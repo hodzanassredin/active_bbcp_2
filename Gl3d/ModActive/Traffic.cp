@@ -117,7 +117,7 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; fpsN, fpsShown, msTenths: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; fpsN, fpsShown, msTenths, resTot, resTrip, resSleep, carEx, carMeso, carPark: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
 		emis: BOOLEAN; hudFirst: INTEGER;
 		extraMin-: REAL;	(* прибавка к часам клавишей T, минуты *)
 		clockMin-: REAL;	(* часы модели: минуты от местной полуночи начального дня *)
@@ -610,7 +610,7 @@ MODULE Gl3dTraffic;
 	PROCEDURE Hud;
 	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
 		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
-		VAR l1, l2, l3, l4: ARRAY 40 OF CHAR; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
+		VAR l1, l2, l3, l4, l5, l6, l7, l8: ARRAY 40 OF CHAR; ly, bottom: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
 		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
@@ -624,13 +624,27 @@ MODULE Gl3dTraffic;
 		l3 := "КАДР/С 000  00.0 МС";
 		Num(l3, 7, 3, fpsShown); Num(l3, 12, 2, msTenths DIV 10); l3[15] := CHR(48 + msTenths MOD 10);
 		l4 := "F1 ПОМОЩЬ  F11 ЭКРАН";
-		Rect(8 * u, 8 * u, (8 + 6 * 3 * 17 + 8) * u, 98 * u, 0.03, 0.04, 0.08);
+		l5 := "ЖИТЕЛЕЙ 0000000";
+		Num(l5, 8, 7, resTot);
+		l6 := "В ПУТИ 0000000 СПЯТ 0000000";
+		Num(l6, 7, 7, resTrip); Num(l6, 20, 7, resSleep);
+		l7 := "МАШИН 000000 СТОЯТ 000000";
+		Num(l7, 6, 6, carEx + carMeso + carPark); Num(l7, 19, 6, carPark);
+		l8 := "ТОЧНО 000000 МЕЗО 000000";
+		Num(l8, 6, 6, carEx); Num(l8, 18, 6, carMeso);
+		IF T.residents # NIL THEN bottom := 170 ELSE bottom := 134 END;
+		Rect(8 * u, 8 * u, (8 + 6 * 2 * 27 + 8) * u, bottom * u, 0.03, 0.04, 0.08);
 		Text(14 * u, 12 * u, 3 * u, l1, 1.0, 0.95, 0.7);
 		Text(14 * u, 39 * u, 2 * u, l2, 0.75, 0.85, 1.0);
 		Text(14 * u, 57 * u, 2 * u, l3, 0.7, 1.0, 0.75);
 		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
+		ly := 93;
+		IF T.residents # NIL THEN
+			Text(14 * u, ly * u, 2 * u, l5, 1.0, 0.8, 0.6); Text(14 * u, (ly + 18) * u, 2 * u, l6, 1.0, 0.8, 0.6); INC(ly, 36)
+		END;
+		Text(14 * u, ly * u, 2 * u, l7, 0.6, 0.9, 1.0); Text(14 * u, (ly + 18) * u, 2 * u, l8, 0.6, 0.9, 1.0);
 		IF helpOn THEN
-			hy := 108;
+			hy := bottom + 10;
 			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 14 + 4) * u, 0.03, 0.04, 0.08);
 			Text(14 * u, hy * u, 2 * u, "ПОМОЩЬ", 1.0, 0.95, 0.7);
 			Text(14 * u, (hy + 18) * u, 2 * u, "W A S D  ЛЕТАТЬ", 0.85, 0.9, 1.0);
@@ -864,7 +878,7 @@ MODULE Gl3dTraffic;
 		locSky := Glx.GetUniformLocation(prog, "uSky"); locNight := Glx.GetUniformLocation(prog, "uNight");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
-		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0;
+		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0; resTot := 0; resTrip := 0; resSleep := 0; carEx := 0; carMeso := 0; carPark := 0;
 		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
 		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
 		RETURN TRUE
@@ -982,7 +996,9 @@ MODULE Gl3dTraffic;
 				fpsShown := SHORT(ENTIER(fpsN / fpsT + 0.5)); msTenths := SHORT(ENTIER(fpsT * 10000 / fpsN + 0.5));
 				IF msTenths > 999 THEN msTenths := 999 END;
 				IF fpsShown > 999 THEN fpsShown := 999 END;
-				fpsT := 0; fpsN := 0
+				fpsT := 0; fpsN := 0;
+				IF T.residents # NIL THEN T.residents(resTot, resTrip, resSleep) END;
+				T.Counts(carEx, carMeso, carPark)
 			END
 		END;
 		IF input THEN
@@ -992,7 +1008,7 @@ MODULE Gl3dTraffic;
 			ELSIF Win.pressed = Sdl.SC_F1 THEN helpOn := ~helpOn	(* F1: подсказка *)
 			ELSIF Win.pressed = Sdl.SC_F11 THEN Win.Fullscreen(~Win.fullscreen)	(* F11: на весь экран и обратно; вьюпорт и проекция идут от Win.width и Win.height *)
 			ELSIF Win.pressed = 16 THEN T.SetMeso(~T.mesoOn)	(* M: вторая модель движения вне зоны камеры *)
-			ELSIF Win.pressed = 23 THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
+			ELSIF (Win.pressed = 23) & (T.residents = NIL) THEN extraMin := extraMin + 60	(* T: часы модели на час вперёд *)
 			ELSIF Win.pressed = 25 THEN	(* V: вертикальный масштаб 1 <-> 3; камеру пересаживаем так, чтобы высота над землёй осталась *)
 				IF vz < 2 THEN cy := Ground(cx, cz) * 3 + (cy - Ground(cx, cz)); vz := 3 ELSE cy := Ground(cx, cz) + (cy - Ground(cx, cz) * 3); vz := 1 END
 			END;
@@ -1000,7 +1016,10 @@ MODULE Gl3dTraffic;
 		END;
 		IF sim THEN
 			IF speedLevel = 1 THEN every := 4 ELSIF speedLevel = 2 THEN every := 2 ELSE every := 1 END;
-			IF (frame MOD every = 0) & T.Idle() THEN T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz))); T.Launch END
+			IF (frame MOD every = 0) & T.Idle() THEN
+				T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
+				IF T.driver # NIL THEN T.driver ELSE T.Launch END
+			END
 		END;
 		INC(frame);
 		Draw;
@@ -1043,6 +1062,10 @@ MODULE Gl3dTraffic;
 		Close
 	END Probe;
 
+	PROCEDURE SnapRes (OUT total, inTrip, asleep: INTEGER);
+	BEGIN total := 324989; inTrip := 18204; asleep := 301377
+	END SnapRes;
+
 	PROCEDURE Snap*;
 		VAR res, i: INTEGER;
 	BEGIN
@@ -1057,6 +1080,8 @@ MODULE Gl3dTraffic;
 		SetClock(18 * 60 + 30); SetView(FALSE); Draw; City.SavePPM("traffic-night"); Win.Swap;
 		SetClock(19 * 60); SetView(TRUE); Draw; City.SavePPM("traffic-night-high"); Win.Swap;
 		fpsShown := 62; msTenths := 162; helpOn := TRUE; SetView(FALSE); Draw; City.SavePPM("traffic-help"); Win.Swap; helpOn := FALSE;
+		T.residents := SnapRes; resTot := 324989; resTrip := 18204; resSleep := 301377; carEx := 812; carMeso := 3790; carPark := 4398;
+		SetView(FALSE); Draw; City.SavePPM("traffic-residents"); Win.Swap; helpOn := TRUE; Draw; City.SavePPM("traffic-residents-help"); Win.Swap; helpOn := FALSE; T.residents := NIL;
 		Win.Fullscreen(TRUE); Draw; Log.String("Gl3dTraffic: на весь экран "); IF Win.fullscreen THEN Log.String("да") ELSE Log.String("нет (драйвер не дал)") END;
 		Log.String(", окно "); Log.Int(Win.width); Log.String(" x "); Log.Int(Win.height); Log.Ln; Win.Fullscreen(FALSE); Draw;
 		Log.String("Gl3dTraffic: вершин статических "); Log.Int(sta.nVerts); Log.String(", динамических "); Log.Int(dyn.nVerts);
