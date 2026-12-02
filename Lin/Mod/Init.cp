@@ -17,7 +17,7 @@ MODULE LinInit;
 		SYSTEM, Kernel, Services, Log, Dialog, Converters, Loop, Meta, 
 		
 	(* platform specific modules *)
-		LinGtk4Bootstrap, GLib := LinGtk2GLib,
+		LinGtk4Bootstrap, GLib := LinGtk2GLib, LinPace,
 		GU := LinGtk4Util, Fenv := LinFenv, IO := LinGtk4IO, Gtk := LinGtk4Gtk,
 		LinGui,	(* provides Kernel.GuiHook *)
 		LinConsole,
@@ -44,9 +44,8 @@ MODULE LinInit;
 	END Fake;
 
 	PROCEDURE FetchEvent;
-		VAR res_: INTEGER;
 	BEGIN
-		res_ := GU.Iterate(1);
+		LinPace.Iterate	(* ждёт событие GTK, но не дольше срока действия Services (ADR 0069) *)
 	END FetchEvent;
 
 	PROCEDURE ValidateWindows;
