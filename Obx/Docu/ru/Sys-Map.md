@@ -53,6 +53,7 @@
 [ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../../Mod64/Actor13.cp)		местные акторы без выделений (ActorV, опытное): письма-записи вне кучи
 [ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../../Mod64/Actor14.cp)		виртуальные акторы без выделений (ActorVGrain, опытное): подъём, выгрузка снимком
 [ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../../Mod64/Actor15.cp)		заказ — виртуальный актор с автоматом в записи: запрос с тайм-аутом, повтор, выгрузка
+[ObxActor16](Actor16.md)  [docu](Actor16.md)/[sources](../../Mod64/Actor16.cp)		потоки: ActorSeq (pull), ActorRx (push в акторе, время), ActorFlow (спрос), ActorVStream (подписчики), ActorVWindow (окно по ключу)
 [ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../../Mod64/Raft0.cp)		Raft: три узла в памяти, выборы, запись, чтение, гибель лидера
 [ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../../Mod64/Raft1.cp)		стойкий счётчик на журнале Raft переживает гибель своего узла
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../../Mod64/Cluster.cp)		счета в кластере: виртуальные акторы, сага перевода, потеря узла
