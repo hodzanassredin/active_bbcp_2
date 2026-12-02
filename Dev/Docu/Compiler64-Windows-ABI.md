@@ -23,8 +23,10 @@ procedure pointer is not interchangeable with an `[ms64]` procedure pointer.
 Pass the address of a named callback with `SYSTEM.ADR(Handler)`; for a procedural
 variable use its value, not the address of its storage slot.
 
-Floating arguments/results, by-value aggregates, tagged VAR records/open arrays,
-and nested callbacks requiring a static link are rejected with error 200.
+Calls to `[ms64]` procedures (imported from a DLL or through a procedural variable) also pass
+`SHORTREAL`/`REAL` arguments and return a `SHORTREAL`/`REAL` result (XMM0, see below).
+Floating arguments/results in a procedure *defined* in CP (the callee side), by-value aggregates,
+tagged VAR records/open arrays, and nested callbacks requiring a static link are rejected with error 200.
 The internal CP ABI is unchanged. `[ccall]` still means SysV AMD64.
 This does not make the runtime thread-safe or implement COM guarded procedures.
 
@@ -35,7 +37,13 @@ The exported/code-pointer address refers to the wrapper. It saves RBX, RBP, RSI,
 RDI, R12–R15 and XMM6–XMM15, copies RCX/RDX/R8/R9 and subsequent stack arguments
 into CP's eight-byte stack slots, and calls the CP body. The CP body removes its
 arguments. The wrapper restores the Windows nonvolatile registers and returns
-RAX to Windows. Floating-point register arguments are intentionally unsupported.
+RAX to Windows. Floating-point register arguments of a CP-defined `[ms64]` callee are intentionally unsupported.
+
+`DevCPCamd64.Ms64PreCall` (caller side) follows the Microsoft x64 calling convention
+(https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention): argument position 0..3 goes to RCX/RDX/R8/R9
+or, for `SHORTREAL`/`REAL`, to XMM0..XMM3 by position (`movss`/`movsd`); a floating argument in position 0..3 is also
+copied to the integer register of that position (varargs rule); further arguments go on the stack in 8-byte slots
+above 32 bytes of shadow space. A `SHORTREAL`/`REAL` result is taken from XMM0 into the x87 stack.
 
 The wrapper's fixed frame is 232 bytes including eight saved GPRs; 168 bytes
 hold ten XMM values, the saved x87 control word and MXCSR, and alignment.

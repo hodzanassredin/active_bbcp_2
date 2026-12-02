@@ -68,6 +68,7 @@ mkdir -p "$OUT/Demo"
 [ -e "$OUT/Demo/Mod" ] || ln -s ../../../Demo/Mod "$OUT/Demo/Mod"
 MODS=""
 for f in Demo/Mod/Fix*.cp; do
+	case $f in *Win*) continue ;; esac	# Windows-примеры — tools/fix-examples-win.sh
 	m=Demo$(basename "$f" .cp); MODS="$MODS $m"
 done
 echo "== компиляция примеров консолью $TAG:$MODS"
