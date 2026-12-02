@@ -3037,6 +3037,10 @@ END Handle;
 Проверки: `Actor_devVRemind` (тесты), `tools/vremind-crash.sh` (kill -9), `tools/stress-vremind.sh`
 (замер).
 
+**Пример: Particle Life.** Клетка сетки — виртуальный актор с частицами в состоянии фиксированного
+размера, соседи обмениваются ореолом и перешедшими частицами письмами без общего такта (`ObxLife`,
+`ObxLifeView`, ADR 0060, `measurements.md` §35; страница `Obx/Docu/ru/Life.md`).
+
 ## 19. Потоки (опытное)
 
 Раздел 5а плана `docs/vactors-plan.md`. Общее правило ядра то же: элементы и письма — записи без

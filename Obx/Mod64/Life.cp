@@ -43,7 +43,7 @@ MODULE ObxLife;
 		mutDropHalo* = 1;	(** ореол соседу не отправляется *)
 
 	TYPE
-		Particle = RECORD x, y, vx, vy, id, tag: INTEGER END;	(* tag: вид, плюс 256 — частица теперь соседа *)
+		Particle = RECORD x, y, vx, vy, id, tag: INTEGER END;	(* tag: вид, плюс 256 — частица уже соседа *)
 
 		(* Письмо соседу: частицы в системе координат получателя; more # 0 —
 		   за письмом идёт ещё одно того же шага. *)
@@ -326,7 +326,7 @@ MODULE ObxLife;
 			sdx[i] := dx; sdy[i] := dy
 		END;
 		SendOut(self, t + 1, n);
-		i := s.oh;	(* свои теперь — те, что не ушли *)
+		i := s.oh;	(* свои — только те, что не ушли *)
 		WHILE i # 0 DO nx := pnext[i]; PFree(i); i := nx END;
 		s.oh := 0; s.on := 0; s.n := 0;
 		FOR i := 0 TO n - 1 DO
