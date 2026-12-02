@@ -77,6 +77,8 @@ Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet
 Actor_devVRemind|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet
 # Муравьи на виртуальных акторах (шаг 7): ход, еда, феромон, выгрузка в FileStore, ход без выделений; порчи VANTS_MUT.
 Actor_devVAntsTest|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal Actor_devVAnts
+# Последовательности ActorSeq (П1 раздела 5а, ADR 0053): цепочки pull без выделений, источники Range/Array/Keys/Journal; порчи SEQ_MUT.
+Actor_devSeq|proc|300|ActorV ActorVGrain ActorSeq
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
