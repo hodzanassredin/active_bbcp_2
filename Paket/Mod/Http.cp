@@ -17,7 +17,7 @@ MODULE PaketHttp;
 
 	CONST
 		protocol = "CommTCP";
-		protocolTLS = "CryptoTLSStream";
+		protocolTLS = "CryptoTLSStream"; (* TLS даёт пакет Crypto (ветка main-obx); модуль грузится по имени *)
 		bufferSize = 1048576; (* income data buffer *)
 		debug = FALSE;
 		timeOut = 60; (* Время ожидания пакетов при разрыве *)

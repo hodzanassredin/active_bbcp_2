@@ -50,7 +50,7 @@ if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
 fi
 
 # 2. Unit, Tasks (System/Mod64), пул нитей и Win-тесты задач.
-printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis AsyncWinSock\nDevCompiler64.CompileThis AsyncWork\nDevCompiler64.CompileThis AsyncWorkWin\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis AsyncProto\nDevCompiler64.CompileThis AsyncSelect\nDevCompiler64.CompileThis AsyncChan\nDevCompiler64.CompileThis AsyncStm\nDevCompiler64.CompileThis Async_devStm\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Async_devWinWorkers\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevLibrarian.DisableDevLib\n" \
+printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis AsyncWinSock\nDevCompiler64.CompileThis AsyncWork\nDevCompiler64.CompileThis AsyncWorkWin\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis AsyncProto\nDevCompiler64.CompileThis AsyncSelect\nDevCompiler64.CompileThis AsyncChan\nDevCompiler64.CompileThis AsyncStm\nDevCompiler64.CompileThis Async_devStm\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Async_devWinWorkers\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevCompiler64.CompileThis Dev_devCFloatWinUcrt\nDevCompiler64.CompileThis Dev_devCFloatWinCrt\nDevCompiler64.CompileThis Dev_devCFloatWin\nDevLibrarian.DisableDevLib\n" \
 	| timeout 600 "$DEV0" >"$OUT/unit-build.log" 2>&1 || {
 		echo "test-win64: компиляция Unit/Tasks не удалась:" >&2
 		tail -30 "$OUT/unit-build.log" >&2; exit 1; }
@@ -102,4 +102,6 @@ run Async_devWinWorkers proc "passed 4"
 run Async_devStm proc "passed 19"
 run Dev_devOpenArr "" "passed 8"
 run Dev_devPtrInit proc "passed 7"
+# А12: [ms64] с вещественными аргументами и результатом (ucrtbase.dll, msvcrt.dll под wine).
+run Dev_devCFloatWin "" "passed 5"
 exit 0
