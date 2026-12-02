@@ -10,13 +10,14 @@ MODULE Obx_devCitySnap;
 
 	IMPORT S := SYSTEM, Dialog, Strings, Services, Console, Libc := LinLibc, ObxCity;
 
-	CONST maxW = 1200; maxH = 1900;
+	CONST maxW = 1200; maxH = 2300; heatMax = 300;	(* карта краснеет до доли болеющих сейчас heatMax тысячных *)
 
 	VAR
 		buf: ARRAY maxW * maxH * 3 OF BYTE;
 		cw, ch: INTEGER;	(* размер кадра *)
 		colors: ARRAY 4 OF ARRAY 3 OF INTEGER;
-		digits: ARRAY 10 OF ARRAY 5 OF INTEGER;	(* цифры 3 x 5: строки по три бита *)
+		fs, rowH, bandH, capH, cy0, cy1: INTEGER;	(* размеры частей кадра, Geometry *)
+		lab: ARRAY 4096 OF CHAR;	(* подписи кадра для python, Lab *)
 
 	PROCEDURE GetPar (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR);
 		VAR res: INTEGER;
@@ -63,40 +64,47 @@ MODULE Obx_devCitySnap;
 		END
 	END Line;
 
-	PROCEDURE Number (n, x, y, sc, cr, cg, cb: INTEGER);
-	(* число цифрами 3 x 5, масштаб sc *)
-		VAR s: ARRAY 12 OF CHAR; i, r, c, dgt: INTEGER;
-	BEGIN
-		Strings.IntToString(n, s); i := 0;
-		WHILE s[i] # 0X DO
-			dgt := ORD(s[i]) - ORD("0");
-			IF (dgt >= 0) & (dgt <= 9) THEN
-				FOR r := 0 TO 4 DO FOR c := 0 TO 2 DO
-					IF ODD(digits[dgt, r] DIV ASH(1, 2 - c)) THEN
-						Rect(x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, cr, cg, cb)
-					END
-				END END
-			END;
-			INC(x, 4 * sc); INC(i)
-		END
-	END Number;
-
 	PROCEDURE Heat (share: INTEGER; VAR r, g, b: INTEGER);
+	(* как ObxCityView.Heat: доля болеющих сейчас (E + I) в тысячных, насыщение при heatMax *)
 		VAR t: INTEGER;
 	BEGIN
-		t := share; IF t > 800 THEN t := 800 END;
-		r := 24 + t * 170 DIV 800; g := 30 + t * 8 DIV 800; b := 48 - t * 20 DIV 800
+		t := share; IF t > heatMax THEN t := heatMax END;
+		r := 24 + t * 196 DIV heatMax; g := 30 + t * 8 DIV heatMax; b := 48 - t * 20 DIV heatMax
 	END Heat;
 
-	PROCEDURE Draw (hour, total: INTEGER);
-		VAR bandH, chartH, mapSide, cell, gap, dot, d, i, k, x, y, s, e, inf, rr, share, step, cx0, cx1, cy0, cy1, n, px, py, day, tick, cr, cg, cb: INTEGER;
+	PROCEDURE Geometry;
+	(* размеры частей кадра от ширины cw: шрифт подписей, полоса сверху (три строки), карта,
+		строка подписи карты, график; ch — высота кадра *)
 	BEGIN
+		fs := cw DIV 42; rowH := fs * 3 DIV 2;
+		bandH := 3 * rowH + cw DIV 100; capH := rowH + cw DIV 100;
+		cy0 := bandH + cw + capH + cw DIV 25; cy1 := cy0 + cw * 45 DIV 100;
+		ch := cy1 + cw DIV 14; IF ch > maxH THEN ch := maxH END
+	END Geometry;
+
+	PROCEDURE Lab (IN kind: ARRAY OF CHAR; x, y, a, b, c, d: INTEGER);
+	(* строка подписи для tools/city-snap.sh: вид, левый верхний угол, размер шрифта и числа;
+		текст ставит python: в модуле нет кириллического шрифта *)
+		VAR n: ARRAY 16 OF CHAR;
+	BEGIN
+		lab := lab + kind; Strings.IntToString(x, n); lab := lab + " " + n; Strings.IntToString(y, n); lab := lab + " " + n;
+		Strings.IntToString(fs, n); lab := lab + " " + n;
+		Strings.IntToString(a, n); lab := lab + " " + n; Strings.IntToString(b, n); lab := lab + " " + n;
+		Strings.IntToString(c, n); lab := lab + " " + n; Strings.IntToString(d, n); lab := lab + " " + n;
+		lab := lab + 0AX
+	END Lab;
+
+	PROCEDURE Draw (hour, total, infected: INTEGER);
+		VAR mapSide, cell, gap, dot, d, i, k, x, y, s, e, inf, rr, share, step, cx0, cx1, n, px, py, day, tick,
+			cr, cg, cb, sq, bx, bw: INTEGER;
+	BEGIN
+		lab := "";
 		Rect(0, 0, cw, ch, 12, 14, 22);
-		bandH := cw DIV 20; chartH := cw * 45 DIV 100; mapSide := cw;
+		mapSide := cw;
 		cell := mapSide DIV ObxCity.side; gap := MAX(1, cw DIV 400); dot := MAX(2, cw DIV 200);
 		FOR d := 0 TO ObxCity.nd - 1 DO
 			ObxCity.DistCounts(d, s, e, inf, rr);
-			share := (e + inf + rr) * 1000 DIV ObxCity.pd;
+			share := (e + inf) * 1000 DIV ObxCity.pd;
 			Heat(share, cr, cg, cb);
 			x := d MOD ObxCity.side * cell; y := bandH + d DIV ObxCity.side * cell;
 			Rect(x + gap, y + gap, x + cell - gap, y + cell - gap, cr, cg, cb)
@@ -111,25 +119,39 @@ MODULE Obx_devCitySnap;
 			Rect(x, y, x + dot, y + dot, colors[k, 0], colors[k, 1], colors[k, 2]);
 			INC(i, step)
 		END;
-		(* верхняя полоса: сутки, час, легенда *)
-		Number(hour DIV 24, cw DIV 40, bandH DIV 5, MAX(2, bandH DIV 12), 255, 255, 255);
-		Number(hour MOD 24, cw DIV 40 + 5 * MAX(2, bandH DIV 12) * 4, bandH DIV 5, MAX(2, bandH DIV 12), 160, 170, 190);
+		(* верхняя полоса: строка 0 — сутки, час, числа; строки 1 и 2 — легенда цветов точек и кривых *)
+		Lab("title", cw DIV 40, cw DIV 200, hour DIV 24, hour MOD 24, total, infected);
+		sq := fs;
 		FOR k := 0 TO 3 DO
-			Rect(cw - (4 - k) * bandH * 3 DIV 2, bandH DIV 4, cw - (4 - k) * bandH * 3 DIV 2 + bandH DIV 2, bandH DIV 4 + bandH DIV 2, colors[k, 0], colors[k, 1], colors[k, 2])
+			x := cw DIV 40 + (k MOD 2) * (cw DIV 2); y := (1 + k DIV 2) * rowH + cw DIV 200;
+			Rect(x, y + (rowH - sq) DIV 2, x + sq, y + (rowH - sq) DIV 2 + sq, colors[k, 0], colors[k, 1], colors[k, 2]);
+			Lab("leg", x + sq + sq DIV 2, y + (rowH - fs) DIV 2, k, 0, 0, 0)
 		END;
+		(* подпись цвета карты: градиент от 0 до heatMax *)
+		y := bandH + cw + cw DIV 200;
+		Lab("cap", cw DIV 40, y, 0, 0, 0, 0);
+		bx := cw * 11 DIV 20; bw := cw DIV 5;
+		FOR x := 0 TO bw - 1 DO
+			Heat(x * heatMax DIV bw, cr, cg, cb);
+			Rect(bx + x, y + 2, bx + x + 1, y + fs + 2, cr, cg, cb)
+		END;
+		Lab("cap0", bx - fs DIV 2, y, 0, 0, 0, 0);
+		Lab("cap1", bx + bw + fs DIV 2, y, heatMax DIV 10, 0, 0, 0);
 		(* кривая *)
-		cx0 := cw DIV 12; cx1 := cw - cw DIV 40; cy0 := bandH + mapSide + cw DIV 25; cy1 := ch - cw DIV 14;
+		cx0 := cw DIV 12; cx1 := cw - cw DIV 40;
 		Rect(cx0, cy0, cx1, cy1, 20, 24, 36);
+		Lab("ytitle", cw DIV 200, cy0 - rowH - cw DIV 200, 0, 0, 0, 0);
+		Lab("xtitle", cw DIV 200, cy1 + cw DIV 100, 0, 0, 0, 0);
 		n := ObxCity.days * 24 - 1;
 		FOR day := 10 TO ObxCity.days - 1 BY 10 DO
 			x := cx0 + day * 24 * (cx1 - cx0) DIV n;
 			Line(x, cy0, x, cy1, 1, 50, 56, 72);
-			Number(day, x - cw DIV 60, cy1 + cw DIV 100, MAX(1, cw DIV 400), 160, 170, 190)
+			Lab("num", x - fs, cy1 + cw DIV 100, day, 0, 0, 0)
 		END;
 		FOR tick := 0 TO 2 DO
 			y := cy1 - tick * (cy1 - cy0) DIV 2;
 			Line(cx0, y, cx1, y, 1, 50, 56, 72);
-			Number(tick * 50, cw DIV 200, y - cw DIV 100, MAX(1, cw DIV 400), 160, 170, 190)
+			Lab("pct", cw DIV 200, y - fs DIV 2, tick * 50, 0, 0, 0)
 		END;
 		FOR k := 0 TO 3 DO
 			px := -1; py := 0;
@@ -145,8 +167,7 @@ MODULE Obx_devCitySnap;
 				IF px >= 0 THEN Line(px, py, x, y, MAX(2, cw DIV 300) * (1 + k DIV 2), colors[k, 0], colors[k, 1], colors[k, 2]) END;
 				px := x; py := y
 			END
-		END;
-		total := total
+		END
 	END Draw;
 
 	PROCEDURE Put (fd: INTEGER; IN s: ARRAY OF SHORTCHAR; n: INTEGER);
@@ -156,7 +177,7 @@ MODULE Obx_devCitySnap;
 	END Put;
 
 	PROCEDURE WriteFile (IN path: ARRAY OF CHAR);
-		VAR p: ARRAY 512 OF SHORTCHAR; head: ARRAY 64 OF SHORTCHAR; dw, dh: ARRAY 12 OF CHAR; fd, r: INTEGER; t: ARRAY 64 OF CHAR; k: S.ADDRESS;
+		VAR p: ARRAY 512 OF SHORTCHAR; head: ARRAY 64 OF SHORTCHAR; dw, dh: ARRAY 12 OF CHAR; fd, r: INTEGER; t: ARRAY 512 OF CHAR; lbl: ARRAY 4096 OF SHORTCHAR; k: S.ADDRESS;
 	BEGIN
 		p := SHORT(path$);
 		fd := Libc.open(p, Libc.O_WRONLY + Libc.O_CREAT + Libc.O_TRUNC, {7, 8});
@@ -164,6 +185,14 @@ MODULE Obx_devCitySnap;
 		Strings.IntToString(cw, dw); Strings.IntToString(ch, dh); t := "P6 " + dw + " " + dh + " 255" + 0AX; head := SHORT(t$);
 		Put(fd, head, LEN(head$));
 		k := Libc.write(fd, S.ADR(buf[0]), cw * ch * 3);
+		r := Libc.close(fd);
+		(* подписи кадра рядом: <имя>.lab *)
+		t := path$; t[LEN(t$) - 3] := "l"; t[LEN(t$) - 2] := "a"; t[LEN(t$) - 1] := "b";
+		p := SHORT(t$);
+		fd := Libc.open(p, Libc.O_WRONLY + Libc.O_CREAT + Libc.O_TRUNC, {7, 8});
+		IF fd < 0 THEN RETURN END;
+		lbl := SHORT(lab$);
+		k := Libc.write(fd, S.ADR(lbl[0]), LEN(lbl$));
 		r := Libc.close(fd)
 	END WriteFile;
 
@@ -178,7 +207,7 @@ MODULE Obx_devCitySnap;
 		total := GetInt("TOTAL", 120); hourOfDay := GetInt("HOUR", 13);
 		cases := GetInt("CASES", side * side * pd DIV 400);
 		cw := GetInt("SIZE", 800); IF cw > maxW THEN cw := maxW END;
-		ch := cw + cw DIV 20 + cw * 45 DIV 100 + cw DIV 25 + cw DIV 14; IF ch > maxH THEN ch := maxH END;
+		Geometry;
 		ObxCity.Init(side, pd, sd, cases, 2, total, res); ASSERT(res = 0, 100);
 		n := ObxCity.Run(0);
 		i := 0; t1 := Services.Ticks();
@@ -190,7 +219,7 @@ MODULE Obx_devCitySnap;
 			IF (t0 >= ObxCity.now) & (t0 < total * 24) THEN
 				n := ObxCity.Run(t0);
 				ObxCity.Counts(s, e, inf, r);
-				Draw(t0, ObxCity.pop);
+				Draw(t0, ObxCity.pop, e + inf);
 				Strings.IntToString(a, ds); path := dir + "/" + name + "-" + ds + ".ppm";
 				WriteFile(path);
 				Console.WriteStr(path); Console.WriteStr("  S "); Strings.IntToString(s, ds); Console.WriteStr(ds);
@@ -206,16 +235,5 @@ BEGIN
 	colors[0, 0] := 70; colors[0, 1] := 210; colors[0, 2] := 110;
 	colors[1, 0] := 255; colors[1, 1] := 200; colors[1, 2] := 60;
 	colors[2, 0] := 255; colors[2, 1] := 70; colors[2, 2] := 70;
-	colors[3, 0] := 90; colors[3, 1] := 150; colors[3, 2] := 255;
-	(* цифры 0..9, 3 x 5 *)
-	digits[0, 0] := 7; digits[0, 1] := 5; digits[0, 2] := 5; digits[0, 3] := 5; digits[0, 4] := 7;
-	digits[1, 0] := 2; digits[1, 1] := 6; digits[1, 2] := 2; digits[1, 3] := 2; digits[1, 4] := 7;
-	digits[2, 0] := 7; digits[2, 1] := 1; digits[2, 2] := 7; digits[2, 3] := 4; digits[2, 4] := 7;
-	digits[3, 0] := 7; digits[3, 1] := 1; digits[3, 2] := 7; digits[3, 3] := 1; digits[3, 4] := 7;
-	digits[4, 0] := 5; digits[4, 1] := 5; digits[4, 2] := 7; digits[4, 3] := 1; digits[4, 4] := 1;
-	digits[5, 0] := 7; digits[5, 1] := 4; digits[5, 2] := 7; digits[5, 3] := 1; digits[5, 4] := 7;
-	digits[6, 0] := 7; digits[6, 1] := 4; digits[6, 2] := 7; digits[6, 3] := 5; digits[6, 4] := 7;
-	digits[7, 0] := 7; digits[7, 1] := 1; digits[7, 2] := 1; digits[7, 3] := 1; digits[7, 4] := 1;
-	digits[8, 0] := 7; digits[8, 1] := 5; digits[8, 2] := 7; digits[8, 3] := 5; digits[8, 4] := 7;
-	digits[9, 0] := 7; digits[9, 1] := 5; digits[9, 2] := 7; digits[9, 3] := 1; digits[9, 4] := 7
+	colors[3, 0] := 90; colors[3, 1] := 150; colors[3, 2] := 255
 END Obx_devCitySnap.

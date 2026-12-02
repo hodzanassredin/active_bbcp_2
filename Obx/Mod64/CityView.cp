@@ -2,12 +2,14 @@ MODULE ObxCityView;
 (** Окно «Город и эпидемия»: мир ObxCity (виртуальные акторы — жители, места,
 	районы) считается в процессе окна, раз в кадр окно рисует карту районов и
 	кривую S, E, I, R внизу. Район закрашен тем краснее, чем больше доля
-	заболевших (E + I + R) среди его жителей; точки — выборка жителей там, где
+	болеющих сейчас (E + I) среди его жителей: красный при 30 % и больше, к концу
+	вспышки район снова тёмный; точки — выборка жителей там, где
 	они сейчас: днём они стягиваются в районы работы и школ, ночью возвращаются
 	домой; цвет точки — состояние (зелёный S, жёлтый E, красный I, синий R).
 	На кадр уходит не больше 25 мс счёта (столько модельных часов, сколько
-	успеет); в строке состояния — сутки и час, число заразных и закрыты ли
-	школы и работы.
+	успеет); сверху — сутки и час, число жителей и болеющих сейчас, закрыты ли
+	школы и работы, и легенда цветов S, E, I, R; под картой — подпись цвета
+	района, у осей графика — «сутки» и «% жителей».
 
 	Команды:
 		ObxCityView.Start	город 8 x 8 районов по 312 жителей, зерно 2, 120 суток;
@@ -26,6 +28,7 @@ MODULE ObxCityView;
 		budgetMs = 25;	(* счёта на кадр *)
 		frameMs = 15;	(* пауза между кадрами *)
 		maxDots = 6000;	(* точек жителей на карте *)
+		heatMax = 300;	(* доля болеющих сейчас в тысячных, при которой район красный до предела *)
 
 	TYPE
 		View = POINTER TO RECORD (Views.View) END;
@@ -42,31 +45,32 @@ MODULE ObxCityView;
 		color: ARRAY 4 OF Ports.Color;
 
 	PROCEDURE Heat (share: INTEGER): Ports.Color;
-	(* Цвет района по доле заболевших в тысячных: от тёмно-синего к насыщенному красному. *)
+	(* Цвет района по доле болеющих сейчас (E + I) в тысячных: от тёмно-синего при нуле
+		к насыщенному красному при heatMax и выше. *)
 		VAR t: INTEGER;
 	BEGIN
-		t := share; IF t > 800 THEN t := 800 END;
-		RETURN Ports.RGBColor(24 + t * 170 DIV 800, 30 + t * 8 DIV 800, 48 - t * 20 DIV 800)
+		t := share; IF t > heatMax THEN t := heatMax END;
+		RETURN Ports.RGBColor(24 + t * 196 DIV heatMax, 30 + t * 8 DIV heatMax, 48 - t * 20 DIV heatMax)
 	END Heat;
 
 	PROCEDURE (v: View) Restore* (f: Views.Frame; l, t, r, b: INTEGER);
 		VAR w, h, u, statusH, chartH, mapSide, ox, oy, cell, gap, dot, d, i, step, x, y, k, s, e, inf, rr, share,
-			cx0, cx1, cy0, cy1, n, px, py, day, tick: INTEGER;
+			cx0, cx1, cy0, cy1, n, px, py, day, tick, sq, rowH, bx, bw, bh: INTEGER;
 			line, num: ARRAY 160 OF CHAR; font: Fonts.Font;
 	BEGIN
 		v.context.GetSize(w, h);
-		u := Ports.mm; statusH := 8 * u; font := Fonts.dir.Default();
+		u := Ports.mm; rowH := 6 * u; statusH := 3 * rowH + 2 * u; font := Fonts.dir.Default();
 		IF w > 1000 * u THEN w := 1000 * u END;	(* до первой подгонки окно может быть огромным *)
 		IF h > 1000 * u THEN h := 1000 * u END;
 		f.DrawRect(0, 0, w, h, Ports.fill, Ports.RGBColor(12, 14, 22));
 		IF (ObxCity.now >= 0) & (w > 60 * u) & (h > 90 * u) THEN
 			chartH := h * 40 DIV 100;
-			mapSide := h - statusH - chartH - 2 * u; IF mapSide > w THEN mapSide := w END;
+			mapSide := h - statusH - chartH - 8 * u; IF mapSide > w THEN mapSide := w END;
 			ox := (w - mapSide) DIV 2; oy := statusH;
 			cell := mapSide DIV side; gap := Ports.point; dot := 2 * Ports.point;
-			FOR d := 0 TO ObxCity.nd - 1 DO	(* район: цвет по доле заболевших *)
+			FOR d := 0 TO ObxCity.nd - 1 DO	(* район: цвет по доле болеющих сейчас *)
 				ObxCity.DistCounts(d, s, e, inf, rr);
-				share := (e + inf + rr) * 1000 DIV ObxCity.pd;
+				share := (e + inf) * 1000 DIV ObxCity.pd;
 				x := ox + d MOD side * cell; y := oy + d DIV side * cell;
 				f.DrawRect(x + gap, y + gap, x + cell - gap, y + cell - gap, Ports.fill, Heat(share))
 			END;
@@ -79,7 +83,17 @@ MODULE ObxCityView;
 				f.DrawRect(x, y, x + dot, y + dot, Ports.fill, color[ObxCity.shownState[i]]);
 				INC(i, step)
 			END;
-			cx0 := 8 * u; cx1 := w - 4 * u; cy0 := oy + mapSide + 6 * u; cy1 := h - 6 * u;
+			cx0 := 8 * u; cx1 := w - 4 * u; sq := 3 * u;	(* подпись цвета карты: градиент от 0 до heatMax *)
+			y := oy + mapSide + 5 * u;
+			f.DrawString(3 * u, y, Ports.RGBColor(210, 218, 232), "район: доля болеющих сейчас", font);
+			bx := w * 11 DIV 20; bw := w DIV 5; bh := 3 * u;
+			FOR i := 0 TO 39 DO	(* 40 полос: единицы Ports мелкие, по одной на точку не рисуем *)
+				f.DrawRect(bx + i * bw DIV 40, y - bh, bx + (i + 1) * bw DIV 40, y, Ports.fill, Heat(i * heatMax DIV 39))
+			END;
+			f.DrawString(bx - 8 * u, y, Ports.RGBColor(160, 170, 190), "0%", font);
+			Strings.IntToString(heatMax DIV 10, num); num := num + "% и больше";
+			f.DrawString(bx + bw + u, y, Ports.RGBColor(160, 170, 190), num, font);
+			cy0 := oy + mapSide + 14 * u; cy1 := h - 6 * u;
 			f.DrawRect(cx0, cy0, cx1, cy1, Ports.fill, Ports.RGBColor(20, 24, 36));
 			f.DrawRect(cx0, cy0, cx1, cy1, 0, Ports.RGBColor(90, 100, 120));
 			n := days * 24 - 1;
@@ -88,6 +102,8 @@ MODULE ObxCityView;
 				f.DrawLine(x, cy0, x, cy1, 0, Ports.RGBColor(50, 56, 72));
 				Strings.IntToString(day, num); f.DrawString(x - u, cy1 + 4 * u, Ports.RGBColor(160, 170, 190), num, font)
 			END;
+			f.DrawString(u, cy0 - 2 * u, Ports.RGBColor(210, 218, 232), "% жителей", font);
+			f.DrawString(u, cy1 + 4 * u, Ports.RGBColor(210, 218, 232), "сутки", font);
 			FOR tick := 0 TO 2 DO
 				y := cy1 - tick * (cy1 - cy0) DIV 2;
 				f.DrawLine(cx0, y, cx1, y, 0, Ports.RGBColor(50, 56, 72));
@@ -110,11 +126,22 @@ MODULE ObxCityView;
 			END;
 			line := "сутки "; Strings.IntToString(hour DIV 24, num); line := line + num;
 			line := line + ", час "; Strings.IntToString(hour MOD 24, num); line := line + num;
-			line := line + ", жителей "; Strings.IntToString(total, num); line := line + num;
-			line := line + ", болеют (E+I) "; Strings.IntToString(infected, num); line := line + num;
+			line := line + "  |  жителей "; Strings.IntToString(total, num); line := line + num;
+			line := line + "  |  болеют сейчас (E+I): "; Strings.IntToString(infected, num); line := line + num;
 			IF ObxCity.kSchool IN ObxCity.closed THEN line := line + "; школы закрыты" END;
 			IF ObxCity.kWork IN ObxCity.closed THEN line := line + "; работы закрыты" END;
-			f.DrawString(3 * u, 6 * u, Ports.white, line, font)
+			f.DrawString(3 * u, rowH, Ports.white, line, font);
+			FOR k := 0 TO 3 DO	(* легенда: цвет точек и кривых *)
+				x := 3 * u + k MOD 2 * (w DIV 2); y := (2 + k DIV 2) * rowH;
+				f.DrawRect(x, y - sq, x + sq, y, Ports.fill, color[k]);
+				CASE k OF
+					0: line := "здоров (S)"
+				| 1: line := "заражён, ещё не заразен (E)"
+				| 2: line := "болен, заразен (I)"
+				| 3: line := "переболел (R)"
+				END;
+				f.DrawString(x + sq + u, y, Ports.RGBColor(210, 218, 232), line, font)
+			END
 		END;
 		INC(frames)
 	END Restore;

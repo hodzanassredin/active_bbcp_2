@@ -9,15 +9,27 @@ of the guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of
 `ActorVGrain`, `ActorVRemind` and `ActorVWindow` are not agreed and may change.
 
 This is a city of 8 x 8 districts and 19 968 residents (command `tools/city-snap.sh`, seed 2, eight
-infected in one district, hour 13): the district map is the redder the larger the share of the ill,
-the dots are residents where they are now (by day they are drawn to the districts of work and
-school), the S, E, I, R curve is at the bottom. After 20 days the outbreak spreads around the
-source, around day 45 the curve of the infectious is near its peak (about day 48), by day 75 the
-disease is over and about nine of ten residents have recovered.
+infected in one district, hour 13). After 20 days the outbreak spreads around the source, around day 45
+the curve of the infectious is near its peak, by day 75 the disease is over and about
+nine of ten residents have recovered, by day 100 the map is dark again.
+
+**How to read the picture.** Each person in the model is in one of four states (the SEIR model):
+healthy and able to fall ill (S, green), infected but not yet infectious (E, yellow), ill and
+infectious (I, red), recovered and no longer able to be infected (R, blue). The curve at the bottom
+shows the percentage of residents in each state on each day; the red line is the wave of the disease,
+it rises, peaks and falls. The map at the top: each square is a district, the dots in it are residents
+where they are now (by day they are drawn to workplaces and schools), the colour of a dot is the state.
+The colour of the district itself shows what share of its residents are ill right now (E and I
+together): dark means almost nobody, red means 30 % or more. So the outbreak is seen as coming and going:
+a district darkens, turns red at the peak and turns dark again when the disease is gone, leaving the
+blue dots of the recovered. The line at the top gives the model day and hour, the number of residents
+and how many of them are ill now. The labels in the picture are in Russian: "сутки" are days,
+"% жителей" is the percentage of residents.
 
 ![20 days](../../docs/img/city-20.png)
 ![45 days](../../docs/img/city-45.png)
 ![75 days](../../docs/img/city-75.png)
+![100 days](../../docs/img/city-100.png)
 
 ```
 MODULE ObxCity;
