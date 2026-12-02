@@ -4,7 +4,7 @@ MODULE Gl3dTrafficGui;
 	письмо «Кадр» актору ActorV с таймером After на остаток 16 мс; шаги мира (ObxTraffic) считают акторы в том же исполнителе
 	между кадрами (шаг заказывается из кадра, когда мир затих). Свои действия Services, правки Loop.quantum и таймеры GLib не нужны.
 	Команды (главная нить GUI-процесса; запуск без окна просмотра — tools/test-traffic3d.sh):
-	  Gl3dTrafficGui.Run     — просмотр до Esc или закрытия окна (5000 машин, --CARS);
+	  Gl3dTrafficGui.Run     — просмотр до F10 или закрытия окна (5000 машин, --CARS);
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
@@ -94,7 +94,7 @@ MODULE Gl3dTrafficGui;
 			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
 		END;
-		IF meas THEN View.SetView(FALSE) ELSE Win.Relative(TRUE) END;
+		IF meas THEN View.SetView(FALSE) END;
 		IF kind = NIL THEN
 			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
 			ActorV.RegisterMsg(f, res); ASSERT(res = ActorV.ok, 101)

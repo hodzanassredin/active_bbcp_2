@@ -31,12 +31,14 @@ MODULE ObxTraffic;
 	CONST
 		ok* = 0; noMap* = 1; noMemory* = 2;	(** результаты Init *)
 		dtMs* = 250;	(** шаг модельного времени, мс *)
+		startTod* = 27000;	(** время суток модели на шаге 0, секунды: 07:30 *)
 		carLen = 4500; s0 = 2000; hdwy = 1600;	(* мм; мм; мс *)
 		aMax = 730; bComf = 1670; maxDecel = 9000; redDecel = 6000;	(* мм/с2 *)
 		sqrtAB2 = 2208;	(* 2 sqrt(a b) в мм/с2 *)
-		maxRoute = 160; replanTicks = 240; lookAhead = 250000; stopLine = 1000;
+		maxRoute = 160; replanTicks = 240; replanMeso = 960; lookAhead = 250000; stopLine = 1000;
 		cycleMs = 48000; greenMs = 20000; graceMs = 3000;
 		far = 1000000000;
+		mesoCell = 7500; satTicks = 8; retargetEvery = 8; forceTicks = 480; retryTicks = 4; jCap = 262144;	(* мезо: мм хранилища на машину; такты между машинами на полосе (2 с); период пересмотра зоны; ожидание до насильственного въезда (2 мин); журнал интервалов *)
 		(** порчи (mutations) для проверки тестов *)
 		mutNoBrake* = 0;	(** машина не тормозит: только свободная дорога *)
 		mutNoAdmit* = 1;	(** вход на участок без проверки места *)
@@ -45,11 +47,13 @@ MODULE ObxTraffic;
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
 		Refs = POINTER TO ARRAY OF ActorV.Ref;
+		Longs = POINTER TO ARRAY OF LONGINT;
 
 		Tick = RECORD (ActorV.Msg) n: INTEGER END;	(* часам: начать шаг n *)
 		Snap = RECORD (ActorV.Msg) n: INTEGER END;	(* часам: светофоры обновлены, снимок и Move *)
 		Move = RECORD (ActorV.Msg) n: INTEGER END;	(* машине: шаг n *)
 		Phase = RECORD (ActorV.Msg) ms: INTEGER END;	(* светофору: модельное время *)
+		Sync = RECORD (ActorV.Msg) a: INTEGER END;	(* машине: зона сменила ей модель, перечитать место из общих таблиц *)
 		Birth = RECORD (ActorV.Msg) idx, seed: INTEGER END;	(* машине и светофору: номер при создании *)
 		Trip* = RECORD (ActorV.Msg) from*, to*, depart*: INTEGER END;	(** поездка: перекрёсток, перекрёсток, шаг отправления *)
 
@@ -74,6 +78,13 @@ MODULE ObxTraffic;
 		route: Ints;
 		mapReady: BOOLEAN;
 		gSeed: INTEGER;
+		cMode-: Ints;	(** машины: 0 — точная модель (IDM), 1 — мезо (очередь на участке) **)
+		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
+		eMeso-, mesoN-, mesoCap, lastOut, nextExit, eFlip: Ints;	(** участок: 1 — мезо; машин в очереди; вместимость; запланированный выход; наименьший такт следующего выхода *)
+		mesoOn-, mesoAny: BOOLEAN; fx, fy, zoneR: INTEGER;
+		jCar, jEdge, jIn, jOut: Ints; jN-: INTEGER;	(** журнал интервалов «машина, участок, вошла, вышла» (кольцо jCap записей) **)
+		flips-, converted-, woken-, plans-: INTEGER;	(** смен модели участков; смен модели машин **)
+		sKey: Longs; sIdx: Ints;
 		minGap-: INTEGER;	(** наименьший зазор между машинами за всё время, мм (отрицательный — наезд) *)
 
 	(* --- числа ------------------------------------------------------------------------- *)
@@ -156,13 +167,20 @@ MODULE ObxTraffic;
 		s.edge := -1; s.spd := 0; s.rlen := 0; s.ri := 0; s.tfrom := node;
 		NextTrip(s.idx, node, s.rng, s.tto, delay);
 		s.depart := n + delay;
-		cEdge[s.idx] := -1; cNext[s.idx] := -1; cSpd[s.idx] := 0
+		cEdge[s.idx] := -1; cNext[s.idx] := -1; cSpd[s.idx] := 0; cMode[s.idx] := 0; cWake[s.idx] := s.depart
 	END Park;
+
+	PROCEDURE Tod (tick: INTEGER): INTEGER;
+	(* Время суток модели в секундах: старт в startTod (07:30), шаг dtMs. *)
+	BEGIN
+		RETURN (startTod + tick * dtMs DIV 1000) MOD 86400
+	END Tod;
 
 	PROCEDURE Plan (VAR s: Car; from, now: INTEGER): BOOLEAN;
 	(* Маршрут from -> s.tto в таблице машины по текущим стоимостям участков. FALSE — пути нет (прежний маршрут цел). *)
 		VAR path: ARRAY maxRoute OF INTEGER; i, k: INTEGER;
 	BEGIN
+		Map.SetTime(Tod(now)); INC(plans);
 		k := Map.Route(from, s.tto, path, maxRoute);
 		IF k = 0 THEN RETURN FALSE END;
 		FOR i := 0 TO k - 1 DO route[s.idx * maxRoute + i] := path[i] END;
@@ -180,6 +198,79 @@ MODULE ObxTraffic;
 		cEdge[s.idx] := s.edge; cLane[s.idx] := s.lane; cPos[s.idx] := s.pos; cSpd[s.idx] := s.spd
 	END Publish;
 
+	(* --- мезо: очередь на участке (ADR 0075) ------------------------------------------------- *)
+
+	PROCEDURE Hdw (e: INTEGER): INTEGER;
+	(* Такты между машинами на выходе участка: пропускная способность полосы 0,5 маш/с на полосу. *)
+		VAR h: INTEGER;
+	BEGIN
+		h := satTicks DIV Map.elanes[e]; IF h < 1 THEN h := 1 END;
+		RETURN h
+	END Hdw;
+
+	PROCEDURE MesoSpeed (e, v0f: INTEGER): INTEGER;
+	(* Скорость на участке, мм/с: предел участка с личным коэффициентом, до 20 % предела при полной очереди (линейно по заполнению). *)
+		VAR v, occ: INTEGER;
+	BEGIN
+		v := SHORT(LONG(Map.espeed[e]) * 277 * v0f DIV 1000);
+		occ := SHORT(LONG(mesoN[e]) * 1000 DIV mesoCap[e]); IF occ > 1000 THEN occ := 1000 END;
+		v := SHORT(LONG(v) * (1000 - 8 * occ DIV 10) DIV 1000);
+		IF v < 1000 THEN v := 1000 END;
+		RETURN v
+	END MesoSpeed;
+
+	PROCEDURE Schedule (e, v, rem, n: INTEGER): INTEGER;
+	(* Такт выхода с участка e для машины, которой осталось rem мм при скорости v: не раньше, чем через Hdw после выхода передней. *)
+		VAR tt, t: INTEGER;
+	BEGIN
+		tt := SHORT((LONG(rem) * 1000 + LONG(v) * dtMs - 1) DIV (LONG(v) * dtMs));
+		IF tt < 1 THEN tt := 1 END;
+		t := n + tt;
+		IF t < lastOut[e] + Hdw(e) THEN t := lastOut[e] + Hdw(e) END;
+		lastOut[e] := t;
+		RETURN t
+	END Schedule;
+
+	PROCEDURE MesoPos (i, n: INTEGER): INTEGER;
+	(* Место мезо-машины i в такт n, мм: линейно от места входа к концу участка за время «вошла - выйдет». *)
+		VAR d, k, l: INTEGER;
+	BEGIN
+		l := Lmm(cEdge[i]); d := cOut[i] - cIn[i]; k := n - cIn[i];
+		IF k < 0 THEN k := 0 END;
+		IF (d <= 0) OR (k >= d) THEN RETURN l END;
+		RETURN cP0[i] + SHORT(LONG(l - cP0[i]) * k DIV d)
+	END MesoPos;
+
+	PROCEDURE EnterMeso (VAR s: Car; e, p0, n: INTEGER);
+	(* Машина вошла на участок e в мезо-модели: такт выхода по очереди и скорости, пробуждение на него. s.edge уже равен e. *)
+		VAR i, rem, t: INTEGER;
+	BEGIN
+		i := s.idx; rem := Lmm(e) - p0;
+		t := Schedule(e, MesoSpeed(e, s.v0f), rem, n);
+		cMode[i] := 1; cIn[i] := n; cOut[i] := t; cP0[i] := p0; cWake[i] := t; INC(mesoN[e]);
+		s.lane := laneBase[e] + i MOD Map.elanes[e]; s.pos := p0;
+		s.spd := SHORT(LONG(rem) * 1000 DIV (LONG(t - n) * dtMs));
+		Publish(s); cNext[i] := -1
+	END EnterMeso;
+
+	PROCEDURE AdmitAny (e, over: INTEGER; OUT lane: INTEGER): BOOLEAN;
+	(* Вход на участок любой модели: мезо — пока очередь не заполнила хранилище, точная — место за хвостом. *)
+	BEGIN
+		IF eMeso[e] = 1 THEN lane := laneBase[e]; RETURN mesoN[e] < mesoCap[e] END;
+		RETURN Admit(e, over, lane)
+	END AdmitAny;
+
+	PROCEDURE GreenIn (node, group, n: INTEGER): INTEGER;
+	(* Через сколько тактов для подходов group на перекрёстке node зелёный (0 — зелёный в такт n); те же фазы, что у актора светофора. *)
+		VAR t, rel, gs: INTEGER;
+	BEGIN
+		t := (n * dtMs + lightOff[node]) MOD cycleMs;
+		IF group = 0 THEN gs := 0 ELSE gs := cycleMs DIV 2 END;
+		rel := (t - gs + cycleMs) MOD cycleMs;
+		IF rel < greenMs THEN RETURN 0 END;
+		RETURN (cycleMs - rel + dtMs - 1) DIV dtMs
+	END GreenIn;
+
 	PROCEDURE Depart (VAR s: Car; n: INTEGER);
 	(* Срок поездки наступил: маршрут и въезд на первый участок, если есть место. *)
 		VAR e, lane: INTEGER;
@@ -188,11 +279,27 @@ MODULE ObxTraffic;
 			IF ~Plan(s, s.tfrom, n) THEN Park(s, s.tfrom, n); RETURN END
 		END;
 		e := route[s.idx * maxRoute];
-		IF Admit(e, 0, lane) THEN
+		IF eMeso[e] = 1 THEN
+			IF mesoN[e] < mesoCap[e] THEN s.edge := e; s.ri := 0; s.enter := n; INC(onRoad); EnterMeso(s, e, 0, n)
+			ELSE cWake[s.idx] := n + retryTicks
+			END
+		ELSIF Admit(e, 0, lane) THEN
 			s.edge := e; s.lane := lane; s.pos := 0; s.spd := 0; s.ri := 0; s.enter := n; tail[lane] := 0;
-			SetNext(s); Publish(s); INC(onRoad)
+			SetNext(s); Publish(s); INC(onRoad); cWake[s.idx] := 0
+		ELSE cWake[s.idx] := n + 1
 		END
 	END Depart;
+
+	PROCEDURE Journal (car, e, tIn, tOut: INTEGER);
+	BEGIN
+		jCar[jN MOD jCap] := car; jEdge[jN MOD jCap] := e; jIn[jN MOD jCap] := tIn; jOut[jN MOD jCap] := tOut; INC(jN)
+	END Journal;
+
+	PROCEDURE JournalAt* (k: INTEGER; OUT car, edge, tIn, tOut: INTEGER);
+	(** Запись журнала k (от 0; живы последние jCap). Машина car была на участке edge с такта tIn по tOut. **)
+	BEGIN
+		car := jCar[k MOD jCap]; edge := jEdge[k MOD jCap]; tIn := jIn[k MOD jCap]; tOut := jOut[k MOD jCap]
+	END JournalAt;
 
 	PROCEDURE Leave (VAR s: Car; n: INTEGER);
 	(* Участок пройден до конца: выборка времени проезда в стоимость участка (скользящее среднее). *)
@@ -202,7 +309,9 @@ MODULE ObxTraffic;
 		free := Map.elen[s.edge] * 36 DIV Map.espeed[s.edge] + 1;
 		IF sample < free THEN sample := free END;
 		old := Map.cost[s.edge];
-		Map.SetCost(s.edge, (old * 15 + sample) DIV 16)
+		Map.SetCost(s.edge, (old * 15 + sample) DIV 16);
+		Map.Observe(s.edge, Map.WindowOf(Tod(n)), sample);
+		Journal(s.idx, s.edge, s.enter, n)
 	END Leave;
 
 	PROCEDURE RedAge (node, group, n: INTEGER): INTEGER;
@@ -246,14 +355,17 @@ MODULE ObxTraffic;
 			ne := route[s.idx * maxRoute + s.ri + 1];
 			IF (Map.sig[node] = 1) & (RedAge(node, egrp[s.edge], n) >= graceMs) & ~(mutNoLight IN mutations) THEN
 				SetNext(s); s.pos := Lmm(s.edge) - 1; s.spd := 0	(* красный дольше жёлтого: у стоп-линии, даже если не успела остановиться раньше *)
-			ELSIF Admit(ne, over, lane) THEN
+			ELSIF AdmitAny(ne, over, lane) THEN
 				Leave(s, n);
 				IF Map.sig[node] = 1 THEN
 					INC(crossings); IF RedAge(node, egrp[s.edge], n) >= graceMs THEN INC(redRuns) END
 				END;
 				INC(s.ri); s.edge := ne; s.lane := lane; s.pos := over; s.enter := n;
-				IF over < tail[lane] THEN tail[lane] := over END;
-				SetNext(s)
+				IF eMeso[ne] = 1 THEN EnterMeso(s, ne, over, n)
+				ELSE
+					IF over < tail[lane] THEN tail[lane] := over END;
+					SetNext(s)
+				END
 			ELSE
 				SetNext(s);
 				s.pos := Lmm(s.edge) - 1; s.spd := 0
@@ -262,20 +374,59 @@ MODULE ObxTraffic;
 		Publish(s)
 	END Drive;
 
+	PROCEDURE MesoStep (VAR s: Car; n: INTEGER);
+	(* Мезо-машина дошла до конца участка (такт выхода): светофор по фазе, поток (Hdw), хранилище следующего участка; затем выход. *)
+		VAR i, e, ne, node, lane, w: INTEGER;
+	BEGIN
+		i := s.idx; e := s.edge;
+		IF n < cOut[i] THEN cWake[i] := cOut[i]; RETURN END;
+		node := Map.eto[e];
+		IF s.ri + 1 >= s.rlen THEN
+			IF node = s.tto THEN Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; INC(trips); DEC(onRoad); Park(s, node, n); RETURN END;
+			IF ~Plan(s, node, n) THEN Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; DEC(onRoad); Park(s, node, n); RETURN END;
+			s.ri := -1
+		ELSIF n - s.planned >= replanMeso THEN
+			IF Plan(s, node, n) THEN s.ri := -1 END
+		END;
+		ne := route[i * maxRoute + s.ri + 1];
+		IF Map.sig[node] = 1 THEN
+			w := GreenIn(node, egrp[e], n);
+			IF w > 0 THEN cWake[i] := n + w; RETURN END
+		END;
+		IF n < nextExit[e] THEN cWake[i] := nextExit[e]; RETURN END;
+		IF eMeso[ne] = 1 THEN
+			IF (mesoN[ne] >= mesoCap[ne]) & (n - cOut[i] < forceTicks) THEN cWake[i] := n + retryTicks; RETURN END
+		ELSIF ~Admit(ne, 0, lane) THEN cWake[i] := n + retryTicks; RETURN
+		END;
+		Leave(s, n); DEC(mesoN[e]); cMode[i] := 0; nextExit[e] := n + Hdw(e);
+		IF Map.sig[node] = 1 THEN INC(crossings) END;
+		INC(s.ri); s.edge := ne; s.enter := n;
+		IF eMeso[ne] = 1 THEN EnterMeso(s, ne, 0, n)
+		ELSE
+			s.lane := lane; s.pos := 0; s.spd := MesoSpeed(ne, s.v0f); IF s.spd > 8000 THEN s.spd := 8000 END;
+			IF tail[lane] > 0 THEN tail[lane] := 0 END;
+			cWake[i] := 0; SetNext(s); Publish(s)
+		END
+	END MesoStep;
+
 	PROCEDURE (VAR s: Car) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Move DO
-			IF s.edge >= 0 THEN Drive(s, m.n)
+			IF s.edge >= 0 THEN
+				IF cMode[s.idx] = 1 THEN MesoStep(s, m.n) ELSE Drive(s, m.n) END
 			ELSIF m.n >= s.depart THEN Depart(s, m.n)
 			END
+		| m: Sync DO
+			s.lane := cLane[s.idx]; s.pos := cPos[s.idx]; s.spd := cSpd[s.idx];
+			IF cMode[s.idx] = 0 THEN SetNext(s) ELSE cNext[s.idx] := -1 END
 		| m: Birth DO
 			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.v0f := 850 + Rand(s.rng, 251);
 			s.tfrom := Rand(s.rng, Map.nn); s.rlen := 0;
 			NextTrip(s.idx, s.tfrom, s.rng, s.tto, s.depart);
 			s.depart := Rand(s.rng, 240) + s.depart DIV 8;
-			cEdge[s.idx] := -1; cNext[s.idx] := -1
+			cEdge[s.idx] := -1; cNext[s.idx] := -1; cMode[s.idx] := 0; cWake[s.idx] := s.depart
 		| m: Trip DO	(* поездка извне: перекрёсток отправления, цель и срок *)
-			IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0 END
+			IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; cWake[s.idx] := m.depart END
 		ELSE
 		END
 	END Receive;
@@ -309,15 +460,17 @@ MODULE ObxTraffic;
 		onRoad := 0;
 		FOR i := 0 TO nc - 1 DO
 			IF cEdge[i] >= 0 THEN
-				l := cLane[i];
-				INC(laneStart[l + 1]); INC(eN[cEdge[i]]); INC(eV[cEdge[i]], cSpd[i]); INC(onRoad);
-				IF cPos[i] < tail[l] THEN tail[l] := cPos[i]; tailSpd[l] := cSpd[i] END
+				INC(eN[cEdge[i]]); INC(eV[cEdge[i]], cSpd[i]); INC(onRoad);
+				IF cMode[i] = 0 THEN
+					l := cLane[i]; INC(laneStart[l + 1]);
+					IF cPos[i] < tail[l] THEN tail[l] := cPos[i]; tailSpd[l] := cSpd[i] END
+				END
 			END
 		END;
 		FOR l := 1 TO nLanes DO INC(laneStart[l], laneStart[l - 1]) END;
 		FOR l := 0 TO nLanes - 1 DO laneFill[l] := laneStart[l] END;
 		FOR i := 0 TO nc - 1 DO
-			IF cEdge[i] >= 0 THEN l := cLane[i]; order[laneFill[l]] := i; INC(laneFill[l]) END
+			IF (cEdge[i] >= 0) & (cMode[i] = 0) THEN l := cLane[i]; order[laneFill[l]] := i; INC(laneFill[l]) END
 		END;
 		FOR l := 0 TO nLanes - 1 DO	(* внутри полосы — по месту, по возрастанию (вставками) *)
 			a := laneStart[l]; b := laneStart[l + 1];
@@ -355,6 +508,111 @@ MODULE ObxTraffic;
 		END
 	END Snapshot;
 
+	(* --- зона точной модели: смена модели участков и машин ----------------------------------- *)
+
+	PROCEDURE Less (a, b: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN (sKey[a] < sKey[b]) OR ((sKey[a] = sKey[b]) & (sIdx[a] < sIdx[b]))
+	END Less;
+
+	PROCEDURE Swap (a, b: INTEGER);
+		VAR k: LONGINT; x: INTEGER;
+	BEGIN
+		k := sKey[a]; sKey[a] := sKey[b]; sKey[b] := k; x := sIdx[a]; sIdx[a] := sIdx[b]; sIdx[b] := x
+	END Swap;
+
+	PROCEDURE Sift (lo, hi: INTEGER);
+		VAR r, c: INTEGER;
+	BEGIN
+		r := lo;
+		LOOP
+			c := 2 * r + 1; IF c >= hi THEN EXIT END;
+			IF (c + 1 < hi) & Less(c, c + 1) THEN INC(c) END;
+			IF Less(r, c) THEN Swap(r, c); r := c ELSE EXIT END
+		END
+	END Sift;
+
+	PROCEDURE SortKeys (n: INTEGER);
+	(* Пирамидальная сортировка пар (ключ, номер машины) по возрастанию: порядок не зависит от входа. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := n DIV 2 - 1 TO 0 BY -1 DO Sift(i, n) END;
+		FOR i := n - 1 TO 1 BY -1 DO Swap(0, i); Sift(0, i) END
+	END SortKeys;
+
+	PROCEDURE Dist2 (e: INTEGER): LONGINT;
+	(* Квадрат расстояния от центра зоны до ближайшей из трёх точек участка (начало, середина, конец), м2. *)
+		VAR a, b, mx, my, dx, dy: INTEGER; d, r: LONGINT;
+	BEGIN
+		a := Map.nx[Map.efrom[e]]; b := Map.ny[Map.efrom[e]];
+		dx := a - fx; dy := b - fy; d := LONG(dx) * dx + LONG(dy) * dy;
+		mx := (a + Map.nx[Map.eto[e]]) DIV 2; my := (b + Map.ny[Map.eto[e]]) DIV 2;
+		dx := mx - fx; dy := my - fy; r := LONG(dx) * dx + LONG(dy) * dy; IF r < d THEN d := r END;
+		dx := Map.nx[Map.eto[e]] - fx; dy := Map.ny[Map.eto[e]] - fy; r := LONG(dx) * dx + LONG(dy) * dy; IF r < d THEN d := r END;
+		RETURN d
+	END Dist2;
+
+	PROCEDURE Retarget (n: INTEGER);
+	(* Участки в круге zoneR вокруг (fx, fy) — точные, дальше 1,25 zoneR — мезо (гистерезис, чтобы граница не дрожала).
+		Машины сменивших модель участков переводятся без скачка: из мезо — от головы очереди, каждой место по её времени
+		(ближе чем на длину машины с зазором к передней не ставится); в мезо — с их места и скорости, выход не раньше, чем
+		через Hdw после передней. Машине уходит письмо Sync. *)
+		VAR e, i, k, m, c, nm, cur, rank, l, lanes, p, v, rem, t, cnt: INTEGER; ri2, ro2: LONGINT; ok: BOOLEAN;
+			lastP: ARRAY 16 OF INTEGER; sy: Sync;
+	BEGIN
+		ri2 := LONG(zoneR) * zoneR; ro2 := ri2 * 25 DIV 16;
+		m := 0; c := 0;
+		FOR e := 0 TO Map.ne - 1 DO
+			eFlip[e] := 0;
+			IF ~mesoOn THEN nm := 0
+			ELSIF eMeso[e] = 1 THEN IF Dist2(e) < ri2 THEN nm := 0 ELSE nm := 1 END
+			ELSE IF Dist2(e) > ro2 THEN nm := 1 ELSE nm := 0 END
+			END;
+			IF nm # eMeso[e] THEN eFlip[e] := 1 + nm; eMeso[e] := nm; INC(m) END;
+			IF nm = 1 THEN INC(c) END
+		END;
+		mesoAny := c > 0;
+		IF m = 0 THEN RETURN END;
+		INC(flips, m);
+		cnt := 0;
+		FOR i := 0 TO nc - 1 DO
+			IF cEdge[i] >= 0 THEN
+				e := cEdge[i];
+				IF ((eFlip[e] = 1) & (cMode[i] = 1)) OR ((eFlip[e] = 2) & (cMode[i] = 0)) THEN
+					IF cMode[i] = 1 THEN p := MesoPos(i, n) ELSE p := cPos[i] END;
+					sKey[cnt] := LONG(e) * 1073741824 + (1073741823 - p); sIdx[cnt] := i; INC(cnt)
+				END
+			END
+		END;
+		SortKeys(cnt);
+		cur := -1; rank := 0;
+		FOR k := 0 TO cnt - 1 DO
+			i := sIdx[k]; e := cEdge[i];
+			IF e # cur THEN
+				cur := e; rank := 0;
+				FOR l := 0 TO 15 DO lastP[l] := far END
+			END;
+			lanes := Map.elanes[e]; IF lanes > 16 THEN lanes := 16 END;
+			l := rank MOD lanes; INC(rank);
+			IF eMeso[e] = 0 THEN	(* в точную: от головы, место по времени, не теснее длины машины с зазором *)
+				p := SHORT(sKey[k] MOD 1073741824); p := 1073741823 - p;
+				IF p > lastP[l] - (carLen + s0) THEN p := lastP[l] - (carLen + s0) END;
+				IF p < 0 THEN p := 0 END;
+				IF p > Lmm(e) - 1 THEN p := Lmm(e) - 1 END;
+				lastP[l] := p;
+				cLane[i] := laneBase[e] + l; cPos[i] := p; cMode[i] := 0; cWake[i] := 0; DEC(mesoN[e])
+			ELSE	(* в мезо: с места и скорости *)
+				p := cPos[i]; rem := Lmm(e) - p;
+				v := MesoSpeed(e, 1000); IF cSpd[i] > v THEN v := cSpd[i] END;
+				t := Schedule(e, v, rem, n);
+				cMode[i] := 1; cIn[i] := n; cOut[i] := t; cP0[i] := p; cWake[i] := t; INC(mesoN[e]);
+				cSpd[i] := SHORT(LONG(rem) * 1000 DIV (LONG(t - n) * dtMs))
+			END;
+			INC(converted);
+			ok := ActorV.Tell(carRef[i], sy); ASSERT(ok, 103)
+		END
+	END Retarget;
+
 	PROCEDURE (VAR s: Clock) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR i: INTEGER; ph: Phase; sn: Snap; mv: Move; ok: BOOLEAN;
 	BEGIN
@@ -363,9 +621,12 @@ MODULE ObxTraffic;
 			FOR i := 0 TO nl - 1 DO ok := ActorV.Tell(lightRef[i], ph); ASSERT(ok, 100) END;
 			sn.n := m.n; ok := ActorV.Tell(self, sn); ASSERT(ok, 101)
 		| m: Snap DO
+			IF (m.n MOD retargetEvery = 0) & (mesoOn OR mesoAny) THEN Retarget(m.n) END;
 			Snapshot;
 			mv.n := m.n;
-			FOR i := 0 TO nc - 1 DO ok := ActorV.Tell(carRef[i], mv); ASSERT(ok, 102) END;
+			FOR i := 0 TO nc - 1 DO
+				IF cWake[i] <= m.n THEN INC(woken); ok := ActorV.Tell(carRef[i], mv); ASSERT(ok, 102) END
+			END;
 			tick := m.n
 		ELSE
 		END
@@ -377,7 +638,7 @@ MODULE ObxTraffic;
 	(** Мир: граф (Obx/Rsrc/Traffic/kaluga.tmap), cars машин в гаражах у случайных перекрёстков, светофоры, часы.
 		Пост: res = ok; шагов сделано 0. *)
 		VAR e, i, l, n, k, sd, dx, dy, px, py: INTEGER; ok: BOOLEAN; car: Car; lt: Light; clk: Clock;
-			b: Birth; tk: Tick; sn: Snap; mv: Move; ph: Phase; trip: Trip; none: ActorV.Ref;
+			b: Birth; tk: Tick; sn: Snap; mv: Move; ph: Phase; trip: Trip; sy: Sync; none: ActorV.Ref;
 	BEGIN
 		res := 0;
 		IF ~mapReady THEN
@@ -392,9 +653,10 @@ MODULE ObxTraffic;
 			ActorV.RegisterMsg(sn, res); ASSERT(res = ActorV.ok, 105);
 			ActorV.RegisterMsg(mv, res); ASSERT(res = ActorV.ok, 106);
 			ActorV.RegisterMsg(ph, res); ASSERT(res = ActorV.ok, 107);
-			ActorV.RegisterMsg(trip, res); ASSERT(res = ActorV.ok, 108)
+			ActorV.RegisterMsg(trip, res); ASSERT(res = ActorV.ok, 108);
+			ActorV.RegisterMsg(sy, res); ASSERT(res = ActorV.ok, 109)
 		END;
-		res := 0;
+		res := 0; Map.ResetProfile; Map.useProfile := FALSE;
 		FOR i := 0 TO Map.ne - 1 DO Map.SetCost(i, Map.elen[i] * 36 DIV Map.espeed[i] + 1) END;
 		NEW(laneBase, Map.ne); NEW(egrp, Map.ne); NEW(eN, Map.ne); NEW(eV, Map.ne);
 		nLanes := 0;
@@ -407,11 +669,17 @@ MODULE ObxTraffic;
 			IF dx < 0 THEN dx := -dx END; IF dy < 0 THEN dy := -dy END;
 			IF dx >= dy THEN egrp[e] := 0 ELSE egrp[e] := 1 END
 		END;
+		NEW(eMeso, Map.ne); NEW(mesoN, Map.ne); NEW(mesoCap, Map.ne); NEW(lastOut, Map.ne); NEW(nextExit, Map.ne); NEW(eFlip, Map.ne);
+		FOR e := 0 TO Map.ne - 1 DO
+			mesoCap[e] := SHORT(LONG(Lmm(e)) * Map.elanes[e] DIV mesoCell); IF mesoCap[e] < 2 THEN mesoCap[e] := 2 END
+		END;
+		mesoOn := FALSE; mesoAny := FALSE; fx := 0; fy := 0; zoneR := 1500; jN := 0; flips := 0; converted := 0; woken := 0; plans := 0;
+		IF jCar = NIL THEN NEW(jCar, jCap); NEW(jEdge, jCap); NEW(jIn, jCap); NEW(jOut, jCap) END;
 		NEW(laneStart, nLanes + 1); NEW(laneFill, nLanes + 1); NEW(tail, nLanes); NEW(tailSpd, nLanes);
 		nc := cars; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
 		NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
 		NEW(lGap, nc); NEW(lSpd, nc); NEW(lFlag, nc); NEW(order, nc); NEW(route, nc * maxRoute);
-		NEW(carRef, nc);
+		NEW(carRef, nc); NEW(cMode, nc); NEW(cWake, nc); NEW(cP0, nc); NEW(cIn, nc); NEW(cOut, nc); NEW(sKey, nc); NEW(sIdx, nc);
 		nl := 0;
 		FOR i := 0 TO Map.nn - 1 DO IF Map.sig[i] = 1 THEN INC(nl) END END;
 		NEW(lightRef, nl); NEW(lightNode, nl); NEW(lightG, Map.nn); NEW(lightOff, Map.nn);
@@ -434,6 +702,36 @@ MODULE ObxTraffic;
 		ActorV.Attach;
 		n := ActorV.Run(-1)
 	END Init;
+
+	PROCEDURE SetMeso* (on: BOOLEAN);
+	(** Две модели движения (ADR 0075): включено — участки дальше зоны вокруг точки интереса идут очередью (мезо), в зоне — IDM.
+		Выключено — IDM везде (машины мезо-участков переводятся в точную модель на ближайшем пересмотре зоны). **)
+	BEGIN
+		mesoOn := on
+	END SetMeso;
+
+	PROCEDURE SetFocus* (x, y: INTEGER);
+	(** Центр зоны точной модели на карте, м (камера зрителя). Зона пересматривается раз в 2 с модельного времени. **)
+	BEGIN
+		fx := x; fy := y
+	END SetFocus;
+
+	PROCEDURE SetZone* (r: INTEGER);
+	(** Радиус зоны точной модели, м (по умолчанию 1500). **)
+	BEGIN
+		IF r < 100 THEN r := 100 END;
+		zoneR := r
+	END SetZone;
+
+	PROCEDURE Counts* (OUT exact, meso, garage: INTEGER);
+	(** Машин в точной модели, в мезо и в гаражах. **)
+		VAR i: INTEGER;
+	BEGIN
+		exact := 0; meso := 0; garage := 0;
+		FOR i := 0 TO nc - 1 DO
+			IF cEdge[i] < 0 THEN INC(garage) ELSIF cMode[i] = 1 THEN INC(meso) ELSE INC(exact) END
+		END
+	END Counts;
 
 	PROCEDURE Launch*;
 	(** Заказать один шаг мира (асинхронно; считают акторы в исполнителе ActorV). *)
@@ -470,7 +768,8 @@ MODULE ObxTraffic;
 		FOR i := 0 TO nc - 1 DO
 			h := (h * 16777619 + cEdge[i] + 1) MOD 4294967296;
 			h := (h * 16777619 + cPos[i]) MOD 4294967296;
-			h := (h * 16777619 + cSpd[i]) MOD 4294967296
+			h := (h * 16777619 + cSpd[i]) MOD 4294967296;
+			IF cMode[i] = 1 THEN h := (h * 16777619 + cOut[i]) MOD 4294967296 END
 		END;
 		RETURN h
 	END Hash;
@@ -497,7 +796,7 @@ MODULE ObxTraffic;
 		px[nb + 1] := Map.nx[Map.eto[e]]; py[nb + 1] := Map.ny[Map.eto[e]];
 		len := 0;
 		FOR k := 0 TO nb DO ex := px[k + 1] - px[k]; ey := py[k + 1] - py[k]; len := len + Math.Sqrt(ex * ex + ey * ey) END;
-		tgt := cPos[i] / (Lmm(e) * 1.0) * len;
+		IF cMode[i] = 1 THEN tgt := MesoPos(i, tick) / (Lmm(e) * 1.0) * len ELSE tgt := cPos[i] / (Lmm(e) * 1.0) * len END;
 		acc := 0; k := 0; ex := 1; ey := 0; ax := px[0]; ay := py[0];
 		WHILE k <= nb DO
 			ex := px[k + 1] - px[k]; ey := py[k + 1] - py[k]; seg := Math.Sqrt(ex * ex + ey * ey);
