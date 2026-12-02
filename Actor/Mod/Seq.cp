@@ -331,7 +331,11 @@ MODULE ActorSeq;
 		IF ~r.started THEN RETURN FALSE END;
 		IF (r.step > 0) & (r.next > r.hi) OR (r.step < 0) & (r.next < r.hi) THEN RETURN FALSE END;
 		WITH x: Int DO
-			x.v := r.next; r.next := r.next + r.step;
+			x.v := r.next;
+			(* следующий за hi не считается: у края LONGINT сложение переполнилось бы (на i386 — трап) *)
+			IF (r.step > 0) & (r.next > r.hi - r.step) OR (r.step < 0) & (r.next < r.hi - r.step) THEN r.started := FALSE
+			ELSE r.next := r.next + r.step
+			END;
 			RETURN TRUE
 		ELSE RETURN FALSE
 		END

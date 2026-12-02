@@ -272,8 +272,9 @@ MODULE ActorRx;
 
 	PROCEDURE Distinct* (VAR c: Chain; VAR seen: Seen);
 	(** Элемент, байты которого уже были, отбрасывается (хеш 64 бита). *)
+		VAR i: INTEGER;
 	BEGIN
-		seen.n := 0; seen.over := 0;
+		seen.n := 0; seen.over := 0; FOR i := 0 TO seenCap - 1 DO seen.h[i] := 0 END;
 		AddOp(c, opDistinct, S.ADR(seen), NIL, 0, 0)
 	END Distinct;
 
@@ -394,20 +395,24 @@ MODULE ActorRx;
 		END
 	END Deliver;
 
-	PROCEDURE Hash (a: S.ADDRESS; n: INTEGER): LONGINT;
-		VAR h: LONGINT; i: INTEGER; b: BYTE;
+	PROCEDURE Hash (a: S.ADDRESS; n: INTEGER; OUT slot: INTEGER): LONGINT;
+	(* два 32-битных хеша байтов: ключ 64 бита и место в таблице; арифметика
+	   INTEGER одинакова на i386 и amd64 *)
+		VAR h1, h2, i: INTEGER; b: BYTE; h: LONGINT;
 	BEGIN
-		h := -3750763034362895579;
-		FOR i := 0 TO n - 1 DO S.GET(a + i, b); h := h * 1099511628211 + b MOD 256 + 1 END;
+		h1 := -2128831035; h2 := 5381;
+		FOR i := 0 TO n - 1 DO S.GET(a + i, b); h1 := (h1 + b MOD 256) * 16777619; h2 := h2 * 33 + b MOD 256 END;
+		slot := h1 MOD seenCap;
+		h := 65536; h := h * h;	(* 2^32: константой i386-компилятор не берёт *)
+		h := LONG(h1) * h + LONG(h2) MOD h;
+		IF h = 0 THEN h := 1 END;
 		RETURN h
 	END Hash;
 
-	PROCEDURE Seen0 (VAR s: Seen; h: LONGINT): BOOLEAN;
+	PROCEDURE Seen0 (VAR s: Seen; h: LONGINT; p: INTEGER): BOOLEAN;
 	(* TRUE — уже был; иначе запоминает *)
-		VAR p, i: INTEGER;
+		VAR i: INTEGER;
 	BEGIN
-		IF h = 0 THEN h := 1 END;
-		p := SHORT(ABS(h MOD seenCap));
 		FOR i := 0 TO seenCap - 1 DO
 			IF s.h[p] = h THEN RETURN TRUE END;
 			IF s.h[p] = 0 THEN
@@ -442,7 +447,7 @@ MODULE ActorRx;
 	PROCEDURE Emit (VAR c: Chain; from: INTEGER; a: S.ADDRESS; t: Kernel.Type);
 	(* элемент a типа t входит в звено from *)
 		VAR i: INTEGER; op: OpP; now: LONGINT; take: BOOLEAN;
-			b: BatchP; sn: SeenP;
+			b: BatchP; sn: SeenP; h: LONGINT; slot: INTEGER;
 	BEGIN
 		take := FALSE; i := from;
 		WHILE i < c.nOps DO
@@ -462,8 +467,8 @@ MODULE ActorRx;
 				IF op.cnt >= op.n THEN RETURN END;
 				INC(op.cnt); take := (op.cnt = op.n) & ~(mutTakeNoDone IN mutations)
 			| opDistinct:
-				sn := S.VAL(SeenP, op.fn);
-				IF Seen0(sn^, Hash(a, t.size)) & ~(mutDistinctOff IN mutations) THEN RETURN END
+				sn := S.VAL(SeenP, op.fn); h := Hash(a, t.size, slot);
+				IF Seen0(sn^, h, slot) & ~(mutDistinctOff IN mutations) THEN RETURN END
 			| opThrottle:
 				now := Kernel.Time();
 				IF op.armed & (now - op.last < op.ms) & ~(mutThrottleOff IN mutations) THEN INC(c.dropped); RETURN END;
