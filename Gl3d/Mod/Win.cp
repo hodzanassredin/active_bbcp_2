@@ -10,8 +10,10 @@ MODULE Gl3dWin;
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
 		width-, height-: INTEGER;
-		quit-: BOOLEAN;	(* закрыто окно или нажат Esc *)
-		keys: Sdl.Keys;
+		quit-: BOOLEAN;	(* закрыто окно, F10 или (escExit) Esc *)
+		down: ARRAY 512 OF BOOLEAN;	(* свои нажатия по KEYDOWN/KEYUP: массив SDL_GetKeyboardState не нужен *)
+		rightHeld-: BOOLEAN;	(* правая кнопка мыши зажата: на это время мышь захвачена (Poll) *)
+		escExit*: BOOLEAN;	(** Esc выходит (по умолчанию TRUE); иначе Esc только отпускает захват мыши *)
 		freq: LONGINT;
 		ev: Sdl.Event;
 		wheel-: INTEGER;	(* прокрутка колеса за этот Poll (SDL_MouseWheelEvent.y: вверх > 0) *)
@@ -46,8 +48,9 @@ MODULE Gl3dWin;
 		IF vsync THEN r := Sdl.GL_SetSwapInterval(1) ELSE r := Sdl.GL_SetSwapInterval(0) END;
 		Sdl.GL_GetDrawableSize(win, width, height);
 		freq := Sdl.GetPerformanceFrequency();
-		keys := Sdl.GetKeyboardState(0);
-		quit := FALSE;
+		Sdl.RaiseWindow(win);
+		FOR r := 0 TO 511 DO down[r] := FALSE END; rightHeld := FALSE; r := Sdl.SetRelativeMouseMode(0);
+		quit := FALSE; escExit := TRUE;
 		RETURN TRUE
 	END Open;
 
@@ -68,8 +71,10 @@ MODULE Gl3dWin;
 	END Swap;
 
 	PROCEDURE Poll*;
-	(** Выбрать события; quit — окно закрыто или Esc; pressed — scancode клавиши, нажатой за этот вызов. *)
-		VAR type, sc: INTEGER;
+	(** Выбрать события; quit — окно закрыто, F10 или (при escExit) Esc; pressed — scancode клавиши, нажатой за этот вызов.
+		Состояние клавиш (Key) ведётся по KEYDOWN и KEYUP, при потере фокуса сбрасывается. Правая кнопка мыши: пока зажата,
+		мышь захвачена (относительный режим, Mouse даёт смещения); отпустили — мышь свободна. Esc отпускает захват. *)
+		VAR type, sc, i, dummy, dummy2: INTEGER; b: BYTE;
 	BEGIN
 		pressed := 0; wheel := 0;
 		WHILE Sdl.PollEvent(ev) = 1 DO
@@ -79,14 +84,33 @@ MODULE Gl3dWin;
 				SYSTEM.GET(SYSTEM.ADR(ev) + 20, sc); INC(wheel, sc)	(* SDL_MouseWheelEvent.y *)
 			ELSIF type = Sdl.EV_KEYDOWN THEN
 				SYSTEM.GET(SYSTEM.ADR(ev) + 16, sc);	(* SDL_KeyboardEvent.keysym.scancode *)
-				IF sc = Sdl.SC_ESCAPE THEN quit := TRUE ELSE pressed := sc END
+				IF (sc >= 0) & (sc < 512) THEN down[sc] := TRUE END;
+				IF sc = Sdl.SC_F10 THEN quit := TRUE
+				ELSIF sc = Sdl.SC_ESCAPE THEN
+					IF escExit THEN quit := TRUE ELSE rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0) END
+				ELSE pressed := sc
+				END
+			ELSIF type = Sdl.EV_KEYUP THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 16, sc);
+				IF (sc >= 0) & (sc < 512) THEN down[sc] := FALSE END
+			ELSIF type = Sdl.EV_MOUSEDOWN THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 16, b);	(* SDL_MouseButtonEvent.button: 3 — правая *)
+				IF b = 3 THEN rightHeld := TRUE; i := Sdl.SetRelativeMouseMode(1); i := Sdl.GetRelativeMouseState(dummy, dummy2) END
+			ELSIF type = Sdl.EV_MOUSEUP THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 16, b);
+				IF b = 3 THEN rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0) END
+			ELSIF type = Sdl.EV_WINDOW THEN
+				SYSTEM.GET(SYSTEM.ADR(ev) + 12, b);	(* SDL_WindowEvent.event *)
+				IF b = Sdl.WIN_FOCUS_LOST THEN
+					FOR i := 0 TO 511 DO down[i] := FALSE END; rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0)
+				END
 			END
 		END
 	END Poll;
 
 	PROCEDURE Key* (scancode: INTEGER): BOOLEAN;
 	BEGIN
-		RETURN keys[scancode] # 0
+		RETURN (scancode >= 0) & (scancode < 512) & down[scancode]
 	END Key;
 
 	PROCEDURE Mouse* (OUT dx, dy: INTEGER; OUT buttons: INTEGER);
