@@ -144,13 +144,30 @@ file» (экспорт пропал), «is redefined» (отпечаток из�
 в `Mod*Active/Kernel.cp` (git mv — история сохранена). Интерфейс active остаётся надмножеством std: `tools/check-kernel-superset.sh`
 зелёный в обоих мирах.
 
-**Только для active (физически лежат в `Mod*Active`, std их не видит):** `System/ModActive/{Tasks,Taskarch,Poller}.cp`,
-`System/Mod64Active/Taskarch.cp`, `Lin/ModActive/Pace.cp`, `Lin/Mod64Active/{Native,Threads}.cp` (`LinNative`, `LinThreads`), а также
-`Lin/ModActive/{Console,Init}.cp` — версии, которые зовут `Poller` и `LinPace` (в `Lin/Mod/` лежат одноимённые файлы из fixes).
-Подсистемы целиком — `ACTIVE_ONLY_SUBS` в `tools/env.sh`: `Async Robust Kv Actor Raft Demo`; примеры `Obx/Mod64` и всё остальное, что
-импортирует их, собираются только при `--kernel active`. Монитор и многонитевая куча — часть тела ядра active, отдельных модулей у них нет.
-Остальные общие модули (`Files`, `Services`, `Loop`, `Models`, `Streams`, `TCP__Lin`, `Libc` и др.) остались одним файлом в `Mod`/`Mod64`:
-они собираются обоими ядрами (проверено сборкой std и active с нуля).
+**Только для active — только цепочкой поиска (решение владельца 02.12.2026, список `ACTIVE_ONLY_SUBS` убран).** Правило для любой подсистемы
+(пример — `Crypto`): общее лежит в `<Sub>/Mod`, версия модуля для active — в `<Sub>/ModActive` (переносимая) или `<Sub>/Mod64Active`
+(только amd64) и заслоняет **только этот модуль**; остальные берутся из `Mod`. Модуль, которого в `Mod` нет, видит только active.
+Подсистема целиком только для active — это подсистема, у которой `Mod` нет вовсе: `Async`, `Robust`, `Kv`, `Actor`, `Raft`, `Demo` и
+примеры `Obx` на задачах и акторах (`Obx/Mod64Active`), `Gl3d/ModActive/City0Gui.cp`. Деление на переносимое и amd64 сохранено:
+бывшее `Mod` → `ModActive`, бывшее `Mod64` → `Mod64Active`. Исключение — модули Windows (`AsyncWinSock`, `AsyncWorkWin`,
+`DemoFixCFloatWin*`) и общие демо без задач (`DemoMD5`, `DemoParameters`, `DemoExternalVariable`): они в `Mod64` — на Linux их по-прежнему не собирают
+обходом, на Windows находят по имени. System: `System/ModActive/{Tasks,Taskarch,Poller}.cp`, `System/Mod64Active/Taskarch.cp`; Lin:
+`Lin/ModActive/{Pace,Console,Init}.cp`, `Lin/Mod64Active/{Native,Threads}.cp` (`Console` и `Init` — версии, которые зовут `Poller` и `LinPace`;
+в `Lin/Mod/` лежат одноимённые файлы из fixes и заслонены только на active). Остальные общие модули (`Files`, `Services`, `Loop`, `Libc`, ...)
+остались одним файлом.
+
+**Перечень модулей подсистемы при сборке.** До этого `CompileSubs` строил его только по `<Sub>/Mod`; модуль, которого там нет, и целая
+подсистема в `ModActive` были бы невидимы. Теперь `DevLibrarian.ActiveDir(i, dir)` отдаёт каталоги цепочки, имя которых оканчивается на
+`Active`, а `DevCompiler`/`DevCompiler64` (`MakeSubsystem`) обходят `<Sub>/Mod` и затем эти каталоги: перечень — их объединение, модуль,
+найденный дважды, собирается один раз, исходник выбирает цепочка (`GetSpec`). Обычный `Mod64` по-прежнему не обходится (как раньше: модули
+только из него — Windows-файлы, `Kernel64` — собираются по имени). Следствие для скриптов: `build64.sh` и `build32.sh` зовут один `CompileSubs` на все
+подсистемы (порядок по импортам даёт сам обход), без списков и особых случаев; std получает пустые `Async`, `Actor` и т. д. Проверка правила —
+подсистема-проба `Kprobe_dev` (`Mod/A.cp`, `ModActive/A.cp`, `ModActive/B.cp`) в `tools/test-kernel-variants.sh`: std видит `A` из `Mod` и не видит `B`, active
+видит обе active-версии. Правка Dev требует перепаковки `dev0Linux` (сделана: B=C=D).
+
+**Защита от старых `.ocf`.** Полная сборка (`build64.sh` без списка подсистем, `build32.sh` всегда) начинает с чистой установки: `.ocf` и
+`.osf` подсистем, которых это ядро не видит, не переживают пересборку, и std поверх старой active-установки не даёт ложного зелёного.
+Частичная сборка (`build64.sh System Lin`) по-прежнему идёт поверх готовой.
 
 **Цепочка amd64 уточнена: `Mod64Active:ModActive:Mod64:Mod`.** Переносимые модули только для active (Tasks, Poller, Pace) лежат в
 `ModActive` и должны быть видны и амд64-сборке; поэтому `ModActive` стоит перед `Mod64`. Опасность — i386-файл из `ModActive`, у которого есть
