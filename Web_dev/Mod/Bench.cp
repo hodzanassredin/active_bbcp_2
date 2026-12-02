@@ -2,9 +2,10 @@ MODULE Web_devBench;
 (** Сервер для сравнения по методике TechEmpower: /plaintext и /json.
 	Порт — WEB_PORT (по умолчанию 18080). Запуск: tools/web-bench/techempower.sh. *)
 
-	IMPORT S := SYSTEM, WebServer, Libc := LinLibc, Console, Strings;
+	IMPORT S := SYSTEM, WebServer, JsonWrite, Libc := LinLibc, Console, Strings;
 
 	TYPE
+		Bytes = POINTER TO ARRAY OF BYTE;
 		Plain = POINTER TO RECORD (WebServer.Handler) END;
 		Json = POINTER TO RECORD (WebServer.Handler) END;
 
@@ -12,6 +13,8 @@ MODULE Web_devBench;
 		plain, json: ARRAY 64 OF BYTE;
 		plainLen, jsonLen: INTEGER;
 		srv: WebServer.Server;
+		jw: JsonWrite.Writer;	(* один писатель на процесс: обработчики идут на одной нити *)
+		message: ARRAY 32 OF SHORTCHAR;
 
 	PROCEDURE Fill (IN s: ARRAY OF SHORTCHAR; VAR b: ARRAY OF BYTE; OUT n: INTEGER);
 	BEGIN
@@ -25,15 +28,21 @@ MODULE Web_devBench;
 	END Serve;
 
 	PROCEDURE (h: Json) Serve (c: WebServer.Conn);
+		(* TechEmpower: объект {"message":"Hello, World!"} сериализуется на каждый запрос *)
+		VAR b: POINTER TO ARRAY OF SHORTCHAR; bb: Bytes; n: INTEGER;
 	BEGIN
-		c.Reply(200, "application/json", json, jsonLen)
+		JsonWrite.Reset(jw);
+		jw.BeginObj; jw.KeyS("message"); jw.StringS(message); jw.EndObj;
+		jw.GetData(b, n); bb := S.VAL(Bytes, b);
+		c.Reply(200, "application/json", bb^, n)
 	END Serve;
 
 	PROCEDURE Serve*;
 		VAR p: Plain; j: Json; port: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER; name: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		Fill("Hello, World!", plain, plainLen);
-		Fill('{"message":"Hello, World!"}', json, jsonLen);
+		message := "Hello, World!";
+		JsonWrite.New(jw); jw.compact := TRUE;
 		srv := WebServer.NewServer();
 		NEW(p); NEW(j);
 		srv.Handle("/plaintext", WebServer.allMethods, TRUE, p);

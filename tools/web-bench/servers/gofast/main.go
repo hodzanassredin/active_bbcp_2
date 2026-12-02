@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -19,7 +20,10 @@ func main() {
 			ctx.SetBodyString("Hello, World!")
 		case "/json":
 			ctx.SetContentType("application/json")
-			ctx.SetBodyString(`{"message":"Hello, World!"}`)
+			b, _ := json.Marshal(struct {
+				Message string `json:"message"`
+			}{"Hello, World!"})
+			ctx.SetBody(b)
 		default:
 			ctx.Error("not found", 404)
 		}
