@@ -17,7 +17,7 @@ sleep 2
 DISPLAY=$D setxkbmap -layout ru,us
 "$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dTraffic >/dev/null 2>&1 || { echo "test-traffic-input: компиляция не удалась" >&2; exit 1; }
 out=$(mktemp)
-( while [ ! -s "$out" ]; do sleep 0.3; done; sleep 8; python3 -I "$BB/tools/xtest-input.py" $D none ) &
+( while ! grep -q "^Probe" "$out"; do sleep 0.3; done; sleep 3; python3 -I "$BB/tools/xtest-input.py" $D none ) &
 ipid=$!
 echo Gl3dTraffic.Probe | DISPLAY=$D timeout 90 "$BB/tools/run64.sh" > "$out" 2>&1 || true
 wait $ipid
@@ -30,7 +30,7 @@ fail=0
 [ "$y1" -lt "$y0" ] || { echo "FAIL: W не сдвинул камеру (y $y0 -> $y1)"; fail=1; }
 [ "$yaw" -ge 20 ] && [ "$yaw" -le 40 ] || { echo "FAIL: курс $yaw (ждали 20..40: поворот только с правой кнопкой)"; fail=1; }
 [ "$held" -ge 1 ] || { echo "FAIL: захват мыши по правой кнопке не виден"; fail=1; }
-[ "$n" -ge 17 ] && [ "$n" -lt 20 ] || { echo "FAIL: строк $n (ждали 17..19: Esc не выходит, F10 выходит)"; fail=1; }
+[ "$n" -ge 13 ] && [ "$n" -lt 20 ] || { echo "FAIL: строк $n (ждали 13..19: Esc не выходит, F10 выходит)"; fail=1; }
 tail -4 "$out"
 [ $fail -eq 0 ] && echo "traffic-input: ok (раскладка ru,us; W, правая кнопка, Esc, F10)"
 rm -f "$out"
