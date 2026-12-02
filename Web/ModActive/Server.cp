@@ -146,6 +146,9 @@ MODULE WebServer;
 			OUT eof: BOOLEAN), NEW, ABSTRACT;
 	(** Дать не больше max байт в x[beg...]; eof — источник кончился. *)
 
+	PROCEDURE (s: Source) Release* , NEW, EMPTY;
+	(** Источник больше не нужен (кончился или соединение закрыто): закрыть файл. *)
+
 	(* --- вспомогательное ---------------------------------------------------------- *)
 
 	PROCEDURE NewBuf (n: INTEGER): Buf;
@@ -218,6 +221,14 @@ MODULE WebServer;
 		END
 	END Clock;
 
+
+	PROCEDURE (c: Conn) DropSrc, NEW;
+		VAR s: Source;
+	BEGIN
+		s := c.src; c.src := NIL;
+		IF s # NIL THEN s.Release END
+	END DropSrc;
+
 	(* --- закрытие -------------------------------------------------------------------- *)
 
 	PROCEDURE (c: Conn) Close*, NEW;
@@ -231,7 +242,7 @@ MODULE WebServer;
 		c.state := sClosed;
 		IF c.s # NIL THEN c.s.Close; c.s := NIL END;
 		IF c.w # NIL THEN c.srv.PutWork(c.w); c.w := NIL END;
-		c.src := NIL;
+		c.DropSrc;
 		DEC(c.srv.conns);
 		IF ses # NIL THEN ses.Closed(c) END
 	END Close;
@@ -478,7 +489,7 @@ MODULE WebServer;
 			IF take > 0 THEN c.src.Fill(w.out^, 0, SHORT(take), k, eof) ELSE eof := TRUE END;
 			w.outLen := k;
 			IF c.srcLeft >= 0 THEN DEC(c.srcLeft, k); IF c.srcLeft <= 0 THEN eof := TRUE END END;
-			IF eof THEN c.src := NIL END;
+			IF eof THEN c.DropSrc END;
 			IF (k = 0) & (c.src # NIL) THEN RETURN TRUE END	(* источник пока пуст: не крутиться *)
 		END
 	END Flush;
@@ -500,7 +511,7 @@ MODULE WebServer;
 			c.PutHead(status, "text/plain", n, FALSE);
 			IF WebHttp.Put(w.out^, w.outLen, msg) THEN END
 		END;
-		c.replied := TRUE; c.state := sIdle; c.src := NIL
+		c.replied := TRUE; c.state := sIdle; c.DropSrc
 	END Fail;
 
 	(* --- маршрутизация --------------------------------------------------------------------------- *)

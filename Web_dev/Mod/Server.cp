@@ -2,10 +2,11 @@ MODULE Web_devServer;
 (** Тесты WebServer на localhost: клиент — «сырые» неблокирующие потоки, ведомые
 	тем же главным циклом (Poller.Wait), задач нет. *)
 
-	IMPORT S := SYSTEM, Kernel, Console, CommStreams, CommTCP, Poller, WebHttp, WebServer, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Console, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebStatic,
+		Libc := LinLibc, UnitAssert;
 
 	CONST
-		rxCap = 262144;
+		rxCap = 2 * 1024 * 1024;
 		crlf = 0DX + 0AX;
 
 	TYPE
@@ -70,6 +71,31 @@ MODULE Web_devServer;
 		UNTIL Kernel.Time() - t0 >= ms
 	END Pump;
 
+	PROCEDURE WriteFile (IN path: ARRAY OF SHORTCHAR; n: INTEGER; first: INTEGER);
+		(* файл из n байт: цифры 0..9 по кругу, начиная с first *)
+		VAR fd, i, res: INTEGER; b: ARRAY 65536 OF BYTE; left, k: INTEGER; w: LONGINT;
+	BEGIN
+		fd := Libc.open(S.VAL(Libc.PtrSTR, S.ADR(path)), Libc.O_WRONLY + Libc.O_CREAT + Libc.O_TRUNC, S.VAL(Libc.mode_t, 1A4H));
+		left := n; i := 0;
+		WHILE left > 0 DO
+			k := LEN(b); IF k > left THEN k := left END;
+			FOR res := 0 TO k - 1 DO b[res] := S.VAL(BYTE, 48 + (i + res + first) MOD 10) END;
+			w := Libc.write(fd, S.ADR(b[0]), k);
+			INC(i, k); DEC(left, k)
+		END;
+		res := Libc.close(fd)
+	END WriteFile;
+
+	PROCEDURE MakeFiles;
+		VAR res: INTEGER; p: ARRAY 32 OF SHORTCHAR;
+	BEGIN
+		p := "/tmp/webstatic"; res := Libc.mkdir(S.VAL(Libc.PtrSTR, S.ADR(p)), S.VAL(Libc.mode_t, 1EDH));
+		p := "/tmp/webstatic/sub"; res := Libc.mkdir(S.VAL(Libc.PtrSTR, S.ADR(p)), S.VAL(Libc.mode_t, 1EDH));
+		WriteFile("/tmp/webstatic/a.txt", 10, 0);
+		WriteFile("/tmp/webstatic/big.bin", 1048576, 0);
+		WriteFile("/tmp/webstatic/sub/index.html", 5, 0)
+	END MakeFiles;
+
 	PROCEDURE Setup*;
 		VAR h: Hello; e: Echo; l: Later; st: Stream;
 	BEGIN
@@ -81,6 +107,8 @@ MODULE Web_devServer;
 		srv.Handle("/echo", {WebHttp.mPost, WebHttp.mPut}, TRUE, e);
 		srv.Handle("/later", WebServer.allMethods, TRUE, l);
 		srv.Handle("/stream", WebServer.allMethods, TRUE, st);
+		MakeFiles;
+		srv.Handle("/s/", {WebHttp.mGet, WebHttp.mHead, WebHttp.mPost}, FALSE, WebStatic.New("/tmp/webstatic", "/s"));
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		rxLen := 0; deferred := NIL; sessClosed := 0; logLines := 0
 	END Setup;
@@ -146,10 +174,10 @@ MODULE Web_devServer;
 		RETURN c
 	END Count;
 
-	PROCEDURE Dump;
+	PROCEDURE Dump (IN pat: ARRAY OF SHORTCHAR);
 		VAR i: INTEGER; c: CHAR; s: ARRAY 2 OF CHAR;
 	BEGIN
-		Console.WriteStr("--- rx:"); Console.WriteLn;
+		Console.WriteStr("--- waiting for: "); Console.WriteStr(pat$); Console.WriteLn;
 		s[1] := 0X;
 		FOR i := 0 TO rxLen - 1 DO
 			c := CHR(rx[i] MOD 256);
@@ -163,7 +191,7 @@ MODULE Web_devServer;
 	BEGIN
 		t0 := Kernel.Time();
 		WHILE (Count(pat) < times) & (Kernel.Time() - t0 < ms) DO Pump(2); Recv(i) END;
-		IF Count(pat) < times THEN Dump END;
+		IF Count(pat) < times THEN Dump(pat) END;
 		RETURN Count(pat) >= times
 	END WaitFor;
 
@@ -389,6 +417,109 @@ MODULE Web_devServer;
 		UnitAssert.True(WaitFor(0, "Hello, World!", 1, 2000), "ответ");
 		UnitAssert.EqualInt(1, logLines, "строка журнала")
 	END TestLog;
+
+	PROCEDURE Value (IN name: ARRAY OF SHORTCHAR; OUT v: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* значение заголовка из принятого *)
+		VAR i, j, n, m: INTEGER;
+	BEGIN
+		m := 0; WHILE name[m] # 0X DO INC(m) END;
+		FOR i := 0 TO rxLen - m - 2 DO
+			j := 0;
+			WHILE (j < m) & (rx[i + j] MOD 256 = ORD(name[j])) DO INC(j) END;
+			IF (j = m) & (rx[i + m] = 58) THEN
+				n := 0; j := i + m + 2;
+				WHILE (j < rxLen) & (rx[j] # 13) & (n < LEN(v) - 1) DO v[n] := SHORT(CHR(rx[j] MOD 256)); INC(n); INC(j) END;
+				v[n] := 0X; RETURN TRUE
+			END
+		END;
+		v := "";
+		RETURN FALSE
+	END Value;
+
+	PROCEDURE Get (i: INTEGER; IN path, extra: ARRAY OF SHORTCHAR);
+	BEGIN
+		rxLen := 0;
+		Send(i, "GET " + path + " HTTP/1.1" + crlf + "Host: t" + crlf + extra + crlf)
+	END Get;
+
+	PROCEDURE TestStatic*;
+		VAR etag, lm: ARRAY 64 OF SHORTCHAR;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Get(0, "/s/a.txt", "");
+		UnitAssert.True(WaitFor(0, "0123456789", 1, 2000), "файл целиком");
+		UnitAssert.EqualInt(1, Count("Content-Length: 10"), "длина");
+		UnitAssert.EqualInt(1, Count("Accept-Ranges: bytes"), "Accept-Ranges");
+		UnitAssert.EqualInt(1, Count("Content-Type: text/plain"), "тип по расширению");
+		UnitAssert.True(Value("ETag", etag) & Value("Last-Modified", lm), "валидаторы есть");
+		(* условные запросы *)
+		Get(0, "/s/a.txt", "If-None-Match: " + etag + crlf);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 304", 1, 2000), "304 по ETag");
+		UnitAssert.EqualInt(0, Count("0123456789"), "у 304 тела нет");
+		Get(0, "/s/a.txt", "If-Modified-Since: " + lm + crlf);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 304", 1, 2000), "304 по дате");
+		Get(0, "/s/a.txt", "If-None-Match: W/" + '"0-0"' + crlf);
+		UnitAssert.True(WaitFor(0, "0123456789", 1, 2000), "другой ETag — файл");
+		(* Range *)
+		Get(0, "/s/a.txt", "Range: bytes=2-5" + crlf);
+		UnitAssert.True(WaitFor(0, "2345", 1, 2000), "206 диапазон");
+		UnitAssert.EqualInt(1, Count("HTTP/1.1 206"), "206");
+		UnitAssert.EqualInt(1, Count("Content-Range: bytes 2-5/10"), "Content-Range");
+		UnitAssert.EqualInt(1, Count("Content-Length: 4"), "длина диапазона");
+		Get(0, "/s/a.txt", "Range: bytes=-3" + crlf);
+		UnitAssert.True(WaitFor(0, "789", 1, 2000), "суффикс");
+		UnitAssert.EqualInt(1, Count("Content-Range: bytes 7-9/10"), "суффикс: границы");
+		Get(0, "/s/a.txt", "Range: bytes=7-" + crlf);
+		UnitAssert.True(WaitFor(0, "789", 1, 2000), "открытый конец");
+		Get(0, "/s/a.txt", "Range: bytes=20-" + crlf);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 416", 1, 2000), "416");
+		UnitAssert.EqualInt(1, Count("Content-Range: bytes */10"), "416: размер");
+		Get(0, "/s/a.txt", "Range: bytes=0-1,3-4" + crlf);
+		UnitAssert.True(WaitFor(0, "0123456789", 1, 2000), "несколько диапазонов — целиком");
+		(* HEAD *)
+		rxLen := 0;
+		Send(0, "HEAD /s/a.txt HTTP/1.1" + crlf + "Host: t" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "Content-Length: 10", 1, 2000), "HEAD");
+		Pump(20); Recv(0);
+		UnitAssert.EqualInt(0, Count("0123456789"), "HEAD без тела")
+	END TestStatic;
+
+	PROCEDURE TestStaticPaths*;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Get(0, "/s/nope.txt", "");
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 404", 1, 2000), "нет файла");
+		Get(0, "/s/../etc/passwd", "");
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 403", 1, 2000), "выход из корня");
+		Get(0, "/s/%2e%2e/etc/passwd", "");
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 403", 1, 2000), "выход из корня, закодированный");
+		Get(0, "/s/sub/", "");
+		UnitAssert.True(WaitFor(0, "01234", 1, 2000), "индекс каталога");
+		UnitAssert.EqualInt(1, Count("text/html"), "индекс — html");
+		Get(0, "/s/%zz", "");
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 400", 1, 2000), "кривой %");
+		rxLen := 0;
+		Send(0, "POST /s/a.txt HTTP/1.1" + crlf + "Host: t" + crlf + "Content-Length: 0" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 405", 1, 2000), "POST не принимается")
+	END TestStaticPaths;
+
+	PROCEDURE TestStaticBig*;
+		(* 1 МиБ потоком: сокет принимает кусками, сервер доливает из файла *)
+		VAR t0: LONGINT;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Get(0, "/s/big.bin", "");
+		t0 := Kernel.Time();
+		WHILE (rxLen < 1048576 + 100) & (Kernel.Time() - t0 < 5000) & (Count("Content-Length: 1048576") = 0) OR (rxLen < 1048576) & (Kernel.Time() - t0 < 5000) DO
+			Pump(1); Recv(0)
+		END;
+		UnitAssert.EqualInt(1, Count("Content-Length: 1048576"), "длина");
+		UnitAssert.True(rxLen > 1048576, "весь файл принят");
+		UnitAssert.EqualInt(48 + (rxLen - 1 - (rxLen - 1048576)) MOD 10, rx[rxLen - 1] MOD 256, "последний байт");
+		(* соединение живо *)
+		Get(0, "/s/a.txt", "");
+		UnitAssert.True(WaitFor(0, "0123456789", 1, 2000), "после большого файла keep-alive работает")
+	END TestStaticBig;
 
 	PROCEDURE TestClose10*;
 	BEGIN
