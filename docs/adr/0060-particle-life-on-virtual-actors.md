@@ -79,3 +79,7 @@
 - Ветка `plife`: модули `ObxLife`, `ObxLifeView`, `Obx_devLife`, `Obx_devLifeSnap`, `Obx_devLifeGui`.
 - `docs/vactors-plan.md`, `Actor/Docu/ru/Actors.md` (раздел 18), `measurements.md` §35.
 - Модель — Ventrella, «Clusters» (в духе particle-life.com). Задание владельца от 02.12.
+
+## Дополнение
+
+Долги «сеть» и «пул вне снимка» закрыты ADR 0064: пула узла больше нет, клетка выгружается; кластер сделан, восстановление — нет.
