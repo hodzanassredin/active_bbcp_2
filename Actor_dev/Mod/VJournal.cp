@@ -395,6 +395,77 @@ MODULE Actor_devVJournal;
 		UnitAssert.True(st.Put(1, 2, b, 200), "Put после Compact")
 	END TestMemStoreCompactKeepsRecords;
 
+	PROCEDURE Fill (st: VG.Store; kn, n: INTEGER);
+	(* n ключей двух видов, разбросанных по всему диапазону: десятки делений кусков таблицы *)
+		VAR i: INTEGER; b: ARRAY 16 OF BYTE; key: LONGINT;
+	BEGIN
+		FOR i := 0 TO n - 1 DO
+			key := LONG(i) * 4099 + i MOD 5; SYSTEM.PUT(SYSTEM.ADR(b[0]), i);
+			UnitAssert.True(st.Put(kn + i MOD 2, key, b, 8), "Put")
+		END
+	END Fill;
+
+	PROCEDURE Check (st: VG.Store; kn, n, step: INTEGER; deleted: BOOLEAN);
+	(* ключи i с i MOD step = 0 удалены (deleted), остальные на месте со своим значением; обход Next
+	   видит ровно живые *)
+		VAR i, x, len, pos, seen, want, bad: INTEGER; b: ARRAY 16 OF BYTE; key: LONGINT; kd: INTEGER; live: BOOLEAN;
+	BEGIN
+		bad := 0; want := 0;
+		FOR i := 0 TO n - 1 DO
+			key := LONG(i) * 4099 + i MOD 5; live := ~deleted OR (i MOD step # 0);
+			IF st.Get(kn + i MOD 2, key, b, len) # live THEN INC(bad)
+			ELSIF live THEN
+				INC(want); SYSTEM.GET(SYSTEM.ADR(b[0]), x); IF (len # 8) OR (x # i) THEN INC(bad) END
+			END
+		END;
+		UnitAssert.EqualInt(0, bad, "все ключи на месте со своими значениями, удалённых нет");
+		seen := 0;
+		FOR kd := kn TO kn + 1 DO
+			pos := 0; WHILE st.Next(kd, pos, key) DO INC(seen) END
+		END;
+		UnitAssert.EqualInt(want, seen, "обход видит ровно живые ключи")
+	END Check;
+
+	PROCEDURE TestMemStoreGrowsByChunks*;
+	(* 60 000 ключей: десятки делений кусков (расширяемое хеширование, ADR 0059); удаление
+	   каждого третьего сдвигом назад не теряет остальные; Compact и повторная вставка *)
+		CONST n = 60000;
+		VAR st: VG.MemStore; i, len: INTEGER; b: ARRAY 16 OF BYTE; key: LONGINT;
+	BEGIN
+		st := VG.NewMemStore();
+		Fill(st, 1, n);
+		UnitAssert.EqualInt(n, st.count, "число записей");
+		Check(st, 1, n, 3, FALSE);
+		FOR i := 0 TO n - 1 BY 3 DO st.Delete(1 + i MOD 2, LONG(i) * 4099 + i MOD 5) END;
+		Check(st, 1, n, 3, TRUE);
+		UnitAssert.True(st.Compact(), "Compact");
+		Check(st, 1, n, 3, TRUE);
+		FOR i := 0 TO n - 1 BY 3 DO key := LONG(i) * 4099 + i MOD 5; SYSTEM.PUT(SYSTEM.ADR(b[0]), i); UnitAssert.True(st.Put(1 + i MOD 2, key, b, 8), "Put снова") END;
+		Check(st, 1, n, 3, FALSE);
+		UnitAssert.True(~st.Get(3, 0, b, len), "чужой вид не находится")
+	END TestMemStoreGrowsByChunks;
+
+	PROCEDURE TestFileStoreGrowsByChunks*;
+	(* то же для указателя FileStore, и ещё: переоткрытие строит указатель заново, Compact
+	   переносит смещения *)
+		CONST n = 60000;
+		VAR st: VJ.FileStore; res, i, kn: INTEGER;
+	BEGIN
+		VJ.Remove(sp2); st := VJ.OpenStore(sp2, res); UnitAssert.EqualInt(VJ.ok, res, "открыто");
+		kn := st.TypeNo("k"); st.minGarbage := 0;
+		Fill(st, kn, n);
+		UnitAssert.EqualInt(n, st.count, "число записей");
+		Check(st, kn, n, 3, FALSE);
+		FOR i := 0 TO n - 1 BY 3 DO st.Delete(kn + i MOD 2, LONG(i) * 4099 + i MOD 5) END;
+		Check(st, kn, n, 3, TRUE);
+		st.Close; st := VJ.OpenStore(sp2, res); st.minGarbage := 0;
+		UnitAssert.EqualInt(n - (n + 2) DIV 3, st.count, "после переоткрытия живых столько же");
+		Check(st, kn, n, 3, TRUE);
+		UnitAssert.True(st.Compact(), "Compact");
+		Check(st, kn, n, 3, TRUE);
+		st.Close; VJ.Remove(sp2)
+	END TestFileStoreGrowsByChunks;
+
 	(* --- выделения ------------------------------------------------------------------ *)
 
 	PROCEDURE TestProcNoAllocationsWithJournal*;
