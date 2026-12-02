@@ -3,6 +3,8 @@
 #
 #   tools/build32.sh              # мир + хост в build/BB32LIN
 #   tools/build32.sh --clean      # сначала стереть .ocf/.osf установки
+#   tools/build32.sh --kernel std|active  # ядро; active -> build/BB32LIN-active,
+#                                 # цепочка вариантов ModActive, Mod (ADR 0070)
 #
 # Источники берутся из <Подсистема>/Mod, результаты — в build/BB32LIN
 # (переопределяется BB32INSTALL). Компилятор — DevCompiler (i386) в
@@ -17,7 +19,7 @@
 set -e
 . "$(dirname "$0")/env.sh"
 
-INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+INSTALL="${BB32INSTALL:-$BB32DIR}"
 clean=0
 for a in "$@"; do
 	case "$a" in
@@ -61,7 +63,7 @@ trap 'rm -f "$LOG" "$LOG.cmd" "$LOG.link"' EXIT
 echo "build32: компиляция подсистем"
 {
 	echo 'DevCompiler.InitLogMarks'
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	echo "DevCompiler.CompileSubs @Lin $SUBS"
 	echo "DevCompiler.CompileThis Taskarch"
 	echo "DevCompiler.CompileThis Tasks"
@@ -107,7 +109,7 @@ case "$INSTALL" in
 		OUT="$(realpath --relative-to="$BB" "$INSTALL")/blackbox-console"
 	else OUT="$INSTALL/blackbox-console"; fi;;
 esac
-if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')" \
+if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')" \
 	"DevLinker1.LinkElfExe Linux '$OUT' := Kernel+ LinKernel Files LinFiles StdLoader LinIntInit" \
 	'DevLibrarian.DisableDevLib' | (cd "$BB" && "$DEV0" > "$LOG.link" 2>&1); then
 	echo "build32: линковка не удалась:" >&2; cat "$LOG.link" >&2

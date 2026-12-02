@@ -76,6 +76,22 @@ tools/build64.sh System Lin       # выборочно, поверх готов�
 основной список: библиотеки `Async`, `Robust`, `Kv`, `Actor`, `Raft` и примеры `Obx/Mod64`,
 `Demo` собираются отдельными вызовами при наличии их каталогов.
 
+### Два ядра: std и active
+
+В дереве два ядра (docs/adr/0070-two-kernels-one-tree.md): std — оригинальное (`<Sub>/Mod`, `<Sub>/Mod64`), active — наше
+(`<Sub>/ModActive`, `<Sub>/Mod64Active`; модуль по-прежнему `Kernel`/`LinKernel`). Выбор — `--kernel std|active` (по умолчанию std)
+или `BB_KERNEL=active`; фильтр `DevLibrarian.EnableDevLib` принимает цепочку каталогов через двоеточие (`'Mod64Active:Mod64'`).
+
+```
+tools/build64.sh --kernel active          # .work/BB64LIN-active (std — .work/BB64LIN)
+tools/build32.sh --kernel active          # build/BB32LIN-active (std — build/BB32LIN)
+tools/run64.sh --active [команды.txt]     # консоль active; --gui — окно blackbox
+tools/test.sh --kernel active             # те же тесты на установке active
+tools/test32.sh --kernel active
+tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки)
+tools/test-kernel-variants.sh             # проба механизма и сверка, обе разрядности
+```
+
 ## 4. Запуск
 
 ```sh

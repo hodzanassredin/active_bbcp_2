@@ -5,10 +5,13 @@
 #   tools/build64.sh --clean             # сначала стереть .ocf/.osf установки
 #   tools/build64.sh --console-only      # не линковать GUI и не копировать Rsrc
 #   tools/build64.sh --no-help           # не собирать .odc справки (tools/gui-world.sh)
+#   tools/build64.sh --kernel std|active # ядро: std (по умолчанию) -> .work/BB64LIN,
+#                                        # active -> .work/BB64LIN-active (ADR 0070)
 #
 # dev0Linux запускается из корня репозитория; DevLibrarian.EnableDevLib
 # выбирает <Sub>/Mod64 (приоритет), иначе <Sub>/Mod, и пишет Code/Sym в
-# каталог установки (.work/BB64LIN по умолчанию). CompileSubs компилирует
+# каталог установки (.work/BB64LIN по умолчанию). Для ядра active цепочка
+# вариантов — Mod64Active, Mod64, Mod (фильтр "Mod64Active:Mod64", env.sh). CompileSubs компилирует
 # подсистемы в порядке списка и сам разрешает зависимости между ними.
 set -e
 . "$(dirname "$0")/env.sh"
@@ -46,7 +49,7 @@ done
 echo "build64: компиляция подсистем:$subs"
 {
 	echo 'DevCompiler64.InitLogMarks'
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')"
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64_FILTER')"
 	[ -n "$core" ] && echo "DevCompiler64.CompileSubs @Lin $core"
 	# Модули Mod64 вне списка CompileSubs (<Sub>/Mod). Tasks и LinNative/
 	# LinThreads нужны самой подсистеме Async (AsyncSelect, AsyncComputon),
@@ -131,7 +134,7 @@ echo "build64: компиляция завершена"
 link() {
 	name="$1"; shift
 	echo "build64: линкую $name"
-	if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')" \
+	if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64_FILTER')" \
 		"DevLinker1.LinkElfExe64 '$INSTALL/$name' := $*" \
 		'DevLibrarian.DisableDevLib' | (cd "$BB" && "$DEV0" > "$LOG.link" 2>&1); then
 		echo "build64: линковка $name не удалась:" >&2
@@ -173,4 +176,4 @@ fi
 echo "build64: готово"
 echo "  консоль: $INSTALL/blackbox-console"
 [ "$gui" -eq 1 ] && echo "  GUI:     $INSTALL/blackbox"
-echo "  запуск:  tools/run64.sh"
+echo "  запуск:  tools/run64.sh${BB_KERNEL:+ --kernel $BB_KERNEL}"

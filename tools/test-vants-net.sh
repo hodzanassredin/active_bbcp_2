@@ -76,7 +76,7 @@ if [ -z "${VA_IN_NS:-}" ]; then
 fi
 ip link set lo up 2>/dev/null || true
 
-I32="${BB32INSTALL:-$BB/build/BB32LIN}"
+I32="${BB32INSTALL:-$BB32DIR}"
 MODS="ActorV ActorVGrain ActorVRemind ActorHash ActorGrain ActorVNet ActorVNetTcp ActorVJournal Actor_devVAntsNet"
 "$BB/tools/go64.sh" $MODS > /tmp/vantsnet-compile.log 2>&1 || { tail -20 /tmp/vantsnet-compile.log; exit 1; }
 if [ "$MIXED" = 1 ]; then

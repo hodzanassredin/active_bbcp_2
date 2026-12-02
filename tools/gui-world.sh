@@ -28,7 +28,10 @@ for sub in "$BB"/*/; do
 		mkdir -p "$INSTALL/$sub/Docu"
 		cp -a "$BB/$sub/Docu/." "$INSTALL/$sub/Docu/"
 	fi
-	for m in Mod Mod64; do
+	# Варианты ядра active ложатся последними и перекрывают одноимённые.
+	variants="Mod Mod64"
+	[ "$BB_KERNEL" = active ] && variants="$variants ModActive Mod64Active"
+	for m in $variants; do
 		ls "$BB/$sub/$m"/*.cp >/dev/null 2>&1 || continue
 		mkdir -p "$INSTALL/$sub/Mod"
 		cp "$BB/$sub/$m"/*.cp "$INSTALL/$sub/Mod/"

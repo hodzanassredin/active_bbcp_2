@@ -4,6 +4,8 @@
 #   tools/test.sh                 # все модули из tools/tests.txt
 #   tools/test.sh System_devMain # только указанные модули
 #   tools/test.sh --list
+#   tools/test.sh --kernel active  # на установке .work/BB64LIN-active (ADR 0070);
+#                                  # по умолчанию std — .work/BB64LIN
 #
 # Формат tools/tests.txt: <модуль>|<marks>|<таймаут>|<доп. модули>.
 # Один модуль — один процесс (tools/unit.sh); итог берётся из отчёта
