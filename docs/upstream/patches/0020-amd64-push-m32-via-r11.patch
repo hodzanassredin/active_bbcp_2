@@ -1,0 +1,55 @@
+From bdbca16fe8e8d201d4cf39daa7621949b7cae10f Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Tue, 1 Dec 2026 21:56:17 +0300
+Subject: [PATCH 20/23] =?UTF-8?q?DevCPLamd64:=204-=D0=B1=D0=B0=D0=B9=D1=82?=
+ =?UTF-8?q?=D0=BD=D0=BE=D0=B5=20=D0=B7=D0=BD=D0=B0=D1=87=D0=B5=D0=BD=D0=B8?=
+ =?UTF-8?q?=D0=B5=20=D0=B8=D0=B7=20=D0=BF=D0=B0=D0=BC=D1=8F=D1=82=D0=B8=20?=
+ =?UTF-8?q?=D0=BA=D0=BB=D0=B0=D0=B4=D1=91=D1=82=D1=81=D1=8F=20=D0=BD=D0=B0?=
+ =?UTF-8?q?=20=D1=81=D1=82=D0=B5=D0=BA=20=D1=87=D0=B5=D1=80=D0=B5=D0=B7=20?=
+ =?UTF-8?q?r11,=20=D0=B0=20=D0=BD=D0=B5=20push=20m64?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. GenPush для операнда в памяти пишет push m (FF /6). В 64-битном
+режиме эта команда всегда читает 8 байт, а у INTEGER, SET, SHORTREAL и
+прочих 4-байтных значений за ними лежат чужие 4 байта.
+
+Как проявляется. Параметр по значению, взятый из 4-байтного поля записи
+или переменной, которая стоит в последних байтах отображённой памяти
+(mmap, конец кластера), даёт трап 203 «illegal memory read» по адресу
+следующей страницы. Найдено на миллионе записей вне кучи: трап примерно
+в каждом третьем прогоне. Старшие 4 байта слота при этом — мусор, но их
+вызываемый не читает; ошибка только в лишнем чтении. i386 не затронут.
+
+Правка. Для операнда в памяти размером меньше 8 байт: mov r11d, m32
+(обнуляет старшую половину) и push r11. 8-байтные значения и операнд на
+вершине стека (Stk) — прежний push m64.
+---
+ Dev/Mod/CPLamd64.cp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/Dev/Mod/CPLamd64.cp b/Dev/Mod/CPLamd64.cp
+index 8564c109..3a95d6fb 100644
+--- a/Dev/Mod/CPLamd64.cp
++++ b/Dev/Mod/CPLamd64.cp
+@@ -501,8 +501,14 @@ MODULE DevCPLamd64;
+ 			DevCPE.GenByte(48H); DevCPE.GenByte(50H + src.reg)
+ 		ELSE
+ 			ASSERT(src.form >= Int32);
+-			IF Size[src.form] >= 8 THEN DevCPE.GenByte(REXW) END;
+-			DevCPE.GenByte(0FFH); GenCExt(30H, src)
++			IF Size[src.form] >= 8 THEN DevCPE.GenByte(REXW); DevCPE.GenByte(0FFH); GenCExt(30H, src)
++			ELSIF src.mode = Stk THEN DevCPE.GenByte(0FFH); GenCExt(30H, src)
++			ELSE
++				(* push m64 читает 8 байт: у 4-байтного значения в конце
++				   отображённой памяти это трап 203. mov r11d, m32; push r11 *)
++				DevCPE.GenByte(44H); DevCPE.GenByte(8BH); GenCExt(18H, src);
++				DevCPE.GenByte(41H); DevCPE.GenByte(53H)
++			END
+ 		END
+ 	END GenPush;
+ 	
+-- 
+2.43.0
+

@@ -387,7 +387,12 @@ MODULE CommTCP__Obsd;
 		written := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
 		IF written = SOCKET_ERROR THEN
 			res := Errno();
-			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) THEN Error("send()", res) END;
+			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
+				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
+				   ReadBytes (см. CommTCP__Lin). Иначе IsConnected верит непрочитанным
+				   байтам, и цикл записи крутится на EPIPE вечно. *)
+				Error("send()", res); s.Close
+			END;
 			written := 0
 		END
 	END WriteBytes;

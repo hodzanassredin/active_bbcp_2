@@ -1,0 +1,225 @@
+From 9e72f3f15362d9bdbfd7989773703d914786fb03 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 30 Nov 2026 16:46:40 +0300
+Subject: [PATCH 12/19] =?UTF-8?q?Kernel=20(amd64):=20=D1=81=D0=B2=D0=BE?=
+ =?UTF-8?q?=D0=B9=20=D1=81=D0=BF=D0=B8=D1=81=D0=BE=D0=BA=20=D1=81=D0=B2?=
+ =?UTF-8?q?=D0=BE=D0=B1=D0=BE=D0=B4=D0=BD=D1=8B=D1=85=20=D0=B1=D0=BB=D0=BE?=
+ =?UTF-8?q?=D0=BA=D0=BE=D0=B2=20=D0=BD=D0=B0=20=D0=BA=D0=B0=D0=B6=D0=B4?=
+ =?UTF-8?q?=D1=8B=D0=B9=20=D1=80=D0=B0=D0=B7=D0=BC=D0=B5=D1=80=20=D0=B4?=
+ =?UTF-8?q?=D0=BE=20512=20=D0=B1=D0=B0=D0=B9=D1=82=20=D0=B8=20=D0=BA=D0=B0?=
+ =?UTF-8?q?=D1=80=D1=82=D0=B0=20=D0=BD=D0=B5=D0=BF=D1=83=D1=81=D1=82=D1=8B?=
+ =?UTF-8?q?=D1=85=20=D1=81=D0=BF=D0=B8=D1=81=D0=BA=D0=BE=D0=B2=20(=D1=83?=
+ =?UTF-8?q?=D0=BB=D1=83=D1=87=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Свободные блоки больше 128 байт лежали в одном общем списке, и
+GetOldFreeBlock обходил его до первого подходящего: цена выделения записи
+в 130–500 байт зависела от длины этого списка и от того, что в нём лежит.
+Поиск блока для малого размера шёл по пустым спискам по одному.
+
+Теперь N = 512 DIV 16: у каждого размера до 512 байт свой список, и блок
+точного размера берётся из головы без перебора. Битовая карта nonEmpty
+ведёт сразу к следующему непустому списку. Список i0 + 1 (остаток ровно
+16 байт, который нельзя ни вернуть в список, ни поглотить) пропускается
+целиком. Блоки больше 512 байт по-прежнему лежат в последнем, общем списке
+и перебираются.
+
+Замер в форке (создание записи 150–200 байт в цикле): время выделения
+колебалось от 900 до 1600 нс в зависимости от размера записи; после правки
+750–950 нс для любого размера. На замере связного списка из мелких объектов
+(см. предыдущий коммит) время не изменилось.
+---
+ System/Mod64/Kernel.cp | 101 ++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 84 insertions(+), 17 deletions(-)
+
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index cc80e219..f3223a1c 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -66,7 +66,10 @@ MODULE Kernel;
+ 		FP = 5;	(* register number of frame pointer *)
+ 		ML = 3;	(* register which holds the module list at program start *)
+ 
+-		N = 128 DIV 16;	(* free lists *)
++		N = 512 DIV 16;	(* free lists: свой список на каждый размер до 512 байт,
++			больше — последний, общий. При одном списке на всё больше 128 байт
++			цена выделения зависела от длины этого списка. *)
++		NW = (N + 15) DIV 16;	(* 16-битных слов битовой карты непустых списков *)
+ 
+ 		(* Индекс кластеров для InHeap: кластеры кучи лежат в отсортированном
+ 		   по адресу массиве, InHeap ищет двоичным поиском вместо линейного
+@@ -343,6 +346,7 @@ MODULE Kernel;
+ 		environ*: INTEGER;
+ 		
+ 		free: ARRAY N OF FreeBlock;	(* free list *)
++		nonEmpty: ARRAY NW OF SET;	(* бит i — free[i] не пуст: поиск бакета не идёт по пустым *)
+ 		sentinelBlock: FreeDesc;
+ 		sentinel: FreeBlock;
+ 		candidates: ARRAY 1024 OF LONGINT;
+@@ -2100,6 +2104,43 @@ MODULE Kernel;
+ 		RETURN NIL
+ 	END FinChainHit;
+ 
++	PROCEDURE MarkBucket (i: INTEGER);
++	(* Пост: бакет i отмечен непустым. *)
++	BEGIN
++		INCL(nonEmpty[i DIV 16], i MOD 16)
++	END MarkBucket;
++
++	PROCEDURE UnmarkBucket (i: INTEGER);
++	(* Пост: free[i] пуст — бакет не отмечен. *)
++	BEGIN
++		ASSERT(free[i] = sentinel, 33);
++		EXCL(nonEmpty[i DIV 16], i MOD 16)
++	END UnmarkBucket;
++
++	PROCEDURE FirstBucket (from: INTEGER): INTEGER;
++	(* Пост: наименьший i >= from, у которого free[i] не пуст; N — нет такого.
++	   Номер бита в 16-битном слове — делением пополам, без обхода битов. *)
++		VAR w, k, x, n: INTEGER; m: SET;
++	BEGIN
++		w := from DIV 16; k := from MOD 16;
++		WHILE w < NW DO
++			m := nonEmpty[w];
++			IF m # {} THEN
++				m := m * {k..15};
++				IF m # {} THEN
++					x := ORD(m); n := 0;
++					IF x MOD 256 = 0 THEN INC(n, 8); x := x DIV 256 END;
++					IF x MOD 16 = 0 THEN INC(n, 4); x := x DIV 16 END;
++					IF x MOD 4 = 0 THEN INC(n, 2); x := x DIV 4 END;
++					IF x MOD 2 = 0 THEN INC(n) END;
++					RETURN w * 16 + n
++				END
++			END;
++			INC(w); k := 0
++		END;
++		RETURN N
++	END FirstBucket;
++
+ 	PROCEDURE Insert (blk: FreeBlock; size: INTEGER);	(* insert block in free list *)
+ 		VAR i: INTEGER;
+ 	BEGIN
+@@ -2107,7 +2148,8 @@ MODULE Kernel;
+ 		IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, blk), S.VAL(LONGINT, blk) + size) = NIL, 32) END;	(* free-блок накрыл живой FList-узел *)
+ 		blk.size := size - 8; blk.tag := S.VAL(Type, S.ADR(blk.size));	(* 64-бит: stored = total - 8 (было -4) *)
+ 		i := MIN(N - 1, (blk.size DIV 16));
+-		blk.next := free[i]; free[i] := blk
++		blk.next := free[i]; free[i] := blk;
++		MarkBucket(i)
+ 	END Insert;
+ 
+ 	PROCEDURE Sweep (dealloc: BOOLEAN);
+@@ -2116,6 +2158,8 @@ MODULE Kernel;
+ 		cluster := root; last := NIL; allocated := 0;
+ 		i := N;
+ 		REPEAT DEC(i); free[i] := sentinel UNTIL i = 0;
++		i := NW;
++		REPEAT DEC(i); nonEmpty[i] := {} UNTIL i = 0;
+ 		WHILE cluster # NIL DO
+ 			blk := S.VAL(Block, S.VAL(LONGINT, cluster) + 24);
+ 			end := S.VAL(LONGINT, blk) + (cluster.size - 24) DIV 16 * 16;
+@@ -2151,7 +2195,8 @@ MODULE Kernel;
+ 			DEC(i);
+ 			b := free[i]; fblk := sentinel;
+ 			WHILE b # sentinel DO t := b; b := t.next; t.next := fblk; fblk := t END;
+-			free[i] := fblk
++			free[i] := fblk;
++			IF fblk # sentinel THEN INCL(nonEmpty[i DIV 16], i MOD 16) END
+ 		UNTIL i = 0
+ 	END Sweep;
+ 
+@@ -2222,30 +2267,48 @@ MODULE Kernel;
+ 		b := free[i]; l := NIL;
+ 		WHILE b.size < s DO l := b; b := b.next END;
+ 		IF b # sentinel THEN
+-			IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END
++			IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END;
++			IF free[i] = sentinel THEN UnmarkBucket(i) END
+ 		ELSE b := NIL
+ 		END;
+ 		RETURN b
+ 	END OldBlock;
+ 
+ 	PROCEDURE GetOldFreeBlock (size: INTEGER; OUT fb: FreeBlock);	(* size MOD 16 = 0 *)
+-		VAR b, l: FreeBlock; s, i: INTEGER;
++		VAR b, l: FreeBlock; s, i, i0: INTEGER;
+ 	BEGIN
+ 		IF debug & (watcher # NIL) THEN watcher(3) END;
+ 		s := size - 8;	(* free size field = total - 8 *)
+-		i := MIN(N - 1, s DIV 16);
++		i0 := MIN(N - 1, s DIV 16);
+ 		(* 64-бит: остаток a = b.size - s: a = 16 нельзя ни Insert (минимум 32), ни absorb
+-		   (Next его не видит — sweep проваливается в sliver и падает) — такой блок пропускаем.
+-		   При промахе ОБЯЗАТЕЛЬНО идём в следующий бакет: иначе sliver-блок в низком
+-		   бакете навсегда затеняет большие блоки старших бакетов (шторм кластеров, Tut-2 hang) *)
++		   (Next его не видит — sweep проваливается в sliver и падает). До 512 байт
++		   у каждого размера свой бакет, поэтому бакет i0+1 — это ровно блоки с
++		   остатком 16: весь бакет не годится и пропускается. Битовая карта
++		   nonEmpty ведёт сразу к следующему непустому бакету, а не по пустым:
++		   цена выдачи не зависит от того, сколько списков пусто. *)
+ 		b := NIL;
+-		WHILE (b = NIL) & (i < N) DO
+-			l := NIL; b := free[i];
+-			WHILE (b # sentinel) & ((b.size < s) OR (b.size - s = 16)) DO l := b; b := b.next END;
+-			IF b # sentinel THEN
+-				IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END
+-			ELSE
+-				b := NIL; INC(i)
++		IF i0 < N - 1 THEN	(* точный класс: любой блок списка годится *)
++			i := i0;
++			IF (i MOD 16) IN nonEmpty[i DIV 16] THEN
++				b := free[i]; ASSERT(b # sentinel, 34);
++				free[i] := b.next; IF free[i] = sentinel THEN UnmarkBucket(i) END
++			END
++		END;
++		IF b = NIL THEN
++			IF i0 < N - 1 THEN
++				i := FirstBucket(i0 + 1);
++				IF (i = i0 + 1) & (i0 + 1 < N - 1) THEN i := FirstBucket(i0 + 2) END	(* остаток 16 *)
++			ELSE i := i0	(* общий бакет больше 512: перебрать список *)
++			END;
++			WHILE (b = NIL) & (i < N) DO
++				l := NIL; b := free[i];
++				WHILE (b # sentinel) & ((b.size < s) OR (b.size - s = 16)) DO l := b; b := b.next END;
++				IF b # sentinel THEN
++					IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END;
++					IF free[i] = sentinel THEN UnmarkBucket(i) END
++				ELSE
++					b := NIL; i := FirstBucket(i + 1)
++				END
+ 			END
+ 		END;
+ 		fb := b
+@@ -2263,7 +2326,8 @@ MODULE Kernel;
+ 			b := free[i]; l := NIL;
+ 			WHILE (b # sentinel) & (S.VAL(LONGINT, b) + b.size # s) DO l := b; b := b.next END;
+ 			IF b # sentinel THEN
+-				IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END
++				IF l = NIL THEN free[i] := b.next ELSE l.next := b.next END;
++				IF free[i] = sentinel THEN UnmarkBucket(i) END
+ 			ELSE b := NIL
+ 			END;
+ 			INC(i)
+@@ -2644,6 +2708,8 @@ MODULE Kernel;
+ 		i := N;
+ 		
+ 		REPEAT DEC(i); free[i] := sentinel UNTIL i = 0;
++		i := NW;
++		REPEAT DEC(i); nonEmpty[i] := {} UNTIL i = 0;
+ 		(* debug := TRUE; *)
+ 		IF monoClusterMem THEN
+ 			AllocateCluster(1, root);
+@@ -2654,6 +2720,7 @@ MODULE Kernel;
+ 			free[i].next := sentinel;
+ 			free[i].size := (root.size - 24) DIV 16 * 16 - 8;
+ 			free[i].tag:=S.VAL(Type, S.ADR(free[i].size));
++			INCL(nonEmpty[i DIV 16], i MOD 16);
+ 			(* IF debug THEN ;DumpFree; END *)
+ 		END;
+ 		(*
+-- 
+2.43.0
+

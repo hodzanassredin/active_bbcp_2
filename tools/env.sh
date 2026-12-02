@@ -8,9 +8,58 @@
 # DEV0    — 32-битный bootstrap с компиляторами (dev0Linux).
 
 BB="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN}"
-INTERP="$INSTALL/blackbox-console"
 DEV0="$BB/dev0Linux"
+
+# Ядро (ADR 0070): std — оригинальное (апстрим + fixes), active — наше.
+# Выбор: ключ --kernel std|active у tools/build64.sh, build32.sh, test.sh,
+# test32.sh, run64.sh (--active) или переменная BB_KERNEL; по умолчанию std.
+# set_kernel задаёт:
+#   INSTALL      — установка amd64: .work/BB64LIN (std) | .work/BB64LIN-active;
+#   BB32DIR      — установка i386: build/BB32LIN | build/BB32LIN-active;
+#   MOD_FILTER   — цепочка каталогов-вариантов i386 для DevLibrarian.EnableDevLib
+#                  ("Mod" | "ModActive:Mod");
+#   MOD64_FILTER — то же для amd64 ("Mod64" | "Mod64Active:ModActive:Mod64");
+#   MOD64P_FILTER — фильтр переносимых модулей Mod64 при компиляции в i386
+#                  ("Mod64" | "Mod64Active:Mod64").
+# BB64INSTALL и BB32INSTALL по-прежнему перекрывают каталоги установки.
+ACTIVE_MOD_FILTER=ModActive:Mod
+# ModActive в цепочке amd64: переносимые модули только для active (Tasks, Poller,
+# Pace, ...) лежат в <Sub>/ModActive; одноимённый файл Mod64 без пары в
+# Mod64Active они бы заслонили (охраняет tools/test-kernel-variants.sh).
+ACTIVE_MOD64_FILTER=Mod64Active:ModActive:Mod64
+set_kernel() {
+	case "$1" in
+		std) BB_KERNEL=std; MOD_FILTER=Mod; MOD64_FILTER=Mod64; MOD64P_FILTER=Mod64
+			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN}"; BB32DIR="$BB/build/BB32LIN";;
+		active) BB_KERNEL=active; MOD_FILTER=$ACTIVE_MOD_FILTER; MOD64_FILTER=$ACTIVE_MOD64_FILTER; MOD64P_FILTER=Mod64Active:Mod64
+			INSTALL="${BB64INSTALL:-$BB/.work/BB64LIN-active}"; BB32DIR="$BB/build/BB32LIN-active";;
+		*) echo "$(basename "$0"): --kernel: ожидается std или active, получено '$1'" >&2; exit 2;;
+	esac
+	INTERP="$INSTALL/blackbox-console"
+	export BB_KERNEL
+}
+# Сценарии на задачах ставят BB_KERNEL_DEFAULT=active до подключения
+# env.sh и зовут need_active: без явного выбора берут active, а явный
+# `--kernel std` отклоняют с подсказкой.
+set_kernel "${BB_KERNEL:-${BB_KERNEL_DEFAULT:-std}}"
+
+# Ключи выбора ядра: --kernel std|active, --kernel=std|active, --active.
+# env.sh подключают точкой без аргументов, поэтому позиционные параметры —
+# вызывающего скрипта: ключи читаются и вырезаются здесь, и циклы разбора
+# аргументов в скриптах их не видят.
+_kn=$#; _kpend=0
+while [ "$_kn" -gt 0 ]; do
+	_ka="$1"; shift; _kn=$((_kn - 1))
+	if [ "$_kpend" -eq 1 ]; then set_kernel "$_ka"; _kpend=0; continue; fi
+	case "$_ka" in
+		--kernel) _kpend=1;;
+		--kernel=*) set_kernel "${_ka#--kernel=}";;
+		--active) set_kernel active;;
+		*) set -- "$@" "$_ka";;
+	esac
+done
+[ "$_kpend" -eq 0 ] || { echo "$(basename "$0"): --kernel без значения" >&2; exit 2; }
+unset _kn _ka _kpend
 
 # Подсистемы, которые собираются по умолчанию (порядок как у Ивана).
 DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit"
@@ -43,4 +92,23 @@ clean_host_temp() {
 	[ "$n" -gt 0 ] || return 0
 	find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9]' -delete 2>/dev/null || true
 	echo "env: убрано $n временных файлов BlackBox в /tmp" >&2
+}
+
+# Цепочка каталогов-вариантов ("Mod64Active:Mod64") понятна только DevLibrarian
+# из Dev/Mod/Librarian.cp после правки ADR 0070; упакованный в dev0Linux — старый
+# и читает "Mod64Active:Mod64" как имя одного каталога, молча берёт исходники
+# std (проба и сверка ядер тогда ложно красные или зелёные). Поэтому для
+# active нужен свежий Dev/Code: tools/bootstrap.sh.
+require_chain_librarian() {
+	if [ ! -f "$BB/Dev/Code/Librarian.ocf" ] || [ "$BB/Dev/Mod/Librarian.cp" -nt "$BB/Dev/Code/Librarian.ocf" ]; then
+		echo "$(basename "$0"): Dev/Code устарел для цепочки вариантов ядра — выполните tools/bootstrap.sh" >&2
+		exit 2
+	fi
+}
+if [ "$BB_KERNEL" = active ]; then require_chain_librarian; fi
+need_active() {
+	if [ "$BB_KERNEL" != active ]; then
+		echo "$(basename "$0"): задачи и примеры на них собираются только ядром active — запустите с --active (или --kernel active)" >&2
+		exit 2
+	fi
 }

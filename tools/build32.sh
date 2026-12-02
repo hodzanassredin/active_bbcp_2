@@ -3,6 +3,8 @@
 #
 #   tools/build32.sh              # мир + хост в build/BB32LIN
 #   tools/build32.sh --clean      # сначала стереть .ocf/.osf установки
+#   tools/build32.sh --kernel std|active  # ядро; active -> build/BB32LIN-active,
+#                                 # цепочка вариантов ModActive, Mod (ADR 0070)
 #
 # Источники берутся из <Подсистема>/Mod, результаты — в build/BB32LIN
 # (переопределяется BB32INSTALL). Компилятор — DevCompiler (i386) в
@@ -17,7 +19,7 @@
 set -e
 . "$(dirname "$0")/env.sh"
 
-INSTALL="${BB32INSTALL:-$BB/build/BB32LIN}"
+INSTALL="${BB32INSTALL:-$BB32DIR}"
 clean=0
 for a in "$@"; do
 	case "$a" in
@@ -28,10 +30,15 @@ for a in "$@"; do
 done
 
 SUBS="Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit"
+# Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
+MOD64_PORTABLE="LinThreads LinNative"
 
 [ -x "$DEV0" ] || { echo "build32: нет $DEV0" >&2; exit 2; }
 clean_host_temp
 mkdir -p "$INSTALL"
+# Сборка всегда с чистой установки: старые .ocf/.osf подсистем, которых это
+# ядро не видит, давали ложный зелёный (ADR 0070); сборка — секунды.
+clean=1
 if [ "$clean" -eq 1 ]; then
 	echo "build32: стираю .ocf/.osf в $INSTALL"
 	find "$INSTALL" \( -name '*.ocf' -o -name '*.osf' \) -delete
@@ -59,13 +66,23 @@ trap 'rm -f "$LOG" "$LOG.cmd" "$LOG.link"' EXIT
 echo "build32: компиляция подсистем"
 {
 	echo 'DevCompiler.InitLogMarks'
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')"
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	echo "DevCompiler.CompileSubs @Lin $SUBS"
-	echo "DevCompiler.CompileThis Taskarch"
-	echo "DevCompiler.CompileThis Tasks"
+	echo 'DevLibrarian.DisableDevLib'
+	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
+	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,
+	# LinNative — размеры через SYSTEM.ADDRESS, записи мьютекса с запасом).
+	# Фильтр 'Mod64' меняет только выбор исходника:
+	# компилятор и установка остаются i386.
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
+	for m in $MOD64_PORTABLE; do
+		# Для std этих модулей нет (Mod64Active): CompileThis дал бы «sourcefile not found».
+		[ "$BB_KERNEL" = active ] && echo "DevCompiler.CompileThis $m"
+	done
 	echo 'DevLibrarian.DisableDevLib'
 } > "$LOG.cmd"
-if ! "$DEV0" < "$LOG.cmd" > "$LOG" 2>&1; then
+# BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf.
+if ! "$DEV0" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then
 	echo "build32: dev0Linux завершился с ошибкой, лог: $LOG" >&2
 	tail -20 "$LOG" >&2; exit 1
 fi
@@ -87,7 +104,7 @@ case "$INSTALL" in
 		OUT="$(realpath --relative-to="$BB" "$INSTALL")/blackbox-console"
 	else OUT="$INSTALL/blackbox-console"; fi;;
 esac
-if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', 'Mod')" \
+if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')" \
 	"DevLinker1.LinkElfExe Linux '$OUT' := Kernel+ LinKernel Files LinFiles StdLoader LinIntInit" \
 	'DevLibrarian.DisableDevLib' | (cd "$BB" && "$DEV0" > "$LOG.link" 2>&1); then
 	echo "build32: линковка не удалась:" >&2; cat "$LOG.link" >&2

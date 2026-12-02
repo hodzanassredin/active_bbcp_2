@@ -13,6 +13,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 
 OUT="$BB/build/BB64WIN"
+[ "$BB_KERNEL" = active ] && OUT="$OUT-active"
 PREFIX="$BB/.work/wine64"
 WINEDEBUG=-all
 export WINEDEBUG
@@ -39,7 +40,7 @@ export WINEPREFIX="$PREFIX" WINEARCH=win64
 # 1. Каркас @Win. Первый прогон долгий; повторно — только с --rebuild.
 if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
 	echo "test-win64: сборка каркаса @Win"
-	printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', 'Mod64')\nDevCompiler64.CompileSubs @Win Win System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket\nDevLibrarian.DisableDevLib\n" \
+	printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Win System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket\nDevLibrarian.DisableDevLib\n" \
 		| timeout 1200 "$DEV0" >"$OUT/build.log" 2>&1 || {
 			echo "test-win64: сборка @Win не удалась:" >&2
 			tail -30 "$OUT/build.log" >&2; exit 1; }
@@ -49,7 +50,7 @@ if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
 fi
 
 # 2. Unit, Tasks (System/Mod64), пул нитей и Win-тесты задач.
-printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', 'Mod64')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevLibrarian.DisableDevLib\n" \
+printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\nDevCompiler64.CompileThis Unit_devProbe\nDevCompiler64.CompileThis Unit_devBadSetup\nDevCompiler64.CompileThis Unit_devCyr\nDevCompiler64.CompileThis Unit_devMain\nDevCompiler64.CompileThis Taskarch\nDevCompiler64.CompileThis Tasks\nDevCompiler64.CompileThis WinIntInit\nDevCompiler64.CompileThis WinInit\nDevCompiler64.CompileThis WinKernel\nDevCompiler64.CompileThis System_devWinTasks\nDevCompiler64.CompileThis Dev_devOpenArr\nDevCompiler64.CompileThis Dev_devPtrInit\nDevLibrarian.DisableDevLib\n" \
 	| timeout 600 "$DEV0" >"$OUT/unit-build.log" 2>&1 || {
 		echo "test-win64: компиляция Unit/Tasks не удалась:" >&2
 		tail -30 "$OUT/unit-build.log" >&2; exit 1; }
@@ -58,7 +59,7 @@ grep -qE 'error:|not found|~TRAP|[0-9]+ error[s]? detected' "$OUT/unit-build.log
 	grep -nE 'error:|not found|~TRAP|[0-9]+ error' "$OUT/unit-build.log" | head -20 >&2; exit 1; }
 
 # 3. Консольный PE и подсистема console.
-printf "DevLibrarian.EnableDevLib('$OUT', 'Mod64')\nDevLinker1.LinkPeExe64 '$OUT/blackbox-console.exe' := Kernel+ WinKernel Files WinFiles StdLoader WinIntInit\$\nDevLibrarian.DisableDevLib\n" \
+printf "DevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevLinker1.LinkPeExe64 '$OUT/blackbox-console.exe' := Kernel+ WinKernel Files WinFiles StdLoader WinIntInit\$\nDevLibrarian.DisableDevLib\n" \
 	| timeout 300 "$DEV0" >"$OUT/link.log" 2>&1 || {
 		echo "test-win64: линковка PE не удалась:" >&2; tail -20 "$OUT/link.log" >&2; exit 1; }
 grep -q '^ok$' "$OUT/link.log" || { echo "test-win64: линковка: $(cat "$OUT/link.log")" >&2; exit 1; }
@@ -74,8 +75,9 @@ if int.from_bytes(d[off:off+2], 'little') != 3:
 	open(p, 'wb').write(d)
 PY
 
-# 4. Префикс wine и прогоны.
-timeout 180 wineboot -u >"$OUT/wineboot.log" 2>&1 || {
+# 4. Префикс wine и прогоны. После обновления wine первый wineboot перестраивает префикс
+#    минуты (27.11.2026: 3,5 мин) — отсюда запас 600 с.
+timeout 600 wineboot -u >"$OUT/wineboot.log" 2>&1 || {
 	echo "test-win64: wineboot не удался:" >&2; tail -10 "$OUT/wineboot.log" >&2; exit 1; }
 
 run() {

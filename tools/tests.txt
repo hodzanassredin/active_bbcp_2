@@ -1,27 +1,40 @@
 # Тесты стенда через подсистему Unit.
 # Формат: <модуль>|<marks>|<таймаут, с>|<доп. модули для компиляции>|<опции>
+# Колонка 6 «ядро»: active — модуль гоняется только на ядре active (ADR 0070); пусто — на обоих.
+#   Формат полностью: <модуль>|<marks>|<таймаут>|<доп. модули>|<опции>|<ядро>
 #
 # marks: slow, gui, proc — какие пометки TestSlow/TestGui/TestProc включать.
 # Каждый модуль запускается отдельным процессом (tools/unit.sh);
 # TestProc-сценарии трогают ядро/сборщик/стеки и потому помечены proc.
-System_devMain|proc|900|System_devSupport System_devCRaw System_devCo System_devBasic System_devHeap System_devTrap System_devActionTrap System_devGcStack System_devTrapStack System_devInHeap
-System_devGcMany|proc|600|
+System_devMain|proc|900|System_devSupport System_devCRaw System_devCo System_devBasic System_devHeap System_devTrap System_devActionTrap System_devGcStack System_devTrapStack System_devInHeap||active
+System_devGcMany|proc|600|||active
 Lin_devFiles|proc slow|600|
-System_devTasks|proc slow|900|System_devCRaw System_devClock
-System_devStackDirs|proc|600|
-System_devSchedTrap|proc|300|
+System_devTasks|proc slow|900|System_devCRaw System_devClock||active
+System_devStackDirs|proc|600|||active
+System_devSchedTrap|proc|300|||active
+# Главная нить ОС: NEW и сборка на рабочей нити — трап, трап рабочей нити — её обработчику (ADR 0047).
+System_devWorkerThread|proc|300|||active
+# Куча для рабочих нитей ОС: реестр нитей, замок, остановка мира, стеки задач (ADR 0065).
+System_devThreadHeap|proc|900|||active
+# Заворот умножения LONGINT (Int64: System/Mod i386, System/Mod64 amd64).
+System_devInt64||180|Int64
 Unit_devMain||180|Unit_devProbe Unit_devBadSetup Unit_devCyr
 Check_devMain|proc|600|CheckMath64 CheckRealFormat64 CheckCCallAlias
 # Многомерные открытые массивы-параметры и динамические массивы в куче.
 Dev_devOpenArr||180|
 # Обнуление локальных указателей при входе (и указателей, и OUT-параметров).
 Dev_devPtrInit|proc|180|
+# Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10),
+# вещественные аргументы [ccall] — SHORTREAL, девятый и далее, вариадические (А11).
+Dev_devPushInt||180|
+Dev_devCCallVar||180|
+Dev_devCFloat||180|
 # Конвертер справки .md → .odc: атрибуты разметки, ссылки, запись и чтение .odc.
 Dev_devOdcTest||180|Dev_devOdc
 # .odc консольного Documents открывается StdDocuments — так его читает окно Help.
 Dev_devOdcStdTest||180|Dev_devOdc
 # Монитор-объект и пропуск в Tasks: флаги, Cond, повторный вход, трап, отмена, Spawn.
-System_devTasksObj|proc|300|
+System_devTasksObj|proc|300|||active
 # Случайные расписания задач: модель буфера, инварианты монитора, сборщик.
-System_devTasksSim|proc slow|300|
-System_devUnloadGuard|proc|300|System_devUnloadGuardCode
+System_devTasksSim|proc slow|300|||active
+System_devUnloadGuard|proc|300|System_devUnloadGuardCode||active

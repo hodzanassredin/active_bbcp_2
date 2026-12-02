@@ -5,22 +5,25 @@
 #   tools/build64.sh --clean             # сначала стереть .ocf/.osf установки
 #   tools/build64.sh --console-only      # не линковать GUI и не копировать Rsrc
 #   tools/build64.sh --no-help           # не собирать .odc справки (tools/gui-world.sh)
+#   tools/build64.sh --kernel std|active # ядро: std (по умолчанию) -> .work/BB64LIN,
+#                                        # active -> .work/BB64LIN-active (ADR 0070)
 #
 # dev0Linux запускается из корня репозитория; DevLibrarian.EnableDevLib
 # выбирает <Sub>/Mod64 (приоритет), иначе <Sub>/Mod, и пишет Code/Sym в
-# каталог установки (.work/BB64LIN по умолчанию). CompileSubs компилирует
+# каталог установки (.work/BB64LIN по умолчанию). Для ядра active цепочка
+# вариантов — Mod64Active, Mod64, Mod (фильтр "Mod64Active:Mod64", env.sh). CompileSubs компилирует
 # подсистемы в порядке списка и сам разрешает зависимости между ними.
 set -e
 . "$(dirname "$0")/env.sh"
 
-clean=0; gui=1; help=1; subs=""
+clean=0; gui=1; help=1; subs=""; given=""
 for a in "$@"; do
 	case "$a" in
 		--clean) clean=1;;
 		--console-only) gui=0;;
 		--no-help) help=0;;
 		-*) echo "build64: неизвестный ключ $a" >&2; exit 2;;
-		*) subs="$subs $a";;
+		*) subs="$subs $a"; given=1;;
 	esac
 done
 [ -z "$subs" ] && subs="$DEFAULT_SUBSYSTEMS"
@@ -28,6 +31,10 @@ done
 [ -x "$DEV0" ] || { echo "build64: нет $DEV0" >&2; exit 2; }
 clean_host_temp
 mkdir -p "$INSTALL"
+# Полная сборка (без списка подсистем в аргументах) всегда начинает с чистой
+# установки: старые .ocf/.osf подсистем, которых это ядро не видит (подсистемы
+# только для active у std), иначе остались бы на диске и давали ложный зелёный (ADR 0070).
+[ -z "$given" ] && clean=1
 if [ "$clean" -eq 1 ]; then
 	echo "build64: стираю .ocf/.osf в $INSTALL"
 	find "$INSTALL" \( -name '*.ocf' -o -name '*.osf' \) -delete
@@ -39,14 +46,16 @@ trap 'rm -f "$LOG" "$LOG.cmd"' EXIT
 echo "build64: компиляция подсистем:$subs"
 {
 	echo 'DevCompiler64.InitLogMarks'
-	echo "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')"
-	[ -n "$subs" ] && echo "DevCompiler64.CompileSubs @Lin $subs"
-	# Tasks и Taskarch лежат в <Sub>/Mod64 и в обход CompileSubs не попадают.
-	echo "DevCompiler64.CompileThis Taskarch"
-	echo "DevCompiler64.CompileThis Tasks"
+	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64_FILTER')"
+	# Один вызов на все подсистемы: CompileSubs сам ставит модули в порядке импортов
+	# между перечисленными подсистемами. Перечень модулей подсистемы — <Sub>/Mod
+	# плюс каталоги цепочки *Active (Mod64Active, ModActive), ADR 0070; у std
+	# каталогов active нет, и модули только для active для него пусты.
+	echo "DevCompiler64.CompileSubs @Lin $subs"
 	echo 'DevLibrarian.DisableDevLib'
 } > "$LOG.cmd"
-if ! "$BB/dev0Linux" < "$LOG.cmd" > "$LOG" 2>&1; then
+# BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf (сравнение миров побайтно).
+if ! "$BB/dev0Linux" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then
 	echo "build64: dev0Linux завершился с ошибкой, лог: $LOG" >&2
 	tail -20 "$LOG" >&2; cp "$LOG" /tmp/build64-fail.log; exit 1
 fi
@@ -62,7 +71,7 @@ echo "build64: компиляция завершена"
 link() {
 	name="$1"; shift
 	echo "build64: линкую $name"
-	if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', 'Mod64')" \
+	if ! printf '%s\n' "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64_FILTER')" \
 		"DevLinker1.LinkElfExe64 '$INSTALL/$name' := $*" \
 		'DevLibrarian.DisableDevLib' | (cd "$BB" && "$DEV0" > "$LOG.link" 2>&1); then
 		echo "build64: линковка $name не удалась:" >&2
@@ -104,4 +113,4 @@ fi
 echo "build64: готово"
 echo "  консоль: $INSTALL/blackbox-console"
 [ "$gui" -eq 1 ] && echo "  GUI:     $INSTALL/blackbox"
-echo "  запуск:  tools/run64.sh"
+echo "  запуск:  tools/run64.sh${BB_KERNEL:+ --kernel $BB_KERNEL}"

@@ -3,7 +3,9 @@
 BlackBox Component Builder 2.0 (bbcb2) is a development framework for Component Pascal
 (description in `Docu/CP-Lang.md`). Sources are UTF-8 `.cp` files. This fork adds module `Tasks`:
 cooperative tasks on their own stacks, the monitor object `Tasks.Object`, the pass `Tasks.Ctx`,
-groups and `Spawn`. The language itself is not extended.
+groups and `Spawn`. The tree carries two kernels, `std` (original BlackBox plus the fixes of
+branch `fixes`) and `active` (tasks, OS threads, multithread heap), chosen at build time
+(`docs/adr/0070-two-kernels-one-tree.md`). The language itself is not extended.
 
 `OLD/` is an archived checkout. Do not compile sources or run tests from it.
 
@@ -196,11 +198,11 @@ tools/iso.sh tools/build64.sh         # any command with its own /tmp (parallel 
 tools/worktree.sh ../active_bb-x x    # parallel worktree: links, bootstrap, build64
 ```
 
-`tools/build64.sh` compiles `Mod64` when present, writes `Code`/`Sym` to the installation, then
-compiles `Taskarch` and `Tasks`. It links `blackbox-console` and, unless `--console-only` is given,
-`blackbox`. When `Obx` is built and `--no-help` is not given, it calls `tools/gui-world.sh` to turn
-`Docu/*.md` and `Mod/*.cp` into `.odc` with markup and links, and checks `Sys-Map.odc` through
-`Views.OldView`.
+`tools/build64.sh` compiles `Mod64` when present and writes `Code`/`Sym` to the installation. With `--kernel active` it also compiles the variant directories (`ModActive`, `Mod64Active`: `Tasks`,
+`Taskarch`, `Poller`, `LinThreads`, `LinNative`, `LinPace`). It links
+`blackbox-console` and, unless `--console-only` is given, `blackbox`. When `Obx` is built and
+`--no-help` is not given, it calls `tools/gui-world.sh` to turn `Docu/*.md` and `Mod/*.cp` into
+`.odc` with markup and links, and checks `Sys-Map.odc` through `Views.OldView`.
 
 `tools/env.sh:clean_host_temp` removes `odc` names with 5 or 9 digits from `/tmp` before starting
 `dev0Linux`.
@@ -223,7 +225,11 @@ tools/test.sh --list
 tools/test.sh System_devMain  # selected modules
 tools/test32.sh               # i386: Unit, Files, Tasks, CoTests, UnloadGuard, OpenArr, PtrInit
 tools/test-win64.sh           # Windows x64 under wine
+tools/test-gui.sh             # tasks in the window, gtk4-broadwayd
+tools/check-examples.sh --run # examples in documentation against modules and logs
+tools/check-links.py          # relative links in .md
 tools/check-reject.sh         # negative checks of ordinary language rules on Tasks
+tools/gui-world.sh            # .odc texts for Help -> Examples
 tools/unit.sh Check_devMain --marks proc --compile "CheckMath64 CheckRealFormat64 CheckCCallAlias"
 ```
 
@@ -238,6 +244,10 @@ subsystems: they are not in `CompileSubs`. Tests are built on demand by `tools/u
   `System/Mod64`; `Switch` is inlined at the call site. Task stacks come from
   `Kernel.AllocStack/FreeStack` (`mmap` with a guard page in `LinKernel` and `VirtualAlloc` with
   `PAGE_NOACCESS` in `WinKernel`).
+- i386 trap: the 32-bit `DevCompiler` evaluates `LONGINT` `*`, `+`, `-`, `DIV`, `MOD` in expressions
+  on the FPU; a result outside [-2^63, 2^63) is trap 143, not a wrap as on amd64. Only `INC`/`DEC`
+  wrap. Write LCG steps as `x := Int64.Mul(x, a); INC(x, c)` (`Int64`: `System/Mod` for i386,
+  `System/Mod64` for amd64).
 - `Tasks.Object` is a monitor object: `Do` passes `Tasks.Ctx` and a `Tasks.Op` request to the
   method `Exclusive-`; `Await`/`AwaitCond` wait for flags or a condition object. A `Tasks.Job`
   supplies the pass and calls `Body-`; a `Tasks.Task` writes its own `Run`. Both can be started
@@ -269,8 +279,10 @@ the subsystem patched to console) and runs `Unit_devMain` 7/7, `System_devWinTas
 
 ### Limitations
 
-- `pack-dev0-linux` is absent from the snapshot; `dev0Linux` is a binary and is not rebuilt.
-  `tools/bootstrap.sh` rebuilds only the `Dev` subsystem.
+- `dev0Linux` is an i386 ELF kernel with packed `.ocf` files; only its `Dev/Code` part is rebuilt
+  (`tools/pack-dev0-linux.sh`, docs/building.md 7.1). The linked kernel and the packed `System`,
+  `Std`, `Text`, `Cons`, `Lin` files are not rebuilt. After changing `Dev/Mod`, repack and commit
+  `dev0Linux`.
 - No GUI test for Windows under wine.
 - The cluster index of the collector exists only in `Mod64`.
 - Deferred finalizers, preemption by signal, OS threads executing Component Pascal code, and a

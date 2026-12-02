@@ -45,14 +45,11 @@ MODULE System_devGcMany;
 		Garbage = POINTER TO RECORD tag: LONGINT END;
 		VictimRec = RECORD a, b: SYSTEM.ADDRESS END;	(* b на месте Block.actual *)
 		Victim = POINTER TO VictimRec;
-		FakeType = RECORD [untagged]	(* раскладка Kernel.Type *)
-			size, tpad0: INTEGER;
-			mod: SYSTEM.ADDRESS;
-			id, tpad1: INTEGER;
-			base: ARRAY 16 OF SYSTEM.ADDRESS;
-			fields: SYSTEM.ADDRESS;
-			ptroffs: ARRAY 4 OF INTEGER
-		END;
+		(* Поддельный Kernel.Type — слова адреса: size, mod, id (на amd64
+		   INTEGER-поля дополнены до слова: tpad0, tpad1), base[16], fields,
+		   ptroffs. Смещения считаются от SIZE(SYSTEM.ADDRESS), поэтому одна
+		   раскладка подходит i386 и amd64. *)
+		FakeType = ARRAY 24 OF SYSTEM.ADDRESS;
 
 	VAR
 		parked, bad, payloadFin, hiddenFin, garbageFin: INTEGER;
@@ -60,7 +57,7 @@ MODULE System_devGcMany;
 		anchorAdr: SYSTEM.ADDRESS;
 		fake: FakeType;
 		victimFin: BOOLEAN;
-		victimBlk, realTag: LONGINT;
+		victimBlk, realTag: SYSTEM.ADDRESS;
 		oneTask: BulkOne;
 		manies: ARRAY manyTasks OF BulkMany;
 		victimTask: BulkMany;
@@ -146,15 +143,15 @@ MODULE System_devGcMany;
 		slot := SYSTEM.ADR(h^)
 	END PutHidden;
 
-	PROCEDURE PutWord (adr, value: LONGINT);
+	PROCEDURE PutWord (adr, value: SYSTEM.ADDRESS);
 	BEGIN
-		SYSTEM.PUT(SYSTEM.VAL(SYSTEM.ADDRESS, adr), value)
+		SYSTEM.PUT(adr, value)
 	END PutWord;
 
-	PROCEDURE GetWord (adr: LONGINT): LONGINT;
-		VAR v: LONGINT;
+	PROCEDURE GetWord (adr: SYSTEM.ADDRESS): SYSTEM.ADDRESS;
+		VAR v: SYSTEM.ADDRESS;
 	BEGIN
-		SYSTEM.GET(SYSTEM.VAL(SYSTEM.ADDRESS, adr), v);
+		SYSTEM.GET(adr, v);
 		RETURN v
 	END GetWord;
 
@@ -165,21 +162,18 @@ MODULE System_devGcMany;
 	END MakeGarbage;
 
 	PROCEDURE InitFake;
-		VAR i: INTEGER;
+		VAR i, x: INTEGER;
 	BEGIN
-		fake.size := SIZE(VictimRec);
-		fake.tpad0 := 0; fake.mod := 0; fake.id := 0; fake.tpad1 := 0;
-		FOR i := 0 TO 15 DO fake.base[i] := 0 END;
-		fake.fields := 0;
-		FOR i := 0 TO 3 DO fake.ptroffs[i] := 0 END;
-		fake.ptroffs[0] := -4	(* конец списка полей *)
+		FOR i := 0 TO LEN(fake) - 1 DO fake[i] := 0 END;	(* mod, id, base[], fields — 0 *)
+		x := SIZE(VictimRec); SYSTEM.PUT(SYSTEM.ADR(fake[0]), x);	(* size *)
+		x := -4; SYSTEM.PUT(SYSTEM.ADR(fake[20]), x)	(* ptroffs[0]: конец списка полей *)
 	END InitFake;
 
 	PROCEDURE MakeVictim;
 		VAR v: Victim;
 	BEGIN
 		NEW(v); v.a := 0; v.b := 1;
-		victimBlk := SYSTEM.VAL(LONGINT, SYSTEM.ADR(v^)) - SIZE(SYSTEM.ADDRESS);
+		victimBlk := SYSTEM.ADR(v^) - SIZE(SYSTEM.ADDRESS);
 		realTag := GetWord(victimBlk)
 	END MakeVictim;
 
@@ -223,11 +217,11 @@ MODULE System_devGcMany;
 	BEGIN
 		Kernel.Collect;
 		InitFake;
-		UnitAssert.True(SYSTEM.VAL(LONGINT, SYSTEM.ADR(fake)) MOD 4 = 0,
+		UnitAssert.True(SYSTEM.ADR(fake) MOD 4 = 0,
 			"fake type is not 4-aligned");
 		MakeVictim;
 		victimFin := FALSE;
-		PutWord(victimBlk, SYSTEM.VAL(LONGINT, SYSTEM.ADR(fake)));
+		PutWord(victimBlk, SYSTEM.ADR(fake));
 		Kernel.Collect;
 		UnitAssert.True(~victimFin, "interface record (actual > 0) was collected");
 		PutWord(victimBlk, realTag);
