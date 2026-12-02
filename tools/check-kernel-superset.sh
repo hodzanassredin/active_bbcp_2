@@ -10,7 +10,7 @@
 # symbol file» (экспорт пропал), «is redefined» / «is redefined internally»
 # (отпечаток изменился) и «is new in symbol file» (экспорт добавлен). Скрипт
 # копирует установку std во временный каталог, компилирует туда Kernel и
-# LinKernel из вариантов active (цепочка Mod64Active:Mod64 для amd64,
+# LinKernel из вариантов active (цепочка Mod64Active:ModActive:Mod64 для amd64,
 # ModActive:Mod для i386 — те же фильтры, что у сборки active) и читает журнал:
 # красный, если есть «no longer» или «redefined»; «new» допустимо — это
 # расширение интерфейса. Пока Mod*Active/Kernel.cp нет, цепочка берёт Mod64 или
@@ -35,8 +35,8 @@ while [ $# -gt 0 ]; do
 	esac
 done
 case "$WORLD" in
-	64) STD="$INSTALL"; FILTER="Mod64Active:Mod64"; COMP=DevCompiler64;;
-	32) STD="${BB32INSTALL:-$BB32DIR}"; FILTER="ModActive:Mod"; COMP=DevCompiler;;
+	64) STD="$INSTALL"; FILTER="$ACTIVE_MOD64_FILTER"; COMP=DevCompiler64;;
+	32) STD="${BB32INSTALL:-$BB32DIR}"; FILTER="$ACTIVE_MOD_FILTER"; COMP=DevCompiler;;
 	*) echo "check-kernel-superset: --world 64 или 32" >&2; exit 2;;
 esac
 [ -x "$STD/blackbox-console" ] || { echo "check-kernel-superset: нет установки std $STD" >&2; exit 2; }
@@ -64,7 +64,17 @@ if grep -qE 'error|~TRAP|not found' "$S/log"; then
 	echo "check-kernel-superset: ядро active не компилируется поверх std:" >&2
 	grep -nE 'error|~TRAP|not found' "$S/log" | head -20 >&2; exit 1
 fi
-bad=$(grep -E 'no longer|redefined|inconsistent|InconsistentImport' "$S/log" || true)
+# Допустимое исключение — Platform (ADR 0070): расширяемая запись, которую
+# наследуют только модули платформы (LinKernel, WinKernel); active добавляет ей
+# методы (память стека, контекст Try, ...), и отпечаток типа меняется. Модуль
+# платформы идёт в паре с ядром своего варианта, поэтому на совместимость
+# клиентов это не влияет. Список — KERNEL_SUPERSET_ALLOW.
+allow="${KERNEL_SUPERSET_ALLOW:-Platform}"
+bad=$(grep -E 'no longer|redefined|inconsistent|InconsistentImport' "$S/log" | while read -r l; do
+	n=${l%% is *}; n=${n# }; n=${n# }
+	case " $allow " in *" $n "*) case "$l" in *redefined*) continue;; esac;; esac
+	echo "$l"
+done || true)
 if [ -n "$bad" ]; then
 	echo "check-kernel-superset: КРАСНЫЙ — интерфейс active не надмножество std:" >&2
 	cat "$S/log" >&2; exit 1

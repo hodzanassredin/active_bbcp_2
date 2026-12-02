@@ -36,34 +36,18 @@ MODULE Kernel;
 
 	CONST
 		strictStackSweep = TRUE;
-		(* Правило запуска сборки (как GOGC): при нехватке свободного блока
-		   NewBlock собирает, только если с прошлой сборки выделено не меньше
-		   gcPercent процентов выжившего в ней, но не меньше gcMinGrowth байт;
-		   иначе растит кучу. *)
+		(* Правило запуска сборки: при нехватке свободного блока NewBlock собирает
+		   мусор, только если с прошлой сборки выделено не меньше gcPercent
+		   процентов выжившего в ней, но не меньше gcMinGrowth байт; иначе
+		   растит кучу. *)
 		gcPercent = 100;
 		gcMinGrowth = 4 * 1024 * 1024;
 		maxStackScan = 64 * 1024 * 1024;	(* 64-бит: предел сканирования стека в MarkLocals *)
-		(* Запас под область регистров, которую сырой переключатель кладёт
-		   НИЖЕ SP на момент SwitchSave (14 push + &to). Точное значение
-		   зависит от кадра SwitchSave; скан начинается немного ниже —
-		   это безопасный консервативный корень, лишние слова только
-		   удерживают объекты, но не теряют их. *)
-		switchSaveSlack = 256;
 
 		nameLen* = 256;
 
-		(* Трап «NEW или сборка не на главной нити ОС» (docs/adr/0047-main-thread-check.md). *)
+		(* Трап «NEW или сборка не на главной нити ОС». *)
 		foreignThread* = 124;
-		(* Трап «нить не остановилась на сигнал сборщика» (docs/adr/0065-multithread-heap.md). *)
-		threadNotStopped* = 127;
-		maxThreads = 64;	(* зарегистрированных нитей, включая главную *)
-		stopTimeout = 10000;	(* мс ожидания остановки или возобновления нити *)
-		spinsBeforeYield = 100;	(* оборотов ожидания замка до sched_yield *)
-		frameSlack = 64;	(* байт выше кадра процедуры-входа нити: адрес возврата, аргументы *)
-		tlabSize = 65536;	(* запас памяти нити: кусок кучи, из которого она выделяет без замка *)
-		tlabMin = 4096;	(* самый малый запас: при дроблении кучи берётся что есть, а не растёт куча *)
-		tlabMaxObj = 4096;	(* объект крупнее (размер блока) выделяется под замком, мимо запаса *)
-		hintN = 128;	(* подсказки поиска записи нити по хешу TCB *)
 
 		littleEndian* = TRUE;
 		timeResolution* = 1000;	(* ticks per second *)
@@ -92,19 +76,16 @@ MODULE Kernel;
 		ML = 3;	(* register which holds the module list at program start *)
 
 		N = 512 DIV 16;	(* free lists: свой список на каждый размер до 512 байт,
-			больше — последний, общий. Один список на всё больше 128 байт
-			делал выделение зависимым от длины списка: смена размера записи
-			задачи меняла цену создания (docs/speed-main.md). *)
+			больше — последний, общий. При одном списке на всё больше 128 байт
+			цена выделения зависела от длины этого списка. *)
 		NW = (N + 15) DIV 16;	(* 16-битных слов битовой карты непустых списков *)
 
-		(* Шаг 2а: индекс кластеров для InHeap. Кластеры кучи лежат в
-		   отсортированном по адресу массиве; InHeap ищет двоичным поиском
-		   вместо линейного обхода root на каждый помечаемый объект.
-		   При переполнении индекса (больше кластеров, чем здесь) InHeap
-		   возвращается к линейному обходу — корректность важнее скорости.
+		(* Индекс кластеров для InHeap: кластеры кучи лежат в отсортированном
+		   по адресу массиве, InHeap ищет двоичным поиском вместо линейного
+		   обхода root на каждый помечаемый объект. При переполнении индекса
+		   InHeap возвращается к линейному обходу.
 		   16384 записей по 8 байт = 128 КБ статических данных. *)
 		clusterIndexMax = 16384;
-
 
 		(* kernel flags in module desc *)
 		init = 16; dyn = 17; dll = 24; iptrs = 30; 
@@ -268,22 +249,6 @@ MODULE Kernel;
 			trapped: BOOLEAN
 		END;
 
-		(* Реестр стеков. Одна запись на любой стек: главный, сопрограмма или
-		   задача, сигнальный. Общий для будущих нитей:
-		   никаких особых случаев «главный + сопрограммы». *)
-		Stack* = POINTER TO StackDesc;
-		StackDesc* = RECORD
-			next, prev: Stack;
-			lo*, hi*: S.ADDRESS;	(* стек занимает [lo, hi); hi — верх (начальный SP) *)
-			sp: S.ADDRESS;			(* сохранённый SP, пока стек не текущий; hi — пустой *)
-			fp: S.ADDRESS;			(* FP вызывающего SwitchSave — корень обхода кадров спящего стека *)
-			tryContext: S.ADDRESS;	(* платформенный контекст последнего Kernel.Try *)
-			trapStack: TrapCleaner;	(* цепочка уборщиков на этом стеке *)
-			tryCount: INTEGER;
-			signal: BOOLEAN;		(* сигнальный стек: сканировать прерванный стек по Kernel.sp *)
-			main: BOOLEAN			(* главный стек процесса *)
-		END;
-
 		PtrType = RECORD v: S.PTR END;	(* used for array of pointer *)
 		Char8Type = RECORD v: SHORTCHAR END;
 		Char16Type = RECORD v: CHAR END;
@@ -298,18 +263,6 @@ MODULE Kernel;
 		ProcType = RECORD v: PROCEDURE END;
 		UPtrType = RECORD v: LONGINT END;	(* 64-бит: eltyp 12 = untagged pointer *)
 		IntPtrType = RECORD p: ANYPTR END;	(* used for array of interface pointer *)
-
-		InstallProc = PROCEDURE (): BOOLEAN;
-		SignalProc = PROCEDURE (tcb: S.ADDRESS): BOOLEAN;
-		ThreadInfo = RECORD	(* нить ОС в реестре; только целые, куча не трогается *)
-			tcb, base, sp: S.ADDRESS;	(* TCB (pthread_self; 0 — запись свободна), дно и вершина стека при остановке *)
-			cur, end: S.ADDRESS;	(* запас памяти нити: [cur, end) ещё не выдано; cur = end — запаса нет *)
-			cnt: LONGINT;	(* блоков выдано из запаса *)
-			stopped: INTEGER;	(* 0 идёт, 1 остановлена, 2 возобновлена *)
-			want: BOOLEAN;	(* сборщик послал ей сигнал *)
-			busy: BOOLEAN;	(* нить внутри выдачи из запаса: блок выделен, тег ещё не записан *)
-			pending: BOOLEAN	(* сигнал остановки пришёл в busy и отложен до конца выдачи *)
-		END;
 
 		StrPtr = POINTER TO ARRAY [untagged] OF SHORTCHAR;
 
@@ -387,7 +340,7 @@ MODULE Kernel;
 		END;
 
 	VAR
-		platform-: POINTER [untagged] TO Platform;	(* read-only: диагностика задач *)
+		platform: POINTER [untagged] TO Platform;
 		baseStack: S.ADDRESS;	(* modList, root, and baseStack must be together for remote debugging *)
 		root: Cluster;	(* cluster list *)
 		modList-: Module;	(* root of module list *)
@@ -398,24 +351,9 @@ MODULE Kernel;
 		stack-: S.ADDRESS;	(* x86-64: адрес дна стека *)
 
 		(* Главная нить ОС: указатель TCB, снятый SetThreadCheck. Пока threadCheck = FALSE
-		   (Windows, ранний старт), проверка нити выключена. *)
+		   (Windows, BSD, ранний старт), проверка нити выключена. *)
 		mainThread-: S.ADDRESS;
 		threadCheck-: BOOLEAN;
-
-		(* Рабочие нити ОС (docs/adr/0065-multithread-heap.md). mtOn — главная нить вызвала AllowThreads: NEW идёт под замком
-		   кучи, сборка останавливает остальные нити. Реестр thr[0 .. nthr - 1]: [0] — главная, запись с tcb = 0 свободна. *)
-		mtOn-: BOOLEAN;
-		nthr: INTEGER;	(* число занятых записей и пустых между ними; записи не двигаются *)
-		thr: ARRAY maxThreads OF ThreadInfo;
-		hint: ARRAY hintN OF INTEGER;	(* хеш TCB -> номер записи, проверяется по tcb *)
-		retired: LONGINT;	(* блоков запасов снятых нитей: AllocCount не теряет их *)
-		heapLock: INTEGER;	(* 0 свободен, 1 занят; меняется только Xchg1 и Unlock *)
-		lockOwner: S.ADDRESS;	(* нить-владелец замка (TCB), 0 — нет *)
-		lockDepth: INTEGER;	(* вложенность: NEW внутри NEW, сборка внутри NEW *)
-		gcActive: INTEGER;	(* 1 — мир остановлен, обработчики сигнала ждут *)
-		hookInstall: InstallProc;
-		hookSignal: SignalProc;
-		hookYield: Command;
 		
 		(* required for FreeBSD executable for Libc when ElfLinker used *)
 		__progname*: INTEGER;
@@ -425,15 +363,11 @@ MODULE Kernel;
 		nonEmpty: ARRAY NW OF SET;	(* бит i — free[i] не пуст: поиск бакета не идёт по пустым *)
 		sentinelBlock: FreeDesc;
 		sentinel: FreeBlock;
-		candidates: ARRAY 65536 OF LONGINT;	(* общий буфер стеков: при переполнении
-						   CheckCandidates обходит кучу, поэтому при многих стеках
-						   буфер должен быть большим; размер выбран замером *)
+		candidates: ARRAY 1024 OF LONGINT;
 		nofcand: INTEGER;
-		heapMin, heapMax: LONGINT;	(* границы кучи на одну сборку (ScanStack) *)
 		allocated: LONGINT;	(* bytes allocated on BlackBox heap *)
+		allocCount: LONGINT;	(* монотонный счётчик успешных NewBlock (для Loop) *)
 		gcGoal: LONGINT;	(* Инвариант: после Sweep = выжившее + MAX(выжившее * gcPercent DIV 100, gcMinGrowth) *)
-		allocCount: LONGINT;	(* монотонный счётчик успешных NewBlock: нужен Loop,
-					   чтобы не собирать мусор без выделений с прошлой сборки *)
 		clusterIndex: ARRAY clusterIndexMax OF Cluster;	(* отсортирован по адресу *)
 		nofClusterIndex: INTEGER;
 		clusterIndexFull: BOOLEAN;	(* индекс переполнен: InHeap идёт по root *)
@@ -447,10 +381,6 @@ MODULE Kernel;
 		reducers: Reducer;
 		trapStack: TrapCleaner;
 		actual: Module;	(* valid during module initialization *)
-
-		stacks: Stack;		(* реестр стеков; первый — главный *)
-		mainStack: Stack;
-		mainStackRec: StackDesc;	(* статическая запись: регистрация до кучи *)
 
 		trapViewer, trapChecker: Handler;
 		guarded: BOOLEAN; (** guarded => trap viewer (reporter) should not be called; this suppresses trap reporting *)
@@ -472,7 +402,6 @@ MODULE Kernel;
 		dirty: SET;	(** dirty recovery modules *)
 		unit: INTEGER;	(** currently active unit; used to identify which unit becomes dirty after a trap *)
 		tryCount: INTEGER;	(* counter of nested Try calls *)
-		inTryTasks: BOOLEAN;	(* открыт TryTasks *)
 		dontCollect: BOOLEAN;
 		blog: BufLog;
 
@@ -510,47 +439,10 @@ MODULE Kernel;
 	Pre:
 		monoClusterMem, 20
 		base was earlier returned by AllocateClusterMem, 21 *)
-
-	PROCEDURE (VAR p: Platform) AllocateStackMem* (size: INTEGER; OUT lo, hi: S.ADDRESS), NEW, EXTENSIBLE;
-	(** Память под стек задачи: [lo, hi), ниже lo — сторожевая страница
-		(PROT_NONE / PAGE_NOACCESS). Платформа без поддержки возвращает 0;
-		Tasks тогда отказывается запускать задачи. Память ленивая: страницы
-		физически выделяются по касанию. *)
-	BEGIN
-		lo := 0; hi := 0
-	END AllocateStackMem;
-
-	PROCEDURE (VAR p: Platform) DeallocateStackMem* (lo, hi: S.ADDRESS), NEW, EXTENSIBLE;
-	BEGIN
-	END DeallocateStackMem;
-	PROCEDURE (VAR p: Platform) AllocateStackSlab* (size, n: INTEGER; OUT base: S.ADDRESS; OUT step: INTEGER), NEW, EXTENSIBLE;
-	(** Плита из n стеков одним отображением: стек i — [base + i * step + g, base + (i + 1) * step),
-		ниже каждого — сторожевая страница g. Каждый стек плиты освобождается
-		DeallocateStackMem по отдельности. Платформа без поддержки возвращает base = 0. *)
-	BEGIN
-		base := 0; step := 0
-	END AllocateStackSlab;
-
 	(* Trap handling *)
 	(*PROCEDURE (VAR p: Platform) Try* (h: TryHandler; a, b, c: INTEGER), NEW, ABSTRACT;
 	(* hook for implementation of PROCEDURE Try *)*)
 	PROCEDURE (VAR p: Platform) InActivationStack* (pc: S.ADDRESS): BOOLEAN, NEW, ABSTRACT;
-	(* Контекст Kernel.Try на текущем стеке: сохраняется/восстанавливается
-	   при переключении стеков. По умолчанию пусто; LinKernel
-	   перекрывает currentTryContext. *)
-	PROCEDURE (VAR p: Platform) GetTryContext* (): S.ADDRESS, NEW, EXTENSIBLE;
-	BEGIN RETURN 0 END GetTryContext;
-	PROCEDURE (VAR p: Platform) SetTryContext* (ctx: S.ADDRESS), NEW, EXTENSIBLE;
-	BEGIN
-	END SetTryContext;
-	PROCEDURE (VAR p: Platform) TryShared* (h: TryHandler; a, b, c: S.ADDRESS): BOOLEAN, NEW, EXTENSIBLE;
-	(** Try с контекстом в одном месте на процесс (не в кадре): стек, которому
-		этот контекст отдан (InheritTry), возвращается по трапу в текущий
-		открытый TryShared, сколько бы раз его ни открывали. Пост: FALSE —
-		платформа не поддерживает, h не вызван. *)
-	BEGIN
-		RETURN FALSE
-	END TryShared;
 	PROCEDURE (VAR p: Platform) IsReadable* (from, to: S.ADDRESS): BOOLEAN, NEW, ABSTRACT;
 	PROCEDURE (VAR p: Platform) PrintHeaderInfo*, NEW, EMPTY;	(* EMPTY *)
 	PROCEDURE (VAR p: Platform) GetTrapInfo* (VAR pc, sp, fp: S.ADDRESS; VAR err: INTEGER; VAR val: S.ADDRESS; OUT recursive: BOOLEAN), NEW, ABSTRACT;
@@ -585,15 +477,6 @@ MODULE Kernel;
 	   где платформа включила SetThreadCheck (Linux). Одна загрузка, без вызова. *)
 	PROCEDURE [code] ThreadReg (): S.ADDRESS
 		064H, 048H, 08BH, 004H, 025H, 0, 0, 0, 0;	(* mov rax, fs:[0] — указатель TCB = pthread_self (glibc x86-64) *)
-
-	(* Атомарный обмен: [adr] := 1, результат — прежнее значение (xchg с памятью держит шину сам).
-	   Аргумент в EAX/RAX, результат в EAX; байты одинаковы на i386 и amd64. *)
-	PROCEDURE [code] Xchg1 (adr: S.ADDRESS): INTEGER
-		0B9H, 1, 0, 0, 0,	(* mov ecx, 1 *)
-		087H, 008H,	(* xchg [eax/rax], ecx *)
-		089H, 0C8H;	(* mov eax, ecx *)
-
-	PROCEDURE [code] Relax 0F3H, 090H;	(* pause: подсказка ядру в ожидании замка *)
 
 	(* procedure for memory erase *)
 
@@ -1274,7 +1157,7 @@ MODULE Kernel;
 	END SetThreadCheck;
 
 	PROCEDURE ThisThread* (): S.ADDRESS;
-	(** Указатель TCB текущей нити ОС (на Linux равен pthread_self); 0 — проверка нити выключена. *)
+	(** Указатель TCB текущей нити ОС (на Linux/glibc равен pthread_self); 0 — проверка нити выключена. *)
 	BEGIN
 		IF threadCheck THEN RETURN ThreadReg() ELSE RETURN 0 END
 	END ThisThread;
@@ -1285,315 +1168,14 @@ MODULE Kernel;
 		RETURN ~threadCheck OR (ThreadReg() = mainThread)
 	END InMainThread;
 
-	(* --------------------- рабочие нити ОС (docs/adr/0065-multithread-heap.md) -------------------- *)
-	(* Образец — Boehm GC. Главная нить объявляет многонитевой режим (AllowThreads), каждая рабочая
-	   нить регистрируется в реестре (RegisterThread) и снимается при выходе (UnregisterThread).
-	   Пока mtOn = FALSE, NEW и сборка работают как раньше (одна проверка флага).
-	   NEW берёт замок кучи — спин на атомарном обмене Xchg1, без вызовов и выделений.
-	   Сборка берёт замок, сигналом останавливает все остальные нити реестра (платформа: hookSignal),
-	   обработчик сигнала (ThreadStopped) записывает вершину стека нити — регистры нити лежат в
-	   кадре сигнала на её же стеке, ниже этой вершины не нужно ничего, — и ждёт; сборщик просматривает
-	   стек каждой нити консервативно (MarkLocals), собирает и отпускает. *)
-
-	PROCEDURE^ CallFinalizers;
-
-	PROCEDURE^ NewBlock (size: INTEGER): Block;
-
-	PROCEDURE SetThreadHooks* (install: InstallProc; signal: SignalProc; yield: Command);
-	(** Платформа (LinKernel при старте): install — поставить обработчик сигнала остановки (TRUE — поставлен);
-		signal — послать нити с TCB сигнал остановки (FALSE — нити нет); yield — уступить процессор. *)
-	BEGIN
-		hookInstall := install; hookSignal := signal; hookYield := yield
-	END SetThreadHooks;
-
-	PROCEDURE Yield;
-	BEGIN
-		IF hookYield # NIL THEN hookYield END
-	END Yield;
-
-	PROCEDURE ThreadIndex (tcb: S.ADDRESS): INTEGER;
-		VAR i: INTEGER;
-	BEGIN
-		i := 0;
-		WHILE (i < nthr) & (thr[i].tcb # tcb) DO INC(i) END;
-		IF i = nthr THEN i := -1 END;
-		RETURN i
-	END ThreadIndex;
-
-	PROCEDURE MyIndex (me: S.ADDRESS): INTEGER;
-	(* Запись своей нити без замка: подсказка по хешу TCB, проверка по tcb, иначе обход. Запись нити не
-	   двигается, пока нить зарегистрирована, поэтому индекс остаётся верным без замка. -1 — нити нет. *)
-		VAR h, i: INTEGER;
-	BEGIN
-		h := SHORT((me DIV 4096 + me DIV 131072 + me DIV 8388608) MOD hintN);
-		i := hint[h];
-		IF (i < nthr) & (thr[i].tcb = me) THEN RETURN i END;
-		i := ThreadIndex(me);
-		IF i >= 0 THEN hint[h] := i END;
-		RETURN i
-	END MyIndex;
-
-	PROCEDURE Lock;
-	(* Замок кучи, вложенный: владелец входит снова без ожидания. Спин с уступкой процессора;
-	   сигнал остановки доходит до нити и в ожидании замка. *)
-		VAR me: S.ADDRESS; n: INTEGER;
-	BEGIN
-		me := ThreadReg();
-		IF lockOwner = me THEN INC(lockDepth)
-		ELSE
-			n := 0;
-			WHILE (heapLock # 0) OR (Xchg1(S.ADR(heapLock)) # 0) DO
-				Relax; INC(n); IF n >= spinsBeforeYield THEN n := 0; Yield END
-			END;
-			lockOwner := me; lockDepth := 1
-		END
-	END Lock;
-
-	PROCEDURE Unlock;
-	BEGIN
-		DEC(lockDepth);
-		IF lockDepth = 0 THEN lockOwner := 0; heapLock := 0 END
-	END Unlock;
-
-	PROCEDURE EnterHeap;
-	(* Вход в NEW в многонитевом режиме: на главной нити — финализаторы, затем замок; нить вне реестра — трап. *)
-		VAR me: S.ADDRESS;
-	BEGIN
-		me := ThreadReg();
-		IF lockOwner # me THEN
-			IF (me = mainThread) & (hotFinalizers # NIL) THEN CallFinalizers END;
-			Lock;
-			IF (me # mainThread) & (ThreadIndex(me) < 0) THEN Unlock; HALT(foreignThread) END
-		ELSE INC(lockDepth)
-		END
-	END EnterHeap;
-
-	PROCEDURE AllowThreads* (): BOOLEAN;
-	(** Главная нить разрешает рабочие нити и включает многонитевой режим на всё время работы процесса:
-		NEW под замком, сборка останавливает зарегистрированные нити. Зовётся один раз, до первой рабочей нити
-		(как GC_allow_register_threads у Boehm): нить, начавшая NEW без замка, не знает о появившейся нити.
-		FALSE — платформа не умеет (Windows, BSD) или зовёт не главная нить. *)
-	BEGIN
-		IF mtOn THEN RETURN TRUE END;
-		IF ~threadCheck OR (ThreadReg() # mainThread) OR (hookInstall = NIL) OR (hookSignal = NIL) THEN RETURN FALSE END;
-		IF ~hookInstall() THEN RETURN FALSE END;
-		thr[0].base := baseStack; thr[0].sp := 0; thr[0].cur := 0; thr[0].end := 0; thr[0].cnt := 0;
-		thr[0].stopped := 0; thr[0].want := FALSE; thr[0].busy := FALSE; thr[0].pending := FALSE;
-		thr[0].tcb := mainThread; nthr := 1;
-		mtOn := TRUE;
-		RETURN TRUE
-	END AllowThreads;
-
-	PROCEDURE RegisterThread* (): BOOLEAN;
-	(** Рабочая нить регистрируется: с этого момента NEW и сборка на ней законны. Зовётся из процедуры-входа
-		нити до всякого NEW, вызов из вложенной процедуры оставит её кадр вне просматриваемой области:
-		дно стека — кадр вызывающего плюс frameSlack. FALSE — многонитевой режим не включён или реестр полон. *)
-		VAR fp, cfp, me: S.ADDRESS; ok: BOOLEAN; i: INTEGER;
-	BEGIN
-		IF ~mtOn THEN RETURN FALSE END;
-		me := ThreadReg();
-		S.GETREG(FP, fp); S.GET(fp, cfp);	(* cfp — FP процедуры-входа нити *)
-		Lock;
-		ok := ThreadIndex(me) >= 0;
-		IF ~ok THEN
-			i := 1;
-			WHILE (i < nthr) & (thr[i].tcb # 0) DO INC(i) END;	(* первая свободная запись *)
-			IF i < maxThreads THEN
-				thr[i].base := cfp + frameSlack; thr[i].sp := 0;
-				thr[i].cur := 0; thr[i].end := 0; thr[i].cnt := 0;
-				thr[i].stopped := 0; thr[i].want := FALSE; thr[i].busy := FALSE; thr[i].pending := FALSE;
-				thr[i].tcb := me;	(* последним: запись видна остальным целиком *)
-				IF i = nthr THEN INC(nthr) END;
-				ok := TRUE
-			END
-		END;
-		Unlock;
-		RETURN ok
-	END RegisterThread;
-
-	PROCEDURE^ Insert (blk: FreeBlock; size: INTEGER);
-
-	PROCEDURE CloseTlab (i: INTEGER);
-	(* Хвост запаса нити i закрывается свободным блоком и возвращается в списки свободных, запас сбрасывается.
-	   Без этого обход кучи сборщиком споткнулся бы на сыром хвосте. Pre: замок взят, нить i остановлена
-	   или это нить под замком. *)
-	BEGIN
-		IF thr[i].cur # thr[i].end THEN Insert(S.VAL(FreeBlock, thr[i].cur), SHORT(thr[i].end - thr[i].cur)) END;
-		thr[i].cur := 0; thr[i].end := 0
-	END CloseTlab;
-
-	PROCEDURE RemoveThread (i: INTEGER);	(* pre: замок взят *)
-	BEGIN
-		CloseTlab(i);
-		INC(retired, thr[i].cnt); thr[i].cnt := 0;
-		thr[i].busy := FALSE; thr[i].pending := FALSE;
-		thr[i].tcb := 0;
-		WHILE (nthr > 1) & (thr[nthr - 1].tcb = 0) DO DEC(nthr) END
-	END RemoveThread;
-
-	PROCEDURE UnregisterThread*;
-	(** Рабочая нить снимается с реестра перед выходом; после этого NEW на ней снова трап. Главная нить не снимается. *)
-		VAR i: INTEGER; me: S.ADDRESS;
-	BEGIN
-		IF mtOn THEN
-			me := ThreadReg();
-			IF me # mainThread THEN
-				Lock;
-				i := ThreadIndex(me);
-				IF i > 0 THEN RemoveThread(i) END;
-				Unlock
-			END
-		END
-	END UnregisterThread;
-
-	PROCEDURE Threads* (): INTEGER;
-	(** Число зарегистрированных рабочих нитей. *)
-		VAR i, n: INTEGER;
-	BEGIN
-		n := 0;
-		IF mtOn THEN FOR i := 1 TO nthr - 1 DO IF thr[i].tcb # 0 THEN INC(n) END END END;
-		RETURN n
-	END Threads;
-
-	PROCEDURE Timeout (t0: LONGINT): BOOLEAN;
-	BEGIN
-		RETURN Time() - t0 > stopTimeout
-	END Timeout;
-
-	PROCEDURE StopWorld;
-	(* Pre: замок взят этой нитью. Все остальные нити реестра остановлены и записали вершину стека. *)
-		VAR i, n: INTEGER; me: S.ADDRESS; t0: LONGINT;
-	BEGIN
-		me := ThreadReg();
-		gcActive := 1;
-		i := nthr;
-		WHILE i > 0 DO
-			DEC(i);
-			thr[i].want := FALSE;
-			IF (thr[i].tcb # me) & (thr[i].tcb # 0) THEN
-				thr[i].stopped := 0;
-				IF hookSignal(thr[i].tcb) THEN thr[i].want := TRUE
-				ELSIF i > 0 THEN RemoveThread(i)	(* нить исчезла, не сняв себя: её запас закрывается *)
-				ELSE HALT(threadNotStopped)
-				END
-			END
-		END;
-		t0 := Time();
-		FOR i := 0 TO nthr - 1 DO
-			IF thr[i].want THEN
-				n := 0;
-				WHILE thr[i].stopped = 0 DO
-					INC(n);
-					IF n >= 100 THEN
-						n := 0; Yield;
-						IF Timeout(t0) THEN HALT(threadNotStopped) END
-					END
-				END
-			END
-		END
-	END StopWorld;
-
-	PROCEDURE StartWorld;
-	(* Нити отпущены; ждём, пока каждая остановленная выйдет из обработчика: следующая остановка не должна
-	   застать нить в старом обработчике. Нити, не успевшие остановиться (трап в сборке), обработчик отпустит сам. *)
-		VAR i, n: INTEGER; t0: LONGINT;
-	BEGIN
-		gcActive := 0;
-		t0 := Time();
-		FOR i := 0 TO nthr - 1 DO
-			IF thr[i].want THEN
-				thr[i].want := FALSE;
-				n := 0;
-				WHILE thr[i].stopped = 1 DO
-					INC(n);
-					IF n >= 100 THEN
-						n := 0; Yield;
-						IF Timeout(t0) THEN HALT(threadNotStopped) END
-					END
-				END
-			END
-		END
-	END StartWorld;
-
-	PROCEDURE ThreadStopped*;
-	(** Платформа зовёт из обработчика сигнала остановки на остановленной нити: записывает вершину стека
-		(кадр сигнала с регистрами нити выше неё), сообщает сборщику и ждёт конца сборки. Без кучи и замков.
-		Нить внутри выдачи из запаса (busy) не останавливается: сигнал откладывается (pending), нить повторяет
-		его сама в конце выдачи (StopSelf), когда блок уже с тегом. *)
-		VAR i: INTEGER; top: S.ADDRESS;
-	BEGIN
-		IF gcActive = 0 THEN RETURN END;	(* опоздавший сигнал *)
-		i := ThreadIndex(ThreadReg());
-		IF i < 0 THEN RETURN END;
-		IF thr[i].busy THEN thr[i].pending := TRUE; RETURN END;	(* блок выдан, тег не записан: нить остановится сама в конце выдачи *)
-		S.GETREG(SP, top);
-		thr[i].sp := top; thr[i].stopped := 1;
-		WHILE gcActive # 0 DO Yield END;
-		thr[i].stopped := 2
-	END ThreadStopped;
-
-	PROCEDURE ResetHeapLock;
-	(* Трап на нити, державшей замок кучи (HandleTrap): отпустить замок и остановленные нити,
-	   иначе все остальные нити встанут навсегда. *)
-	BEGIN
-		IF mtOn & (lockOwner = ThreadReg()) THEN
-			IF gcActive # 0 THEN StartWorld END;
-			lockDepth := 0; lockOwner := 0; heapLock := 0
-		END
-	END ResetHeapLock;
-
-	PROCEDURE StopSelf (i: INTEGER);
-	(* Конец выдачи из запаса: отложенный сигнал остановки нить отдаёт сама себе. Обработчик (ThreadStopped) на
-	   этот раз видит busy = FALSE и останавливает нить; если сборка уже кончилась, он ничего не делает. *)
-		VAR ok: BOOLEAN;
-	BEGIN
-		thr[i].pending := FALSE;
-		ok := hookSignal(thr[i].tcb)
-	END StopSelf;
-
-	PROCEDURE^ NewBlockFit (size: INTEGER; erase: BOOLEAN): Block;
-
-	PROCEDURE TlabTake (i: INTEGER; OUT sz: INTEGER): Block;
-	(* Новый запас нити i, не стёртый: готовый свободный блок размера sz (tlabSize, а при дроблении кучи — вдвое,
-	   вчетверо меньше, до tlabMin, чтобы живые объекты, рассыпанные по куче, не заставляли её расти из-за
-	   непрерывных 64 КБ); NIL — готового блока нет совсем. Pre: замок взят этой нитью. Старый хвост возвращается
-	   куче до выделения: сборка не должна видеть его сырым. *)
-		VAR b: Block;
-	BEGIN
-		CloseTlab(i);
-		sz := tlabSize;
-		REPEAT
-			b := NewBlockFit(sz - 8, FALSE);
-			IF b = NIL THEN sz := sz DIV 2 END
-		UNTIL (b # NIL) OR (sz < tlabMin);
-		RETURN b
-	END TlabTake;
-
-	PROCEDURE TlabBlock (i, tsize: INTEGER): Block;
-	(* Новый запас нити i и блок tsize из него, всё под замком (вложенный NEW); NIL — памяти на запас нет
-	   (вызывающий выделяет поштучно). Запас стирается целиком, поэтому блоки из него нулевые. Готового блока нет —
-	   NewBlock: сборка и рост кучи. *)
-		VAR b: Block; sz: INTEGER;
-	BEGIN
-		b := TlabTake(i, sz);
-		IF b # NIL THEN Erase(S.ADR(b.last), (sz - 8 + 3) DIV 4)
-		ELSE sz := tlabSize; b := NewBlock(sz - 8)
-		END;
-		IF b = NIL THEN RETURN NIL END;
-		thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
-		INC(thr[i].cnt);
-		RETURN b
-	END TlabBlock;
-
 
 	(* --------------------- NEW implementation (portable) -------------------- *)
 
-	PROCEDURE^ NewRecMT (typ: S.ADDRESS): S.ADDRESS;
+	PROCEDURE^ NewBlock (size: INTEGER): Block;
 
 	PROCEDURE NewRec* (typ: S.ADDRESS): S.ADDRESS;	(* implementation of NEW(ptr) *)
 		VAR size: INTEGER; b: Block; tag: Type; l: FList;
 	BEGIN
-		IF mtOn THEN RETURN NewRecMT(typ) END;	(* многонитевой режим: отдельная процедура, горячий путь без режима не тронут *)
 		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF ODD(typ) THEN	(* record contains interface pointers *)
 			tag := S.VAL(Type, typ - 1);
@@ -1618,152 +1200,10 @@ MODULE Kernel;
 		END
 	END NewRec;
 
-	PROCEDURE NewRecMT (typ: S.ADDRESS): S.ADDRESS;	(* NEW(ptr) при включённом многонитевом режиме *)
-		VAR size, tsize, i, sz: INTEGER; b: Block; tag: Type; l: FList; res, me, cur, nxt: S.ADDRESS; small: BOOLEAN;
-	BEGIN
-		(* Быстрый путь: запись без финализатора и интерфейсных указателей, небольшая, нить в реестре. Выдача из запаса
-		   нити без замка и без вызовов: сдвиг cur. busy закрывает окно между выдачей и записью тега (сигнал остановки
-		   в нём откладывается). Главная нить при готовых финализаторах идёт под замок: они зовутся там. *)
-		small := FALSE; i := -1; tsize := 0;
-		IF ~ODD(typ) THEN
-			tag := S.VAL(Type, typ);
-			IF tag.size < tlabMaxObj - 32 THEN
-				tsize := (tag.size + 23) DIV 16 * 16; IF tsize < 32 THEN tsize := 32 END;
-				S.GET(typ - 8, size);
-				IF size = 0 THEN
-					me := ThreadReg(); i := MyIndex(me);
-					IF (i >= 0) & ((i > 0) OR (hotFinalizers = NIL)) THEN
-						small := TRUE;
-						thr[i].busy := TRUE;
-						cur := thr[i].cur; nxt := cur + tsize;
-						IF (nxt <= thr[i].end) & (thr[i].end - nxt # 16) THEN
-							thr[i].cur := nxt; INC(thr[i].cnt);
-							b := S.VAL(Block, cur); b.tag := tag;
-							res := S.ADR(b.last);	(* адрес объекта — в локальной: с блоком (b) сборщик объект не найдёт (strictStackSweep) *)
-							thr[i].busy := FALSE;
-							IF thr[i].pending THEN StopSelf(i) END;
-							RETURN res
-						END;
-						thr[i].busy := FALSE;
-						IF thr[i].pending THEN StopSelf(i) END
-					END
-				END
-			END
-		END;
-		EnterHeap;	(* замок кучи; нить вне реестра — трап *)
-		res := 0;
-		IF small & (lockDepth = 1) THEN	(* новый запас: под замком только выдача блока, стирает его сама нить *)
-			b := TlabTake(i, sz);
-			IF b # NIL THEN
-				thr[i].busy := TRUE;	(* блок ещё сырой: до конца выдачи сборка нить не остановит *)
-				Unlock;
-				Erase(S.ADR(b.last), (sz - 8 + 3) DIV 4);
-				thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
-				INC(thr[i].cnt);
-				b.tag := tag;
-				res := S.ADR(b.last);
-				thr[i].busy := FALSE;
-				IF thr[i].pending THEN StopSelf(i) END;
-				RETURN res
-			END
-		END;
-		IF ODD(typ) THEN	(* record contains interface pointers *)
-			tag := S.VAL(Type, typ - 1);
-			b := NewBlock(tag.size);
-			IF b # NIL THEN
-				b.tag := tag;
-				l := S.VAL(FList, S.ADR(b.last));	(* anchor new object! *)
-				l := S.VAL(FList, NewRec(S.TYP(FList)));	(* NEW(l) *)
-				l.blk := b; l.iptr := TRUE; l.next := finalizers; finalizers := l;
-				res := S.ADR(b.last)
-			END
-		ELSE
-			tag := S.VAL(Type, typ);
-			IF small THEN b := TlabBlock(i, tsize) ELSE b := NIL END;	(* запас кончился: новый, под замком *)
-			IF b = NIL THEN b := NewBlock(tag.size) END;
-			IF b # NIL THEN
-				b.tag := tag; S.GET(typ - 8, size);
-				IF size # 0 THEN	(* record uses a finalizer *)
-					l := S.VAL(FList, S.ADR(b.last));	(* anchor new object! *)
-					l := S.VAL(FList, NewRec(S.TYP(FList)));	(* NEW(l) *)
-					l.blk := b; l.next := finalizers; finalizers := l
-				END;
-				res := S.ADR(b.last)
-			END
-		END;
-		Unlock;
-		RETURN res
-	END NewRecMT;
-
-	PROCEDURE NewArrMT (eltyp, size, headSize: INTEGER; fin: BOOLEAN): S.ADDRESS;
-	(* NEW(ptr, ...) при включённом многонитевом режиме: eltyp — описатель элемента, size — размер данных с заголовком.
-	   Быстрый путь — как у NewRecMT, для массива без финализатора. *)
-		VAR b: Block; t: Type; l: FList; res, me, cur, nxt: S.ADDRESS; tsize, i, sz: INTEGER; small: BOOLEAN;
-	BEGIN
-		t := S.VAL(Type, eltyp);
-		small := FALSE; i := -1; tsize := 0;
-		IF ~fin & (size < tlabMaxObj - 32) THEN
-			tsize := (size + 23) DIV 16 * 16; IF tsize < 32 THEN tsize := 32 END;
-			me := ThreadReg(); i := MyIndex(me);
-			IF (i >= 0) & ((i > 0) OR (hotFinalizers = NIL)) THEN
-				small := TRUE;
-				thr[i].busy := TRUE;
-				cur := thr[i].cur; nxt := cur + tsize;
-				IF (nxt <= thr[i].end) & (thr[i].end - nxt # 16) THEN
-					thr[i].cur := nxt; INC(thr[i].cnt);
-					b := S.VAL(Block, cur);
-					b.tag := S.VAL(Type, eltyp + 2);	(* tag + array mark *)
-					b.last := S.ADR(b.last) + size - t.size;	(* pointer to last elem *)
-					b.first := S.ADR(b.last) + headSize;	(* pointer to first elem *)
-					res := S.ADR(b.last);	(* см. NewRecMT: сборщик находит объект по его адресу, а не по адресу блока *)
-					thr[i].busy := FALSE;
-					IF thr[i].pending THEN StopSelf(i) END;
-					RETURN res
-				END;
-				thr[i].busy := FALSE;
-				IF thr[i].pending THEN StopSelf(i) END
-			END
-		END;
-		EnterHeap;	(* замок кучи; нить вне реестра — трап *)
-		res := 0;
-		IF small & (lockDepth = 1) THEN	(* новый запас: см. NewRecMT *)
-			b := TlabTake(i, sz);
-			IF b # NIL THEN
-				thr[i].busy := TRUE;
-				Unlock;
-				Erase(S.ADR(b.last), (sz - 8 + 3) DIV 4);
-				thr[i].cur := S.VAL(S.ADDRESS, b) + tsize; thr[i].end := S.VAL(S.ADDRESS, b) + sz;
-				INC(thr[i].cnt);
-				b.tag := S.VAL(Type, eltyp + 2);	(* tag + array mark *)
-				b.last := S.ADR(b.last) + size - t.size;	(* pointer to last elem *)
-				b.first := S.ADR(b.last) + headSize;	(* pointer to first elem *)
-				res := S.ADR(b.last);
-				thr[i].busy := FALSE;
-				IF thr[i].pending THEN StopSelf(i) END;
-				RETURN res
-			END
-		END;
-		IF small THEN b := TlabBlock(i, tsize) ELSE b := NIL END;
-		IF b = NIL THEN b := NewBlock(size) END;
-		IF b # NIL THEN
-			b.tag := S.VAL(Type, eltyp + 2);	(* tag + array mark *)
-			b.last := S.ADR(b.last) + size - t.size;	(* pointer to last elem *)
-			b.first := S.ADR(b.last) + headSize;	(* pointer to first elem *)
-			IF fin THEN
-				l := S.VAL(FList, S.ADR(b.last));	(* anchor new object! *)
-				l := S.VAL(FList, NewRec(S.TYP(FList)));	(* NEW(l) *)
-				l.blk := b; l.aiptr := TRUE; l.next := finalizers; finalizers := l
-			END;
-			res := S.ADR(b.last)
-		END;
-		Unlock;
-		RETURN res
-	END NewArrMT;
-
 	PROCEDURE NewArr* (eltyp, nofelem, nofdim: INTEGER): S.ADDRESS;	(* impl. of NEW(ptr, dim0, dim1, ...) *)
 		VAR b: Block; size, headSize: INTEGER; t: Type; fin: BOOLEAN; l: FList;
 	BEGIN
-		IF threadCheck & (ThreadReg() # mainThread) & ~mtOn THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
 		IF (nofdim < 0) OR (nofdim > (MAX(INTEGER) - 24) DIV 4) THEN RETURN 0 END;
 		headSize := 4 * nofdim + 24;	(* len[0] по +0x18 от b.last, данные по +0x18+4*nofdim (4-полевой Block: tag,last,actual,first) *)
 		fin := FALSE;
@@ -1789,7 +1229,6 @@ MODULE Kernel;
 		ASSERT(t.size > 0, 100);
 		IF (nofelem < 0) OR (nofelem > (MAX(INTEGER) - headSize) DIV t.size) THEN RETURN 0 END;
 		size := headSize + nofelem * t.size;
-		IF mtOn THEN RETURN NewArrMT(eltyp, size, headSize, fin) END;	(* многонитевой режим: отдельная процедура *)
 		b := NewBlock(size);
 		IF b = NIL THEN RETURN 0 END;
 		b.tag := S.VAL(Type, eltyp + 2);	(* tag + array mark *)
@@ -1872,10 +1311,8 @@ MODULE Kernel;
 	END RemoveCleaner;
 
 	PROCEDURE Cleanup*;
-	(** Только на главной нити: на рабочей нити (многонитевой режим) ничего не делает. *)
 		VAR c, c0: CList;
 	BEGIN
-		IF mtOn & (ThreadReg() # mainThread) THEN RETURN END;
 		c := cleaners; c0 := NIL;
 		WHILE c # NIL DO
 			IF ~c.trapped THEN
@@ -2096,257 +1533,10 @@ MODULE Kernel;
 
 	PROCEDURE^ Collect*;
 
-	(* -------------------- stack registry ------------------------------ *)
-	(* Один реестр для любых стеков. Никакого особого случая «главный плюс
-	   сопрограммы»: главный — просто запись с main = TRUE. *)
-
-	PROCEDURE StackOf* (adr: S.ADDRESS): Stack;
-	(* Запись, в диапазон [lo, hi) которой попадает adr. Если диапазоны
-	   пересекаются (номинальный запас главного стека), выбирается самый
-	   узкий — так mmap-стек задачи не путается с главным. Обход линейный:
-	   вызывается при трапе, сборке мусора и выгрузке модуля, но не при
-	   переключении задач — переключатель передаёт запись сам. *)
-		VAR s, best: Stack; span, bestSpan: S.ADDRESS;
-	BEGIN
-		best := NIL; bestSpan := 0; s := stacks;
-		WHILE s # NIL DO
-			IF (s.lo <= adr) & (adr < s.hi) THEN
-				span := s.hi - s.lo;
-				IF (best = NIL) OR (span < bestSpan) THEN best := s; bestSpan := span END
-			END;
-			s := s.next
-		END;
-		RETURN best
-	END StackOf;
-
-	PROCEDURE NewStack (lo, hi: S.ADDRESS; signal: BOOLEAN): Stack;
-		VAR s: Stack;
-	BEGIN
-		NEW(s);
-		s.lo := lo; s.hi := hi; s.sp := hi; s.fp := 0;	(* пустой стек *)
-		s.tryContext := 0; s.trapStack := NIL; s.tryCount := 0;
-		s.signal := signal; s.main := FALSE;
-		s.prev := NIL; s.next := stacks;
-		IF stacks # NIL THEN stacks.prev := s END;
-		stacks := s;
-		RETURN s
-	END NewStack;
-
-	PROCEDURE RegisterStack* (lo, hi: S.ADDRESS): Stack;
-	(** Зарегистрировать стек [lo, hi). Вызывается владельцем стека
-		(сейчас — помощником сопрограмм, позже — Tasks) до первого входа. *)
-	BEGIN
-		IF (hi <= lo) OR (hi - lo > maxStackScan) THEN RETURN NIL END;
-		RETURN NewStack(lo, hi, FALSE)
-	END RegisterStack;
-
-	PROCEDURE RelinkStack* (s: Stack; lo, hi: S.ADDRESS);
-	(** Вернуть в реестр запись s, снятую UnregisterStack, для стека
-		[lo, hi): повторный запуск задачи не создаёт запись заново.
-		Пред: на стеке никто не исполняется, lo/hi — его границы. *)
-	BEGIN
-		IF s = NIL THEN RETURN END;
-		s.lo := lo; s.hi := hi;
-		s.sp := hi; s.fp := 0;
-		s.tryContext := 0; s.trapStack := NIL; s.tryCount := 0;
-		s.prev := NIL; s.next := stacks;
-		IF stacks # NIL THEN stacks.prev := s END;
-		stacks := s
-	END RelinkStack;
-
-	PROCEDURE RegisterSignalStack* (lo, hi: S.ADDRESS): Stack;
-	(** Сигнальный стек (sigaltstack): MarkLocals сканирует по нему
-		прерванный стек, адрес SP которого лежит в Kernel.sp. *)
-	BEGIN
-		IF (hi <= lo) OR (hi - lo > maxStackScan) THEN RETURN NIL END;
-		RETURN NewStack(lo, hi, TRUE)
-	END RegisterSignalStack;
-
-	PROCEDURE AllocStack* (size: INTEGER; OUT lo, hi: S.ADDRESS): BOOLEAN;
-	(** Память под стек задачи у платформы: mmap + сторожевая страница. *)
-	BEGIN
-		lo := 0; hi := 0;
-		IF (size <= 0) OR (size > maxStackScan) THEN RETURN FALSE END;
-		platform.AllocateStackMem(size, lo, hi);
-		RETURN lo # 0
-	END AllocStack;
-
-	PROCEDURE FreeStack* (lo, hi: S.ADDRESS);
-	BEGIN
-		IF lo # 0 THEN platform.DeallocateStackMem(lo, hi) END
-	END FreeStack;
-
-	PROCEDURE AllocStacks* (size, n: INTEGER; OUT base: S.ADDRESS; OUT step, guard: INTEGER): BOOLEAN;
-	(** Пред: n > 0. Пост: TRUE — плита из n стеков по size со сторожевыми страницами
-		размером guard (AllocateStackSlab); FALSE — платформа плит не даёт или памяти нет. *)
-	BEGIN
-		ASSERT(n > 0, 20);
-		base := 0; step := 0; guard := platform.PageSize();
-		IF (size <= 0) OR (size > maxStackScan) THEN RETURN FALSE END;
-		platform.AllocateStackSlab(size, n, base, step);
-		RETURN base # 0
-	END AllocStacks;
-
-	PROCEDURE UnregisterStack* (s: Stack);
-	BEGIN
-		IF (s # NIL) & ((s.prev # NIL) OR (stacks = s)) THEN
-			IF s.prev = NIL THEN stacks := s.next ELSE s.prev.next := s.next END;
-			IF s.next # NIL THEN s.next.prev := s.prev END;
-			s.next := NIL; s.prev := NIL
-		END
-	END UnregisterStack;
-
-	PROCEDURE SwitchSave* (s: Stack);
-	(** Вызывается переключателем ДО ухода с текущего стека: сохранить
-		состояние исполнения в запись стека и очистить глобальное, чтобы
-		следующий стек начал со своего. s — запись текущего стека; NIL —
-		найти её по указателю стека. *)
-		VAR sp, fpp: S.ADDRESS; ar: AdrRef;
-	BEGIN
-		S.GETREG(SP, sp);
-		IF s = NIL THEN s := StackOf(sp) END;
-		IF s # NIL THEN
-			(* Скан спящего стека идёт от s.sp; сохраняемые переключателем
-			   регистры лежат ниже SP на момент вызова. Опускаем границу
-			   на запас, чтобы они попали в скан (но не ниже дна стека). *)
-			s.sp := sp - switchSaveSlack;
-			IF S.VAL(LONGINT, s.sp) < S.VAL(LONGINT, s.lo) THEN s.sp := s.lo END;
-			(* FP нужен, чтобы обойти кадры спящего стека. Берём кадр
-			   ВЫЗЫВАЮЩЕГО SwitchSave, а не свой: свой кадр умирает по
-			   возврате из SwitchSave, ещё до сырого переключения, и
-			   сохраняемая переключателем область регистров затирает его
-			   слова. Кадр вызывающего (SwitchTo/обёртки) живёт всё время
-			   переключения. *)
-			S.GETREG(FP, fpp);
-			ar := S.VAL(AdrRef, fpp);
-			s.fp := ar.a;
-			IF platform # NIL THEN s.tryContext := platform.GetTryContext() END;
-			s.trapStack := trapStack;
-			s.tryCount := tryCount
-		END;
-		IF platform # NIL THEN platform.SetTryContext(0) END;
-		trapStack := NIL; tryCount := 0
-	END SwitchSave;
-
-	PROCEDURE SwitchRestore* (s: Stack);
-	(** Вызывается переключателем ПОСЛЕ входа на стек: восстановить
-		состояние исполнения этого стека. s — запись стека, на который
-		вошли; NIL — найти её по указателю стека. *)
-		VAR sp: S.ADDRESS;
-	BEGIN
-		IF s = NIL THEN S.GETREG(SP, sp); s := StackOf(sp) END;
-		IF s # NIL THEN
-			IF platform # NIL THEN platform.SetTryContext(s.tryContext) END;
-			trapStack := s.trapStack;
-			tryCount := s.tryCount
-		ELSE
-			IF platform # NIL THEN platform.SetTryContext(0) END;
-			trapStack := NIL; tryCount := 0
-		END
-	END SwitchRestore;
-
-	PROCEDURE UpdateMainStack (sp: S.ADDRESS);
-	(* Верх главного стека — самый старший виденный SP. Kernel.Start приходит
-	   с более глубоким (меньшим) SP, чем кадры приложения, поэтому уменьшать
-	   границу нельзя: иначе FP вызывающего окажется вне диапазона. *)
-	BEGIN
-		IF mainStack # NIL THEN
-			IF sp > mainStack.hi THEN mainStack.hi := sp END;
-			mainStack.lo := mainStack.hi - maxStackScan
-		END
-	END UpdateMainStack;
-
-	PROCEDURE^ WordsInModule (s: Stack; from, modLo, modHi: S.ADDRESS): BOOLEAN;
-
-	PROCEDURE FrameInModule (s: Stack; modLo, modHi: S.ADDRESS): BOOLEAN;
-	(* Есть ли в цепочке кадров стека s адрес возврата из кода [modLo, modHi)?
-	   Текущий стек идёт от FP, спящий — от FP, сохранённого SwitchSave.
-	   Кадры CP выровнены на 4, а не на 8 (компилятор пакует 4-байтные
-	   поля; FP бывает ≡4 mod 8) — прежняя проверка mod 8 сразу
-	   возвращала FALSE, и выгрузка «успешно» ломала возврат. *)
-		VAR fpp, newfp, p: S.ADDRESS; ar: AdrRef; guard: INTEGER; sp0: S.ADDRESS;
-			cur, interrupted: Stack; broken: BOOLEAN;
-	BEGIN
-		S.GETREG(SP, sp0);
-		cur := StackOf(sp0);
-		IF cur = s THEN
-			S.GETREG(FP, fpp)
-		ELSIF (cur # NIL) & cur.signal THEN
-			(* трап: обходим прерванный стек от FP из ucontext (Kernel.fp) *)
-			interrupted := StackOf(sp);
-			IF (interrupted = s) & (fp # 0) THEN fpp := fp ELSE fpp := s.fp END
-		ELSE
-			fpp := s.fp
-		END;
-		IF fpp = 0 THEN RETURN FALSE END;
-		guard := 0; broken := FALSE;
-		WHILE ~broken & (s.lo <= fpp) & (fpp < s.hi) & (guard < 4096) DO
-			IF (fpp MOD 4 # 0) OR ~IsReadable(fpp, fpp + 2 * SIZE(S.ADDRESS)) THEN
-				broken := TRUE
-			ELSE
-				ar := S.VAL(AdrRef, fpp + SIZE(S.ADDRESS)); p := ar.a;
-				ar := S.VAL(AdrRef, fpp); newfp := ar.a;
-				IF (modLo <= p) & (p < modHi) THEN RETURN TRUE END;
-				IF newfp <= fpp THEN
-					(* нормальный конец цепочки — сохранённый FP = 0; иначе
-					   кадр C (обратный вызов GTK) или мусор: цепочка выше
-					   оборвана, и её надо просмотреть словами *)
-					IF newfp # 0 THEN broken := TRUE END;
-					fpp := s.hi	(* конец цепочки: выйти из цикла *)
-				ELSE
-					fpp := newfp; INC(guard)
-				END
-			END
-		END;
-		IF guard >= 4096 THEN broken := TRUE END;
-		IF broken THEN RETURN WordsInModule(s, fpp, modLo, modHi) END;
-		RETURN FALSE
-	END FrameInModule;
-
-	PROCEDURE WordsInModule (s: Stack; from, modLo, modHi: S.ADDRESS): BOOLEAN;
-	(* Консервативный скан слов [from, hi) на адрес из кода модуля. Нужен
-	   только выше обрыва цепочки FP: обычный стек не сканируется, иначе
-	   старые адреса возврата в живых регистровых слотах навсегда мешают
-	   выгрузке. *)
-		VAR w, p: S.ADDRESS; ar: AdrRef;
-	BEGIN
-		w := from;
-		IF w < s.lo THEN w := s.lo END;
-		w := (w + 3) DIV 4 * 4;
-		WHILE w < s.hi - (SIZE(S.ADDRESS) - 1) DO
-			IF ~IsReadable(w, w + SIZE(S.ADDRESS)) THEN RETURN FALSE END;
-			ar := S.VAL(AdrRef, w); p := ar.a;
-			IF (modLo <= p) & (p < modHi) THEN RETURN TRUE END;
-			INC(w, 4)
-		END;
-		RETURN FALSE
-	END WordsInModule;
-
-	PROCEDURE StackUsesModule (mod: Module): BOOLEAN;
-		VAR s: Stack;
-	BEGIN
-		s := stacks;
-		WHILE s # NIL DO
-			IF FrameInModule(s, mod.code, mod.code + mod.csize) THEN RETURN TRUE END;
-			s := s.next
-		END;
-		RETURN FALSE
-	END StackUsesModule;
-
-
 	PROCEDURE UnloadMod* (mod: Module);
 		VAR i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
 	BEGIN
 		IF mod.refcnt = 0 THEN
-			(* Запрет выгрузки, пока код модуля есть в кадрах любого стека:
-			   иначе спящая задача вернётся в недействительную память. *)
-			IF StackUsesModule(mod) THEN
-				IF platform # NIL THEN
-					platform.String("Kernel.UnloadMod: module is still used by a stack, not unloaded");
-					platform.Ln
-				END;
-				RETURN
-			END;
 			t := mod.term; mod.term := NIL;
 			IF t # NIL THEN t() END;	(* terminate module *)
 			i := 0;
@@ -2381,7 +1571,7 @@ MODULE Kernel;
 	PROCEDURE [code] CALL (a: LONGINT) 0FFH, 0D0H;	(* call AX *)
 	PROCEDURE [code] RETI (): LONGINT;
 	PROCEDURE [code] RETR (): REAL;
-
+	
 	(*
 		64-бит: каждый слот par = 8 байт (один push).
 		type				par
@@ -2624,7 +1814,8 @@ MODULE Kernel;
 			(* 64-бит: защита от битого FP — читаем только валидную память и
 			   требуем строгого роста FP (стек растёт вниз, caller выше);
 			   иначе битый фрейм уводил walker в мусор/цикл (cycle guard).
-			   Выравнивание — 4: кадры CP пакуются по 4 и бывают ≡4 mod 8. *)
+			   Выравнивание — 4, а не 8: область локальных переменных кратна 4,
+			   и FP кадра бывает ≡ 4 (mod 8). *)
 			IF (fr.fp MOD 4 # 0) OR ~IsReadable(fr.fp, fr.fp + 2 * SIZE(S.ADDRESS)) THEN
 				fr.eos := TRUE; RETURN
 			END;
@@ -2738,8 +1929,6 @@ MODULE Kernel;
 		END
 	END InHeap;
 
-	PROCEDURE ^ Try* (h: TryHandler; a, b, c: S.ADDRESS);
-
 	PROCEDURE MarkGlobals;
 		VAR m: Module; i: INTEGER; p: LONGINT; ap: AnyRef;
 	BEGIN
@@ -2850,119 +2039,35 @@ MODULE Kernel;
 		END
 	END CheckCandidates;
 
-	PROCEDURE UpdateHeapBounds;
-	(* Границы кучи берутся один раз на сборку: прежний обход цепочки
-	   кластеров на каждый стек стоил N_стеков × N_кластеров. *)
-		VAR c: Cluster;
+	PROCEDURE MarkLocals;
+		VAR stk, p, min, max: LONGINT; c: Cluster; ar: AdrRef;
 	BEGIN
-		IF root = NIL THEN
-			heapMin := 0; heapMax := 0; RETURN
-		END;
-		IF ~clusterIndexFull & (nofClusterIndex > 0) THEN
-			(* индекс отсортирован по адресу: крайние записи и дают границы *)
-			heapMin := S.VAL(LONGINT, clusterIndex[0]);
-			c := clusterIndex[nofClusterIndex - 1];
-			heapMax := S.VAL(LONGINT, c) + c.size
-		ELSE
-			heapMin := S.VAL(LONGINT, root); c := root;
-			WHILE c.next # NIL DO c := c.next END;
-			heapMax := S.VAL(LONGINT, c) + c.size
-		END
-	END UpdateHeapBounds;
-
-	PROCEDURE ScanStack (lo, hi: S.ADDRESS);
-	(* Консервативный скан диапазона стека [lo, hi) с шагом 4. Кандидаты
-	   копятся в общем буфере: CheckCandidates обходит ВСЮ кучу, поэтому
-	   вызов на каждый стек стоил N_стеков × N_блоков. *)
-		VAR stk, p: LONGINT; ar: AdrRef;
-	BEGIN
-		IF (hi <= lo) OR (hi - lo > maxStackScan) THEN RETURN END;
-		(* 64-бит: скан по 4 байта, а не по 8! Компилятор ПАКУЕТ 8-байтные поля
-		   без 8-выравнивания (Cluster.next@4), поэтому указатели на стеке (поля записей-
-		   локалов, напр. Stores.Reader) бывают на адресах ≡ 4 (mod 8). Скан по 8
-		   (любой фазы) пропускал половину слотов → живые объекты собирались Sweep
-		   (use-after-free в StdConfig.Setup: модель жила только в слоте ≡4 (mod 8)). *)
-		stk := lo; INC(stk, 3); stk := stk DIV 4 * 4;
-		WHILE stk < hi - 7 DO	(* ar.a читает 8 байт: не заходить за верх *)
+		S.GETREG(FP, stk);
+		(* 64-бит: GC во время трапа выполняется на сигнальном стеке — его диапазон
+		   [FP, baseStack) огромен, сканирование читает незамапленные страницы и
+		   каскадит трапы (137 stack overflow в MarkLocals до бесконечности).
+		   В таком случае сканируем основной стек от sp трапа (глобаль Kernel.sp).
+		   Если и он вне диапазона — пропускаем скан (лучше, чем падение). *)
+		IF (stk > baseStack) OR (baseStack - stk > maxStackScan) THEN stk := sp END;
+		IF (stk > baseStack) OR (baseStack - stk > maxStackScan) THEN RETURN END;
+		INC(stk, 3); stk := stk DIV 4 * 4;	(* 64-бит: шаг 4, а не 8! Компилятор ПАКУЕТ 8-байтные поля
+			без 8-выравнивания (Cluster.next@4), поэтому указатели на стеке (поля записей-
+			локалов, напр. Stores.Reader) бывают на адресах ≡ 4 (mod 8). Скан с шагом 8
+			(любой фазы) пропускал половину слотов → живые объекты собирались Sweep
+			(use-after-free в StdConfig.Setup: модель жила только в слоте ≡4 (mod 8)). *)
+		nofcand := 0; c := root;
+		WHILE c.next # NIL DO c := c.next END;
+		min := S.VAL(LONGINT, root); max := S.VAL(LONGINT, c) + c.size;
+		WHILE stk < baseStack DO
 			ar := S.VAL(AdrRef, stk); p := ar.a;
-			IF (p > heapMin) & (p < heapMax) & (~strictStackSweep OR (p MOD 16 = 0)) THEN
+			IF (p > min) & (p < max) & (~strictStackSweep OR (p MOD 16 = 0)) THEN
 				candidates[nofcand] := p; INC(nofcand);
 				IF nofcand = LEN(candidates) - 1 THEN CheckCandidates; nofcand := 0 END
 			END;
 			INC(stk, 4)
-		END
-	END ScanStack;
-
-	PROCEDURE MarkLocals (): BOOLEAN;
-	(* Скан ВСЕХ зарегистрированных стеков: текущего — от FP до его верха,
-	   спящих — от сохранённого указателя стека до верха.
-	   Незнакомый стек (обратный вызов из C на чужой нити/стеке) не трапает
-	   и не сканируется: границы неизвестны, чтение ниже SP может уйти в
-	   незамещенную память. Возвращаем FALSE — сборка отменяется целиком,
-	   чтобы не освободить объекты, на которые ссылается этот стек.
-	   Многонитевой режим (docs/adr/0064): реестр нитей и реестр стеков читаются вместе.
-	   Стек рабочей нити в реестре стеков не лежит: дно у неё из thr[i].base. Остановленная
-	   нить сидит на каком-то стеке — главная нить может стоять на стеке задачи, у которого
-	   s.sp устарел, — поэтому её стек ищется по записанной вершине (StackOf) и сканируется
-	   от неё; такая запись в обходе спящих пропускается. *)
-		VAR s, cur, interrupted, st: Stack; fp, base, me: S.ADDRESS; i, k, nc: INTEGER; wk: BOOLEAN;
-			covered: ARRAY maxThreads OF Stack;
-	BEGIN
-		UpdateHeapBounds;
-		S.GETREG(FP, fp);
-		cur := StackOf(fp);
-		wk := FALSE; me := 0; base := 0;
-		IF mtOn THEN
-			me := ThreadReg(); i := ThreadIndex(me);
-			IF i > 0 THEN wk := TRUE; base := thr[i].base END
 		END;
-		IF wk THEN	(* сборщик — рабочая нить: её стек не в реестре стеков *)
-			IF (fp > base) OR (base - fp > maxStackScan) THEN RETURN FALSE END;
-			cur := NIL
-		ELSIF cur = NIL THEN RETURN FALSE
-		END;
-		nofcand := 0;
-		interrupted := NIL;
-		IF wk THEN ScanStack(fp, base)
-		ELSIF cur.signal THEN
-			(* GC в обработчике трапа: сканируем сигнальный стек и прерванный *)
-			ScanStack(fp, cur.hi);
-			interrupted := StackOf(sp);
-			IF interrupted # NIL THEN ScanStack(sp, interrupted.hi) END
-		ELSE
-			ScanStack(fp, cur.hi)
-		END;
-		nc := 0;
-		IF mtOn THEN	(* остановленные нити: от вершины, записанной обработчиком; регистры — в кадре сигнала *)
-			FOR k := 0 TO nthr - 1 DO
-				IF (thr[k].tcb # me) & (thr[k].tcb # 0) THEN
-					st := StackOf(thr[k].sp);
-					IF st # NIL THEN
-						IF st.signal THEN RETURN FALSE END;	(* трап главной нити во время чужой сборки: не разбираем *)
-						ScanStack(thr[k].sp, st.hi);
-						covered[nc] := st; INC(nc)
-					ELSIF (k > 0) & (thr[k].sp # 0) & (thr[k].sp <= thr[k].base) & (thr[k].base - thr[k].sp <= maxStackScan) THEN
-						ScanStack(thr[k].sp, thr[k].base)
-					ELSE RETURN FALSE
-					END
-				END
-			END
-		END;
-		s := stacks;
-		WHILE s # NIL DO
-			IF (s # cur) & (s # interrupted) & (s.sp # 0) & (s.sp < s.hi) THEN
-				k := 0;
-				WHILE (k < nc) & (covered[k] # s) DO INC(k) END;
-				IF k = nc THEN ScanStack(s.sp, s.hi) END
-			END;
-			s := s.next
-		END;
-		(* Один полный проход по куче за сборку. Кандидат heapMax не даёт
-		   обходу оборваться раньше конца и включает отметку интерфейсных
-		   записей (blk.actual > 0) во всех блоках. *)
-		candidates[nofcand] := heapMax; INC(nofcand);
-		CheckCandidates;
-		RETURN TRUE
+		candidates[nofcand] := max; INC(nofcand);	(* ensure complete scan for interface mark*)
+		IF nofcand > 0 THEN CheckCandidates END
 	END MarkLocals;
 
 	PROCEDURE MarkFinObj;
@@ -3142,63 +2247,29 @@ MODULE Kernel;
 		gcGoal := allocated + MAX(allocated * gcPercent DIV 100, gcMinGrowth)
 	END Sweep;
 
-	PROCEDURE CollectMT (full: BOOLEAN);
-	(* Сборка в многонитевом режиме: замок кучи, остановка остальных нитей, сборка, возобновление.
-	   Финализаторы — только на главной нити и вне замка. Сборка из NEW (замок уже у нити) финализаторы
-	   не зовёт: они ждут следующего входа главной нити в NEW или явного Collect. *)
-		VAR me: S.ADDRESS; main, outer: BOOLEAN; i: INTEGER;
-	BEGIN
-		me := ThreadReg(); main := me = mainThread; outer := lockOwner # me;
-		IF outer THEN
-			IF full & main THEN CallFinalizers END;
-			Lock;
-			IF (me # mainThread) & (ThreadIndex(me) < 0) THEN Unlock; HALT(foreignThread) END
-		ELSE INC(lockDepth)
-		END;
-		IF (root # NIL) & ~blockCollect THEN
-			StopWorld;
-			FOR i := 0 TO nthr - 1 DO	(* запасы нитей: хвосты закрываются свободными блоками, запасы сбрасываются *)
-				IF thr[i].tcb # 0 THEN CloseTlab(i) END
-			END;
-			IF debug & (watcher # NIL) THEN IF full THEN watcher(1) ELSE watcher(2) END END;
-			IF MarkLocals() THEN	(* незнакомый стек текущей нити или остановленной: сборка отменяется *)
-				MarkGlobals;
-				IF full THEN CheckFinalizers; Sweep(TRUE) ELSE MarkFinObj; Sweep(FALSE) END
-			END;
-			StartWorld
-		END;
-		Unlock;
-		IF full & main & outer THEN CallFinalizers END
-	END CollectMT;
-
 	PROCEDURE Collect*;
 	BEGIN
-		IF threadCheck & (ThreadReg() # mainThread) & ~mtOn THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
-		IF mtOn THEN CollectMT(TRUE)
-		ELSIF (root # NIL) & ~blockCollect THEN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+		IF (root # NIL) & ~blockCollect THEN
 			CallFinalizers;	(* trap cleanup *)
 			IF debug & (watcher # NIL) THEN watcher(1) END;
-			(* Незнакомый текущий стек: сборку не начинаем — см. MarkLocals. *)
-			IF MarkLocals() THEN
-				MarkGlobals;
-				CheckFinalizers;
-				Sweep(TRUE);
-				CallFinalizers
-			END
+			MarkGlobals;
+			MarkLocals;
+			CheckFinalizers;
+			Sweep(TRUE);
+			CallFinalizers
 		END
 	END Collect;
 	
 	PROCEDURE FastCollect*;
 	BEGIN
-		IF threadCheck & (ThreadReg() # mainThread) & ~mtOn THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
-		IF mtOn THEN CollectMT(FALSE)
-		ELSIF (root # NIL) & ~blockCollect THEN
+		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+		IF (root # NIL) & ~blockCollect THEN
 			IF debug & (watcher # NIL) THEN watcher(2) END;
-			IF MarkLocals() THEN
-				MarkGlobals;
-				MarkFinObj;
-				Sweep(FALSE)
-			END
+			MarkGlobals;
+			MarkLocals;
+			MarkFinObj;
+			Sweep(FALSE)
 		END
 	END FastCollect;
 
@@ -3380,25 +2451,6 @@ MODULE Kernel;
 		fb := b
 	END MakeFreeMulticluster;
 
-	PROCEDURE NewBlockFit (size: INTEGER; erase: BOOLEAN): Block;
-	(* Как NewBlock, но только из готовых списков свободных блоков: без сборки и без роста кучи; NIL — нет блока.
-	   erase = FALSE — память не стирается (запас нити стирает сама нить вне замка, см. TlabTake). *)
-		VAR tsize, a: INTEGER; b: FreeBlock;
-	BEGIN
-		tsize := (size + 23) DIV 16 * 16;
-		IF tsize < 32 THEN tsize := 32 END;
-		GetOldFreeBlock(tsize, b);
-		IF b # NIL THEN
-			a := b.size + 8 - tsize;
-			ASSERT((a = 0) OR (a >= 32), 22);
-			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
-			IF erase & (size > 0) THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
-			INC(allocated, tsize);
-			INC(allocCount)
-		END;
-		RETURN S.VAL(Block, b)
-	END NewBlockFit;
-
 	PROCEDURE NewBlock (size: INTEGER): Block;
 		VAR tsize, a, s: INTEGER; b: FreeBlock; new, c: Cluster; r: Reducer; collected: BOOLEAN;
 	BEGIN
@@ -3407,12 +2459,14 @@ MODULE Kernel;
 		tsize := (size + 23) DIV 16 * 16;	(* 64-бит: тег 8 байт + запас; минимум для Erase от b+8 *)
 		IF tsize < 32 THEN tsize := 32 END;	(* FreeDesc = 24 байта, но шаг обязан быть кратен 16 *)
 		GetOldFreeBlock(tsize, b);	(* 1) search for free block *)
-		(* 2) Сборка — только когда выделено с прошлой сборки достаточно
-		   (gcGoal); иначе куча растёт без сборки. Не выросла — собираем. *)
+		(* 2) Сборка — только когда с прошлой сборки выделено достаточно (gcGoal);
+		   иначе куча растёт без сборки. Не удалось вырастить — собираем. *)
 		collected := FALSE;
 		IF (b = NIL) & ~dontCollect & (allocated >= gcGoal) THEN
-			FastCollect; GetOldFreeBlock(tsize, b);
-			IF b = NIL THEN Collect; GetOldFreeBlock(tsize, b) END;
+			FastCollect; GetOldFreeBlock(tsize, b);	(* 2) collect *)
+			IF b = NIL THEN
+				Collect; GetOldFreeBlock(tsize, b);	(* 2a) fully collect *)
+			END;
 			collected := TRUE
 		END;
 		IF b = NIL THEN 
@@ -3432,8 +2486,7 @@ MODULE Kernel;
 			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
 			IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21) END;	(* NewBlock накрыл живой FList-узел *)
 			IF size > 0 THEN Erase(S.ADR(b.size), (size + 3) DIV 4) END;
-			INC(allocated, tsize);
-			INC(allocCount)
+			INC(allocated, tsize); INC(allocCount)
 		END;
 		RETURN S.VAL(Block, b)
 	END NewBlock;
@@ -3446,16 +2499,10 @@ MODULE Kernel;
 	END Allocated;
 
 	PROCEDURE AllocCount* (): LONGINT;
-	(** Монотонный счётчик успешных NewBlock. System/Loop сравнивает его
-		снимок с прошлой сборки: нет выделений — нет и новой работы для GC. *)
-		VAR n: LONGINT; i: INTEGER;
+	(** Монотонный счётчик успешных выделений. Loop сравнивает его со снимком
+		на прошлой сборке: нет выделений — нет и новой работы для сборщика. *)
 	BEGIN
-		n := allocCount;
-		IF mtOn THEN	(* выдачи из запасов нитей: чтение чужих счётчиков без замка, приближённо, но монотонно *)
-			INC(n, retired);
-			FOR i := 0 TO nthr - 1 DO INC(n, thr[i].cnt) END
-		END;
-		RETURN n
+		RETURN allocCount
 	END AllocCount;
 
 	PROCEDURE Used* (): LONGINT;
@@ -3477,7 +2524,6 @@ MODULE Kernel;
 	BEGIN
 		ASSERT(cmd # NIL, 20); 
 		S.GETREG(SP, baseStack);	(* save base stack *)
-		UpdateMainStack(baseStack);
 		platform.Start(cmd)
 	END Start;
 
@@ -3588,38 +2634,7 @@ MODULE Kernel;
 			INC(tryCount); platform.Try(h, a, b, c); DEC(tryCount)
 		END
 	END Try;
-
-	PROCEDURE TryTasks* (h, after: TryHandler; a, b, c: S.ADDRESS): BOOLEAN;
-	(** Один Try на проход планировщика задач вместо одного на задачу. h
-		исполняется под TryShared; трап на стеке задачи, получившей контекст
-		через InheritTry и не пойманный её собственным Try, возвращает
-		управление сюда, на стек вызывающего. Тогда (и после нормального
-		выхода из h) восстанавливаются цепочка уборщиков и счётчик Try стека
-		вызывающего и зовётся after(a, b, c) — до снятия мониторов этого Try.
-		Пред: TryTasks не открыт (20).
-		Пост: FALSE — платформа не поддерживает TryShared, h и after не вызваны. *)
-		VAR cnt: INTEGER; ts: TrapCleaner; ok: BOOLEAN;
-	BEGIN
-		ASSERT(~inTryTasks, 20);
-		ts := trapStack; INC(tryCount); cnt := tryCount;
-		inTryTasks := TRUE;
-		ok := platform.TryShared(h, a, b, c);
-		inTryTasks := FALSE;
-		trapStack := ts; tryCount := cnt;
-		IF ok THEN after(a, b, c) END;
-		DEC(tryCount);
-		RETURN ok
-	END TryTasks;
-
-	PROCEDURE InheritTry* (s: Stack);
-	(** Пред: открыт TryTasks и вызов идёт на его стеке (20), s # NIL (21).
-		Пост: стек s начнёт с контекста Try прохода планировщика: трап на нём,
-		не пойманный его собственным Try, вернётся в TryTasks. *)
-	BEGIN
-		ASSERT(inTryTasks, 20); ASSERT(s # NIL, 21);
-		s.tryContext := platform.GetTryContext(); s.tryCount := tryCount; s.trapStack := NIL
-	END InheritTry;
-
+	
 	(* -------------------- Initialization --------------------- *)
 
 	PROCEDURE InitFpu;	(* COMPILER DEPENDENT *)
@@ -3662,7 +2677,6 @@ MODULE Kernel;
 			IF err = 126 THEN BString(" (not yet implemented)")
 			ELSIF err = 125 THEN BString(" (call of obsolete procedure)")
 			ELSIF err = foreignThread THEN BString(" (NEW or collection outside the main OS thread)")
-			ELSIF err = threadNotStopped THEN BString(" (OS thread did not stop for collection)")
 			ELSIF err >= 100 THEN BString(" (invariant violated)")
 			ELSIF err >= 60 THEN BString(" (postcondition violated)")
 			ELSIF err >= 20 THEN BString(" (precondition violated)")
@@ -3713,7 +2727,6 @@ MODULE Kernel;
 	Thus, if HandleTrap is called arbitrarily by some client, .GetTrapInfo should return pc = 0, and Kernel will not process a fake HandleTrap call. *)
 		VAR recursive: BOOLEAN; tpc, tsp, tfp: S.ADDRESS;
 	BEGIN
-		IF mtOn THEN ResetHeapLock END;	(* трап внутри кучи: замок и остановленные нити не остаются висеть *)
 		stack := baseStack;
 		INCL(dirty, unit); unit := other;
 		IF ~platform.initialized THEN BString("Fatal: No Platform hook installed into Kernel"); BLn; Quit(1)
@@ -3724,23 +2737,22 @@ MODULE Kernel;
 			ELSE
 				INC(trapCount);
 				InitFpu;
-
+				
 				SigRepHeader(pc, fp, sp, err, recursive);
 				IF ~(defLogger IN dirty) THEN LogThisStack(pc, fp) END;
 				SigRepFooter();
 				(* репорт в stdout и при GUI trapViewer'е тоже (иначе виден только в окне) *)
 				IF (trapViewer # NIL) & (blog.buf # NIL) THEN platform.String(blog.buf^) END;
 
-				(* Фатален только трап, который не ловит ни один Kernel.Try.
-				   Внутри Try отчёт уже напечатан, а управление вернёт
-				   платформенный longjmp: процесс продолжает жить. *)
+				(* Фатален только трап, который не ловит ни один Kernel.Try: из-под Try
+				   управление вернёт платформа, процесс продолжает жить. *)
 				IF (err # silentTrap) & (trapViewer = NIL) & (tryCount = 0) THEN
 					platform.FatalError(trapMessage, blog.buf)
 				END;
-
-				IF (err = keyboardInterrupt) & (tryCount = 0) THEN
-					BString("SIGINT received, preparing to quit"); BLn; Quit(1)
-				ELSE
+				
+				IF (err = keyboardInterrupt) & (tryCount = 0) THEN 
+					BString("SIGINT received, preparing to quit"); BLn; Quit(1) 
+				ELSE 
 					IF ~(cleanup IN dirty) THEN Try(TrapCleanup, -1, -1, -1) END;
 					IF ~(viewer IN dirty) THEN Try(Report, -1, -1, -1) END
 				END
@@ -3754,12 +2766,12 @@ MODULE Kernel;
 	BEGIN
 		
 		(* monoClusterMem := FALSE; *)
-		allocated := 0; (*total := 0;*) used := 0;
-		allocCount := 0; nofClusterIndex := 0; clusterIndexFull := FALSE;
+		allocated := 0; (*total := 0;*) used := 0; allocCount := 0;
+		nofClusterIndex := 0; clusterIndexFull := FALSE;
 		sentinelBlock.size := MAX(INTEGER);
-		sentinel := S.ADR(sentinelBlock);
+		sentinel := S.ADR(sentinelBlock); 
 		i := N;
-
+		
 		REPEAT DEC(i); free[i] := sentinel UNTIL i = 0;
 		i := NW;
 		REPEAT DEC(i); nonEmpty[i] := {} UNTIL i = 0;
@@ -3813,15 +2825,7 @@ MODULE Kernel;
 		blog.string := platform.String; blog.ln := platform.Ln;
 		platform.initialized := TRUE;
 		(* After platform has been initialized, heap may be initialized *)
-		InitHeap;
-		(* Главный стек: статическая запись, NEW здесь ещё не нужен.
-		   Точный верх уточнит Kernel.Start. *)
-		mainStack := S.VAL(Stack, S.ADR(mainStackRec));
-		mainStack.lo := baseStack - maxStackScan; mainStack.hi := baseStack;
-		mainStack.sp := baseStack; mainStack.fp := 0; mainStack.tryContext := 0;
-		mainStack.trapStack := NIL; mainStack.tryCount := 0;
-		mainStack.signal := FALSE; mainStack.main := TRUE;
-		mainStack.next := NIL; mainStack.prev := NIL; stacks := mainStack
+		InitHeap
 	END SetPlatform;
 	
 	
