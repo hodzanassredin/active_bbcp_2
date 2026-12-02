@@ -12,9 +12,9 @@ MODULE Actor_devVAntsStress;
 
 	Мягкий предел: перед каждой пачкой (миллион или ACTIVE муравьёв)
 	резидентная память плюс прирост пачки по уже измеренному байту на
-	муравья плюс удвоение таблиц, которое случится в пачке (таблица
-	«ключ → ячейка» ActorVGrain — 16 байт на место, указатель FileStore —
-	24 байта на место; при удвоении старая и новая живут разом), не
+	муравья плюс удвоение указателя FileStore, которое случится в пачке
+	(24 байта на место; старая и новая таблицы живут разом; таблица
+	«ключ → ячейка» ActorVGrain растёт кусками без удвоения, ADR 0058), не
 	должны превысить SOFTMB; иначе создание останавливается (stop=limit).
 
 	mem — все муравьи в памяти (вид без хранилища):
@@ -42,7 +42,7 @@ MODULE Actor_devVAntsStress;
 		n, created, active, rounds, gcRounds, softMb, sideCells: INTEGER;
 		check, good: BOOLEAN;
 		printAllocs: LONGINT;
-		vgCap, fsCap: LONGINT;	(* предсказанная ёмкость таблиц: как у ActorVGrain и FileStore *)
+		fsCap: LONGINT;	(* предсказанная ёмкость указателя FileStore *)
 		store: VJ.FileStore;
 
 	PROCEDURE W (IN s: ARRAY OF CHAR);
@@ -111,7 +111,7 @@ MODULE Actor_devVAntsStress;
 		VAR need, c: LONGINT;
 	BEGIN
 		need := rssKb * 1024 + batch * perAnt;
-		c := vgCap; INC(need, Grow(c, liveAfter, 16));
+		(* таблица ключей ActorVGrain растёт кусками по 64 КБ — разового прироста нет (ADR 0058) *)
 		c := fsCap; INC(need, Grow(c, storedAfter, 24));
 		RETURN need DIV mb < softMb
 	END Fits;
@@ -148,7 +148,7 @@ MODULE Actor_devVAntsStress;
 			b := MIN(batchMem, n - created);
 			IF Fits(Stress.RssKb(), per, b, created + b, 0) THEN
 				k := A.Wake(created, created + b, 0);
-				INC(created, b); x := Grow(vgCap, created, 16);
+				INC(created, b);
 				per := MAX(100, (Stress.RssKb() - rss0) * 1024 DIV created);
 				IF created MOD 10000000 = 0 THEN
 					Head("progress"); P("created", created); P("rssMb", Stress.RssKb() DIV 1024);
@@ -191,7 +191,7 @@ MODULE Actor_devVAntsStress;
 				k := VG.Tick(A.kind, -1); k := ActorV.Run(-1);
 				IF A.kind.active # 0 THEN good := FALSE END;
 				INC(created, b);
-				x := Grow(vgCap, b, 16); x := Grow(fsCap, created, 24);
+				x := Grow(fsCap, created, 24);
 				IF created MOD (10 * active) = 0 THEN
 					Head("progress"); P("created", created); P("rssMb", Stress.RssKb() DIV 1024);
 					P("diskMb", store.size DIV mb); P("sec", (Stress.Now() - t0) DIV 1000000000); Ln
@@ -239,7 +239,7 @@ MODULE Actor_devVAntsStress;
 		rounds := GetInt("ROUNDS", 3); gcRounds := GetInt("GCROUNDS", 5);
 		softMb := GetInt("SOFTMB", 22000); sideCells := GetInt("SIDE", 1024);
 		check := GetInt("CHECK", 1) # 0;
-		good := TRUE; vgCap := 1024; fsCap := 1024;
+		good := TRUE; fsCap := 1024;
 		Head("start"); P("softMb", softMb); P("side", sideCells); P("active", active); P("rounds", rounds); Ln;
 		Collect("gc0");
 		IF mode = "disk" THEN DiskMode

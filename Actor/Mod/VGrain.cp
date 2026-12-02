@@ -98,9 +98,14 @@ MODULE ActorVGrain;
 		mutKeepMoved* = 20;	(** TakeOut не удаляет снимок ушедшего ключа *)
 		mutAfterDirect* = 21;	(** After ставит таймер прямо на ячейку: после выгрузки письмо мёртвое *)
 		mutNoTail* = 22;	(** перезапуск журнального актора — только снимок, без хвоста журнала *)
+		mutSplitBit* = 23;	(** деление куска таблицы ключей идёт не по тому биту хеша: ключи уходят не в свой кусок *)
+		mutSegEdge* = 24;	(** адресация таблицы ключей: последнее место куска — это его первое место *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
+		segBits = 12; segCap = 4096;	(* таблица ключей: кусок — 4096 мест по 16 байт (64 КБ) *)
+		segFill = 3072;	(* в куске не больше 3/4 занятых мест; полный кусок делится надвое *)
+		maxDirBits = 18;	(* каталог — до 2^18 кусков (старшие биты хеша; младшие 12 — место в куске) *)
 		sideBytes = 40;
 		page = 4096;
 		arenaBytes = 100000H;
@@ -143,6 +148,7 @@ MODULE ActorVGrain;
 		Store* = POINTER TO ABSTRACT RECORD END;
 
 		Addrs = POINTER TO ARRAY OF S.ADDRESS;
+		Ints = POINTER TO ARRAY OF INTEGER;
 
 		MemStore* = POINTER TO LIMITED RECORD (Store)
 			count-: INTEGER;	(** записей *)
@@ -189,7 +195,8 @@ MODULE ActorVGrain;
 			kindNo, typeNo: INTEGER;	(* номера в словаре хранилища *)
 			convs: Conv;
 			side: Addrs; nside: INTEGER;
-			tab: S.ADDRESS; cap: INTEGER;
+			dir: Ints; dbits: INTEGER;	(* каталог: 2^dbits номеров кусков, индекс — старшие dbits бит хеша *)
+			segs: Addrs; segCnt, segDep: Ints; nseg: INTEGER;	(* куски: адрес, занято, глубина деления *)
 			cursor: INTEGER;
 			bstamp, bidx: INTEGER	(* номер пачки и номер вида в её словаре *)
 		END;
@@ -241,6 +248,7 @@ MODULE ActorVGrain;
 		kinds: POINTER TO ARRAY OF Kind; nKinds: INTEGER;
 		byV: POINTER TO ARRAY OF Kind;	(* номер вида ActorV -> вид *)
 		buf: POINTER TO ARRAY OF BYTE;	(* снимок: заголовок и байты *)
+		scratch: S.ADDRESS;	(* копия делимого куска таблицы ключей; одна на модуль *)
 		scr: S.ADDRESS; scrBytes: INTEGER;	(* выровненная копия старого снимка для перевода *)
 		curK: Kind; curI: INTEGER;	(* чей обработчик идёт *)
 		fillSeq: LONGINT;	(* номер записи журнала последнего прочитанного снимка *)
@@ -392,8 +400,7 @@ MODULE ActorVGrain;
 		RETURN ((LONG(top) * 10000H + l[2]) * 10000H + l[1]) * 10000H + l[0]
 	END Join;
 
-	PROCEDURE Slot (key: LONGINT; kind, cap: INTEGER): INTEGER;
-	(* Пост: 0 <= результат < cap (cap — степень двойки). *)
+	PROCEDURE Hash (key: LONGINT; kind: INTEGER): INTEGER;
 		VAR l: ARRAY 4 OF INTEGER; x: INTEGER;
 	BEGIN
 		Split(key, l);
@@ -402,7 +409,13 @@ MODULE ActorVGrain;
 		x := ORD(BITS(x) / BITS(ASH(x, -15)));
 		x := x * (-2048144789);	(* 85EBCA6BH *)
 		x := ORD(BITS(x) / BITS(ASH(x, -13)));
-		RETURN x MOD cap
+		RETURN x
+	END Hash;
+
+	PROCEDURE Slot (key: LONGINT; kind, cap: INTEGER): INTEGER;
+	(* Пост: 0 <= результат < cap (cap — степень двойки). *)
+	BEGIN
+		RETURN Hash(key, kind) MOD cap
 	END Slot;
 
 	(* --- ключ из строки ---------------------------------------------------------------- *)
@@ -623,9 +636,18 @@ MODULE ActorVGrain;
 
 	(* --- таблица «ключ -> ячейка» вида --------------------------------------------- *)
 
+	(* Таблица состоит из кусков по segCap мест, вне кучи; каталог — по старшим битам
+	   хеша, место в куске — по младшим (линейный проб по кругу внутри куска). Полный
+	   кусок делится надвое по следующему биту хеша (расширяемое хеширование): рост —
+	   один новый кусок и копия одного куска, а не копия всей таблицы, пик памяти при
+	   росте не растёт. Позиция p — номер куска * segCap + место. *)
+
 	PROCEDURE TAt (k: Kind; p: INTEGER): TE;
+		VAR i: INTEGER;
 	BEGIN
-		RETURN S.VAL(TE, k.tab + Off(p, SIZE(TabRec)))
+		i := p MOD segCap;
+		IF (mutSegEdge IN mutations) & (i = segCap - 1) THEN i := 0 END;
+		RETURN S.VAL(TE, k.segs[p DIV segCap] + Off(i, SIZE(TabRec)))
 	END TAt;
 
 	PROCEDURE ^ RefOf (k: Kind; i, gen: INTEGER; OUT r: ActorV.Ref);
@@ -636,52 +658,116 @@ MODULE ActorVGrain;
 		e := TAt(k, p); RefOf(k, e.i, e.gen, r)
 	END EntryRef;
 
-	PROCEDURE TFind (k: Kind; key: LONGINT; OUT p: INTEGER): BOOLEAN;
-		VAR e: TE;
+	PROCEDURE DirIdx (k: Kind; h: INTEGER): INTEGER;
 	BEGIN
-		p := Slot(key, 0, k.cap);
+		IF k.dbits = 0 THEN RETURN 0 END;
+		RETURN ASH(h, k.dbits - 32) MOD ASH(1, k.dbits)
+	END DirIdx;
+
+	PROCEDURE TFind (k: Kind; key: LONGINT; OUT p: INTEGER): BOOLEAN;
+		VAR e: TE; h, base, i: INTEGER;
+	BEGIN
+		p := 0;
+		IF k.nseg = 0 THEN RETURN FALSE END;
+		h := Hash(key, 0); base := k.dir[DirIdx(k, h)] * segCap; i := h MOD segCap;
 		LOOP
-			e := TAt(k, p);
-			IF e.gen = 0 THEN RETURN FALSE END;
-			IF e.key = key THEN RETURN TRUE END;
-			p := (p + 1) MOD k.cap
+			e := TAt(k, base + i);
+			IF e.gen = 0 THEN p := base + i; RETURN FALSE END;
+			IF e.key = key THEN p := base + i; RETURN TRUE END;
+			i := (i + 1) MOD segCap
 		END
 	END TFind;
 
-	PROCEDURE TGrow (k: Kind): BOOLEAN;
-		VAR old, t: S.ADDRESS; ocap, i, p: INTEGER; e: TE;
+	PROCEDURE NewSeg (k: Kind; depth: INTEGER): INTEGER;
+	(* Номер нового пустого куска или -1. *)
+		VAR a: S.ADDRESS; na: Addrs; nc, nd: Ints; j: INTEGER;
 	BEGIN
-		ocap := k.cap; old := k.tab;
-		IF ocap = 0 THEN k.cap := 1024 ELSE k.cap := 2 * ocap END;
-		t := Map(Pages(k.cap, SIZE(TabRec)));
-		IF t = 0 THEN k.cap := ocap; RETURN FALSE END;
-		k.tab := t;
-		FOR i := 0 TO ocap - 1 DO
-			e := S.VAL(TE, old + Off(i, SIZE(TabRec)));
-			IF e.gen # 0 THEN
-				IF TFind(k, e.key, p) THEN END;
-				TAt(k, p)^ := e^
-			END
+		a := Map(Pages(segCap, SIZE(TabRec))); IF a = 0 THEN RETURN -1 END;
+		IF k.nseg = LEN(k.segs) THEN
+			NEW(na, 2 * k.nseg); NEW(nc, 2 * k.nseg); NEW(nd, 2 * k.nseg);
+			FOR j := 0 TO k.nseg - 1 DO na[j] := k.segs[j]; nc[j] := k.segCnt[j]; nd[j] := k.segDep[j] END;
+			k.segs := na; k.segCnt := nc; k.segDep := nd
 		END;
-		IF old # 0 THEN Unmap(old, Pages(ocap, SIZE(TabRec))) END;
-		RETURN TRUE
-	END TGrow;
+		j := k.nseg; INC(k.nseg);
+		k.segs[j] := a; k.segCnt[j] := 0; k.segDep[j] := depth;
+		RETURN j
+	END NewSeg;
 
-	PROCEDURE TRemove (k: Kind; i: INTEGER);
-		VAR j, h: INTEGER; f: TE;
+	PROCEDURE SegPut (k: Kind; seg: INTEGER; e: TE; h: INTEGER);
+	(* Запись e в кусок seg на свободное место с домашним местом h. *)
+		VAR i, base: INTEGER;
 	BEGIN
-		DEC(k.active);
-		IF mutNoShift IN mutations THEN TAt(k, i).gen := 0; RETURN END;
-		j := i;
-		LOOP
-			j := (j + 1) MOD k.cap; f := TAt(k, j);
-			IF f.gen = 0 THEN EXIT END;
-			h := Slot(f.key, 0, k.cap);
-			IF (i <= j) & ((h <= i) OR (h > j)) OR (i > j) & (h <= i) & (h > j) THEN
-				TAt(k, i)^ := f^; i := j
+		base := seg * segCap; i := h MOD segCap;
+		WHILE TAt(k, base + i).gen # 0 DO i := (i + 1) MOD segCap END;
+		TAt(k, base + i)^ := e^; INC(k.segCnt[seg])
+	END SegPut;
+
+	PROCEDURE TSplit (k: Kind; s: INTEGER): BOOLEAN;
+	(* Делит полный кусок s надвое по следующему биту хеша. *)
+		VAR ld, n, j, h, lo, cnt, base, bit: INTEGER; nd: Ints; e: TE; sa: S.ADDRESS; found: BOOLEAN;
+	BEGIN
+		ld := k.segDep[s];
+		IF ld = k.dbits THEN	(* каталог не различает половин: удвоить (копируются только номера) *)
+			IF k.dbits = maxDirBits THEN RETURN FALSE END;
+			NEW(nd, 2 * LEN(k.dir));
+			FOR j := 0 TO LEN(k.dir) - 1 DO nd[2 * j] := k.dir[j]; nd[2 * j + 1] := k.dir[j] END;
+			k.dir := nd; INC(k.dbits)
+		END;
+		IF scratch = 0 THEN scratch := Map(Pages(segCap, SIZE(TabRec))); IF scratch = 0 THEN RETURN FALSE END END;
+		n := NewSeg(k, ld + 1); IF n < 0 THEN RETURN FALSE END;
+		k.segDep[s] := ld + 1;
+		base := s * segCap; sa := k.segs[s];
+		S.MOVE(sa, scratch, segCap * SIZE(TabRec)); Zero(sa, segCap * SIZE(TabRec)); k.segCnt[s] := 0;
+		bit := 31 - ld; IF mutSplitBit IN mutations THEN DEC(bit) END;
+		found := FALSE; lo := 0;
+		FOR j := 0 TO segCap - 1 DO
+			e := S.VAL(TE, scratch + Off(j, SIZE(TabRec)));
+			IF e.gen # 0 THEN
+				h := Hash(e.key, 0);
+				IF ~found THEN	(* первый каталожный номер куска: общий префикс из ld бит *)
+					lo := DirIdx(k, h) DIV ASH(1, k.dbits - ld) * ASH(1, k.dbits - ld); found := TRUE
+				END;
+				IF ASH(h, -bit) MOD 2 = 1 THEN SegPut(k, n, e, h) ELSE SegPut(k, s, e, h) END
 			END
 		END;
-		TAt(k, i).gen := 0
+		cnt := ASH(1, k.dbits - ld);	(* места каталога куска s: верхняя половина переходит к новому *)
+		FOR j := lo + cnt DIV 2 TO lo + cnt - 1 DO k.dir[j] := n END;
+		RETURN TRUE
+	END TSplit;
+
+	PROCEDURE TReserve (k: Kind; key: LONGINT): BOOLEAN;
+	(* Пост: TRUE — в куске ключа есть свободное место для записи. *)
+		VAR h, s: INTEGER;
+	BEGIN
+		IF k.nseg = 0 THEN
+			NEW(k.dir, 1); k.dbits := 0;
+			NEW(k.segs, 4); NEW(k.segCnt, 4); NEW(k.segDep, 4);
+			IF NewSeg(k, 0) < 0 THEN RETURN FALSE END;
+			k.dir[0] := 0
+		END;
+		h := Hash(key, 0);
+		LOOP
+			s := k.dir[DirIdx(k, h)];
+			IF k.segCnt[s] < segFill THEN RETURN TRUE END;
+			IF ~TSplit(k, s) THEN RETURN FALSE END
+		END
+	END TReserve;
+
+	PROCEDURE TRemove (k: Kind; p: INTEGER);
+		VAR j, i, h, base: INTEGER; f: TE;
+	BEGIN
+		DEC(k.active); DEC(k.segCnt[p DIV segCap]);
+		IF mutNoShift IN mutations THEN TAt(k, p).gen := 0; RETURN END;
+		base := p DIV segCap * segCap; i := p MOD segCap; j := i;
+		LOOP
+			j := (j + 1) MOD segCap; f := TAt(k, base + j);
+			IF f.gen = 0 THEN EXIT END;
+			h := Slot(f.key, 0, segCap);
+			IF (i <= j) & ((h <= i) OR (h > j)) OR (i > j) & (h <= i) & (h > j) THEN
+				TAt(k, base + i)^ := f^; i := j
+			END
+		END;
+		TAt(k, base + i).gen := 0
 	END TRemove;
 
 	(* --- ячейки: ключ, поколение, временная часть ------------------------------------- *)
@@ -1080,7 +1166,7 @@ MODULE ActorVGrain;
 		VAR none: ActorV.Ref; sd: Side; p, len: INTEGER; e: TE; ld: Loader; got: BOOLEAN;
 	BEGIN
 		Read(k, key, got, len);	(* снимок читается до ячейки; чужой ячейку отдаёт сразу *)
-		IF (2 * (k.active + 1) > k.cap) & ~TGrow(k) THEN lastRes := noMemory; RETURN FALSE END;
+		IF ~TReserve(k, key) THEN lastRes := noMemory; RETURN FALSE END;
 		ActorV.Clear(none);
 		IF ~ActorV.Spawn(k.vk, none, r) THEN lastRes := refused; RETURN FALSE END;
 		IF ~EnsureSide(k, r.i) THEN IF ActorV.Stop(r) THEN END; lastRes := noMemory; RETURN FALSE END;
@@ -1096,7 +1182,7 @@ MODULE ActorVGrain;
 			END
 		END;
 		IF TFind(k, key, p) THEN END;
-		e := TAt(k, p); e.key := key; e.i := r.i; e.gen := r.gen;
+		e := TAt(k, p); e.key := key; e.i := r.i; e.gen := r.gen; INC(k.segCnt[p DIV segCap]);
 		INC(k.active); INC(k.activations);
 		RETURN TRUE
 	END Activate;
@@ -1104,7 +1190,7 @@ MODULE ActorVGrain;
 	PROCEDURE Locate (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
 		VAR p: INTEGER; e: TE;
 	BEGIN
-		IF (k.cap > 0) & TFind(k, key, p) THEN
+		IF TFind(k, key, p) THEN
 			e := TAt(k, p); EntryRef(k, p, r);
 			IF ActorV.Alive(r) THEN RETURN TRUE END;
 			TRemove(k, p)	(* актор остановлен (Stop, надзор): поднимется новый *)
@@ -1156,7 +1242,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; p: INTEGER; e: TE; r: ActorV.Ref;
 	BEGIN
 		k := KindOf(id);
-		IF (k = NIL) OR (k.cap = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
+		IF (k = NIL) OR (k.nseg = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
 		e := TAt(k, p); EntryRef(k, p, r);
 		RETURN ActorV.Alive(r)
 	END Active;
@@ -1167,7 +1253,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; p: INTEGER; e: TE; r: ActorV.Ref;
 	BEGIN
 		k := KindOf(id);
-		IF (k = NIL) OR (k.cap = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
+		IF (k = NIL) OR (k.nseg = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
 		e := TAt(k, p); EntryRef(k, p, r);
 		RETURN ActorV.Alive(r) & ActorV.With(r, v)
 	END With;
@@ -1199,7 +1285,7 @@ MODULE ActorVGrain;
 		VAR k: Kind; p: INTEGER; sd: Side;
 	BEGIN
 		k := KindOf(id);
-		IF (k = NIL) OR (k.cap = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
+		IF (k = NIL) OR (k.nseg = 0) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
 		IF (curK = k) & (TAt(k, p).i = curI) & ~(mutPassNow IN mutations) THEN
 			sd := SideOf(k, curI); sd.flags := ORD(BITS(sd.flags) + {fPass});
 			RETURN TRUE
@@ -1247,7 +1333,7 @@ MODULE ActorVGrain;
 	BEGIN
 		ASSERT(k # NIL, 20);
 		n := 0;
-		FOR p := 0 TO k.cap - 1 DO
+		FOR p := 0 TO k.nseg * segCap - 1 DO
 			e := TAt(k, p);
 			IF e.gen # 0 THEN EntryRef(k, p, r); IF ActorV.Alive(r) & Save(k, e.key, r) THEN INC(n) END END
 		END;
@@ -1477,7 +1563,7 @@ MODULE ActorVGrain;
 		FOR i := 1 TO nKinds - 1 DO
 			k := kinds[i];
 			IF Journaled(k) & (k.store # NIL) THEN
-				want := 0; FOR p := 0 TO k.cap - 1 DO e := TAt(k, p); IF e.gen # 0 THEN INC(want) END END;
+				want := 0; FOR p := 0 TO k.nseg * segCap - 1 DO e := TAt(k, p); IF e.gen # 0 THEN INC(want) END END;
 				n := SaveAll(k);
 				IF (n < want) OR ~k.store.Sync() THEN RETURN FALSE END;
 				IF ~k.store.Compact() THEN RETURN FALSE END
@@ -1571,7 +1657,7 @@ MODULE ActorVGrain;
 	BEGIN
 		ASSERT(k # NIL, 20);
 		key := 0;
-		WHILE pos < k.cap DO
+		WHILE pos < k.nseg * segCap DO
 			e := TAt(k, pos); INC(pos);
 			IF e.gen # 0 THEN key := e.key; RETURN TRUE END
 		END;
@@ -1600,7 +1686,7 @@ MODULE ActorVGrain;
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT(~ActorV.Running(), 21);
 		len := 0; version := 0;
-		IF (k.cap > 0) & TFind(k, key, p) & ~PassivateAt(k, p) & (k.store # NIL) THEN RETURN FALSE END;
+		IF (k.nseg > 0) & TFind(k, key, p) & ~PassivateAt(k, p) & (k.store # NIL) THEN RETURN FALSE END;
 		Read(k, key, got, n);
 		IF ~got THEN RETURN FALSE END;
 		IF n < snapHead THEN lastRes := alien; RETURN FALSE END;
@@ -1626,7 +1712,7 @@ MODULE ActorVGrain;
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21); ASSERT(~ActorV.Running(), 22);
 		IF k.store = NIL THEN lastRes := storeFailed; RETURN FALSE END;
-		IF (k.cap > 0) & TFind(k, key, p) & ~PassivateAt(k, p) THEN RETURN FALSE END;
+		IF (k.nseg > 0) & TFind(k, key, p) & ~PassivateAt(k, p) THEN RETURN FALSE END;
 		IF snapHead + len > LEN(buf) THEN lastRes := alien; RETURN FALSE END;
 		HeadPut(k.typeNo, version, len, lastSeq);
 		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(buf[snapHead]), len) END;

@@ -199,6 +199,36 @@ MODULE Actor_devVGrain;
 		Drain
 	END TestKeyTableKeepsChainsOnRemove;
 
+	PROCEDURE TestKeyTableGrowsByChunks*;
+	(* 150 000 последовательных ключей: таблица делится на куски (десятки делений, каталог
+	   удваивается несколько раз); каждый ключ находится без нового подъёма, после выгрузки
+	   каждого третьего остальные на месте, выгруженные поднимаются заново ровно по разу. *)
+		CONST n = 150000;
+		VAR ids: POINTER TO ARRAY OF VG.Id; i, act0, found: INTEGER; a0: LONGINT; a: Acc;
+	BEGIN
+		NEW(ids, n); act0 := acc.active; a0 := acc.activations;
+		FOR i := 0 TO n - 1 DO INC(nextKey, 7); VG.IdOf(acc, nextKey * 4096 + i MOD 3, ids[i]); Send(ids[i], i) END;
+		Drain;
+		UnitAssert.EqualInt(act0 + n, acc.active, "все подняты");
+		UnitAssert.EqualInt(n, SHORT(acc.activations - a0), "по одному подъёму на ключ");
+		a0 := acc.activations; found := 0;
+		FOR i := 0 TO n - 1 DO IF VG.Active(ids[i]) & Snap(ids[i], a) & (a.sum = i) THEN INC(found) END END;
+		UnitAssert.EqualInt(n, found, "все находятся со своим состоянием");
+		FOR i := 0 TO n - 1 DO Send(ids[i], 1) END;
+		UnitAssert.EqualInt(0, SHORT(acc.activations - a0), "письма без нового подъёма");
+		FOR i := 0 TO n - 1 BY 3 DO UnitAssert.True(VG.Passivate(ids[i]), "выгружен") END;
+		Drain;
+		found := 0;
+		FOR i := 0 TO n - 1 DO IF (i MOD 3 # 0) & VG.Active(ids[i]) THEN INC(found) END END;
+		UnitAssert.EqualInt(n - (n + 2) DIV 3, found, "остальные на месте после сдвигов при удалении");
+		a0 := acc.activations;
+		FOR i := 0 TO n - 1 DO Send(ids[i], 1) END;
+		UnitAssert.EqualInt((n + 2) DIV 3, SHORT(acc.activations - a0), "выгруженные подняты заново по разу");
+		FOR i := 0 TO n - 1 DO IF VG.Passivate(ids[i]) THEN END END;
+		Drain;
+		UnitAssert.EqualInt(act0, acc.active, "после выгрузки всех — как было")
+	END TestKeyTableGrowsByChunks;
+
 	PROCEDURE TestKeyOfIsStable*;
 		VAR a, b: ARRAY 2 OF CHAR;
 	BEGIN
