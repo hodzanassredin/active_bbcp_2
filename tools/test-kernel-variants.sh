@@ -2,7 +2,8 @@
 # Проверка механизма вариантов ядра (ADR 0070): две установки рядом, выбор
 # при сборке, сверка интерфейсов.
 #
-#   tools/test-kernel-variants.sh [--world 64|32|all] [--rebuild]
+#   tools/test-kernel-variants.sh [--world 64|32|all]   # установки пересобираются всегда
+#   (устаревшая установка std давала ложный результат); --rebuild принимается и ничего не меняет
 #
 # 1. Проба: модуль System_devVariantProbe лежит в System_dev/Mod (std) и
 #    в System_dev/Mod64Active, System_dev/ModActive (active). Установка std
@@ -16,6 +17,7 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
+require_chain_librarian
 WORLDS=all; REBUILD=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -33,14 +35,14 @@ probe() { # <мир> <ядро>
 	w="$1"; k="$2"
 	if [ "$w" = 64 ]; then
 		inst=$(BB_KERNEL=$k; . "$BB/tools/env.sh"; echo "$INSTALL")
-		if [ "$REBUILD" -eq 1 ] || [ ! -x "$inst/blackbox-console" ]; then
+		if :; then
 			"$BB/tools/build64.sh" --kernel "$k" --console-only --no-help >/dev/null 2>&1 || { fail "build64 $k"; return; }
 		fi
 		"$BB/tools/go64.sh" --kernel "$k" System_devVariantProbe >/dev/null 2>&1 || { fail "компиляция пробы 64 $k"; return; }
 		out=$(echo 'System_devVariantProbe.Show' | "$BB/tools/run64.sh" --kernel "$k" 2>&1)
 	else
 		inst=$(BB_KERNEL=$k; . "$BB/tools/env.sh"; echo "$BB32DIR")
-		if [ "$REBUILD" -eq 1 ] || [ ! -x "$inst/blackbox-console" ]; then
+		if :; then
 			"$BB/tools/build32.sh" --kernel "$k" >/dev/null 2>&1 || { fail "build32 $k"; return; }
 		fi
 		"$BB/tools/compile32.sh" --kernel "$k" System_devVariantProbe >/dev/null 2>&1 || { fail "компиляция пробы 32 $k"; return; }

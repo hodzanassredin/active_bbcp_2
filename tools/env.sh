@@ -84,3 +84,16 @@ clean_host_temp() {
 	find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9]' -delete 2>/dev/null || true
 	echo "env: убрано $n временных файлов BlackBox в /tmp" >&2
 }
+
+# Цепочка каталогов-вариантов ("Mod64Active:Mod64") понятна только DevLibrarian
+# из Dev/Mod/Librarian.cp после правки ADR 0070; упакованный в dev0Linux — старый
+# и читает "Mod64Active:Mod64" как имя одного каталога, молча берёт исходники
+# std (проба и сверка ядер тогда ложно красные или зелёные). Поэтому для
+# active нужен свежий Dev/Code: tools/bootstrap.sh.
+require_chain_librarian() {
+	if [ ! -f "$BB/Dev/Code/Librarian.ocf" ] || [ "$BB/Dev/Mod/Librarian.cp" -nt "$BB/Dev/Code/Librarian.ocf" ]; then
+		echo "$(basename "$0"): Dev/Code устарел для цепочки вариантов ядра — выполните tools/bootstrap.sh" >&2
+		exit 2
+	fi
+}
+if [ "$BB_KERNEL" = active ]; then require_chain_librarian; fi

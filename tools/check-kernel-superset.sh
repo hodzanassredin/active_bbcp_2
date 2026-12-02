@@ -24,6 +24,7 @@ set -eu
 BB_KERNEL=std; export BB_KERNEL
 . "$(dirname "$0")/env.sh"
 set_kernel std
+require_chain_librarian
 
 WORLD=64; ROOT="$BB"
 while [ $# -gt 0 ]; do
