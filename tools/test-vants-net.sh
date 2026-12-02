@@ -15,6 +15,12 @@
 #                                                 # поднимаются на выживших из общего каталога снимков
 #   tools/test-vants-net.sh --fail --kill 2 --mut 2   # порча: снимки погибшего не поднимаются (FAIL)
 #   tools/test-vants-net.sh --fail --kill 2 --mut 3   # порча: Arrive и Go не проверяются (FAIL)
+#   tools/test-vants-net.sh --fail --kill 2 --detect-ms 600   # то же без файла: отказ находит детектор (сердцебиение
+#                                                 # письмами, приговор решающего, вынос; ADR 0063, measurements §38)
+#   tools/test-vants-net.sh --fail --stop 2 --stop-ms 250 --detect-ms 600    # SIGSTOP короче порога: ничего не происходит
+#   tools/test-vants-net.sh --fail --stop 2 --stop-ms 2000 --detect-ms 600   # длиннее: узел исключён и сам останавливается
+#   ... --kill 2 --detect-ms 600 --mut 4          # порча: детектор не объявляет (FAIL: восстановления нет)
+#   ... --stop 2 --stop-ms 2000 --detect-ms 600 --mut 5   # порча: исключённый узел вынос игнорирует (FAIL)
 #   tools/test-vants-net.sh --mixed               # узел N1 — i386 (build/BB32LIN); с --fail и --kill — тоже
 #
 # С --fail (docs/measurements.md §37): живых муравьёв после восстановления ровно ANTS, каждый номер
@@ -32,7 +38,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 
 NODES=3; ANTS=30000; ROUNDS=600; SIDE=512; MUT=-1; KEEP=0; BASE=7500
-FAIL=0; SNAP=1; KILL=-1; KILLPCT=35; MIXED=0; ZK=8; DETECT=0
+FAIL=0; SNAP=1; KILL=-1; KILLPCT=35; MIXED=0; ZK=8; DETECT=0; STOP=-1; STOPMS=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--nodes) NODES=$2; shift 2;;
@@ -44,6 +50,8 @@ while [ $# -gt 0 ]; do
 		--kill) KILL=$2; FAIL=1; shift 2;;
 		--kill-at) KILLPCT=$2; shift 2;;
 		--detect-ms) DETECT=$2; shift 2;;
+		--stop) STOP=$2; FAIL=1; shift 2;;
+		--stop-ms) STOPMS=$2; shift 2;;
 		--zk) ZK=$2; shift 2;;
 		--snap) SNAP=$2; shift 2;;
 		--mixed) MIXED=1; shift;;
@@ -54,9 +62,15 @@ done
 # по умолчанию с --fail: меньше муравьёв — снимок на каждом проходе дорог
 if [ "$FAIL" = 1 ] && [ "$ANTS" = 30000 ] && [ "$ROUNDS" = 600 ]; then ANTS=3000; ROUNDS=2000; fi
 
+if [ "$STOP" -ge 0 ] && { [ "$DETECT" -le 0 ] || [ "$STOPMS" -le 0 ] || [ "$KILL" -ge 0 ]; }; then
+	echo "test-vants-net: --stop требует --stop-ms и --detect-ms и не сочетается с --kill" >&2; exit 2
+fi
+# STOPLONG: пауза длиннее порога — узел должен быть исключён и остановлен выносом
+STOPLONG=0; [ "$STOP" -ge 0 ] && [ "$STOPMS" -gt "$DETECT" ] && STOPLONG=1
+
 if [ -z "${VA_IN_NS:-}" ]; then
 	exec unshare -rn env VA_IN_NS=1 "$0" --nodes "$NODES" --ants "$ANTS" --rounds "$ROUNDS" --side "$SIDE" \
-		--mut "$MUT" --kill-at "$KILLPCT" --detect-ms "$DETECT" --zk "$ZK" --snap "$SNAP" \
+		--mut "$MUT" --kill-at "$KILLPCT" --detect-ms "$DETECT" --zk "$ZK" --snap "$SNAP" --stop "$STOP" --stop-ms "$STOPMS" \
 		$([ "$FAIL" = 1 ] && echo --fail) $([ "$KILL" -ge 0 ] && echo --kill "$KILL") \
 		$([ "$MIXED" = 1 ] && echo --mixed) $([ "$KEEP" = 1 ] && echo --keep)
 fi
@@ -98,13 +112,18 @@ for ((i = 0; i < NODES; i++)); do
 	inst="$INSTALL"; [ "$MIXED" = 1 ] && [ "$i" = 1 ] && inst="$I32"
 	( cd "$inst" && exec env LD_LIBRARY_PATH="$inst" ./blackbox-console --DIR="$work" --ROLE="N$i" --IDX="$i" \
 		--N="$NODES" --BASE="$BASE" --ANTS="$ANTS" --ROUNDS="$ROUNDS" --SIDE="$SIDE" --MUT="$MUT" \
-		--FAIL="$FAIL" --ZK="$ZK" --SNAP="$SNAP" < "$work/cmd" > "$work/log-N$i.txt" 2>&1 ) &
+		--FAIL="$FAIL" --ZK="$ZK" --SNAP="$SNAP" --DETECT="$DETECT" < "$work/cmd" > "$work/log-N$i.txt" 2>&1 ) &
 	pids+=($!)
 done
 for ((i = 0; i < NODES; i++)); do wait_for "$work/N$i.ready" 3000 || fail "N$i не поднялся"; done
 
 want=$((ANTS * ROUNDS))
-alive=(); for ((i = 0; i < NODES; i++)); do [ "$i" = "$KILL" ] || alive+=($i); done
+# выбывший узел: убитый, либо остановленный дольше порога (его исключат)
+ACT=none; [ "$KILL" -ge 0 ] && ACT=kill; [ "$STOP" -ge 0 ] && ACT=stop
+# дальше «погибший» (KILL) — и убитый, и остановленный дольше порога
+[ "$STOPLONG" = 1 ] && KILL=$STOP
+OUT=$KILL
+alive=(); for ((i = 0; i < NODES; i++)); do [ "$i" = "$OUT" ] || alive+=($i); done
 sum_files() {	# суффикс, узлы...
 	local suf=$1 t=0 i; shift
 	for i in "$@"; do [ -f "$work/N$i.$suf" ] && t=$((t + $(cat "$work/N$i.$suf"))); done
@@ -114,7 +133,7 @@ all=(); for ((i = 0; i < NODES; i++)); do all+=($i); done
 
 t0=$(now); touch "$work/go"
 tkill=0; trec=0; killmoves=0
-if [ "$KILL" -ge 0 ]; then
+if [ "$KILL" -ge 0 ] || [ "$ACT" = stop ]; then
 	# потеря узла: на KILLPCT процентах ходов
 	thr=$((want * KILLPCT / 100))
 	cnt_sum() {	# ходы узлов по ROLE.cnt (обновляется каждый проход)
@@ -125,11 +144,26 @@ if [ "$KILL" -ge 0 ]; then
 	done
 	killmoves=$(cnt_sum)
 	[ "$killmoves" -ge "$thr" ] || fail "до убийства узла ходов $killmoves из $thr"
-	tkill=$(now); kill -9 "${pids[$KILL]}"; wait "${pids[$KILL]}" 2>/dev/null
-	[ "$DETECT" -gt 0 ] && sleep "$(awk "BEGIN{print $DETECT/1000}")"
-	touch "$work/deadN$KILL"
-	for i in "${alive[@]}"; do wait_for "$work/N$i.recovered" 2000 || fail "N$i не закончил восстановление"; done
-	trec=$(now)
+	if [ "$ACT" = kill ]; then
+		tkill=$(now); kill -9 "${pids[$KILL]}"; wait "${pids[$KILL]}" 2>/dev/null
+		# без --detect-ms отказ объявляет файл; с ним — детектор узлов, файла нет
+		[ "$DETECT" -gt 0 ] || touch "$work/deadN$KILL"
+	else
+		tkill=$(now); kill -STOP "${pids[$STOP]}"
+		sleep "$(awk "BEGIN{print $STOPMS/1000}")"
+		kill -CONT "${pids[$STOP]}"
+	fi
+	if [ "$KILL" -ge 0 ]; then
+		for i in "${alive[@]}"; do wait_for "$work/N$i.recovered" 2000 || fail "N$i не закончил восстановление (отказ не обнаружен)"; done
+		trec=$(now)
+		if [ "$ACT" = stop ]; then	# исключённый узел обязан сам остановиться и больше не ходить
+			wait_for "$work/N$STOP.fenced" 1000 || fail "N$STOP, остановленный на $STOPMS мс (порог $DETECT), исключён, но не остановился (нет fenced)"
+			read fmoves fgap fpulses < "$work/N$STOP.fenced"
+			cmoves=$(od -An -t d8 -N8 "$work/N$STOP.cnt" 2>/dev/null | tr -d ' ')
+			echo "vants-net: N$STOP исключён и остановился сам: ходов на остановке $fmoves, счёт в файле $cmoves, провал часов $fgap мс"
+			[ "$fmoves" = "$cmoves" ] || fail "N$STOP после исключения успел сделать ходы ($fmoves, в файле $cmoves)"
+		fi
+	fi
 fi
 
 prev=-1; same=0
@@ -146,6 +180,9 @@ while :; do
 	sleep 0.05
 done
 sleep 0.3
+if [ "$ACT" = stop ] && [ "$STOPLONG" = 0 ]; then	# пауза короче порога: исключения быть не должно (узел иначе уже остановлен)
+	ls "$work"/N*.verdict "$work"/N*.fenced >/dev/null 2>&1 && fail "ложное срабатывание: узел N$STOP исключён при паузе $STOPMS мс < порога $DETECT мс (граница: пауза + период пульса $((DETECT / 10 < 5 ? 5 : DETECT / 10 > 50 ? 50 : DETECT / 10)) мс + задержка планировщика)"
+fi
 touch "$work/audit"
 cnt=0; ids=0; steps=0; got=0; outside=0; bad=0
 mv=0; sent=0; arr=0; ref=0; nh=0; al=0; ms=0; st=0; fe=0; rs=0; rh=0; kc=0; rmax=0
@@ -179,6 +216,15 @@ if [ "$FAIL" = 1 ]; then
 		echo "vants-net: поднято из снимков на усыновителе $rh ячеек, Resume $kc, повторных Arrive отправлено $rs, отброшено как устаревшие $st, Go отброшено $fe"
 		echo "vants-net: ходов выполнено $total (выжившие $mv + погибший $dead_moves по счёту последнего прохода), нужно $want: повторено «хотя бы раз» $((total - want))"
 		[ "$total" -ge "$want" ] || fails="$fails; ходов выполнено $total меньше $want"
+	fi
+	if [ "$DETECT" -gt 0 ]; then
+		vd=$(cat "$work"/N*.verdict 2>/dev/null | tr '\n' ' ')
+		echo "vants-net: детектор (порог $DETECT мс): приговоров $(ls "$work"/N*.verdict 2>/dev/null | wc -l), молчание решающего перед приговором, мс: ${vd:-нет}"
+		if [ "$ACT" = stop ] && [ "$STOPLONG" = 0 ]; then
+			echo "vants-net: пауза $STOPMS мс короче порога: восстановлений и вынесенных узлов быть не должно"
+			ls "$work"/N*.recovered "$work"/N*.verdict "$work"/N*.fenced >/dev/null 2>&1 && fails="$fails; ложное срабатывание: узел исключён при паузе $STOPMS мс < порога $DETECT"
+		fi
+		[ "$KILL" -lt 0 ] || [ -n "$vd" ] || fails="$fails; приговора нет"
 	fi
 	[ "$cnt" = "$ANTS" ] || fails="$fails; живых муравьёв $cnt из $ANTS"
 	[ "$nid" = "$ANTS" ] && [ "$dup" = 0 ] && [ "$miss" = 0 ] || fails="$fails; номера: $nid в файлах, повторов $dup, пропавших $miss"
