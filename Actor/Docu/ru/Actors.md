@@ -3036,3 +3036,45 @@ END Handle;
 
 Проверки: `Actor_devVRemind` (тесты), `tools/vremind-crash.sh` (kill -9), `tools/stress-vremind.sh`
 (замер).
+
+## 19. Потоки (опытное)
+
+Раздел 5а плана `docs/vactors-plan.md`. Общее правило ядра то же: элементы и письма — записи без
+указателей, на горячем пути выделений нет, обобщённых типов и замыканий нет — их место занимают
+записи пользователя с методами, типы сверяются по описателям при сборке.
+
+### 19.1. Последовательности `ActorSeq` (pull)
+
+ADR 0053. Ленивая цепочка, как F# `seq`: элементы читаются по одному вызовом `Next`.
+
+```
+TYPE
+	Pair = RECORD (Seq.Item) a, b: INTEGER END;
+	Even = RECORD (Seq.Pred) END;	(* условие *)
+	Square = RECORD (Seq.Mapper) END;	(* Int -> Pair *)
+
+PROCEDURE (VAR p: Even) Test (IN x: Seq.Item): BOOLEAN;
+BEGIN RETURN ~ODD(x(Seq.Int).v) END Test;
+
+PROCEDURE (VAR f: Square) Map (IN x: Seq.Item; VAR y: Seq.Item);
+BEGIN y(Pair).a := SHORT(x(Seq.Int).v); y(Pair).b := y(Pair).a * y(Pair).a END Map;
+
+VAR r: Seq.Range; s: Seq.Seq; e: Even; f: Square; i: Seq.Int; p, out: Pair;
+...
+Seq.SetRange(r, 1, MAX(LONGINT), 1);
+Seq.From(s, r, i);	(* источник и его буфер: тип цепочки — Int *)
+Seq.Filter(s, e); Seq.Map(s, f, i, p); Seq.Take(s, 5);	(* Map: образец входа i, буфер выхода p *)
+WHILE s.Next(out) DO ... END	(* s.res = Seq.ok, иначе ошибка сборки *)
+```
+
+- Звенья: `Filter`, `Map`, `Take`, `Skip`; источники подряд — `Concat` (до звеньев); до конца —
+  `Fold(s, f, x)` (запись `Folder` с методом `Add`), `Count(s, x)`.
+- Записи, отданные цепочке (источник, условие, буферы), должны жить, пока цепочка читается.
+- Тип входа `Map` и тип `x` у `Next` сверяются с типом цепочки; ошибка — `s.res = badType`, тип с
+  указателем — `hasPointers`. `Take` не читает источник после n-го элемента.
+- Источники: `Range` (`SetRange`), `Array` (`Over(a, arr[0], n)`), `Keys` (`OverKind` — ключи со
+  снимком, `OverActive` — поднятые, `OverStore` — ключи хранилища), `Journal` (`FromLog(j, log,
+  after)` — письма журнала пачек после записи `after`; элемент `Letter`, тело — `Body(l, m)`).
+- `Seq` — сам источник: цепочку можно вложить в другую.
+
+Проверки: `Actor_devSeq` (тесты, порчи `SEQ_MUT`), `Actor_devSeq.Bench` (замер, measurements §31).
