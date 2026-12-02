@@ -98,7 +98,7 @@ MODULE Gl3dTrafficGui;
 		RETURN x
 	END GetInt;
 
-	PROCEDURE Start (meas, residents: BOOLEAN);
+	PROCEDURE Start (meas, residents: BOOLEAN; level: INTEGER);
 		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		measure := meas; frames := 0; slow := 0; worst := 0;
@@ -112,7 +112,7 @@ MODULE Gl3dTrafficGui;
 			Console.WriteStr("Gl3dTrafficGui: нет окна SDL/OpenGL"); Console.WriteLn;
 			IF meas THEN Kernel.Quit(1) END; RETURN
 		END;
-		IF meas THEN View.SetView(FALSE); View.SetSpeed(3) ELSE View.Sound END;
+		IF meas THEN View.SetView(FALSE); View.SetSpeed(level) ELSE View.Sound END;
 		IF kind = NIL THEN
 			ActorV.RegisterKind(s, kind, res); ASSERT(res = ActorV.ok, 100);
 			ActorV.RegisterMsg(f, res); ASSERT(res = ActorV.ok, 101)
@@ -124,9 +124,10 @@ MODULE Gl3dTrafficGui;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 
-	PROCEDURE Run*; BEGIN Start(FALSE, FALSE) END Run;
-	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE) END Residents;
-	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE) END Fast60;
-	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE) END FastResidents;
+	PROCEDURE Run*; BEGIN Start(FALSE, FALSE, 1) END Run;
+	PROCEDURE Residents*; BEGIN Start(FALSE, TRUE, 1) END Residents;
+	PROCEDURE Fast60*; BEGIN Start(TRUE, FALSE, 3) END Fast60;
+	PROCEDURE FastPace*; BEGIN Start(TRUE, FALSE, 1) END FastPace;	(* x1: за 8 с реального 8 +- 0,5 с модельного, шагов мира 4/с *)
+	PROCEDURE FastResidents*; BEGIN Start(TRUE, TRUE, 3) END FastResidents;
 
 END Gl3dTrafficGui.
