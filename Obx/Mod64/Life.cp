@@ -76,6 +76,7 @@ MODULE ObxLife;
 
 		Look = RECORD (ActorV.Visitor) END;
 		Drop = RECORD (ActorV.Visitor) END;	(* порча mutNoPoolSave *)
+		Calm = RECORD (ActorV.Visitor) limit, count, bad: INTEGER END;
 
 		(* Хранилище вида: пропускает всё в хранилище мира (SetStore); to = NIL — снимки выбрасываются (выгрузка прежнего мира). *)
 		Keep = POINTER TO RECORD (VG.Store) to: VG.Store END;
@@ -556,6 +557,25 @@ MODULE ObxLife;
 		END;
 		RETURN VG.Tick(kind, -1)
 	END Unload;
+
+	PROCEDURE (VAR v: Calm) Do (IN self: ActorV.Ref; VAR st: ActorV.State);
+	BEGIN
+		WITH st: Cell DO
+			INC(v.count);
+			IF (st.step # v.limit) OR (st.ready = 0) THEN INC(v.bad) END
+		END
+	END Do;
+
+	PROCEDURE Quiet* (limit: INTEGER): INTEGER;
+	(** Все поднятые на этом узле клетки — на шаге limit и приняли восемь писем этого шага (перешедшие
+		частицы уже у своих клеток). Для кластера: узел кончил счёт, когда это так.
+		Пост: сколько клеток поднято, если все такие; иначе -1. *)
+		VAR c: INTEGER; v: Calm; id: VG.Id;
+	BEGIN
+		v.limit := limit; v.count := 0; v.bad := 0;
+		FOR c := 0 TO g * g - 1 DO VG.IdOf(kind, KeyOf(c), id); IF VG.With(id, v) THEN END END;
+		IF v.bad > 0 THEN RETURN -1 ELSE RETURN v.count END
+	END Quiet;
 
 	PROCEDURE (VAR v: Look) Do (IN self: ActorV.Ref; VAR st: ActorV.State);
 		VAR i, ax, ay, ty, u, w: INTEGER; p: Particle;
