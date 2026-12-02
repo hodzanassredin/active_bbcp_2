@@ -179,3 +179,8 @@ Crypto_devEd25519||180|CryptoEd25519 CryptoFieldElement CryptoSHA512 CryptoSHA38
 Crypto_devPSS|slow|900|CryptoHashes CryptoSHA256 CryptoSHA512 CryptoSHA384 CryptoHMAC CryptoUtils CryptoAosCompat CryptoAosBigNumbers CryptoAosStreams CryptoAosRandom CryptoAosRealConversions CryptoCiphers CryptoMD5 CryptoRSA CryptoPrimes CryptoPSS
 # X.509 с ECDSA P-256/P-384, RSA-PSS и Ed25519; смешанная цепочка.
 Crypto_devX509Modern||300|Crypto_devX509ModernData CryptoX509 CryptoEC CryptoECDSA CryptoEd25519 CryptoPSS CryptoRSA CryptoPKCS1 CryptoASN1 CryptoHashes CryptoSHA256 CryptoSHA512 CryptoSHA384 CryptoHMAC CryptoUtils CryptoAosBigNumbers CryptoAosStreams CryptoAosCompat CryptoBase64 CryptoFieldElement CryptoOsRandom CryptoAosRandom CryptoAosRealConversions CryptoCiphers CryptoMD5 CryptoPrimes
+# Исправления ядра std (FIXES.md): А6 и А7 (CommTCP), А3 (трап внутри Try), А4 (цепочка кадров в отчёте о трапе), Б10 (NEW на чужой нити).
+Comm_devFixes|proc|300|
+System_devTryTrap|proc|180|
+Lin_devTrapChain|proc|300|
+Lin_devForeignNew|proc|300|
