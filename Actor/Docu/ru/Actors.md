@@ -3114,3 +3114,28 @@ END Receive;
 - У виртуального актора цепочка — во временной части и строится заново после `Started`.
 
 Проверки: `Actor_devRx` (тесты, порчи `RX_MUT`), `Actor_devRx.Bench` (measurements §31.2).
+
+### 19.3. Стадии со спросом `ActorFlow`
+
+ADR 0055. Между акторами-стадиями элементы идут только под спрос: получатель шлёт `Demand(n)`,
+отправитель шлёт не больше n элементов.
+
+```
+(* источник *)
+| m: Flow.Demand DO ok := Flow.OnDemand(s.out, m);
+	WHILE (s.next <= s.limit) & Flow.Emit(s.out, item) DO INC(s.next) END;	(* Emit = FALSE — нет кредита *)
+	IF s.next > s.limit THEN Flow.Finish(s.out, self) END
+(* приёмник *)
+| m: Arg DO ok := Flow.Connect(s.in, self, m.up, 64)	(* первый Demand(64); второй Connect — слияние *)
+| m: Item DO IF Flow.Got(s.in, m) THEN ... END; Flow.Refill(s.in, self, 64)
+| m: Flow.Complete DO IF Flow.OnComplete(s.in, m) THEN (* все источники кончились *) END
+(* поток: просит не больше, чем может отдать *)
+| m: Item DO IF Flow.Got(s.in, m) THEN ok := Rx.Push(s.c, m) END; Flow.Refill(s.in, self, Flow.Credit(s.fwd.out))
+```
+
+- `Out` — подписчики и их кредиты; `Emit` шлёт всем (broadcast), когда кредит есть у каждого.
+- `In` — до 8 источников; просьба идёт пачкой, когда запрошенного осталось половина `batch`.
+- Звенья внутри стадии — цепочка `ActorRx`: им письма не нужны. Новая стадия-актор — только ради
+  границы.
+
+Проверки: `Actor_devFlow` (тесты, порчи `FLOW_MUT`), `Actor_devFlow.Bench` (measurements §31.3).
