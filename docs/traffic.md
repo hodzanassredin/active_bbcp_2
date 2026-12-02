@@ -12,10 +12,11 @@
 ```sh
 tools/go64.sh ActorV LinPace LinInit ObxTrafficMap ObxTraffic ObxTrafficView   # плоский вид в окне BlackBox (запуск — ниже)
 tools/go64.sh Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dTraffic Gl3dTrafficGui
-echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh                      # 3D-окно: WASD, мышь, Space/LShift, Q, колесо, 1-2-3, H, Esc
+echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh                      # 3D-окно, управление — раздел 2
 echo 'Gl3dTraffic.Snap' | SDL_VIDEODRIVER=offscreen tools/run64.sh      # кадры .work/BB64LIN/Gl3d/traffic-{high,low}.ppm
 echo 'Gl3dTraffic.Bench' | SDL_VIDEODRIVER=offscreen tools/run64.sh     # мс на кадр
 tools/test-traffic-gui.sh      # окно BlackBox на gtk4-broadwayd: кадры/с и шаги мира
+tools/test-traffic-input.sh    # ввод в 3D-окне: Xephyr, раскладка ru,us, XTest: W, правая кнопка, Esc, F10
 tools/test-traffic3d.sh        # 3D-окно BlackBox (SDL offscreen): кадры/с, шагов мира/с, наезды, выделения кучи
 tools/unit.sh Obx_devTraffic --marks proc --compile "ActorV ObxTrafficMap ObxTraffic"
 ```
@@ -30,8 +31,13 @@ tools/unit.sh Obx_devTraffic --marks proc --compile "ActorV ObxTrafficMap ObxTra
 на дорогах, средняя скорость, шагов мира в секунду, поездок, наездов (должно быть 0).
 
 3D: ленты дорог по полосам (двустороннее движение — две ленты рядом), машины — коробки, красные и зелёные лампы на
-светофорах (одна на каждую группу подходов), подсветка дорог по скорости потока (клавиша H). Клавиши 1, 2, 3 — скорость
-времени: 3,75, 7,5 и 15 модельных секунд на секунду.
+светофорах (одна на каждую группу подходов), подсветка дорог по скорости потока (клавиша H). 
+Управление 3D: WASD — по взгляду и вбок, Space и LShift — вверх и вниз, Q — в четыре раза быстрее; мышь — курс и наклон
+**только с зажатой правой кнопкой** (пока зажата, мышь захвачена, отпустили — свободна); колесо — приближение вдоль взгляда;
+1, 2, 3 — скорость времени (3,75, 7,5 и 15 модельных секунд на секунду); H — подсветка дорог; Esc — отпустить захват мыши
+(окно не закрывает); **F10 или закрытие окна — выход**. Клавиши читаются по scancode SDL (физическое место клавиши), поэтому
+WASD работает на любой раскладке, в том числе русской; состояние клавиш ведётся по событиям нажатия и отпускания и
+сбрасывается при потере фокуса.
 
 ## 3. Устройство
 

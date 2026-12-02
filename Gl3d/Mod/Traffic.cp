@@ -12,12 +12,12 @@ MODULE Gl3dTraffic;
 	8 раз); ближе 200 м размеры настоящие (4,5 x 1,8 x 1,5 м). Машины дальше 3 км от камеры не рисуются.
 	Мировые координаты: X — восток, Y — вверх, Z — на юг (север — минус Z); метры от юго-западного угла карты.
 
-	Камера свободного полёта: WASD — по взгляду и вбок, Space и LShift — вверх и вниз, Q — в четыре раза быстрее, мышь —
-	курс и наклон, колесо — приближение вдоль взгляда; скорость растёт с высотой. Клавиши 1, 2, 3 — скорость времени (шаг
-	мира каждый 4-й, 2-й, каждый кадр: 3,75, 7,5 и 15 модельных секунд на секунду), H — подсветка дорог, Esc — выход.
+	Камера свободного полёта: WASD — по взгляду и вбок, Space и LShift — вверх и вниз, Q — в четыре раза быстрее,
+		курс и наклон, колесо — приближение вдоль взгляда; скорость растёт с высотой. Клавиши 1, 2, 3 — скорость времени (шаг
+	мира каждый 4-й, 2-й, каждый кадр: 3,75, 7,5 и 15 модельных секунд на секунду), H — подсветка дорог, Esc — отпустить захват мыши, F10 или закрытие окна — выход.
 
 	Команды (консольная версия, нужен экран или SDL_VIDEODRIVER=offscreen, главная нить):
-	  Gl3dTraffic.Run    — просмотр до Esc (5000 машин; число — --CARS);
+	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин; число — --CARS);
 	  Gl3dTraffic.Snap   — кадры 1280x720 Gl3d/traffic-high.ppm (с высоты) и Gl3d/traffic-low.ppm (над улицей) после 600 шагов мира;
 	  Gl3dTraffic.Bench  — мс на кадр (с glFinish), машин, шагов мира в секунду.
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
@@ -249,7 +249,7 @@ MODULE Gl3dTraffic;
 		VAR dx, dy, btn: INTEGER; f, fx, fy, fz, sx0, sz0, mv, hs: REAL;
 	BEGIN
 		Win.Mouse(dx, dy, btn);
-		yaw := yaw + dx * MouseK; pitch := pitch - dy * MouseK;
+		IF Win.rightHeld THEN yaw := yaw + dx * MouseK; pitch := pitch - dy * MouseK END;
 		IF pitch > 1.5 THEN pitch := 1.5 ELSIF pitch < -1.5 THEN pitch := -1.5 END;
 		fy := Math.Sin(pitch); f := Math.Cos(pitch);
 		fx := f * Math.Sin(yaw); fz := -f * Math.Cos(yaw);
@@ -310,6 +310,7 @@ MODULE Gl3dTraffic;
 		locLight := Glx.GetUniformLocation(prog, "uLight"); locEye := Glx.GetUniformLocation(prog, "uEye");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Glf.ClearColor(0.62, 0.72, 0.85, 1);
+		Win.escExit := FALSE;
 		SetView(TRUE); heat := TRUE; speedLevel := 3; frame := 0; built := TRUE;
 		RETURN TRUE
 	END Open;
@@ -366,15 +367,34 @@ MODULE Gl3dTraffic;
 	BEGIN
 		T.Init(5000, 1, res); ASSERT(res = 0, 100);
 		IF ~Open("Gl3dTraffic", TRUE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
-		Win.Relative(TRUE);
 		t0 := Win.Ticks();
 		WHILE ~Win.quit DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
 			T.Step; Step(dt, TRUE, FALSE)
 		END;
-		Win.Relative(FALSE);
 		Close
 	END Run;
+
+	PROCEDURE Probe*;
+	(** Проверка ввода (tools/test-traffic-input.sh): окно на 20 с, раз в секунду строка с камерой, захватом мыши и выходом. *)
+		VAR t0, t1, last: LONGINT; dt: REAL; res, sec: INTEGER;
+	BEGIN
+		T.Init(200, 1, res); ASSERT(res = 0, 100);
+		IF ~Open("Gl3dTraffic probe", TRUE) THEN Log.String("Gl3dTraffic.Probe: нет окна"); Log.Ln; RETURN END;
+		t0 := Win.Ticks(); last := t0; sec := 0;
+		WHILE ~Win.quit & (sec < 20) DO
+			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
+			Step(dt, TRUE, FALSE);
+			IF Win.Ms(t1 - last) >= 1000 THEN
+				last := t1; INC(sec);
+				Log.String("Probe t="); Log.Int(sec); Log.String(" x="); Log.Int(ENTIER(cx)); Log.String(" y="); Log.Int(ENTIER(cy));
+				Log.String(" z="); Log.Int(ENTIER(cz)); Log.String(" yaw="); Log.Int(ENTIER(yaw * 100));
+				Log.String(" right="); IF Win.rightHeld THEN Log.Int(1) ELSE Log.Int(0) END;
+				Log.String(" quit="); IF Win.quit THEN Log.Int(1) ELSE Log.Int(0) END; Log.Ln
+			END
+		END;
+		Close
+	END Probe;
 
 	PROCEDURE Snap*;
 		VAR res, i: INTEGER;
