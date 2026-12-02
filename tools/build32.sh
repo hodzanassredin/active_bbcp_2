@@ -84,7 +84,8 @@ echo "build32: компиляция подсистем"
 	for m in $MOD64_PORTABLE; do echo "DevCompiler.CompileThis $m"; done
 	echo 'DevLibrarian.DisableDevLib'
 } > "$LOG.cmd"
-if ! "$DEV0" < "$LOG.cmd" > "$LOG" 2>&1; then
+# BB_COMPILE_TIME из окружения — фиксированная метка времени в .ocf.
+if ! "$DEV0" ${BB_COMPILE_TIME:+"--BB_COMPILE_TIME=$BB_COMPILE_TIME"} < "$LOG.cmd" > "$LOG" 2>&1; then
 	echo "build32: dev0Linux завершился с ошибкой, лог: $LOG" >&2
 	tail -20 "$LOG" >&2; exit 1
 fi
