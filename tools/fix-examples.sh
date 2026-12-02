@@ -11,6 +11,7 @@
 # 2) ссылка Demo/Mod на исходники, DevCompiler(64).CompileThis всех Fix*.cp собранной консолью;
 # 3) каждый DemoFix*.Do отдельным процессом, итог ok/FAIL по строке "ok" в выводе без трапа;
 # 4) Б10 (DemoFixForeignNew) — ожидается код выхода 3 и строка трапа 124 в stderr.
+# 4а) Б11 (DemoFixThreadHeap) — Do: нити с NEW и сборкой, живые объекты целы; Foreign: код выхода 3, трап 124.
 # 5) А5 (DemoFixTempFile) — в unshare -rm со своим /tmp (FIXES.md 2.3), счётчик odc?????
 #    должен остаться 100000; без unshare — SKIP. А7 (DemoFixTcpManyFds) — нужен ulimit -n >= 1300,
 #    если поднять нельзя — SKIP.
@@ -124,6 +125,17 @@ for m in $MODS; do
 			grep -q '^TRAP in non-main OS thread: sig=4 err=124 (NEW or collection outside the main OS thread)' "$o"
 		then st=ok; else st=FAIL; fi
 		res $m $st "код выхода $rc (нужно 3), $(grep -o 'err=[0-9]*' "$o" | head -1)"
+		;;
+	DemoFixThreadHeap)
+		# Б11: Do — нити зарегистрированы, живые объекты целы, память не растёт ("ok" без трапа);
+		# Foreign — нить не зарегистрирована при включённом режиме: трап 124 в stderr и код выхода 3
+		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
+		st=$(judge $m "$o")
+		( cd "$OUT" && echo $m.Foreign | timeout -k 10 $T ./blackbox-console > "$o.foreign" 2>&1 ); rc=$?
+		if ! { [ $rc = 3 ] && grep -q 'main thread NEW: ok' "$o.foreign" &&
+			grep -q '^TRAP in non-main OS thread: sig=4 err=124 (NEW or collection outside the main OS thread)' "$o.foreign"; }
+		then st=FAIL; fi
+		res $m $st "Foreign: код выхода $rc (нужно 3); $(tail -1 "$o" | cut -c1-40)"
 		;;
 	*)
 		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
