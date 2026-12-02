@@ -2478,7 +2478,7 @@ SDL offscreen (программный OpenGL Mesa, не видеокарта), 5
 
 ### 43.3 Проверки
 
-- `Obx_devTraffic` (18 тестов, из них три про таблицу загрузки и четыре про данные: — здания `ObxTrafficBld`, рельеф `ObxTrafficDem` и покров `ObxTrafficLc`), зелёные на amd64 и на i386 (`tools/test32.sh Obx_devTraffic`): золотой хеш 600 машин,
+- `Obx_devTraffic` (18 тестов: три про таблицу загрузки, три про данные — здания `ObxTrafficBld`, рельеф `ObxTrafficDem`, покров `ObxTrafficLc`), зелёные на amd64 и на i386 (`tools/test32.sh Obx_devTraffic`): золотой хеш 600 машин,
   зерно 5, 480 шагов — 305117747 на обоих мирах.
 - Порчи `TRAFFIC_MUT`: 0 (машина не тормозит) — красные `TestNoCollisions` (1214 наездов) и `TestAdmission` (29 762);
   1 (вход на участок без места) — те же два теста (47 и 1410 наездов); 2 (красный не виден) — красный `TestLightsHold`.
