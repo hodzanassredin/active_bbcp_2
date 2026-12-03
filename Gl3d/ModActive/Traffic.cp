@@ -631,11 +631,11 @@ MODULE Gl3dTraffic;
 
 	PROCEDURE Hud;
 	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
-		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
+		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое); на HiDPI (--HIDPI 1) высота считается в логических пикселях и умножается на масштаб поверхности. *)
 		VAR l1, l2, l3, l4, l5, l6, l7, l8, l9, la, lb1, lb2, lb3, lb4: ARRAY 40 OF CHAR; ly, bottom, ne, ee: INTEGER; transit: BOOLEAN; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
-		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
+		u := (Win.height DIV Win.scale DIV 540) * Win.scale; IF u < 1 THEN u := 1 END;	(* HiDPI: размер надписей по логической высоте окна, в пикселях поверхности *)
 		FromDayNumber(DayNumber(2026, 12, 2) + dayOff, y, m, d);
 		hh := SHORT(ENTIER(clockMin / 60)); mm := SHORT(ENTIER(clockMin)) MOD 60;
 		l1 := "00:00  00.00.0000";

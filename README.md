@@ -71,6 +71,24 @@ Pascal исполняет одна нить ОС, поэтому задача о
 Тесты лежат в подсистеме `Unit` и в `<Подсистема>_dev`. Ядро работает на Linux AMD64 и i386;
 Windows x64 поддерживает задачи.
 
+## С нуля
+
+**Клон, пакеты, сборка, тест — пять команд на чистом Linux x86-64.** Загрузочный компилятор
+`dev0Linux` лежит в репозитории, ставить компилятор не нужно.
+
+```sh
+git clone -b main-obx https://github.com/hodzanassredin/active_bbcp_2.git active_bb && cd active_bb
+sudo apt install build-essential python3 libgtk-4-1 libsdl2-2.0-0 libgl1   # Debian/Ubuntu
+tools/build64.sh --active                         # мир с рабочими нитями и акторами
+tools/test.sh --kernel active                     # тесты; Unit_devCyr.TestFailRu красный нарочно
+echo 'ObxTasks0.Do' | tools/run64.sh --active     # первая команда
+```
+
+- Ветка `main` — минимальное ядро с задачами; `main-obx` — всё: акторы, веб, Crypto, примеры.
+- Fedora: `sudo dnf install gcc python3 gtk4 SDL2 mesa-libGL`; Arch: `sudo pacman -S base-devel python gtk4 sdl2 mesa`.
+- Окно BlackBox — `tools/run64.sh --active --gui`; без GTK4 работает консоль.
+- Город с машинами — `docs/traffic.md`; i386 и Windows под wine — `docs/building.md`.
+
 ## Сборка и запуск
 
 Нужен Linux x86-64; загрузочный компилятор `dev0Linux` лежит в корне репозитория. Для окна нужен

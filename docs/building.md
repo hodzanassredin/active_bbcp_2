@@ -279,7 +279,7 @@ tools/test-win64.sh --rebuild          # пересобрать каркас @Wi
 `Mod64Active:ModActive:Mod64`, ADR 0070, раздел «Windows»), компилирует тесты из `tools/tests-win.txt` (колонка «ядро» — из
 `tools/tests.txt`), линкует консольный PE `Kernel+ WinKernel Files WinFiles StdLoader WinIntInit` и переключает подсистему PE с
 GUI на console. std: `Unit_devMain` (7/7), `Dev_devOpenArr` (8/8), `Dev_devPtrInit` (7/7). active — они же и `System_devWinTasks` (5/5),
-`Async_devWinWorkers` (4/4), `Async_devStm` (19/19), `System_devWinThreadHeap` (4/4), `Actor_devV` (28), `VSup` (14), `VGrain` (21), `VPar` (17), `VJournal` (17), `Actor_devVOs` (9), `Actor_devVNetTcp` (2),
+`Async_devWinWorkers` (4/4), `Async_devStm` (19/19), `System_devWinThreadHeap` (4/4), `Actor_devV` (28), `VSup` (14), `VGrain` (21), `VPar` (19), `VJournal` (17), `Actor_devVOs` (9), `Actor_devVNetTcp` (2),
 `Crypto_devOsRandom` (4), `Crypto_devPRF` (4) — нити ОС, акторы `ActorV`, журнал и энтропия на Windows (ADR 0085). Консоль
 `WinConsole` пишет и читает UTF-8 (кодовая страница 65001), как консоль Linux; сценарий требует,
 чтобы намеренный провал `Unit_devCyr.TestFailRu` вышел строкой «провал», а не знаками вопроса.
