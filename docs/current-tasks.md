@@ -605,5 +605,9 @@
 
 - Починены списки tests.txt Crypto_dev* (1bff358f): полное замыкание импортов; X509/TLS13/PRF/X509Modern — ещё и хеши, которые модуль грузит по имени (CryptoSHA1/256/384/512, CryptoMD5).
 - SHA-512/384 на SSE2 (tools/crypto-ni/sha.S, ts.py), ModAdd/ModSub (mod.S, tmod.py), Монтгомери до 64 разрядов (mont.S, tm.py), `CryptoModExp` для RSA. Рукопожатие 7,4 мс, подпись RSA-2048 в 134 раза быстрее.
-- Не сделано: X25519/FieldElement в постоянном времени, сжатие Connection до 1 КБ (3,2 КБ), публичный `ModExp` и DH на `BigNumber` (эталон расходится с Python на части входов).
+- Не сделано: X25519/FieldElement в постоянном времени, сжатие Connection до 1 КБ (3,2 КБ), (публичный ModExp и DH теперь на CryptoModExp, старый ModExp исправлен — см. «Срочное: BigNumbers»).
+
+## Срочное: BigNumbers.ModExp и NewRand (03.12.2026)
+
+- `CryptoAosBigNumbers`: `div96` (займ `<=` вместо `<`), `Montgomery.Reduce` (старшие разряды прошлого произведения), `mul` на 64-битном накоплении; `NewRand` останавливается без энтропии ОС; `CryptoOsRandom` — постоянный дескриптор. Красные тесты на векторах Python — `Crypto_devBigNumbers`. RSA (проверка и подпись) и DH — через `CryptoModExp`. Подробности — Crypto/Docu/Security-Review.md §7а. «Повтор хвоста NewRand» был артефактом отладочного вывода.
 
