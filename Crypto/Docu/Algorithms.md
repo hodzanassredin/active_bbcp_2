@@ -31,9 +31,9 @@ AES-256, SHA-384 и SHA-512, ML-KEM-1024 (с P-384 в TLS), ECDH и ECDSA на P
 
 | Алгоритм | Модуль | Где используется | CNSA |
 |---|---|---|---|
-| ML-KEM-1024 | `CryptoMLKEM` | библиотека; в TLS — после пункта 3 | да |
+| ML-KEM-1024 | `CryptoMLKEM` | библиотека; в TLS — группы SecP384r1MLKEM1024 (0x11ED) и MLKEM1024 (0x0202), режим CNSA (`Context.SetCnsa`, ADR 0082) | да |
 | ML-KEM-512, ML-KEM-768 | `CryptoMLKEM` | библиотека; гибрид X25519MLKEM768 (0x11EC) в TLS 1.3, по умолчанию | нет |
-| ECDH P-384 | `CryptoEC` | TLS 1.3 группа secp384r1, TLS 1.2 ECDHE | да |
+| ECDH P-384 | `CryptoEC` | TLS 1.3 группа secp384r1, TLS 1.2 ECDHE, доля группы SecP384r1MLKEM1024 | да (в TLS 1.3 только внутри гибрида с ML-KEM-1024) |
 | ECDH P-256 | `CryptoEC` | TLS 1.3 группа secp256r1, TLS 1.2 ECDHE | нет |
 | X25519 | `CryptoX25519` | TLS 1.3, 1.2; доля гибрида | нет |
 | DH 3072+ | `CryptoDiffieHellman` | библиотека (SSH-группы) | да |
