@@ -27,7 +27,13 @@ window size is independent of the canvas minimum size, so both growth and
 shrinking work, including tool dialogs.
 
 LinPorts retains a Cairo image surface as its backing store. GTK4 snapshots
-present the surface. Queuing a widget redraw does not invalidate BlackBox
+present the surface. The surface has `scale` device pixels per BlackBox pixel
+(`gtk_widget_get_scale_factor` of the drawing area, `cairo_surface_set_device_scale`):
+on a HiDPI display, Wayland or X11 with `GDK_SCALE=2`, text and lines are
+rasterized at the device resolution while all drawing stays in BlackBox pixels.
+The scale is re-read on every draw; moving the window to another monitor
+recreates the surface. Raster images are drawn by Cairo from the original
+pixbuf at that resolution (ADR 0083). Queuing a widget redraw does not invalidate BlackBox
 content; only accumulated dirty regions cause StdWindows updates. XOR marks,
 saved rectangles, scrolling and Pango/Cairo text drawing retain their existing
 semantics. Text and space decorations use the same Pango rendering path,
@@ -48,9 +54,16 @@ Remote file objects are ignored. Internal text/view dragging still uses the
 BlackBox mechanisms. No automatic mouse-drag tests are allowed.
 
 X11 global coordinates are obtained from GdkSurface/XTranslateCoordinates;
-this preserves cross-window hit testing. On non-X11 displays GetOrigin reports
-that global coordinates are unavailable. Wayland-specific cross-window
-tracking has not been verified.
+this preserves cross-window hit testing. On Wayland a client does not know where
+its surfaces are, so GetOrigin reports the widget position inside its toplevel
+(`gtk_widget_compute_point`) shifted by a band per toplevel (index in
+`gtk_window_get_toplevels` times 1000000): widgets of one toplevel, such as the
+document windows of the BlackBox frame, compare as on a screen, widgets of
+different toplevels never overlap. Dragging between separate toplevels
+(a dialog and the main window) is not available on Wayland. The 3D window
+(`Gl3dWin`, SDL2) runs with `SDL_VIDEODRIVER=wayland` without changes; it is
+drawn at the logical size (no `SDL_WINDOW_ALLOW_HIGHDPI`). `tools/test-wayland.sh`
+checks scales 1 and 2 on a nested sway and on Xephyr (ADR 0083).
 
 ## Clipboard and native dialogs
 
@@ -108,7 +121,9 @@ external Unicode clipboard text, local copy/paste, attribute guards for text
 with multiple spaces, undo/redo, GC, and visible Find selection pixels.
 Text dragging, wheel scrolling after its callback fix, and file drops from the
 file manager were manually confirmed on the x64 X11 desktop during migration.
-Keyboard/IME and other display backends still need target-specific manual
-coverage. Transfers must be performed by the user, without mouse automation.
+Wayland (nested sway, scales 1 and 2) was checked by script and by hand with
+a virtual pointer and keyboard on the nested compositor, never on the user's
+desktop. Keyboard/IME on real hardware, fractional scales and other display
+backends still need target-specific manual coverage. Transfers must be performed by the user, without mouse automation.
 
 See the official [GTK3 to GTK4 migration guide](https://docs.gtk.org/gtk4/migrating-3to4.html).
