@@ -10,8 +10,10 @@ MODULE Actor_devVPar;
 	- таймеры After срабатывают на рабочих нитях;
 	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
-	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..25): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	- блоки возвращаются: ActorV.BlocksInUse до и после равны (в том числе запас главной нити после StopWorkers);
+	- спящая нить просыпается от письма главной нити (один непринятый сигнал за раз не теряет пробуждений);
+	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен.
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..29): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
@@ -59,8 +61,9 @@ MODULE Actor_devVPar;
 		GetS = RECORD (ActorV.Visitor) s: Sink END;
 
 	VAR
+		cntL: LONGINT; cntI: INTEGER;	(* TestProcAtomicCounters *)
 		nodes, spawners, children, sinks, senders, crashies, bosses, churners: ActorV.Kind;
-		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp: S.ADDRESS;	(* место трапа, снятое крючком *)
+		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp, placeNext: S.ADDRESS;	(* место трапа, снятое крючком *)
 		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss; sChurn: Churner;
 		viol, childWrong: INTEGER;
 
@@ -568,13 +571,14 @@ MODULE Actor_devVPar;
 
 	PROCEDURE OnPlace (slot: INTEGER; pc, sp, fp: S.ADDRESS);
 	BEGIN
-		INC(placeN); placeSlot := slot; placePc := pc; placeSp := sp; placeFp := fp
+		INC(placeN); placeSlot := slot; placePc := pc; placeSp := sp; placeFp := fp;
+		S.GET(fp, placeNext)	(* кадр читаем здесь: после отката нить возвращается в цикл и затирает стек трапа *)
 	END OnPlace;
 
 	PROCEDURE TestProcTrapPlaceIsPerThread*;
 	(* Трап в Receive на рабочей нити: крючок SetPlaceHook получает место трапа этой нити (pc, sp, fp), по нему читается
 	   её стек: fp не ниже sp и ведёт к следующему кадру выше. *)
-		VAR r: ActorV.Ref; none: ActorV.Ref; ok: BOOLEAN; bm: Boom; nx: S.ADDRESS; d, e: LONGINT;
+		VAR r: ActorV.Ref; none: ActorV.Ref; ok: BOOLEAN; bm: Boom; d, e: LONGINT;
 	BEGIN
 		ActorV.Clear(none);
 		ActorV.SetRootStrategy(ActorV.restart, 1000000);
@@ -589,12 +593,73 @@ MODULE Actor_devVPar;
 		UnitAssert.True(placePc # 0, "pc трапа");
 		d := placeFp; e := placeSp;	(* i386: адреса выше 2^31 отрицательны — сравниваем в LONGINT *)
 		UnitAssert.True(d >= e, "fp не ниже sp");
-		S.GET(placeFp, nx); e := nx;
+		e := placeNext;
 		UnitAssert.True(e > d, "цепочка кадров ведёт вверх");
 		ok := ActorV.Stop(r);
 		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
 		ActorV.StopWorkers
 	END TestProcTrapPlaceIsPerThread;
+
+	(* Запас блоков главной нити (письма с неё идут через extHead, не через общий список на каждое письмо). *)
+
+	PROCEDURE TestProcExtCacheBalance*;
+		VAR r, none: ActorV.Ref; i, base, after: INTEGER; inc: Inc; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none);
+		UnitAssert.True(ActorV.Spawn(crashies, none, r), "актор");
+		UnitAssert.True(ActorV.StartWorkers(3), "нити запущены");
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
+		base := ActorV.BlocksInUse();
+		inc.a := 1;
+		FOR i := 1 TO 3000 DO ok := ActorV.Tell(r, inc); UnitAssert.True(ok, "письмо") END;
+		UnitAssert.True(ActorV.Quiesce(30000), "тишина после писем");
+		UnitAssert.EqualInt(3000, CrashN(r), "все письма разобраны");
+		UnitAssert.EqualInt(base, ActorV.BlocksInUse(), "блоки на месте при нитях");
+		ActorV.StopWorkers;
+		after := ActorV.BlocksInUse();
+		UnitAssert.EqualInt(base, after, "запас главной нити вернулся в общий список при StopWorkers");
+		ok := ActorV.Stop(r); i := ActorV.Run(-1)
+	END TestProcExtCacheBalance;
+
+	(* Спящая нить просыпается от письма главной нити. Нити спят после спина (spinN оборотов), поэтому между письмами пауза. *)
+
+	PROCEDURE TestProcSleepWake*;
+		VAR r, none: ActorV.Ref; i: INTEGER; inc: Inc; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none);
+		UnitAssert.True(ActorV.Spawn(crashies, none, r), "актор");
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		inc.a := 1;
+		FOR i := 1 TO 12 DO
+			Os.hook.SleepUs(60000);
+			ok := ActorV.Tell(r, inc);
+			UnitAssert.True(ActorV.Quiesce(2000), "письмо разобрано после сна нитей");
+			UnitAssert.EqualInt(i, CrashN(r), "письмо разобрано")
+		END;
+		ok := ActorV.Stop(r);
+		UnitAssert.True(ActorV.Quiesce(2000), "тишина после остановки");
+		ActorV.StopWorkers; i := ActorV.Run(-1)
+	END TestProcSleepWake;
+
+	(* Счётчики без замка. *)
+
+	PROCEDURE CounterBody (arg: S.ADDRESS);
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO 200000 DO ActorV.AtomicInc(cntL); ActorV.AtomicAdd(cntI, 2) END
+	END CounterBody;
+
+	PROCEDURE TestProcAtomicCounters*;
+		VAR t: ARRAY 4 OF Os.Thread; i, started: INTEGER;
+	BEGIN
+		cntL := 4294967296 - 400000; cntI := 0;
+		started := 0;
+		FOR i := 0 TO 3 DO IF Os.hook.Start(CounterBody, 0, t[i]) THEN INC(started) END END;
+		UnitAssert.EqualInt(4, started, "нити запущены");
+		FOR i := 0 TO 3 DO Os.hook.Join(t[i]) END;
+		UnitAssert.True(cntL = 4294967296 + 400000, "AtomicInc: 800000 приращений через перенос в старшие байты");
+		UnitAssert.EqualInt(1600000, cntI, "AtomicAdd: 800000 приращений по 2")
+	END TestProcAtomicCounters;
 
 	PROCEDURE TestProcSupStopAfterMax*;
 		VAR refs: ARRAY 16 OF ActorV.Ref; i, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN; inc: Inc; bm: Boom;
