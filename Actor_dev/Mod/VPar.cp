@@ -11,7 +11,7 @@ MODULE Actor_devVPar;
 	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..18): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, Libc := LinLibc, Thr := LinThreads, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
