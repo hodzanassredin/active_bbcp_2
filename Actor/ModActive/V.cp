@@ -2308,15 +2308,33 @@ MODULE ActorV;
 
 	PROCEDURE ^ Deliver (VAR s: State; IN self: Ref; IN m: Msg);
 
+	PROCEDURE ReplayPar (IN self: Ref; IN m: Msg);
+	(* Replay на рабочей нити: контекст разбираемого письма — в записи нити (curKid, curI, curBlk, curOuter). *)
+		VAR t: Kernel.Type; no, n, res, save: INTEGER; none: Ref; k: Kind; w: W;
+	BEGIN
+		w := MyW();
+		ASSERT((w # NIL) & (w.curKid # 0) & Same(self, w.curRef) & (w.curOuter = 0), 20);
+		t := Kernel.TypeOf(m);
+		SlowLock; no := TypeNo(t); IF no = 0 THEN no := Learn(t, res) END; SlowUnlock;
+		ASSERT(no # 0, 21);
+		Clear(none);
+		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), none, 0);
+		IF n = 0 THEN INC(refused); RETURN END;
+		k := Find(w.curKid); save := w.curBlk; w.curOuter := save; w.curBlk := n;
+		Deliver(S.THISRECORD(StateAdr(k, w.curI), S.VAL(S.ADDRESS, k.typ)), self,
+			S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, t)));
+		Free(n); w.curBlk := save; w.curOuter := 0
+	END ReplayPar;
+
 	PROCEDURE Replay* (IN self: Ref; IN m: Msg);
 	(** Проигрыш: письмо m (копия из журнала) разбирается актором self сразу,
 		внутри текущего письма, как письмо без отправителя и без номера
 		запроса (Sender пуст, RequestId = 0). Пока идёт, Replaying() = TRUE.
-		Трап внутри — отказ self, как трап его письма.
+		Трап внутри — отказ self, как трап его письма. Работает и на рабочей нити.
 		Пред: вызов из Receive актора self — 20; тип письма допустим — 21. *)
 		VAR t: Kernel.Type; no, n, res, save: INTEGER; none: Ref; k: Kind;
 	BEGIN
-		ASSERT(~par, 24);
+		IF par THEN ReplayPar(self, m); RETURN END;
 		ASSERT((curK # NIL) & Same(self, curRef) & (curOuter = 0), 20);
 		t := Kernel.TypeOf(m); no := TypeNo(t);
 		IF no = 0 THEN no := Learn(t, res); ASSERT(no # 0, 21) END;
@@ -2331,7 +2349,9 @@ MODULE ActorV;
 
 	PROCEDURE Replaying* (): BOOLEAN;
 	(** Пост: идёт Replay. *)
+		VAR w: W;
 	BEGIN
+		IF par THEN w := MyW(); RETURN (w # NIL) & (w.curOuter # 0) END;
 		RETURN curOuter # 0
 	END Replaying;
 
@@ -2469,7 +2489,7 @@ MODULE ActorV;
 	PROCEDURE Running* (): BOOLEAN;
 	(** Пост: идёт Run (вызов из Receive или из посетителя внутри него). *)
 	BEGIN
-		RETURN running
+		RETURN running OR (par & InReceive())
 	END Running;
 
 	PROCEDURE ^ InFlight* (): INTEGER;
@@ -2680,6 +2700,7 @@ MODULE ActorV;
 		IF w.bufN > 0 THEN FlushBuf(w) END;
 		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
 		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
+		IF w.curOuter # 0 THEN Free(w.curBlk); w.curBlk := w.curOuter; w.curOuter := 0 END;	(* трап в Replay *)
 		stopping := (w.curBlk # 0) & (MTypeAt(BlockAdr(w.curBlk)) = tStopping);
 		IF ~(mutParTrapNoDone IN mutations) THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END;
 		w.curStashed := 0;
@@ -2791,6 +2812,32 @@ MODULE ActorV;
 			r := Thr.sched_yield()
 		END
 	END Quiesce;
+
+	PROCEDURE Lock*;
+	(** Грубый замок надстроек над исполнителем (виды с общим состоянием, ADR 0079): рекурсивный, вне многонитевого
+		режима ничего не делает. Его же держат таймеры, каталог и Spawn/Stop; держатель не ждёт ничьих писем под замком. *)
+	BEGIN
+		SlowLock
+	END Lock;
+
+	PROCEDURE Unlock*;
+	BEGIN
+		SlowUnlock
+	END Unlock;
+
+	PROCEDURE Drain* (): INTEGER;
+	(** Разбирает всё, что в пути: вне многонитевого режима — Run(-1); в нём — ждёт тишины (Quiesce), на время
+		ожидания отдавая замок Lock (его ждут обработчики на нитях), и берёт обратно. Вызов вне Receive.
+		Пост: писем доставлено (в режиме нитей 0 — считают нити). *)
+		VAR me: S.ADDRESS; d: INTEGER; ok: BOOLEAN;
+	BEGIN
+		IF ~par THEN RETURN Run(-1) END;
+		me := Kernel.ThisThread(); d := 0;
+		IF slowOwner = me THEN d := slowDepth; slowDepth := 0; slowOwner := 0; UnlockAt(S.ADR(slowLock)) END;
+		ok := Quiesce(600000);
+		IF d > 0 THEN LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := d END;
+		RETURN 0
+	END Drain;
 
 	PROCEDURE WorkerIndex* (): INTEGER;
 	(** Пост: номер рабочей нити 0 .. Workers()-1, на которой идёт вызов; -1 — нить вне исполнителя. *)
