@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"math"
 	"fmt"
@@ -148,6 +149,8 @@ func main() {
 	procs := flag.Int("procs", 8, "GOMAXPROCS клиента")
 	label := flag.String("label", "", "")
 	srcips := flag.Int("srcips", 4, "адресов 127.0.0.x источника")
+	useTLS := flag.Bool("tls", false, "HTTPS (сертификат не проверяется)")
+	tlsVer := flag.Int("tlsver", 0, "0 — любая, 12 или 13 — только эта версия TLS")
 	flag.Parse()
 	runtime.GOMAXPROCS(*procs)
 
@@ -183,6 +186,14 @@ func main() {
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			tc.SetNoDelay(true)
+		}
+		if *useTLS {
+			tc := tls.Client(c, tlsConf(*tlsVer))
+			if err := tc.Handshake(); err != nil {
+				fmt.Fprintln(os.Stderr, "tls:", err)
+				os.Exit(1)
+			}
+			c = tc
 		}
 		conns[i] = &conn{c: c, buf: make([]byte, 64*1024)}
 	}
@@ -253,4 +264,15 @@ func main() {
 	cpu := float64(c1-c0) / 100 / el.Seconds() * 100
 	fmt.Printf("LOAD label=%s path=%s c=%d pipe=%d rps=%.0f avg_batch_us=%d p99_batch_us=%d errors=%d server_rss_kb=%d server_cpu_pct=%.0f\n",
 		*label, *path, *nc, *pipe, rps, avg.Microseconds(), p99.Microseconds(), errs, status(*pid, "VmHWM"), cpu)
+}
+
+func tlsConf(ver int) *tls.Config {
+	cf := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost"}
+	switch ver {
+	case 12:
+		cf.MinVersion, cf.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+	case 13:
+		cf.MinVersion, cf.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
+	}
+	return cf
 }
