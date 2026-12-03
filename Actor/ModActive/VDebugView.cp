@@ -1,5 +1,5 @@
 MODULE ActorVDebugView;
-(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС ЖДЁТ ОДОБРЕНИЯ ВЛАДЕЛЬЦА.
+(** Интерфейс одобрен владельцем 03.12.2026.
 
 	Окна и команды отладчика акторов в стиле DevDebug (ADR 0083, руководство Actor/Docu/ru/Actors.md, раздел 20).
 	Данные берёт ActorVDebug; здесь только текст: каждый отчёт — процедура над TextMappers.Formatter
@@ -214,7 +214,7 @@ MODULE ActorVDebugView;
 				IF t.frame[i].src >= 0 THEN Strings.IntToString(t.frame[i].src, pos); f.WriteString(" позиция "); f.WriteString(pos) END;
 				f.WriteLn
 			END;
-			IF t.n = 0 THEN f.WriteString("    кадры не сняты (трап на рабочей нити или вне модулей)"); f.WriteLn END
+			IF t.n = 0 THEN f.WriteString("    кадры не сняты (трап вне модулей BB)"); f.WriteLn END
 		END;
 		IF ActorVDebug.TrapCount() > 0 THEN
 			f.WriteLn; f.WriteString("Полное окно стека с переменными открывает DevDebug в момент трапа (окно «Trap»); здесь — след, который остаётся после перезапуска актора."); f.WriteLn
