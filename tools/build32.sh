@@ -30,6 +30,8 @@ for a in "$@"; do
 done
 
 SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft"
+SUBS_PRE="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv"
+SUBS_POST="Actor Raft"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
 MOD64_PORTABLE="LinThreads LinNative AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
 
@@ -67,7 +69,19 @@ echo "build32: компиляция подсистем"
 {
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
-	echo "DevCompiler.CompileSubs @Lin $SUBS"
+	if [ "$BB_KERNEL" = active ]; then
+		# ActorV (ADR 0079) импортирует LinThreads: объявления pthread из Mod64Active нужны до подсистемы Actor
+		# (CompileThis находит исходник только после того, как Lin уже разобрана).
+		echo "DevCompiler.CompileSubs @Lin $SUBS_PRE"
+		echo 'DevLibrarian.DisableDevLib'
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
+		echo "DevCompiler.CompileThis LinThreads"
+		echo 'DevLibrarian.DisableDevLib'
+		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
+		echo "DevCompiler.CompileSubs @Lin $SUBS_POST"
+	else
+		echo "DevCompiler.CompileSubs @Lin $SUBS"
+	fi
 	echo 'DevLibrarian.DisableDevLib'
 	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
 	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,

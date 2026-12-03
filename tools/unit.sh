@@ -54,7 +54,7 @@ printf 'UnitRunner.Run %s %s quit\n' "$MOD" "$MARKS" | timeout -k 5 "$TMO" "$BB/
 rc=$?
 
 # Строки отчёта — в stdout пользователя; служебные (TRAP REPORT) не прячем.
-grep -E '^(PASS|FAIL|EMPTY|SKIP|== Unit)' "$out" || true
+grep -E "^(PASS|FAIL|EMPTY|SKIP|BENCH|TIMERS|== Unit)" "$out" || true
 
 if [ $rc -eq 124 ]; then
 	echo "unit: $MOD — таймаут ${TMO}s" >&2
