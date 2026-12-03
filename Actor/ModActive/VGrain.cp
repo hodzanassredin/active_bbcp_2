@@ -104,8 +104,8 @@ MODULE ActorVGrain;
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
-		nShards = 16;	(* таблица ключей вида — по шардам ключа (ADR 0079): замок и таблица на шард *)
-		shardSpan = 134217728;	(* позиций на шард в сквозной позиции p = шард * shardSpan + место *)
+		nShards = 64;	(* таблица ключей вида — по шардам ключа (ADR 0079): замок и таблица на шард *)
+		shardSpan = 33554432;	(* позиций на шард в сквозной позиции p = шард * shardSpan + место *)
 		segBits = 12; segCap = 4096;	(* таблица ключей: кусок — 4096 мест по 16 байт (64 КБ) *)
 		segFill = 3072;	(* в куске не больше 3/4 занятых мест; полный кусок делится надвое *)
 		maxDirBits = 18;	(* каталог — до 2^18 кусков (старшие биты хеша; младшие 12 — место в куске) *)
@@ -277,10 +277,10 @@ MODULE ActorVGrain;
 		ext: ActorV.RLock;	(* буфер снимка внешней нити (не рабочей): одна на всех таких нитей *)
 		stl: ActorV.RLock;	(* хранилища видов: Store не обязан быть многонитевым (вызовы под этим замком) *)
 		scrl: ActorV.RLock;	(* scr: перевод старого снимка *)
-		cntl, sidel, scl: INTEGER;	(* короткие спин-замки: счётчики видов; рост боковых массивов; scratch *)
+		sidel, scl: INTEGER;	(* короткие спин-замки: рост боковых массивов; scratch *)
 		bufNeed: INTEGER;	(* наибольший снимок видов: буфер нити не меньше *)
 		bufs: ARRAY ActorV.maxW + 1 OF POINTER TO ARRAY OF BYTE;	(* снимок: заголовок и байты; на нить своя (BI) *)
-		tlock: ARRAY nShards OF INTEGER;	(* замки шардов таблиц: читатель (Tell) берёт один; меняют таблицу под общим замком и этим *)
+		tlock: ARRAY nShards * 16 OF INTEGER;	(* замки шардов таблиц: читатель (Tell) берёт один; меняют таблицу под общим замком и этим *)
 		saveBusyT: ARRAY ActorV.maxW + 1 OF BOOLEAN;	(* последний отказ снимка или выгрузки на нити — актор занят письмом (Claim): позже *)
 		fillSeq: LONGINT;	(* номер записи журнала последнего прочитанного снимка *)
 
@@ -440,12 +440,12 @@ MODULE ActorVGrain;
 
 	PROCEDURE CntI (VAR n: INTEGER; d: INTEGER);
 	BEGIN
-		ActorV.SpinLock(cntl); INC(n, d); ActorV.SpinUnlock(cntl)
+		ActorV.AtomicAdd(n, d)
 	END CntI;
 
 	PROCEDURE CntL (VAR n: LONGINT);
 	BEGIN
-		ActorV.SpinLock(cntl); INC(n); ActorV.SpinUnlock(cntl)
+		ActorV.AtomicInc(n)
 	END CntL;
 
 	PROCEDURE BufLock;
@@ -977,10 +977,10 @@ MODULE ActorVGrain;
 		VAR sh, q: INTEGER; e: TE; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
-		ActorV.SpinLock(tlock[sh]);
+		ActorV.SpinLock(tlock[sh * 16]);
 		found := k.tab[sh].Find(0, key, q);
 		IF found THEN e := S.VAL(TE, k.tab[sh].At(q)); RefOf(k, e.i, e.gen, r) END;
-		ActorV.SpinUnlock(tlock[sh]);
+		ActorV.SpinUnlock(tlock[sh * 16]);
 		RETURN found & ActorV.Alive(r)
 	END TLookup;
 
@@ -989,7 +989,7 @@ MODULE ActorVGrain;
 		VAR sh: INTEGER; res0: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
-		ActorV.SpinLock(tlock[sh]); res0 := k.tab[sh].Reserve(0, key); ActorV.SpinUnlock(tlock[sh]);
+		ActorV.SpinLock(tlock[sh * 16]); res0 := k.tab[sh].Reserve(0, key); ActorV.SpinUnlock(tlock[sh * 16]);
 		RETURN res0
 	END TReserve;
 
@@ -998,16 +998,16 @@ MODULE ActorVGrain;
 		VAR e: TE; sh: INTEGER;
 	BEGIN
 		sh := p DIV shardSpan;
-		ActorV.SpinLock(tlock[sh]);
+		ActorV.SpinLock(tlock[sh * 16]);
 		e := TAt(k, p); e.key := key; e.i := i; e.gen := gen; k.tab[sh].Added(p MOD shardSpan);
-		ActorV.SpinUnlock(tlock[sh])
+		ActorV.SpinUnlock(tlock[sh * 16])
 	END TPublish;
 
 	PROCEDURE TRemove (k: Kind; p: INTEGER);
 		VAR sh: INTEGER;
 	BEGIN
 		CntI(k.active, -1); sh := p DIV shardSpan;
-		ActorV.SpinLock(tlock[sh]); k.tab[sh].Remove(p MOD shardSpan); ActorV.SpinUnlock(tlock[sh])
+		ActorV.SpinLock(tlock[sh * 16]); k.tab[sh].Remove(p MOD shardSpan); ActorV.SpinUnlock(tlock[sh * 16])
 	END TRemove;
 
 	PROCEDURE TWalk (k: Kind; VAR p: INTEGER): BOOLEAN;
