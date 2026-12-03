@@ -648,7 +648,7 @@
 - Дальше: пункт 3 (режим CNSA, ADR 0082).
 
 
-## GTK4 на Wayland и HiDPI (03.12.2026, ветка wayland, ADR 0083)
+## GTK4 на Wayland и HiDPI (03.12.2026, ветка wayland, ADR 0084)
 
 - Решение владельца 03.12: проверить и починить BlackBox под Wayland и HiDPI. Вложенный sway (headless), масштабы 1 и 2, и X11 с `GDK_SCALE=2`: окно, ввод, выделение мышью, меню, диалоги, буфер обмена, окно SDL/OpenGL на `SDL_VIDEODRIVER=wayland` работают; поломок три — размытый документ при масштабе больше 1, неизвестное начало окна на Wayland (перетаскивание из окна в окно), рисунки в двойном растяжении.
 - Сделано: подложка порта с `cairo_surface_set_device_scale` (`LinPorts.Port.SyncScale`, `MarkRect`/`SaveRect`/`Scroll` с масштабом), `LinGtk4Util.GetOrigin` без глобальных координат (полоса на окно верхнего уровня), рисунки `RastersPng` в разрешении экрана. Тест `tools/test-wayland.sh` (до правки красный), инструменты `tools/wayland-tools.sh`, `tools/wl-pointer.py`, `tools/wl-sharp.py`; проба `Lin_devWaylandProbe`.
