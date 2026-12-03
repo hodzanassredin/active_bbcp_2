@@ -102,11 +102,25 @@ for S in $SCALES; do
 	if [ "${WITH_3D:-0}" = 1 ]; then
 		# окно SDL/OpenGL (Gl3dWin) на Wayland: SDL_VIDEODRIVER=wayland, GL-контекст через EGL. Модули Gl3d и города
 		# собираются отдельно (список — tools/test-traffic3d.sh); долго и без GPU медленно, поэтому по запросу.
+		# HUD масштабируется по Win.scale (Traffic.Hud); здесь проверяется размер поверхности и масштаб в строке замера.
 		if [ -f "$INSTALL/Gl3d/Code/TrafficGui.ocf" ]; then
-			( cd "$INSTALL" && env -u DISPLAY XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland SDL_VIDEODRIVER=wayland \
-				LD_LIBRARY_PATH="$INSTALL${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" timeout -s KILL 120 \
-				./blackbox --BB_RUN=Gl3dTrafficGui.FastPace --CARS=300 ) >"$work/gl3d$S.out" 2>&1
-			grep -q '^Gl3dTrafficGui: Fast60' "$work/gl3d$S.out" || { tail -5 "$work/gl3d$S.out" >&2; bad "wayland x$S: окно SDL/OpenGL не дало строки замера"; }
+			# без флага поверхность GL в размере окна (масштаб 1); с --HIDPI=1 — в физических пикселях (масштаб S)
+			for h in 0 1; do
+				( cd "$INSTALL" && env -u DISPLAY XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland SDL_VIDEODRIVER=wayland \
+					LD_LIBRARY_PATH="$INSTALL${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" timeout -s KILL 120 \
+					./blackbox --BB_RUN=Gl3dTrafficGui.FastPace --CARS=300 --HIDPI=$h ) >"$work/gl3d$S-$h.out" 2>&1
+				want=1; [ "$h" = 1 ] && want=$S
+				grep '^Gl3dTrafficGui: Fast60' "$work/gl3d$S-$h.out" | grep -q ", масштаб $want\$" \
+					|| { tail -3 "$work/gl3d$S-$h.out" >&2; bad "wayland x$S: окно SDL/OpenGL с --HIDPI=$h: нет строки замера с масштабом $want"; }
+				if [ "$h" = 1 ]; then
+					python3 - "$work/gl3d$S-$h.out" "$S" <<'PY' || bad "wayland x$S: поверхность GL не в $S раза больше окна"
+import re, sys
+m = re.search(r"окно (\d+)x(\d+), поверхность (\d+)x(\d+)", open(sys.argv[1], encoding="utf-8", errors="replace").read())
+s = int(sys.argv[2])
+sys.exit(0 if m and int(m[3]) == s * int(m[1]) and int(m[4]) == s * int(m[2]) else 1)
+PY
+				fi
+			done
 		else
 			echo "SKIP test-wayland: WITH_3D=1, но модули Gl3d не собраны (tools/test-traffic3d.sh компилирует их)"
 		fi

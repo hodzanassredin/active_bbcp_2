@@ -102,7 +102,9 @@ tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 **GL-контекст.** GTK4 в GUI-процессе BlackBox держит свой GL-контекст, и GLX-контекст SDL не становился текущим («SDL: Could not make GL
 context current: BadAccess», «нет окна SDL/OpenGL»), обходом было `GSK_RENDERER=cairo` (и вдвое меньше кадров: 28 против 60 в Xephyr).
 Теперь `Gl3dWin.Open` перед `SDL_Init` ставит подсказку `SDL_VIDEO_X11_FORCE_EGL=1`: контекст SDL идёт через EGL, переменная окружения не нужна;
-`SDL_VIDEO_X11_FORCE_EGL=0` в окружении отключает. Проверка: `tools/test-traffic-gui-x11.sh` (Xephyr, `GDK_BACKEND=x11`).
+`SDL_VIDEO_X11_FORCE_EGL=0` в окружении отключает.
+
+На экране с масштабом (Wayland, X11 с `GDK_SCALE=2`) окно 3D по умолчанию рисуется в логическом размере и растягивается композитором. Параметр `--HIDPI=1` (`Gl3dTrafficGui`, по умолчанию выключен) ставит `SDL_WINDOW_ALLOW_HIGHDPI`: поверхность GL получает физические пиксели (`SDL_GL_GetDrawableSize`, `glViewport` по ней), надписи HUD, подсказка F1 и счётчики растут по коэффициенту `Gl3dWin.scale`. Кадров на программном GL при этом вчетверо меньше. Проверка: `WITH_3D=1 tools/test-wayland.sh` (запись 0084). Проверка: `tools/test-traffic-gui-x11.sh` (Xephyr, `GDK_BACKEND=x11`).
 
 **Граница часа с жителями.** В обработчике кадра `ActorV.Run` вызывать нельзя (TRAP 22), поэтому в окне границу часа ведёт дирижёр города письмами:
 `ObxCity.FinishHour` (итог часа) и `StartHour` (рассылка часа, `Fire`, поездки) вместо блокирующих `EndHour` и `BeginHour`; дирижёр встаёт в середине
