@@ -226,8 +226,18 @@ and get `Reply` (`ok`, `notLeader`, `lost`, `tooBig` above `bodyCap` = 3968 byte
 `RaftVMembers` gives `ActorVNet` its membership from Raft and replaces the removed `ActorVNet.Follow`: a
 lease state machine (`Join`, `Leave`, `Purge`, list read with `now`), a participant actor that renews its
 lease and reads the list via ReadIndex, and `Sync`, which moves the list into `ActorVNet.SetAlive` (absent
-members are dead; keys move on `ActorVNet.Rebalance`). Participants and the service are in one process for
-now; processes and a network scenario are the next step. Tests: `Raft_devVMembers`.
+members are dead; keys move on `ActorVNet.Rebalance`). The live participant with the smallest name sends
+`Purge(now, purgeAfter)` when the list has dead entries. Tests: `Raft_devVMembers`.
+
+`RaftVNodeTcp` (ADR 0096) is the TCP wire for `RaftVNode`: one per process; local nodes (`AddNode`) get frames
+directly, peers (`Peer`: id and address) over TCP; connections carry Raft frames, client requests and replies.
+A client in another process uses stub actors (`StubRef(w, id)`: `Propose`/`Query` sent to the stub go to the
+service node, the `Reply` comes back to the sender — so `RaftVMembers.Participant` works unchanged) or the
+synchronous `Call` (outside handlers; follows the leader hint, retries with the same number, gives up after
+`giveUpMs`). `RaftVLog` is the `ActorVGrain.Log` on Raft (replaces `RaftJournal` for `ActorVJournal`): a batch
+larger than the command body goes in `Frag` pieces and becomes a record on `Commit`; `Trim` cuts, `Read`
+reads pieces through ReadIndex. Tests: `Raft_devVNodeTcp`, `Raft_devVPort` (old `Raft_devNode`/`Membership`
+scenarios); processes: `tools/test-raftv-net.sh` (module `Raft_devVNet`).
 
 ### Journal of persistent actors
 

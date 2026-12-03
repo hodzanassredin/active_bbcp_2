@@ -780,8 +780,10 @@ Reliable, Router, Persist (+ Hash после переноса `Weight`). Про�
 
 **Этап 3 (Raft на новом ядре), начат 04.12.2026:** `RaftVNode` (узел — актор `ActorV`, кадры байтов через `Wire`/`Deliver`)
 и `RaftVMembers` (состав `ActorVNet` из Raft: аренда, участник, `Sync` -> `SetAlive`), тесты `Raft_devVNode`, `Raft_devVMembers`.
-Осталось до удаления старой обвязки: журнал стойких акторов на Raft (`RaftJournal` -> `ActorVJournal`), провод TCP узла и клиент
-службы из другого процесса, сетевой сценарий вместо `test-cluster.sh`, перенос сценариев `Raft_devNode`/`Membership`/`Grain*`/`Journal`/`Persist`.
+Сделано 04.12.2026 (ветка raft2, ADR 0096): провод TCP `RaftVNodeTcp` и клиент службы из другого процесса (заглушки, `Call`),
+журнал пачек `RaftVLog` (замена `RaftJournal` для `ActorVJournal`), `Purge` участника, сетевой сценарий `tools/test-raftv-net.sh`,
+перенос сценариев (`Raft_devVPort`, `Raft_devVNodeTcp`; таблица и не перенесённое — в ADR 0096). Осталось: утверждение интерфейса
+владельцем, затем удаление старой обвязки (этап 5 ADR 0091).
 
 **Тесты `Actor_dev` (удалить):** Main, Router, Event, Persist, Net, Grain, Reliable, Bounded, Tls (+TlsData), Bench, Cluster,
 Stress, StressNode, ZeroProbe, DenseStress (проверить: Dense новый), Cluster. **`Raft_dev`:** Node, Membership, Grain,
