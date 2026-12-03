@@ -29,7 +29,10 @@ MODULE Obx_devTraffic;
 	END Setup;
 
 	PROCEDURE Teardown*;
+		VAR ok: BOOLEAN;
 	BEGIN
+		IF ActorV.Workers() > 0 THEN ok := T.StartThreads(0) END;
+		T.SetParPlans(FALSE);
 		T.mutations := {}
 	END Teardown;
 
@@ -265,6 +268,90 @@ MODULE Obx_devTraffic;
 		Make(cars, 5); Run(steps);
 		UnitAssert.EqualInt(305117747, SHORT(T.Hash()), "золотой хеш")
 	END TestGoldenHash;
+
+	PROCEDURE TestParHashAnyThreads*;
+	(* Шаги на нитях (ADR 0079): параллельное движение, переходы по номерам — хеш тот же золотой при 1, 2, 4 и 8 нитях. *)
+		VAR n, i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		n := 1;
+		WHILE n <= 8 DO
+			Make(cars, 5);
+			UnitAssert.True(T.StartThreads(n), "нити запущены");
+			FOR i := 1 TO steps DO T.StepPar END;
+			UnitAssert.EqualInt(305117747, SHORT(T.Hash()), "хеш при n нитях совпадает с последовательным");
+			ok := T.StartThreads(0);
+			n := n * 2
+		END
+	END TestParHashAnyThreads;
+
+	PROCEDURE Say (IN what: ARRAY OF CHAR; a, b: INTEGER; rate: LONGINT);
+		VAR s: ARRAY 32 OF CHAR;
+	BEGIN
+		Console.WriteStr("BENCH "); Console.WriteStr(what); Console.WriteStr(" машин=");
+		Strings.IntToString(a, s); Console.WriteStr(s); Console.WriteStr(" N=");
+		Strings.IntToString(b, s); Console.WriteStr(s); Console.WriteStr(" шагов_в_10с=");
+		Strings.IntToString(SHORT(rate), s); Console.WriteStr(s); Console.WriteLn
+	END Say;
+
+	PROCEDURE NowNs (): LONGINT;
+		VAR ts: Libc.timespec_t; sec: LONGINT;
+	BEGIN
+		IF Libc.clock_gettime(Libc.CLOCK_MONOTONIC, ts) # 0 THEN RETURN 0 END;
+		sec := ts.tv_sec;
+		RETURN sec * 1000000000 + ts.tv_nsec
+	END NowNs;
+
+	PROCEDURE BenchPar (nCars, n, warm, k: INTEGER; pp: BOOLEAN);
+		VAR i: INTEGER; t0, t1, u0, u1, u2, tpar, tset: LONGINT; ok: BOOLEAN; str: ARRAY 32 OF CHAR;
+	BEGIN
+		Make(nCars, 5); T.SetParPlans(pp);
+		IF n > 0 THEN UnitAssert.True(T.StartThreads(n), "нити запущены") END;
+		FOR i := 1 TO warm DO IF n > 0 THEN T.StepPar ELSE T.Step END END;
+		t0 := Services.Ticks(); tpar := 0; tset := 0;
+		FOR i := 1 TO k DO
+			IF n > 0 THEN
+				u0 := NowNs(); T.LaunchPar; ok := ActorV.Quiesce(600000); u1 := NowNs(); T.SettleStep; u2 := NowNs();
+				INC(tpar, u1 - u0); INC(tset, u2 - u1)
+			ELSE T.Step END
+		END;
+		t1 := Services.Ticks();
+		IF n > 0 THEN
+			Console.WriteStr("PHASE N="); Strings.IntToString(n, str); Console.WriteStr(str);
+			Strings.IntToString(SHORT(tpar DIV k DIV 1000), str); Console.WriteStr(" нити_мкс="); Console.WriteStr(str);
+			Strings.IntToString(SHORT(tset DIV k DIV 1000), str); Console.WriteStr(" settle_мкс="); Console.WriteStr(str); Console.WriteLn
+		END;
+		IF t1 <= t0 THEN t1 := t0 + 1 END;
+		IF pp THEN Say("трафик-планы-на-нитях", nCars, n, LONG(k) * 10000 DIV (t1 - t0)) ELSE Say("трафик", nCars, n, LONG(k) * 10000 DIV (t1 - t0)) END;
+		IF n > 0 THEN ok := T.StartThreads(0) END; T.SetParPlans(FALSE)
+	END BenchPar;
+
+	PROCEDURE TestBenchPar*;
+	(* Замер: шагов мира за 10 с при 0 (последовательно), 1, 2, 4, 8 нитях, без и с планом на нитях. Печатает BENCH. *)
+		VAR n: INTEGER;
+	BEGIN
+		BenchPar(20000, 0, 60, 40, FALSE);
+		n := 1; WHILE n <= 8 DO BenchPar(20000, n, 60, 40, FALSE); BenchPar(20000, n, 60, 40, TRUE); n := n * 2 END;
+		BenchPar(100000, 0, 40, 15, FALSE);
+		n := 1; WHILE n <= 8 DO BenchPar(100000, n, 40, 15, FALSE); BenchPar(100000, n, 40, 15, TRUE); n := n * 2 END
+	END TestBenchPar;
+
+	PROCEDURE TestParPlansSameForAnyThreads*;
+	(* Маршруты в параллельной половине шага (SetParPlans): хеш не зависит от числа нитей (и отличается от золотого). *)
+		VAR n, i: INTEGER; h1, h: LONGINT; ok: BOOLEAN;
+	BEGIN
+		T.SetParPlans(TRUE);
+		n := 1; h1 := 0;
+		WHILE n <= 8 DO
+			Make(cars, 5);
+			UnitAssert.True(T.StartThreads(n), "нити запущены");
+			FOR i := 1 TO steps DO T.StepPar END;
+			h := T.Hash();
+			IF n = 1 THEN h1 := h ELSE UnitAssert.EqualInt(SHORT(h1), SHORT(h), "хеш при n нитях тот же, что при одной") END;
+			ok := T.StartThreads(0);
+			n := n * 2
+		END;
+		T.SetParPlans(FALSE)
+	END TestParPlansSameForAnyThreads;
 
 	PROCEDURE TestCarsConserved*;
 		VAR i, parked: INTEGER;

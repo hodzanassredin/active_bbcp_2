@@ -2792,6 +2792,15 @@ MODULE ActorV;
 		END
 	END Quiesce;
 
+	PROCEDURE WorkerIndex* (): INTEGER;
+	(** Пост: номер рабочей нити 0 .. Workers()-1, на которой идёт вызов; -1 — нить вне исполнителя. *)
+		VAR w: W;
+	BEGIN
+		w := MyW();
+		IF w = NIL THEN RETURN -1 END;
+		RETURN w.idx
+	END WorkerIndex;
+
 	PROCEDURE Workers* (): INTEGER;
 	(** Пост: число рабочих нитей; 0 — исполнитель последовательный. *)
 	BEGIN
