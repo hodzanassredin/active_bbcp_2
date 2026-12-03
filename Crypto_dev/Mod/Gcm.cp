@@ -14,6 +14,11 @@ MODULE Crypto_devGcm;
 		RETURN i = len
 	END Equal;
 
+	PROCEDURE TestTableMul*;
+	BEGIN
+		UnitAssert.True(CryptoGcm.TestTableMul(), "умножение на H по таблице совпадает с побитовым")
+	END TestTableMul;
+
 	PROCEDURE TestEmpty*;
 		VAR key, iv, plain, aad, tag, want: ARRAY 32 OF SHORTCHAR;
 			g: CryptoGcm.GcmMode; c: CryptoCiphers.Cipher;

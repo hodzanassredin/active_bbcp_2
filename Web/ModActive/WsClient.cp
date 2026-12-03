@@ -1,10 +1,10 @@
 MODULE WebWsClient;
 (** WebSocket-клиент для задач (RFC 6455): блокирует задачу, а не главный цикл.
-	Схема ws://; wss:// появится вместе с неблокирующим TLS (поток поверх TLS).
+	Схемы ws:// и wss:// (TLS — WebTls: автомат поверх сокета, сертификат сервера проверяется).
 	Кадры клиента маскируются; ping отвечается сам; сообщение из фрагментов собирается;
 	текст проверяется как UTF-8. Вызывать только из задачи. *)
 
-	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, WebHttp, WebWs;
+	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, CryptoTLS, WebHttp, WebWs, WebTls;
 
 	CONST
 		ok* = 0; errUrl* = 1; errConnect* = 2; errTimeout* = 3; errProto* = 4; errClosed* = 5; errTooBig* = 6;
@@ -76,18 +76,20 @@ MODULE WebWsClient;
 	END WriteAll;
 
 	PROCEDURE ParseUrl (IN s: ARRAY OF SHORTCHAR; OUT host: ARRAY OF SHORTCHAR; OUT port: INTEGER;
-			OUT path: ARRAY OF SHORTCHAR): BOOLEAN;
+			OUT path: ARRAY OF SHORTCHAR; OUT tls: BOOLEAN): BOOLEAN;
 		VAR i, n, p: INTEGER;
 	BEGIN
-		IF (s[0] # "w") OR (s[1] # "s") OR (s[2] # ":") OR (s[3] # "/") OR (s[4] # "/") THEN RETURN FALSE END;
-		i := 5; n := 0;
+		IF (s[0] # "w") OR (s[1] # "s") THEN RETURN FALSE END;
+		tls := s[2] = "s"; i := 2; IF tls THEN INC(i) END;
+		IF (s[i] # ":") OR (s[i + 1] # "/") OR (s[i + 2] # "/") THEN RETURN FALSE END;
+		INC(i, 3); n := 0;
 		WHILE (s[i] # 0X) & (s[i] # "/") & (s[i] # ":") DO
 			IF n >= LEN(host) - 1 THEN RETURN FALSE END;
 			host[n] := s[i]; INC(n); INC(i)
 		END;
 		host[n] := 0X;
 		IF n = 0 THEN RETURN FALSE END;
-		port := 80;
+		port := 80; IF tls THEN port := 443 END;
 		IF s[i] = ":" THEN
 			INC(i); p := 0;
 			WHILE (s[i] >= "0") & (s[i] <= "9") & (p < 65536) DO p := p * 10 + ORD(s[i]) - 48; INC(i) END;
@@ -125,15 +127,15 @@ MODULE WebWsClient;
 		RETURN FALSE
 	END FindHeader;
 
-	PROCEDURE Open* (IN url: ARRAY OF SHORTCHAR; timeoutMs: LONGINT; OUT c: Conn): INTEGER;
-		(** Соединиться и пройти рукопожатие. *)
-		VAR host, path: ARRAY 256 OF SHORTCHAR; port, res, pos, i, hend: INTEGER; adr: ARRAY 300 OF CHAR;
+	PROCEDURE OpenTls* (IN url: ARRAY OF SHORTCHAR; timeoutMs: LONGINT; ctx: CryptoTLS.Context; OUT c: Conn): INTEGER;
+		(** Соединиться и пройти рукопожатие. wss:// — по TLS; ctx — корни и политика клиента, NIL — корни системы. *)
+		VAR tls: BOOLEAN; s2: CommStreams.Stream; host, path: ARRAY 256 OF SHORTCHAR; port, res, pos, i, hend: INTEGER; adr: ARRAY 300 OF CHAR;
 			t: ARRAY 8 OF CHAR; s: CommStreams.Stream; req: ARRAY 1024 OF BYTE; key, acc: ARRAY 40 OF SHORTCHAR;
 			deadline: LONGINT; ok1: BOOLEAN; got: ARRAY 40 OF SHORTCHAR;
 	BEGIN
 		ASSERT(Tasks.InTask(), 20);
 		c := NIL;
-		IF ~ParseUrl(url, host, port, path) THEN RETURN errUrl END;
+		IF ~ParseUrl(url, host, port, path, tls) THEN RETURN errUrl END;
 		deadline := Kernel.Time() + timeoutMs;
 		adr := host$ + ":";
 		t[0] := CHR(48 + port DIV 10000 MOD 10); t[1] := CHR(48 + port DIV 1000 MOD 10); t[2] := CHR(48 + port DIV 100 MOD 10);
@@ -141,6 +143,10 @@ MODULE WebWsClient;
 		adr := adr + t;
 		CommTCP.NewStream("", adr, s, res);
 		IF (res # CommStreams.done) OR (s = NIL) THEN RETURN errConnect END;
+		IF tls THEN
+			IF ~WebTls.NewClient(s, ctx, host, timeoutMs, s2) THEN s.Close; RETURN errConnect END;
+			s := s2
+		END;
 		NEW(c); c.s := s; NEW(c.buf, 4096); c.maxMsg := 1048576;
 		c.seed := SHORT(Kernel.Time()) * 2654435 + 12345;
 		WebWs.NewKey(c.seed, key);
@@ -171,6 +177,12 @@ MODULE WebWsClient;
 		IF ~FindHeader(c.buf^, c.pos, hend, "sec-websocket-accept", got) OR (got # acc) THEN s.Close; RETURN errHandshake END;
 		c.pos := hend;
 		RETURN ok
+	END OpenTls;
+
+	PROCEDURE Open* (IN url: ARRAY OF SHORTCHAR; timeoutMs: LONGINT; OUT c: Conn): INTEGER;
+		(** Соединиться и пройти рукопожатие (wss — с корнями системы). *)
+	BEGIN
+		RETURN OpenTls(url, timeoutMs, NIL, c)
 	END Open;
 
 	(* --- отправка ----------------------------------------------------------------------------- *)
