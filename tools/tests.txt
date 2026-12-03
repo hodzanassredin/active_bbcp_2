@@ -10,6 +10,7 @@ System_devMain|proc|900|System_devSupport System_devCRaw System_devCo System_dev
 System_devGcMany|proc|600|||active
 Lin_devFiles|proc slow|600|
 System_devTasks|proc slow|900|System_devCRaw System_devClock||active
+System_devThreadRegBench|proc slow|300|System_devCRaw System_devClock||active
 System_devStackDirs|proc|600|||active
 System_devSchedTrap|proc|300|||active
 # Главная нить ОС: NEW и сборка на рабочей нити — трап, трап рабочей нити — её обработчику (ADR 0047).
