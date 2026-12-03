@@ -55,6 +55,15 @@
 
 `ActorVOs` получил TCP без ожидания: `NetListen`, `NetConnect`, `NetAccept`, `NetSend`, `NetRecv`, `NetClose`, `NetPoll` (IPv4, адрес — четыре байта в порядке сети в `INTEGER`, `PollItem` с `evIn`/`evOut`). Linux: `LinNet` и `poll`; Windows: `WinSock` (`WS2_32.dll`, `WSAPoll`, сокеты неблокирующие через `ioctlsocket`). `ActorVNetTcp` не знает ОС, адрес разбирает сам. Проверки: `Actor_devVOs` (9: память, нити, замок, условная переменная, трап, часы, файлы, TCP) и `Actor_devVNetTcp` (кадр между двумя проводами в одном процессе, обрыв) — зелёные на Linux и под wine.
 
+## Web на Windows: решение владельца 03.12.2026 и разбор
+
+Windows-сервер под нагрузкой не нужен, делаем проще: порт завершения (IOCP) не делаем. `Poller` на Windows — хук на `WSAPoll`, только сокеты; файлы `WebStatic` читаются синхронно. Что для этого нужно (не сделано, порядок работ):
+1. Хук `Poller` для Windows: активный `Win/Mod64Active/Console.cp` (поверх `Win/Mod64/Console.cp`, как `Lin/ModActive/Console.cp`) ставит его через `Poller.SetHook`; реестр записей фиксированного размера, `Wait` — `WSAPoll` (без сокетов — `Sleep`), одноразовая регистрация, как у Linux-хука.
+2. `CommTCP__Win`: `Stream.Handle` и `Listener.Handle` на Windows не реализованы (их читает `WebServer` как дескриптор для `Poller`); проверить `CommTCP__Win` на x64 под wine (`Comm_devFixes` в `tests-win.txt` нет).
+3. Фасад `WebOs` с делегатами `__Lin`/`__Win` для того, что `Server` и `Static` берут из Libc: `time`, `TCP_NODELAY`, `stat` (размер, время, каталог), `open`, `lseek`, `read`, `close`.
+4. Тесты `Web_dev*` берут `LinLibc` напрямую: перевести на `WebOs`/`ActorVOs`, затем добавить в `tests-win.txt`.
+5. `WebClient` и `WebTls` — после п. 1–4 (`AsyncIO`, `Tasks`).
+
 ## Замер ThreadReg (03.12.2026, Linux, ядро active)
 
 `System_devThreadRegBench`: 3 млн `NEW` малой записи при `Kernel.SetThreadCheck(TRUE)` (там `ThreadReg` зовётся на каждом `NEW`), лучший из 5 кругов, три прогона вперемешку. Процедура с проверкой `winThreads`: 65, 62, 80 нс; прежняя прямая вставка `fs:[0]`: 83, 137, 53 нс. Разброс прогонов (53–137 нс) больше разницы: заметной цены нет. Без проверки нити (`threadCheck` выключена) `ThreadReg` на `NEW` не зовётся совсем.
