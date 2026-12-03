@@ -23,3 +23,9 @@ Web_devHttp||passed 11|WebHttp|active
 Web_devServer|proc|passed 17|WebHttp WebOs WebOs__Win WebServer WebStatic|active
 Web_devSse|proc|passed 4|WebHttp WebOs WebOs__Win WebServer WebSse|active
 Comm_devFixes|proc|passed 1||
+Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebOs WebOs__Win WebServer WebClient|active
+Web_devWs||passed 9|WebWs|active
+Web_devWsServer|proc|passed 11|WebHttp WebOs WebOs__Win WebServer WebWs WebWsServer|active
+Web_devWsClient|proc|passed 6|Taskarch Tasks AsyncIO WebHttp WebOs WebOs__Win WebServer WebWs WebWsServer WebTls WebWsClient|active
+Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp WebOs WebOs__Win WebServer WebWs WebWsServer WebTls WebWsClient|active
+Web_devWsActor|proc|passed 1|WebHttp WebOs WebOs__Win WebServer WebWs WebWsServer ActorV ActorCore ActorSup ActorRun WebWsActor|active
