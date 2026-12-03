@@ -78,6 +78,8 @@ MODULE CryptoX509;
 		OidState = "550408";
 
 	TYPE
+		MlDsaKey* = POINTER TO ARRAY OF SHORTCHAR;	(* закрытый ключ ML-DSA в расширенной форме (FIPS 204, skEncode) *)
+
 		StdLogSender = POINTER TO RECORD(Streams.Sender) END;
 		Entity* = EXTENSIBLE RECORD
 			country-, organisation-, organisationUnit-, distName-, state-, commonName- : POINTER TO ARRAY OF SHORTCHAR;
@@ -1685,6 +1687,98 @@ MODULE CryptoX509;
 		res := Ok;
 		RETURN TRUE
 	END ReadPemEcPrivateKey;
+
+	PROCEDURE DerLen (IN v : ARRAY OF SHORTCHAR; VAR o, len : AO.SIZE): BOOLEAN;
+		(* длина DER с позиции o (o указывает на байт длины); o переходит за длину *)
+		VAR b : AO.SIZE;
+	BEGIN
+		IF o >= LEN(v) THEN RETURN FALSE END;
+		b := ORD(v[o]); INC(o);
+		IF b < 128 THEN len := b; RETURN TRUE END;
+		IF b = 129 THEN
+			IF o >= LEN(v) THEN RETURN FALSE END;
+			len := ORD(v[o]); INC(o); RETURN TRUE
+		ELSIF b = 130 THEN
+			IF o + 1 >= LEN(v) THEN RETURN FALSE END;
+			len := ORD(v[o]) * 256 + ORD(v[o + 1]); INC(o, 2); RETURN TRUE
+		END;
+		RETURN FALSE
+	END DerLen;
+
+	(* Закрытый ключ ML-DSA из PKCS#8 (DER), draft-ietf-lamps-dilithium-certificates: privateKey — CHOICE
+	   { seed [0] OCTET STRING (32), expandedKey OCTET STRING, both SEQUENCE { seed, expandedKey } }.
+	   Из seed ключ выводится KeyGen; при форме both расширенный ключ обязан совпасть с выведенным. *)
+	PROCEDURE ReadDerMlDsaPrivateKey* (IN der : ARRAY OF SHORTCHAR; derLen : AO.SIZE; VAR set : AO.SIGNED32;
+			VAR sk : MlDsaKey; VAR res : AO.SIGNED32): BOOLEAN;
+		VAR r : Streams.StringReader; root, alg, priv : ASN1.Triplet; len0 : AO.SIZE;
+			v : POINTER TO ARRAY OF SHORTCHAR; o, l, e, i, skSize : AO.SIZE;
+			seed : ARRAY 32 OF SHORTCHAR; haveSeed, haveExp : BOOLEAN; pk, dsk, exp : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		res := ErrMalformed; sk := NIL; set := 0;
+		IF (derLen <= 0) OR (derLen > LEN(der)) THEN RETURN FALSE END;
+		NEW(r); r.InitStringReader(derLen); r.SetRaw(der, 0, derLen);
+		root := ASN1.Decode(r, 0, len0);
+		IF (root = NIL) OR ~root.ok OR (root.child = NIL) OR (root.child.next = NIL) THEN RETURN FALSE END;
+		alg := root.child.next;
+		IF (alg.child = NIL) THEN RETURN FALSE END;
+		IF OidIs(alg.child, OidMlDsa44, 9) THEN set := 44
+		ELSIF OidIs(alg.child, OidMlDsa65, 9) THEN set := 65
+		ELSIF OidIs(alg.child, OidMlDsa87, 9) THEN set := 87
+		ELSE res := ErrUnsupported; RETURN FALSE
+		END;
+		priv := alg.next;
+		IF (priv = NIL) OR (priv.tag # ASN1.String) OR (priv.svalue = NIL) THEN RETURN FALSE END;
+		v := priv.svalue; l := LEN(v^); skSize := MLDSA.SkSize(set);
+		haveSeed := FALSE; haveExp := FALSE; o := 0;
+		IF l < 2 THEN RETURN FALSE END;
+		IF v[0] = 80X THEN
+			(* seed [0] IMPLICIT OCTET STRING *)
+			IF (l # 34) OR (v[1] # 20X) THEN RETURN FALSE END;
+			FOR i := 0 TO 31 DO seed[i] := v[2 + i] END;
+			haveSeed := TRUE
+		ELSIF v[0] = 4X THEN
+			o := 1;
+			IF ~DerLen(v^, o, e) OR (e # skSize) OR (o + e # l) THEN RETURN FALSE END;
+			NEW(exp, skSize); FOR i := 0 TO skSize - 1 DO exp[i] := v[o + i] END;
+			haveExp := TRUE
+		ELSIF v[0] = 30X THEN
+			o := 1;
+			IF ~DerLen(v^, o, e) OR (o + e # l) THEN RETURN FALSE END;
+			IF (o + 34 > l) OR (v[o] # 4X) OR (v[o + 1] # 20X) THEN RETURN FALSE END;
+			FOR i := 0 TO 31 DO seed[i] := v[o + 2 + i] END;
+			haveSeed := TRUE; INC(o, 34);
+			IF (o >= l) OR (v[o] # 4X) THEN RETURN FALSE END;
+			INC(o);
+			IF ~DerLen(v^, o, e) OR (e # skSize) OR (o + e # l) THEN RETURN FALSE END;
+			NEW(exp, skSize); FOR i := 0 TO skSize - 1 DO exp[i] := v[o + i] END;
+			haveExp := TRUE
+		ELSE
+			RETURN FALSE
+		END;
+		IF haveSeed THEN
+			NEW(pk, MLDSA.PkSize(set)); NEW(dsk, skSize);
+			IF ~MLDSA.KeyGenDet(set, seed, pk^, dsk^) THEN RETURN FALSE END;
+			IF haveExp THEN
+				IF ~U.EqualBytesCT(dsk^, exp^, 0, 0, skSize) THEN RETURN FALSE END
+			END;
+			sk := dsk
+		ELSE
+			sk := exp
+		END;
+		FOR i := 0 TO 31 DO seed[i] := 0X END;
+		res := Ok;
+		RETURN TRUE
+	END ReadDerMlDsaPrivateKey;
+
+	PROCEDURE ReadPemMlDsaPrivateKey* (IN pem : ARRAY OF SHORTCHAR; VAR set : AO.SIGNED32; VAR sk : MlDsaKey;
+			VAR res : AO.SIGNED32): BOOLEAN;
+		VAR start, stop, derLen : AO.SIZE; der : ARRAY MaxPem OF SHORTCHAR;
+	BEGIN
+		res := ErrMalformed; sk := NIL; set := 0;
+		IF ~FindPem(pem, 0, "-----BEGIN PRIVATE KEY-----", start, stop) THEN res := ErrUnsupported; RETURN FALSE END;
+		IF ~PemToDer(pem, start, stop, der, derLen) THEN RETURN FALSE END;
+		RETURN ReadDerMlDsaPrivateKey(der, derLen, set, sk, res)
+	END ReadPemMlDsaPrivateKey;
 
 	PROCEDURE Check (b : BOOLEAN);
 	BEGIN

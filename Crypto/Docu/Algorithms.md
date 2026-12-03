@@ -49,8 +49,8 @@ AES-256, SHA-384 и SHA-512, ML-KEM-1024 (с P-384 в TLS), ECDH и ECDSA на P
 | RSA PSS/PKCS#1 от 3072 бит с SHA-384 и выше | `CryptoRSA`, `CryptoPSS`, `CryptoPKCS1` | TLS, X.509 | да |
 | RSA меньше 3072 бит, RSA с SHA-1, MD5 или SHA-256 | то же | TLS, X.509 | нет |
 | Ed25519 | `CryptoEd25519` | TLS (проверка), X.509 | нет |
-| ML-DSA-87 | `CryptoMLDSA` | библиотека; X.509 (ключ и подпись сертификата) | да |
-| ML-DSA-44, ML-DSA-65 | `CryptoMLDSA` | библиотека; X.509 | нет (предупреждение) |
+| ML-DSA-87 | `CryptoMLDSA` | библиотека; X.509 (ключ и подпись сертификата); TLS 1.3 CertificateVerify, схема 0x0906 (ADR 0090) | да |
+| ML-DSA-44, ML-DSA-65 | `CryptoMLDSA` | библиотека; X.509; TLS 1.3, схемы 0x0904, 0x0905 | нет (предупреждение) |
 | SLH-DSA (12 наборов FIPS 205) | `CryptoSLHDSA` | библиотека: подпись и проверка кода и пакетов (ADR 0088) | да |
 | LMS, HSS (SHA-256, n = 32) | `CryptoLMS` | библиотека: только проверка подписи кода и пакетов (ADR 0089) | да |
 | XMSS | — | не сделан (ADR 0089) | да (в списке CNSA 2.0) |

@@ -16,6 +16,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 		AUDIO_S16* = 8010H;	(* AUDIO_S16LSB: 16 бит со знаком, порядок байт x86 *)
 		SpecSize* = 32;	(* SDL_AudioSpec на amd64: freq 0, format 4, channels 6, silence 7, samples 8, size 12, callback 16, userdata 24 *)
 		WINDOW_OPENGL* = 2; WINDOW_SHOWN* = 4; WINDOW_RESIZABLE* = 20H;
+		WINDOW_ALLOW_HIGHDPI* = 2000H;	(* SDL_WINDOW_ALLOW_HIGHDPI: поверхность GL в физических пикселях (Wayland, X11 с GDK_SCALE) *)
 		WINDOW_FULLSCREEN_DESKTOP* = 1001H;	(* SDL_WINDOW_FULLSCREEN_DESKTOP: на весь экран без смены режима *)
 		WINDOWPOS_UNDEFINED* = 1FFF0000H;
 		(* SDL_GLattr *)
@@ -56,6 +57,7 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	PROCEDURE [ccall] GL_SwapWindow* ["SDL_GL_SwapWindow"] (win: Handle);
 	PROCEDURE [ccall] GL_SetSwapInterval* ["SDL_GL_SetSwapInterval"] (interval: INTEGER): INTEGER;
 	PROCEDURE [ccall] GL_GetProcAddress* ["SDL_GL_GetProcAddress"] (IN name: ARRAY [untagged] OF SHORTCHAR): SYSTEM.ADDRESS;
+	PROCEDURE [ccall] GetWindowSize* ["SDL_GetWindowSize"] (win: Handle; VAR w, h: INTEGER);
 	PROCEDURE [ccall] GL_GetDrawableSize* ["SDL_GL_GetDrawableSize"] (win: Handle; VAR w, h: INTEGER);
 	PROCEDURE [ccall] PumpEvents* ["SDL_PumpEvents"];
 	PROCEDURE [ccall] PollEvent* ["SDL_PollEvent"] (VAR e: Event): INTEGER;
