@@ -25,7 +25,7 @@ The support modules keep the names of the A2 sources:
 | Hashes and MAC | `CryptoHashes`, `CryptoMD5`, `CryptoSHA1`, `CryptoSHA256`, `CryptoSHA384`, `CryptoSHA512`, `CryptoKeccakF1600`, `CryptoKeccakSponge`, `CryptoSHA3`, `CryptoHMAC`, `CryptoHKDF`, `CryptoBase64` |
 | Public key | `CryptoAosBigNumbers`, `CryptoPrimes`, `CryptoRSA`, `CryptoPKCS1`, `CryptoDiffieHellman`, `CryptoFieldElement`, `CryptoX25519`, `CryptoEC`, `CryptoECDSA`, `CryptoEd25519`, `CryptoPSS`, `CryptoASN1`, `CryptoX509` |
 | Random | `CryptoOsRandom`, `CryptoFortuna`, `CryptoFortunaRng` |
-| TLS | `CryptoTLS`, `CryptoTLSStream` |
+| TLS | `CryptoTLS`, `CryptoTLSStream`, `CryptoTLSPush` (active kernel: automaton over an in-memory transport) |
 
 ## Use
 
@@ -249,6 +249,20 @@ ECDHE-ECDSA suites.
   closed connection, not an `ASSERT`. Where the sequence depends on the peer's choice, the
   handshake type is checked against the state; an unexpected type is an alert. SSLv2 `ClientHello`
   (both the record type 128 and handshake type 30) is rejected.
+
+## Non-blocking TLS (CryptoTLSPush)
+
+`CryptoTLSPush.NewServer(ctx)` / `NewClient(ctx, name)` return a `Session` that never blocks: the caller feeds received
+ciphertext (`Feed`), asks it to process whole records (`Step`; a record is parsed only when fully queued), reads
+plaintext (`ReadPlain`), writes plaintext (`Write`) and drains ciphertext for the socket (`Output`/`Consumed`).
+The connection (`CryptoTLS.GetPushConnection`) has no plaintext pipe (plaintext goes to a `PlainSink`), shares one pair
+of record buffers per process and releases the handshake transcript when established; an idle TLS 1.3 connection
+costs about 2.7 KB of heap (measured at 5000 connections, docs/web-bench.md). `WebTls` (Web/ModActive/Tls.cp) wraps it
+as a `CommStreams.Stream` for `WebServer.SetWrap` (HTTPS, wss) and for `WebWsClient.OpenTls` (wss://, certificate
+checked against the context's roots). Also fixed on this path: a ClientHello `key_share` entry longer than our groups
+(the X25519+ML-KEM hybrid sent by Go and browsers) is skipped instead of failing the handshake, `StoreSession` no
+longer asserts on an already invalidated session, and AES-GCM multiplies by H with a 4-bit table per key
+(`CryptoGcm`, x13 faster than the bitwise loop).
 
 ## Limitations
 
