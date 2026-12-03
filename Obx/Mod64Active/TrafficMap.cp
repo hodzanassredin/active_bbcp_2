@@ -36,6 +36,8 @@ MODULE ObxTrafficMap;
 		vmaxCs = 3;	(* эвристика A*: сотых секунды на метр при 110 км/ч = 3,27 — берём 3, чтобы не завысить *)
 
 	TYPE
+		RouteCtx* = POINTER TO RouteRec;
+		RouteRec = RECORD g, stamp, prevE, heapF, heapN: Ints; heapSize, gen: INTEGER END;	(** рабочие массивы A*: у каждой нити свои **)
 		Ints = POINTER TO ARRAY OF INTEGER;
 
 	VAR
@@ -50,7 +52,7 @@ MODULE ObxTrafficMap;
 		curTod: INTEGER;	(* время суток старта маршрута, секунды *)
 		cost-: Ints;	(** стоимость ребра для A*, сотые секунды (изменяется Route-ом снаружи: SetCost) *)
 		(* рабочие массивы A* *)
-		g, stamp, prevE, heapF, heapN: Ints; heapSize, gen: INTEGER;
+		rc0: RouteCtx;	(* рабочие массивы Route по умолчанию (одна нить) *)
 		ngw, ngh: INTEGER; ngStart, ngList: Ints; ngBuilt: BOOLEAN;	(* сетка перекрёстков 200 м для Nearest *)
 
 	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
@@ -84,6 +86,8 @@ MODULE ObxTrafficMap;
 		IF v >= 2147483648 THEN v := v - 4294967296 END;
 		RETURN SHORT(v)
 	END Word;
+
+	PROCEDURE ^ NewCtx* (): RouteCtx;
 
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл графа (путь от каталога процесса, затем от корня репозитория на два каталога выше).
@@ -125,7 +129,7 @@ MODULE ObxTrafficMap;
 					FOR i := m - 1 TO 0 BY -1 DO first[efrom[i]] := i END;
 					FOR i := n - 1 TO 0 BY -1 DO IF first[i] > first[i + 1] THEN first[i] := first[i + 1] END END;
 					NEW(prof, windows * m); profCells := 0;
-					NEW(g, n); NEW(stamp, n); NEW(prevE, n); NEW(heapF, m + n + 2); NEW(heapN, m + n + 2); gen := 0;
+					rc0 := NewCtx();
 					res := ok
 				END
 			END
@@ -284,32 +288,32 @@ MODULE ObxTrafficMap;
 
 	(* --- A* -------------------------------------------------------------------------- *)
 
-	PROCEDURE Push (f, node: INTEGER);
+	PROCEDURE Push (c: RouteCtx; f, node: INTEGER);
 		VAR i, j: INTEGER;
 	BEGIN
-		i := heapSize; INC(heapSize);
+		i := c.heapSize; INC(c.heapSize);
 		LOOP
 			IF i = 0 THEN EXIT END;
 			j := (i - 1) DIV 2;
-			IF heapF[j] <= f THEN EXIT END;
-			heapF[i] := heapF[j]; heapN[i] := heapN[j]; i := j
+			IF c.heapF[j] <= f THEN EXIT END;
+			c.heapF[i] := c.heapF[j]; c.heapN[i] := c.heapN[j]; i := j
 		END;
-		heapF[i] := f; heapN[i] := node
+		c.heapF[i] := f; c.heapN[i] := node
 	END Push;
 
-	PROCEDURE Pop (OUT f, node: INTEGER);
+	PROCEDURE Pop (c: RouteCtx; OUT f, node: INTEGER);
 		VAR i, j, lf, ln: INTEGER;
 	BEGIN
-		f := heapF[0]; node := heapN[0];
-		DEC(heapSize); lf := heapF[heapSize]; ln := heapN[heapSize]; i := 0;
+		f := c.heapF[0]; node := c.heapN[0];
+		DEC(c.heapSize); lf := c.heapF[c.heapSize]; ln := c.heapN[c.heapSize]; i := 0;
 		LOOP
 			j := 2 * i + 1;
-			IF j >= heapSize THEN EXIT END;
-			IF (j + 1 < heapSize) & (heapF[j + 1] < heapF[j]) THEN INC(j) END;
-			IF heapF[j] >= lf THEN EXIT END;
-			heapF[i] := heapF[j]; heapN[i] := heapN[j]; i := j
+			IF j >= c.heapSize THEN EXIT END;
+			IF (j + 1 < c.heapSize) & (c.heapF[j + 1] < c.heapF[j]) THEN INC(j) END;
+			IF c.heapF[j] >= lf THEN EXIT END;
+			c.heapF[i] := c.heapF[j]; c.heapN[i] := c.heapN[j]; i := j
 		END;
-		IF heapSize > 0 THEN heapF[i] := lf; heapN[i] := ln END
+		IF c.heapSize > 0 THEN c.heapF[i] := lf; c.heapN[i] := ln END
 	END Pop;
 
 	PROCEDURE Heur (a, b: INTEGER): INTEGER;
@@ -319,39 +323,54 @@ MODULE ObxTrafficMap;
 		RETURN SHORT(ENTIER(Math.Sqrt(dx * dx + dy * dy))) * vmaxCs
 	END Heur;
 
-	PROCEDURE Route* (src, dst: INTEGER; VAR path: ARRAY OF INTEGER; max: INTEGER): INTEGER;
+	PROCEDURE RouteIn* (x: RouteCtx; src, dst: INTEGER; VAR path: ARRAY OF INTEGER; max: INTEGER): INTEGER;
 		(** Кратчайший по cost маршрут из перекрёстка src в dst: номера рёбер по порядку в path.
 			Результат: число рёбер, 0 — пути нет или src = dst. Если путь длиннее max, возвращаются первые max рёбер
-			(маршрут кончается раньше цели). Не вложенный вызов: рабочие массивы общие. *)
+			(маршрут кончается раньше цели). Не вложенный вызов с одним x; нити с разными x не мешают друг другу (cost, prof, curTod читаются). *)
 		VAR u, f, e, v, c, n, k, cnt, outdeg, back: INTEGER; tmp: ARRAY 2048 OF INTEGER;
 	BEGIN
 		IF (src = dst) OR (src < 0) OR (dst < 0) OR (src >= nn) OR (dst >= nn) THEN RETURN 0 END;
-		INC(gen); heapSize := 0;
-		g[src] := 0; stamp[src] := gen; prevE[src] := -1; Push(Heur(src, dst), src);
-		WHILE heapSize > 0 DO
-			Pop(f, u);
+		INC(x.gen); x.heapSize := 0;
+		x.g[src] := 0; x.stamp[src] := x.gen; x.prevE[src] := -1; Push(x, Heur(src, dst), src);
+		WHILE x.heapSize > 0 DO
+			Pop(x, f, u);
 			IF u = dst THEN
 				cnt := 0; v := u;
-				WHILE (prevE[v] >= 0) & (cnt < LEN(tmp)) DO tmp[cnt] := prevE[v]; INC(cnt); v := efrom[prevE[v]] END;
+				WHILE (x.prevE[v] >= 0) & (cnt < LEN(tmp)) DO tmp[cnt] := x.prevE[v]; INC(cnt); v := efrom[x.prevE[v]] END;
 				n := cnt; IF n > max THEN n := max END;
 				FOR k := 0 TO n - 1 DO path[k] := tmp[cnt - 1 - k] END;
 				RETURN n
 			END;
-			IF f - Heur(u, dst) <= g[u] THEN	(* устаревшая запись кучи пропускается: g[u] не больше записанного *)
+			IF f - Heur(u, dst) <= x.g[u] THEN	(* устаревшая запись кучи пропускается: x.g[u] не больше записанного *)
 				outdeg := first[u + 1] - first[u];
-				IF prevE[u] >= 0 THEN back := efrom[prevE[u]] ELSE back := -1 END;
+				IF x.prevE[u] >= 0 THEN back := efrom[x.prevE[u]] ELSE back := -1 END;
 				FOR e := first[u] TO first[u + 1] - 1 DO
 					v := eto[e];
 					IF (v # back) OR (outdeg = 1) THEN
-						IF useProfile THEN c := g[u] + Forecast(e, WindowOf(curTod + g[u] DIV 100)) ELSE c := g[u] + cost[e] END;
-						IF (stamp[v] # gen) OR (c < g[v]) THEN
-							stamp[v] := gen; g[v] := c; prevE[v] := e; Push(c + Heur(v, dst), v)
+						IF useProfile THEN c := x.g[u] + Forecast(e, WindowOf(curTod + x.g[u] DIV 100)) ELSE c := x.g[u] + cost[e] END;
+						IF (x.stamp[v] # x.gen) OR (c < x.g[v]) THEN
+							x.stamp[v] := x.gen; x.g[v] := c; x.prevE[v] := e; Push(x, c + Heur(v, dst), v)
 						END
 					END
 				END
 			END
 		END;
 		RETURN 0
+	END RouteIn;
+
+	PROCEDURE Route* (src, dst: INTEGER; VAR path: ARRAY OF INTEGER; max: INTEGER): INTEGER;
+	(** RouteIn с рабочими массивами по умолчанию (одна нить). *)
+	BEGIN
+		RETURN RouteIn(rc0, src, dst, path, max)
 	END Route;
+
+	PROCEDURE NewCtx* (): RouteCtx;
+	(** Рабочие массивы A* для ещё одной нити; после Load. *)
+		VAR x: RouteCtx;
+	BEGIN
+		NEW(x); NEW(x.g, nn); NEW(x.stamp, nn); NEW(x.prevE, nn); NEW(x.heapF, ne + nn + 2); NEW(x.heapN, ne + nn + 2); x.gen := 0;
+		RETURN x
+	END NewCtx;
+
 
 END ObxTrafficMap.
