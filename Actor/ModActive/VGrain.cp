@@ -1085,6 +1085,7 @@ MODULE ActorVGrain;
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. *)
 		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got, tail: BOOLEAN; pk: Kind; pi: INTEGER;
 	BEGIN
+		ActorV.Lock;	(* общее состояние видов: обработчики на нитях идут по одному (ADR 0079) *)
 		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		IF m IS ActorV.Started THEN
 			IF fUp IN BITS(sd.flags) THEN	(* перезапуск: ActorV обнулил состояние *)
@@ -1108,12 +1109,13 @@ MODULE ActorVGrain;
 		IF tail & (sd.gen = self.gen) & ActorV.Alive(self) THEN ReplayTail(k, self, sd) END;	(* после Started, как при подъёме *)
 		IF m IS ActorV.Stopping THEN Forget(k, self, sd)
 		ELSIF ~(m IS ActorV.Started) & (sd.gen = self.gen) THEN AfterLetter(k, self, sd, m)
-		END
+		END;
+		ActorV.Unlock
 	END Receive;
 
 	(* --- виды ------------------------------------------------------------------------- *)
 
-	PROCEDURE RegisterKind* (IN name: ARRAY OF CHAR; IN sample: State; IN temp: Temp; store: Store; OUT k: Kind; OUT res: INTEGER);
+	PROCEDURE RegisterKindX (IN name: ARRAY OF CHAR; IN sample: State; IN temp: Temp; store: Store; OUT k: Kind; OUT res: INTEGER);
 	(** Новый вид виртуальных акторов. name — имя вида в хранилище (ключи
 		разных видов не пересекаются); sample — тип сохраняемой части, temp —
 		временной (NoTemp — нет); store — хранилище снимков, NIL — вид без
@@ -1156,24 +1158,42 @@ MODULE ActorVGrain;
 		END;
 		byV[k.vk.id] := k;
 		res := ok
+	END RegisterKindX;
+
+	PROCEDURE RegisterKind* (IN name: ARRAY OF CHAR; IN sample: State; IN temp: Temp; store: Store; OUT k: Kind; OUT res: INTEGER);
+	(** Как RegisterKindX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; RegisterKindX(name, sample, temp, store, k, res); ActorV.Unlock
 	END RegisterKind;
 
-	PROCEDURE SetIdle* (k: Kind; ticks: INTEGER);
+	PROCEDURE SetIdleX (k: Kind; ticks: INTEGER);
 	(** Актор без писем ticks проходов Tick выгружается; 0 — никогда.
 		Пред: k # NIL — 20; ticks >= 0 — 21. *)
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT(ticks >= 0, 21);
 		k.idle := ticks
+	END SetIdleX;
+
+	PROCEDURE SetIdle* (k: Kind; ticks: INTEGER);
+	(** Как SetIdleX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetIdleX(k, ticks); ActorV.Unlock
 	END SetIdle;
 
-	PROCEDURE SetVersion* (k: Kind; version: INTEGER);
+	PROCEDURE SetVersionX (k: Kind; version: INTEGER);
 	(** Версия снимков, которые пишет вид. Пред: k # NIL — 20; 0 <= version <= 255 — 21. *)
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT((version >= 0) & (version <= 255), 21);
 		k.version := version
+	END SetVersionX;
+
+	PROCEDURE SetVersion* (k: Kind; version: INTEGER);
+	(** Как SetVersionX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetVersionX(k, version); ActorV.Unlock
 	END SetVersion;
 
-	PROCEDURE AddConverter* (k: Kind; version: INTEGER; IN old: State; c: Converter; OUT res: INTEGER);
+	PROCEDURE AddConverterX (k: Kind; version: INTEGER; IN old: State; c: Converter; OUT res: INTEGER);
 	(** Перевод снимков версии version (тип old) в текущую.
 		Пред: k # NIL — 20; c # NIL — 21.
 		Пост: res = ok, badVersion, hasPointers или notPortable (тип old). *)
@@ -1191,6 +1211,12 @@ MODULE ActorVGrain;
 		END;
 		IF LEN(buf) < snapHead + t.size THEN NEW(nb, snapHead + t.size); buf := nb END;
 		res := ok
+	END AddConverterX;
+
+	PROCEDURE AddConverter* (k: Kind; version: INTEGER; IN old: State; c: Converter; OUT res: INTEGER);
+	(** Как AddConverterX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; AddConverterX(k, version, old, c, res); ActorV.Unlock
 	END AddConverter;
 
 	PROCEDURE Failures* (k: Kind): LONGINT;
@@ -1256,7 +1282,7 @@ MODULE ActorVGrain;
 		RETURN Activate(k, key, r)
 	END Locate;
 
-	PROCEDURE Tell* (IN to: Id; IN m: ActorV.Msg): BOOLEAN;
+	PROCEDURE TellX (IN to: Id; IN m: ActorV.Msg): BOOLEAN;
 	(** Письмо виртуальному актору; не поднят — поднимается (ячейка и
 		снимок), письмо приходит после Started.
 		Пред: to — адрес зарегистрированного вида — 20.
@@ -1270,9 +1296,17 @@ MODULE ActorVGrain;
 		IF ~Locate(k, to.key, r) THEN RETURN FALSE END;
 		IF ~ActorV.Tell(r, m) THEN lastRes := refused; RETURN FALSE END;
 		RETURN TRUE
+	END TellX;
+
+	PROCEDURE Tell* (IN to: Id; IN m: ActorV.Msg): BOOLEAN;
+	(** Как TellX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := TellX(to, m); ActorV.Unlock;
+		RETURN res0
 	END Tell;
 
-	PROCEDURE Request* (IN to: Id; IN m: ActorV.Msg; timeoutMs: INTEGER; OUT rid: INTEGER): BOOLEAN;
+	PROCEDURE RequestX (IN to: Id; IN m: ActorV.Msg; timeoutMs: INTEGER; OUT rid: INTEGER): BOOLEAN;
 	(** Запрос без ожидания из обработчика (ActorV.Request) виртуальному
 		актору: ответ (ActorV.Reply) придёт письмом с RequestId = rid, нет
 		ответа за timeoutMs — ActorV.Timeout(rid).
@@ -1293,9 +1327,17 @@ MODULE ActorVGrain;
 			IF until > sd.until THEN sd.until := until END
 		END;
 		RETURN TRUE
+	END RequestX;
+
+	PROCEDURE Request* (IN to: Id; IN m: ActorV.Msg; timeoutMs: INTEGER; OUT rid: INTEGER): BOOLEAN;
+	(** Как RequestX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := RequestX(to, m, timeoutMs, rid); ActorV.Unlock;
+		RETURN res0
 	END Request;
 
-	PROCEDURE Active* (IN id: Id): BOOLEAN;
+	PROCEDURE ActiveX (IN id: Id): BOOLEAN;
 	(** Пост: актор поднят (ячейка жива). *)
 		VAR k: Kind; p: INTEGER; e: TE; r: ActorV.Ref;
 	BEGIN
@@ -1303,9 +1345,17 @@ MODULE ActorVGrain;
 		IF (k = NIL) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
 		e := TAt(k, p); EntryRef(k, p, r);
 		RETURN ActorV.Alive(r)
+	END ActiveX;
+
+	PROCEDURE Active* (IN id: Id): BOOLEAN;
+	(** Как ActiveX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := ActiveX(id); ActorV.Unlock;
+		RETURN res0
 	END Active;
 
-	PROCEDURE With* (IN id: Id; VAR v: ActorV.Visitor): BOOLEAN;
+	PROCEDURE WithX (IN id: Id; VAR v: ActorV.Visitor): BOOLEAN;
 	(** v.Do получает состояние поднятого актора id без подъёма.
 		Пост: TRUE — Do вызван. *)
 		VAR k: Kind; p: INTEGER; e: TE; r: ActorV.Ref;
@@ -1314,6 +1364,14 @@ MODULE ActorVGrain;
 		IF (k = NIL) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
 		e := TAt(k, p); EntryRef(k, p, r);
 		RETURN ActorV.Alive(r) & ActorV.With(r, v)
+	END WithX;
+
+	PROCEDURE With* (IN id: Id; VAR v: ActorV.Visitor): BOOLEAN;
+	(** Как WithX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := WithX(id, v); ActorV.Unlock;
+		RETURN res0
 	END With;
 
 	(* --- выгрузка ---------------------------------------------------------------------- *)
@@ -1332,7 +1390,7 @@ MODULE ActorVGrain;
 		RETURN TRUE
 	END PassivateAt;
 
-	PROCEDURE Passivate* (IN id: Id): BOOLEAN;
+	PROCEDURE PassivateX (IN id: Id): BOOLEAN;
 	(** Выгрузка: снимок (вид с хранилищем) и остановка ячейки; письма,
 		пришедшие после, поднимут актора снова. Из обработчика самого актора
 		(Passivate(self)) — откладывается: после разбора текущего письма, когда
@@ -1349,9 +1407,17 @@ MODULE ActorVGrain;
 			RETURN TRUE
 		END;
 		RETURN PassivateAt(k, p)
+	END PassivateX;
+
+	PROCEDURE Passivate* (IN id: Id): BOOLEAN;
+	(** Как PassivateX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := PassivateX(id); ActorV.Unlock;
+		RETURN res0
 	END Passivate;
 
-	PROCEDURE Tick* (k: Kind; max: INTEGER): INTEGER;
+	PROCEDURE TickX (k: Kind; max: INTEGER): INTEGER;
 	(** Проход выгрузки: просматривает до max ячеек вида (max < 0 — до
 		конца прохода) и выгружает акторов без писем в ящике, не получавших
 		писем idle проходов. Проход начинается с ячейки 0 и прибавляет к
@@ -1382,9 +1448,17 @@ MODULE ActorVGrain;
 		END;
 		IF i >= hi THEN k.cursor := 0 ELSE k.cursor := i END;
 		RETURN n
+	END TickX;
+
+	PROCEDURE Tick* (k: Kind; max: INTEGER): INTEGER;
+	(** Как TickX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := TickX(k, max); ActorV.Unlock;
+		RETURN res0
 	END Tick;
 
-	PROCEDURE SaveAll* (k: Kind): INTEGER;
+	PROCEDURE SaveAllX (k: Kind): INTEGER;
 	(** Снимки всех поднятых акторов вида (перед остановкой процесса).
 		Пред: k # NIL — 20. Пост: сколько записано. *)
 		VAR p, n: INTEGER; e: TE; r: ActorV.Ref;
@@ -1396,47 +1470,87 @@ MODULE ActorVGrain;
 			IF e.gen # 0 THEN EntryRef(k, p, r); IF ActorV.Alive(r) & Save(k, e.key, r) THEN INC(n) END END
 		END;
 		RETURN n
+	END SaveAllX;
+
+	PROCEDURE SaveAll* (k: Kind): INTEGER;
+	(** Как SaveAllX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := SaveAllX(k); ActorV.Unlock;
+		RETURN res0
 	END SaveAll;
 
 	(* --- журнал пачками ---------------------------------------------------------------- *)
 
-	PROCEDURE SetLog* (l: Log);
+	PROCEDURE SetLogX (l: Log);
 	(** Журнал узла для всех видов с хранилищем; NIL — без журнала (снимок
 		только при выгрузке). Несброшенная пачка прежнего журнала пишется в него. *)
 		VAR okf: BOOLEAN;
 	BEGIN
 		okf := FlushLog(); log := l
+	END SetLogX;
+
+	PROCEDURE SetLog* (l: Log);
+	(** Как SetLogX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetLogX(l); ActorV.Unlock
 	END SetLog;
 
-	PROCEDURE SetJournal* (k: Kind; on: BOOLEAN);
+	PROCEDURE SetJournalX (k: Kind; on: BOOLEAN);
 	(** Вид с хранилищем: on = FALSE — в журнал не пишет, снимок только при
 		выгрузке (как без SetLog). По умолчанию TRUE. Пред: k # NIL — 20. *)
 	BEGIN
 		ASSERT(k # NIL, 20);
 		k.noJournal := ~on
+	END SetJournalX;
+
+	PROCEDURE SetJournal* (k: Kind; on: BOOLEAN);
+	(** Как SetJournalX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetJournalX(k, on); ActorV.Unlock
 	END SetJournal;
 
-	PROCEDURE SetSnapEvery* (k: Kind; n: INTEGER);
+	PROCEDURE SetSnapEveryX (k: Kind; n: INTEGER);
 	(** Журнальный вид: снимок актора на Flush после n его писем (журнал
 		короче, подъём быстрее); 0 — снимок только при выгрузке и Checkpoint.
 		Пред: k # NIL — 20; n >= 0 — 21. *)
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT(n >= 0, 21);
 		k.snapEvery := n
+	END SetSnapEveryX;
+
+	PROCEDURE SetSnapEvery* (k: Kind; n: INTEGER);
+	(** Как SetSnapEveryX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetSnapEveryX(k, n); ActorV.Unlock
 	END SetSnapEvery;
 
-	PROCEDURE SetBatchLimit* (bytes: INTEGER);
+	PROCEDURE SetBatchLimitX (bytes: INTEGER);
 	(** Пачка, выросшая больше bytes, пишется сразу, не дожидаясь Flush.
 		Пред: bytes >= 4096 — 20. *)
 	BEGIN
 		ASSERT(bytes >= 4096, 20);
 		batchLimit := bytes
+	END SetBatchLimitX;
+
+	PROCEDURE SetBatchLimit* (bytes: INTEGER);
+	(** Как SetBatchLimitX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetBatchLimitX(bytes); ActorV.Unlock
 	END SetBatchLimit;
 
-	PROCEDURE Pending* (): INTEGER;
+	PROCEDURE PendingX (): INTEGER;
 	(** Пост: писем в несброшенной пачке. *)
 	BEGIN
 		RETURN bcount
+	END PendingX;
+
+	PROCEDURE Pending* (): INTEGER;
+	(** Как PendingX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := PendingX(); ActorV.Unlock;
+		RETURN res0
 	END Pending;
 
 	PROCEDURE Replaying* (): BOOLEAN;
@@ -1447,7 +1561,7 @@ MODULE ActorVGrain;
 		RETURN replaying OR ActorV.Replaying()
 	END Replaying;
 
-	PROCEDURE Flush* (): BOOLEAN;
+	PROCEDURE FlushX (): BOOLEAN;
 	(** Конец прохода: пачка — одной записью журнала (стойкой), затем снимки
 		актором, которым пора (SetSnapEvery), и отложенные выгрузки
 		(Passivate(self)) — с номером этой записи. Звать после ActorV.Run.
@@ -1478,6 +1592,14 @@ MODULE ActorVGrain;
 		END;
 		nDue := 0;
 		RETURN okf
+	END FlushX;
+
+	PROCEDURE Flush* (): BOOLEAN;
+	(** Как FlushX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := FlushX(); ActorV.Unlock;
+		RETURN res0
 	END Flush;
 
 	PROCEDURE FindKind (IN name: ARRAY OF CHAR): Kind;
@@ -1555,7 +1677,7 @@ MODULE ActorVGrain;
 		END;
 		IF ~r.tail THEN
 			IF seq > lastSeq THEN lastSeq := seq END;
-			cnt := ActorV.Run(-1)
+			cnt := ActorV.Drain()
 		END;
 		RETURN TRUE
 	END Batch;
@@ -1577,7 +1699,7 @@ MODULE ActorVGrain;
 		END
 	END ReplayTail;
 
-	PROCEDURE ReadPending* (r: LogReader): BOOLEAN;
+	PROCEDURE ReadPendingX (r: LogReader): BOOLEAN;
 	(** Несброшенная пачка (письма, разобранные после последнего Flush) —
 		приёмнику r одной записью с номером lastSeq + 1, в формате записи
 		журнала; пустая пачка — r не зовётся. Нужна тому, кто читает журнал
@@ -1591,9 +1713,17 @@ MODULE ActorVGrain;
 			go := r.Batch(lastSeq + 1, bb^, bn)
 		END;
 		RETURN TRUE
+	END ReadPendingX;
+
+	PROCEDURE ReadPending* (r: LogReader): BOOLEAN;
+	(** Как ReadPendingX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := ReadPendingX(r); ActorV.Unlock;
+		RETURN res0
 	END ReadPending;
 
-	PROCEDURE Recover* (OUT res: INTEGER);
+	PROCEDURE RecoverX (OUT res: INTEGER);
 	(** Подъём после падения процесса: записи журнала по порядку; письмо
 		ключа из записи новее его снимка снова кладётся в ящик (актор
 		поднимается из снимка), остальные пропускаются; после каждой записи
@@ -1606,9 +1736,15 @@ MODULE ActorVGrain;
 		replaying := TRUE;
 		IF log.Read(replayer) THEN res := ok ELSE res := logFailed; lastRes := logFailed END;
 		replaying := FALSE
+	END RecoverX;
+
+	PROCEDURE Recover* (OUT res: INTEGER);
+	(** Как RecoverX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; RecoverX(res); ActorV.Unlock
 	END Recover;
 
-	PROCEDURE Checkpoint* (): BOOLEAN;
+	PROCEDURE CheckpointX (): BOOLEAN;
 	(** Flush, снимки всех поднятых акторов журнальных видов, Sync и
 		Compact их хранилищ (Compact решает сам, есть ли что убирать), затем Trim журнала до последней записи: подъём больше не
 		читает старых записей. Пред: не из обработчика — 20.
@@ -1628,9 +1764,17 @@ MODULE ActorVGrain;
 			END
 		END;
 		RETURN log.Trim(lastSeq)
+	END CheckpointX;
+
+	PROCEDURE Checkpoint* (): BOOLEAN;
+	(** Как CheckpointX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := CheckpointX(); ActorV.Unlock;
+		RETURN res0
 	END Checkpoint;
 
-	PROCEDURE Abandon*;
+	PROCEDURE AbandonX;
 	(** Как после падения процесса, без снимков: несброшенная пачка и
 		отложенные снимки теряются, поднятые акторы журнальных видов
 		останавливаются и забываются. Для проверки подъёма (Recover).
@@ -1653,17 +1797,29 @@ MODULE ActorVGrain;
 				END
 			END
 		END;
-		cnt := ActorV.Run(-1)
+		cnt := ActorV.Drain()
+	END AbandonX;
+
+	PROCEDURE Abandon* ;
+	(** Как AbandonX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; AbandonX(); ActorV.Unlock
 	END Abandon;
 
 	(* --- сеть: маршрутизатор, виды по имени, переезд (шаг 5, ADR 0049) ------------- *)
 
-	PROCEDURE SetRouter* (r: Router);
+	PROCEDURE SetRouterX (r: Router);
 	(** Маршрутизатор узла кластера; NIL — один узел (все ключи здесь).
 		Tell чужому ключу уходит r.Forward; Request и Ask чужому ключу —
 		отказ remote. Проигрыш журнала (Recover) маршрутизатор не спрашивает. *)
 	BEGIN
 		router := r
+	END SetRouterX;
+
+	PROCEDURE SetRouter* (r: Router);
+	(** Как SetRouterX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetRouterX(r); ActorV.Unlock
 	END SetRouter;
 
 	PROCEDURE Local* (IN id: Id): BOOLEAN;
@@ -1707,7 +1863,7 @@ MODULE ActorVGrain;
 		RETURN ActorV.Layout(k.typ)
 	END StateLayout;
 
-	PROCEDURE NextActive* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	PROCEDURE NextActiveX (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
 	(** Обход поднятых ключей вида (начать с pos = 0). Пока идёт обход,
 		подъём и выгрузка его ломают: ключи сначала собирают, потом
 		переносят. Пред: k # NIL — 20. *)
@@ -1720,9 +1876,17 @@ MODULE ActorVGrain;
 			IF e.gen # 0 THEN key := e.key; RETURN TRUE END
 		END;
 		RETURN FALSE
+	END NextActiveX;
+
+	PROCEDURE NextActive* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Как NextActiveX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := NextActiveX(k, pos, key); ActorV.Unlock;
+		RETURN res0
 	END NextActive;
 
-	PROCEDURE NextStored* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	PROCEDURE NextStoredX (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
 	(** Обход ключей вида со снимком в хранилище (Store.Next); вид без
 		хранилища — FALSE. Пред: k # NIL — 20. *)
 	BEGIN
@@ -1730,9 +1894,17 @@ MODULE ActorVGrain;
 		key := 0;
 		IF k.store = NIL THEN RETURN FALSE END;
 		RETURN k.store.Next(k.kindNo, pos, key)
+	END NextStoredX;
+
+	PROCEDURE NextStored* (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Как NextStoredX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := NextStoredX(k, pos, key); ActorV.Unlock;
+		RETURN res0
 	END NextStored;
 
-	PROCEDURE TakeOut* (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
+	PROCEDURE TakeOutX (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
 	(** Переезд: ключ уходит с узла. Поднятый актор выгружается (снимок,
 		журнальный вид — после пачки), байты снимка (без заголовка)
 		копируются в b, запись хранилища удаляется.
@@ -1755,9 +1927,17 @@ MODULE ActorVGrain;
 		len := size;
 		IF ~(mutKeepMoved IN mutations) THEN k.store.Delete(k.kindNo, key) END;
 		RETURN TRUE
+	END TakeOutX;
+
+	PROCEDURE TakeOut* (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
+	(** Как TakeOutX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := TakeOutX(k, key, b, len, version); ActorV.Unlock;
+		RETURN res0
 	END TakeOut;
 
-	PROCEDURE PutIn* (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
+	PROCEDURE PutInX (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
 	(** Переезд: снимок ключа, пришедший с другого узла, — в хранилище;
 		следующее письмо поднимет актора из него. Номер записи журнала в
 		заголовке — последний стойкий (lastSeq): прежние записи этого ключа в
@@ -1776,6 +1956,14 @@ MODULE ActorVGrain;
 		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(buf[snapHead]), len) END;
 		IF ~k.store.Put(k.kindNo, key, buf^, snapHead + len) THEN lastRes := storeFailed; RETURN FALSE END;
 		RETURN TRUE
+	END PutInX;
+
+	PROCEDURE PutIn* (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
+	(** Как PutInX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := PutInX(k, key, b, len, version); ActorV.Unlock;
+		RETURN res0
 	END PutIn;
 
 	(* --- After: таймер виртуальному актору (переживает выгрузку) -------------------- *)
@@ -1788,15 +1976,17 @@ MODULE ActorVGrain;
 	PROCEDURE (VAR s: Relay) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR a: S.ADDRESS; t: Kernel.Type;
 	BEGIN
+		ActorV.Lock;
 		WITH m: Envelope DO
 			a := 0; S.GET(S.ADR(m.typ), a); t := S.VAL(Kernel.Type, a);
 			Zero(escr, t.size); IF m.len > 0 THEN S.MOVE(S.ADR(m.buf[0]), escr, m.len) END;
 			IF Tell(m.to, S.THISRECORD(escr, a)) THEN INC(timerLetters) ELSE INC(timerLost) END
 		ELSE
-		END
+		END;
+		ActorV.Unlock
 	END Receive;
 
-	PROCEDURE After* (IN to: Id; ms: INTEGER; IN m: ActorV.Msg; OUT tid: INTEGER): BOOLEAN;
+	PROCEDURE AfterX (IN to: Id; ms: INTEGER; IN m: ActorV.Msg; OUT tid: INTEGER): BOOLEAN;
 	(** Через ms мс копия m придёт виртуальному актору to обычным письмом
 		(Tell): выгруженный к сроку актор поднимается, а не теряет письмо.
 		Таймер живёт в памяти процесса (ActorV.After местному посреднику с
@@ -1825,6 +2015,14 @@ MODULE ActorVGrain;
 		END;
 		IF ~ActorV.After(relay, ms, env, tid) THEN lastRes := refused; RETURN FALSE END;
 		RETURN TRUE
+	END AfterX;
+
+	PROCEDURE After* (IN to: Id; ms: INTEGER; IN m: ActorV.Msg; OUT tid: INTEGER): BOOLEAN;
+	(** Как AfterX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := AfterX(to, ms, m, tid); ActorV.Unlock;
+		RETURN res0
 	END After;
 
 	(* --- Ask: ожидание ответа вне Run ------------------------------------------------- *)
@@ -1833,6 +2031,7 @@ MODULE ActorVGrain;
 		VAR t: Kernel.Type; id: INTEGER;
 	BEGIN
 		IF m IS ActorV.Started THEN RETURN END;
+		ActorV.Lock;
 		IF s.phase = 1 THEN
 			IF ActorV.Request(s.to, m, s.ms, id) THEN s.id := id; s.phase := 2 ELSE s.phase := 3 END
 		ELSIF s.phase = 2 THEN
@@ -1844,7 +2043,8 @@ MODULE ActorVGrain;
 					S.MOVE(S.ADR(m), S.ADR(s.buf), t.size); s.phase := 3
 				END
 			END
-		END
+		END;
+		ActorV.Unlock
 	END Receive;
 
 	PROCEDURE (VAR v: AskSet) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
@@ -1860,7 +2060,7 @@ MODULE ActorVGrain;
 		END
 	END Do;
 
-	PROCEDURE Ask* (IN to: Id; IN q: ActorV.Msg; timeoutMs: INTEGER; VAR answer: ActorV.Msg): BOOLEAN;
+	PROCEDURE AskX (IN to: Id; IN q: ActorV.Msg; timeoutMs: INTEGER; VAR answer: ActorV.Msg): BOOLEAN;
 	(** Вопрос с ожиданием — только вне Run (из программы, команды, теста):
 		q уходит запросом, Ask разбирает письма (ActorV.Run), пока не придёт
 		ответ или тайм-аут. Ответ копируется в answer, если тип тот же.
@@ -1883,13 +2083,21 @@ MODULE ActorVGrain;
 		ok := ActorV.With(asker, set);
 		IF ~ActorV.Tell(asker, q) THEN lastRes := refused; RETURN FALSE END;
 		get.dst := 0;
-		REPEAT n := ActorV.Run(-1); get.phase := 0; ok := ActorV.With(asker, get) UNTIL ~ok OR (get.phase = 3);
+		REPEAT n := ActorV.Drain(); get.phase := 0; ok := ActorV.With(asker, get) UNTIL ~ok OR (get.phase = 3);
 		IF ~ok THEN lastRes := refused; RETURN FALSE END;
 		IF get.timedOut # 0 THEN lastRes := askTimeout; RETURN FALSE END;
 		IF get.typ = 0 THEN lastRes := refused; RETURN FALSE END;
 		IF get.typ # S.VAL(S.ADDRESS, Kernel.TypeOf(answer)) THEN lastRes := wrongAnswer; RETURN FALSE END;
 		get.dst := S.ADR(answer); ok := ActorV.With(asker, get);
 		RETURN TRUE
+	END AskX;
+
+	PROCEDURE Ask* (IN to: Id; IN q: ActorV.Msg; timeoutMs: INTEGER; VAR answer: ActorV.Msg): BOOLEAN;
+	(** Как AskX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := AskX(to, q, timeoutMs, answer); ActorV.Unlock;
+		RETURN res0
 	END Ask;
 
 	PROCEDURE Init;

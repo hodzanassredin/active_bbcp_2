@@ -98,6 +98,8 @@ Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVNet Act
 Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
 # Многонитевой исполнитель ActorV (ADR 0079): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
 Actor_devVPar|proc|900|ActorV Actor_devStress||active
+# Зёрна ActorVGrain, напоминания и ActorV.Replay на нитях под грубым замком ActorV.Lock (ADR 0079): суммы, выгрузка и подъём серией, After, Ask, проигрыш и трап в нём.
+Actor_devVGrainPar|proc|900|ActorV ActorVGrain Actor_devStress||active
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
