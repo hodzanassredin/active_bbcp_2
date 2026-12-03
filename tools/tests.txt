@@ -120,11 +120,11 @@ Raft_devJournal|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec Act
 # Стойкие акторы на RaftJournal под ActorSim по зёрнам: запись с ответом позже, сбои, два воплощения, мутации.
 Raft_devPersist|proc|900|ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim RaftCore RaftSm RaftStorage RaftNode RaftJournal||active
 # Хранилище Kv: страницы, дерево против эталона, обрыв питания в каждой точке фиксации.
-Kv_devBasic|proc|300|KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devTree|proc|600|KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devCrash|proc|900|KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devTasks|proc|300|KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devBench|proc slow|300|KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devBasic|proc|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devTree|proc|600|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devCrash|proc|900|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devTasks|proc|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devBench|proc slow|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
 # Ожидания библиотеки: Once, встреча, буфер, ящик, выбор, отсутствие выделений.
 Async_devChannels|proc|300|AsyncSelect AsyncChan AsyncOnce||active
 # События первого класса: базовые, комбинаторы, nack, отмена, случайные деревья.

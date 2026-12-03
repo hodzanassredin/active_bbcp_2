@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) — готовы и проверены под wine 9.0; Kv, Obx, Gl3d, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) и Kv — готовы и проверены под wine 9.0; Obx, Gl3d, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -65,6 +65,10 @@ Windows-сервер под нагрузкой не нужен, делаем п�
 5. **`WebClient`, `WebTls`, `Ws*` — сделаны** (04.12.2026): правок кода не понадобилось (`AsyncIO`, `Tasks`, `Poller`, `CommStreams` платформенно-независимы). Под wine зелёные `Web_devClient` 10, `Web_devWs` 9, `Web_devWsServer` 11, `Web_devWsClient` 6, `Web_devWsTls` 3 (TLS 1.3 поверх `CommTCP__Win`), `Web_devWsActor` 1; `tools/test-win64.sh --kernel active` — 27 из 27.
 
 Ловушка имени файла: модуль `WinSock` лежал в `Win/Mod64Active/WinSock.cp`, а компилятор ищет исходник импортируемого модуля по имени без префикса подсистемы (`Sock.cp`). `WinConsole` теперь импортирует `WinSock`, а сборка `CompileSubs` берёт `Console` раньше его, поэтому «sourcefile for WinSock not found». Файл переименован в `Sock.cp` (как `Native.cp` и `BCrypt.cp`). Модуль подсистемы `System` (`Poller`), который импортирует `WinConsole`, собирается в начале (`PRE` в `tools/test-win64.sh`).
+
+## Kv на Windows (04.12.2026)
+
+`KvLin` (`Kv/ModActive/Lin.cp`) переписан на файлы `ActorVOs` (`FOpen`, `FReadAt`, `FWriteAt`, `FLength`, `FSync`, `FClose`, `FRemove`) по образцу `ActorVJournal`: `libc` в нём больше нет, платформу даёт делегат. Поведение на Linux прежнее (права 0600, `fsync`); имя модуля историческое. Под wine 9.0 зелёные `Kv_devBasic` 12, `Kv_devTree` 7, `Kv_devCrash` 2, `Kv_devTasks` 5. Тесты пишут в `/tmp/kv-test.db`: под wine это `Z:\tmp`, на настоящей Windows каталога `\tmp` может не быть (не проверено).
 
 ## Последний шаг переноса: оценка дублирования платформенных прослоек (решение владельца 03.12.2026)
 
