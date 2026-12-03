@@ -44,7 +44,7 @@ MODULE ActorVNet;
 	Провод — абстрактный Wire (ActorVNetTcp — TCP); доставка «не более
 	одного раза». Request и Ask между узлами не сделаны (ActorVGrain.remote). *)
 
-	IMPORT S := SYSTEM, Kernel, Libc := LinLibc, ActorCore, ActorV, ActorVGrain, ActorVRemind, ActorHash, ActorGrain;
+	IMPORT S := SYSTEM, Kernel, Os := ActorVOs, ActorCore, ActorV, ActorVGrain, ActorVRemind, ActorHash, ActorGrain;
 
 	CONST
 		maxNodes* = 32;
@@ -643,8 +643,8 @@ MODULE ActorVNet;
 	BEGIN
 		n := 0; me := 0;
 		FOR i := 0 TO buckets - 1 DO owner[i] := 0 END;
-		rscr := Libc.mmap(0, ActorV.maxMsg + 4096, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		ASSERT(rscr # Libc.MAP_FAILED, 100);
+		rscr := Os.hook.Map(ActorV.maxMsg + 4096);
+		ASSERT(rscr # 0, 100);
 		NEW(snap, 1000000H); NEW(rbuf, ActorVRemind.maxPerActor * 24); NEW(keys, 1024);
 		msgBase := Kernel.TypeOf(startedSample).base[0]
 	END Init;
