@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Команды gdb для отладки BlackBox (amd64): карта модулей, адрес -> Модуль.Процедура:строка, стек по цепочке rbp,
+"""Команды gdb для отладки BlackBox (amd64, i386): карта модулей, адрес -> Модуль.Процедура:строка, стек по цепочке rbp,
 нити, номер трапа. Руководство — docs/debugging-gdb.md.
 
 Подключение (в gdb):   source tools/gdb/bb.py        (или в ~/.gdbinit; путь к репозиторию — BB_ROOT)
@@ -14,17 +14,31 @@
 
 Модули BB грузятся из .ocf в mmap-арену; у исполняемого файла нет их символов — gdb сам видит только ядро-загрузчик
 и libc. Всё, что про модули, читает этот скрипт из памяти процесса так же, как Kernel.GetRefFrame.
-Раскладка записи Module, смещения: см. DevModMap.Print (layout=…); ниже — значения сборки amd64.
+Раскладка записи Module, смещения: см. DevModMap.Print (layout=…); ниже — таблицы amd64 и i386 (по архитектуре процесса).
 """
 import gdb
 import os
 import re
 
 # Раскладка Kernel.Module на amd64 (DevModMap.Print -> layout). Менять только вместе с Kernel.cp.
-OFF_NEXT, OFF_REFCNT, OFF_CSIZE, OFF_DSIZE = 0, 12, 64, 68
-OFF_CODE, OFF_DATA, OFF_REFS, OFF_NAME = 80, 88, 96, 152
+# Две таблицы: amd64 и i386 (DevModMap.Print -> layout, снято с настоящих сборок 03.12.2026).
+LAYOUTS = {
+    8: dict(refcnt=12, csize=64, dsize=68, code=80, data=88, refs=96, name=152, next=0,
+            reg="rbp", lo=0x400000, hi=0x1000000, maxptr=0x7f0000000000, desc=8),
+    4: dict(refcnt=8, csize=52, dsize=56, code=64, data=68, refs=72, name=100, next=0,
+            reg="ebp", lo=0x08000000, hi=0x09000000, maxptr=0xFFFFFFFF, desc=4),
+}
+PS = 8
+L = LAYOUTS[8]
 
 _state = {"modlist": None, "mods": []}
+
+
+def _setup():
+    """Выбрать таблицу по архитектуре процесса или core: i386 (указатель 4) или amd64 (8)."""
+    global PS, L
+    PS = 4 if gdb.selected_inferior().architecture().name() == "i386" else 8
+    L = LAYOUTS[PS]
 
 
 def _mem(addr, n):
@@ -32,7 +46,8 @@ def _mem(addr, n):
 
 
 def _u64(addr):
-    return int.from_bytes(_mem(addr, 8), "little")
+    """Указатель/адрес размером с слово процесса (4 или 8 байт), без знака."""
+    return int.from_bytes(_mem(addr, PS), "little")
 
 
 def _i32(addr):
@@ -56,16 +71,16 @@ def _read_chain(head):
             return None
         seen.add(rec)
         try:
-            name = _cstr(rec + OFF_NAME, 48)
+            name = _cstr(rec + L['name'], 48)
             if not _is_ident(name):
                 return None
             mods.append({
                 "rec": rec, "name": name,
-                "refcnt": _i32(rec + OFF_REFCNT),
-                "csize": _i32(rec + OFF_CSIZE), "dsize": _i32(rec + OFF_DSIZE),
-                "code": _u64(rec + OFF_CODE), "data": _u64(rec + OFF_DATA), "refs": _u64(rec + OFF_REFS),
+                "refcnt": _i32(rec + L['refcnt']),
+                "csize": _i32(rec + L['csize']), "dsize": _i32(rec + L['dsize']),
+                "code": _u64(rec + L['code']), "data": _u64(rec + L['data']), "refs": _u64(rec + L['refs']),
             })
-            rec = _u64(rec + OFF_NEXT)
+            rec = _u64(rec + L['next'])
         except gdb.MemoryError:
             return None
     return mods
@@ -75,27 +90,31 @@ def _writable_ranges():
     """Где искать Kernel.modList: ядро — статический не-PIE файл, его .data/.bss лежат в самом низу адресного
     пространства (0x400000 и выше). В core-файле анонимных отображений info proc mappings не показывает,
     поэтому просто перебираем страницы от 0x400000 до 0x1000000, нечитаемые пропуская."""
-    return [(0x400000, 0x1000000)]
+    return [(L['lo'], L['hi'])]
 
 
 def _find_modlist():
+    """Адрес Kernel.modList: слово ядра, от которого цепочка next самая длинная и содержит Kernel (указатели на
+    середину цепочки тоже подходят по виду, но их цепочки короче)."""
+    best, best_n = None, 0
     for lo, hi in _writable_ranges():
         for base in range(lo, hi, 4096):
             try:
                 page = _mem(base, min(4096, hi - base))
             except gdb.MemoryError:
                 continue
-            for i in range(0, len(page) - 7, 8):
-                p = int.from_bytes(page[i:i + 8], "little")
-                if p < 0x1000000 or p > 0x7f0000000000 or p % 8:
+            for i in range(0, len(page) - PS + 1, PS):
+                p = int.from_bytes(page[i:i + PS], "little")
+                if p < 0x1000000 or p > L['maxptr'] or p % 4:
                     continue
                 chain = _read_chain(p)
-                if chain and len(chain) >= 3 and chain[-1]["name"] == "Kernel":
-                    return base + i
-    return None
+                if chain and len(chain) > best_n and any(m["name"] == "Kernel" for m in chain):
+                    best, best_n = base + i, len(chain)
+    return best
 
 
 def load(addr=None):
+    _setup()
     if addr is None:
         addr = _state["modlist"] or _find_modlist()
         if addr is None:
@@ -175,7 +194,7 @@ def _procs(m):
             r.ch()
             f = r.ch()
             if f == 0x10:
-                r.addr += 8  # amd64: указатель на дескриптор типа (в 32-разрядном ядре 4)
+                r.addr += L['desc']  # слот дескриптора типа: amd64 8 байт, i386 4
             r.num()
             r.name()
             ch = r.peek()
@@ -205,7 +224,7 @@ def _source_pos(m, code_pos):
             r.ch()
             f = r.ch()
             if f == 0x10:
-                r.addr += 8  # amd64: указатель на дескриптор типа (в 32-разрядном ядре 4)
+                r.addr += L['desc']  # слот дескриптора типа: amd64 8 байт, i386 4
             r.num()
             r.name()
             ch = r.peek()
@@ -248,7 +267,7 @@ def _source_file(modname):
                     return p
     # модули без префикса подсистемы (Kernel, Meta, Dialog, ... — подсистема System/Lin): Mod64 раньше Mod
     for sub in ("System", "Lin"):
-        for d in ("Mod64", "Mod"):
+        for d in (("Mod64", "Mod") if PS == 8 else ("Mod", "Mod64")):
             p = os.path.join(root, sub, d, modname + ".cp")
             if os.path.isfile(p):
                 return p
@@ -292,6 +311,7 @@ def locate(pc):
 
 
 def _eval_addr(arg):
+    _setup()
     v = gdb.parse_and_eval(arg)
     return int(v.cast(gdb.lookup_type("unsigned long")))
 
@@ -311,10 +331,10 @@ def backtrace(pc, fp, limit=64):
         where = locate(pc if first else pc - 1) or _gdb_symbol(pc)
         out.append("#%-2d 0x%016x %s" % (i, pc, where))
         first = False
-        if fp == 0 or fp % 4:  # кадры BB выровнены на 4, не на 8
+        if fp == 0 or fp % 4:  # кадры BB выровнены на 4, не на 8 (и на i386 тоже)
             break
         try:
-            nfp, npc = _u64(fp), _u64(fp + 8)
+            nfp, npc = _u64(fp), _u64(fp + PS)
         except gdb.MemoryError:
             break
         if npc == 0 or (nfp != 0 and nfp <= fp):
@@ -373,7 +393,7 @@ class _Bt(gdb.Command):
 
     def invoke(self, arg, from_tty):
         n = int(arg) if arg.strip() else 64
-        pc, fp = _eval_addr("$pc"), _eval_addr("$rbp")
+        pc, fp = _eval_addr("$pc"), _eval_addr("$" + L["reg"])
         for ln in backtrace(pc, fp, n):
             gdb.write(ln + "\n")
 
@@ -389,7 +409,7 @@ class _Threads(gdb.Command):
         try:
             for th in gdb.selected_inferior().threads():
                 th.switch()
-                pc, fp = _eval_addr("$pc"), _eval_addr("$rbp")
+                pc, fp = _eval_addr("$pc"), _eval_addr("$" + L["reg"])
                 gdb.write("нить %d (LWP %d) %s\n" % (th.num, th.ptid[1], th.name or ""))
                 for ln in backtrace(pc, fp, 8):
                     gdb.write("    " + ln + "\n")

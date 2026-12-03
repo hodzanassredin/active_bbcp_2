@@ -1,12 +1,19 @@
 #!/bin/sh
-# Проверка tools/gdb/bb.py на деле (amd64, ядро active): blackbox-console под gdb, остановка на трапе BB,
+# Проверка tools/gdb/bb.py на деле (ядро active; amd64 или, с --world 32, i386): blackbox-console под gdb, остановка на трапе BB,
 # имена процедур и строки исходника, нити исполнителя, core. Руководство — docs/debugging-gdb.md.
-#   tools/gdb-probe.sh          # exit 0 — все проверки прошли
+#   tools/gdb-probe.sh            # amd64; exit 0 — все проверки прошли
+#   tools/gdb-probe.sh --world 32 # i386 (build/BB32LIN-active; tools/build32.sh --kernel active)
 # Нужны gdb с Python и собранный tools/build64.sh --kernel active (модуль Actor_devGdbProbe).
 set -e
 BB_KERNEL=active
 export BB_KERNEL
 . "$(dirname "$0")/env.sh"
+if [ "${1:-}" = --world ] && [ "${2:-}" = 32 ]; then
+	INSTALL="${BB32INSTALL:-$BB32DIR}"; INTERP="$INSTALL/blackbox-console"
+	[ -f "$INSTALL/Actor_dev/Code/GdbProbe.ocf" ] || "$BB/tools/iso.sh" "$BB/tools/compile32.sh" Actor_devGdbProbe >/dev/null 2>&1 || true
+else
+	[ -f "$INSTALL/Actor_dev/Code/GdbProbe.ocf" ] || "$BB/tools/iso.sh" "$BB/tools/unit.sh" Actor_devGdbProbe --compile Actor_devGdbProbe >/dev/null 2>&1 || true
+fi
 command -v gdb >/dev/null || { echo "gdb-probe: нет gdb" >&2; exit 2; }
 [ -x "$INTERP" ] || { echo "gdb-probe: нет $INTERP — tools/build64.sh --kernel active" >&2; exit 2; }
 [ -f "$INSTALL/Actor_dev/Code/GdbProbe.ocf" ] ||

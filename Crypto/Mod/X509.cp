@@ -13,7 +13,7 @@ MODULE CryptoX509;
 		CryptoRSA, ASN1 := CryptoASN1, (*CONV FROM KernelLog*)
 		StdLog, AO := CryptoAosCompat, Hashes := CryptoHashes, PKCS1 := CryptoPKCS1,
 		EC := CryptoEC, ECDSA := CryptoECDSA, Ed25519 := CryptoEd25519, PSS := CryptoPSS,
-		U := CryptoUtils, Base64 := CryptoBase64;
+		U := CryptoUtils, Base64 := CryptoBase64, MLDSA := CryptoMLDSA;
 
 	CONST
 		Trace = FALSE;
@@ -25,10 +25,12 @@ MODULE CryptoX509;
 		KeyRsa* = 1;
 		KeyEc* = 2;
 		KeyEd25519* = 3;
+		KeyMlDsa* = 4;
 		SigRsaPkcs1* = 0;
 		SigEcdsa* = 1;
 		SigRsaPss* = 2;
 		SigEd25519* = 3;
+		SigMlDsa* = 4;
 
 		(* Коды ошибок проверки. *)
 		Ok* = 0;
@@ -60,6 +62,9 @@ MODULE CryptoX509;
 		OidPrime256v1 = "2A8648CE3D030107";
 		OidSecp384r1 = "2B81040022";
 		OidEd25519 = "2B6570";
+		OidMlDsa44 = "608648016503040311";	(* 2.16.840.1.101.3.4.3.17; 65 — ...12, 87 — ...13 (RFC 9881) *)
+		OidMlDsa65 = "608648016503040312";
+		OidMlDsa87 = "608648016503040313";
 		OidSha256Alg = "608648016503040201";
 		OidSha384Alg = "608648016503040202";
 		OidSha512Alg = "608648016503040203";
@@ -90,6 +95,8 @@ MODULE CryptoX509;
 			ecCurve* : EC.Curve;
 			ecX*, ecY* : EC.BigInt;
 			edKey* : ARRAY 32 OF SHORTCHAR;
+			mldsaSet* : AO.SIGNED32;	(* ключ ML-DSA: 44, 65 или 87; байты ключа в mldsaKey *)
+			mldsaKey* : POINTER TO ARRAY OF SHORTCHAR;
 			sigType* : AO.SIGNED32;
 			pssSaltLen* : AO.SIGNED32;
 			issuer-, subject- : Entity;
@@ -198,6 +205,12 @@ MODULE CryptoX509;
 			sigType := SigEcdsa; CopyStr("CryptoSHA384", hashName); RETURN TRUE
 		ELSIF OidIs(oid, OidEd25519, 3) THEN
 			sigType := SigEd25519; RETURN TRUE
+		ELSIF OidIs(oid, OidMlDsa44, 9) THEN
+			sigType := SigMlDsa; CopyStr("ML-DSA-44", hashName); RETURN TRUE
+		ELSIF OidIs(oid, OidMlDsa65, 9) THEN
+			sigType := SigMlDsa; CopyStr("ML-DSA-65", hashName); RETURN TRUE
+		ELSIF OidIs(oid, OidMlDsa87, 9) THEN
+			sigType := SigMlDsa; CopyStr("ML-DSA-87", hashName); RETURN TRUE
 		ELSIF OidIs(oid, OidRsaPss, 9) THEN
 			sigType := SigRsaPss;
 			params := oid.next;
@@ -291,6 +304,9 @@ MODULE CryptoX509;
 			RETURN U.EqualBytesCT(ba, bb, 0, 0, 4 * a.ecCurve.n)
 		ELSIF a.keyType = KeyEd25519 THEN
 			RETURN U.EqualBytesCT(a.edKey, b.edKey, 0, 0, 32)
+		ELSIF a.keyType = KeyMlDsa THEN
+			RETURN (a.mldsaSet = b.mldsaSet) & (a.mldsaKey # NIL) & (b.mldsaKey # NIL)
+				& (LEN(a.mldsaKey^) = LEN(b.mldsaKey^)) & U.EqualBytesCT(a.mldsaKey^, b.mldsaKey^, 0, 0, LEN(a.mldsaKey^))
 		END;
 		RETURN FALSE
 	END SameKey;
@@ -385,8 +401,14 @@ MODULE CryptoX509;
 	END EcdsaRS;
 
 	(* Подпись сертификата открытым ключом издателя. *)
+	PROCEDURE MlDsaName (set : AO.SIGNED32; VAR name : ARRAY OF SHORTCHAR);
+	BEGIN
+		IF set = 44 THEN CopyStr("ML-DSA-44", name) ELSIF set = 65 THEN CopyStr("ML-DSA-65", name)
+		ELSE CopyStr("ML-DSA-87", name) END
+	END MlDsaName;
+
 	PROCEDURE CheckSignature* (c, issuer : Certificate): BOOLEAN;
-		VAR h : Hashes.Hash; digest : ARRAY 64 OF SHORTCHAR;
+		VAR h : Hashes.Hash; digest : ARRAY 64 OF SHORTCHAR; nm : ARRAY 16 OF SHORTCHAR;
 			r, s : EC.BigInt; hLen : AO.SIGNED32;
 	BEGIN
 		IF (c = NIL) OR (issuer = NIL) OR (c.tbs = NIL) OR (c.signature = NIL)
@@ -396,6 +418,13 @@ MODULE CryptoX509;
 		IF c.sigType = SigEd25519 THEN
 			RETURN (issuer.keyType = KeyEd25519) & (c.sigLen = 64)
 				& Ed25519.Verify(issuer.edKey, c.tbs^, c.tbsLen, c.signature^)
+		END;
+		IF c.sigType = SigMlDsa THEN
+			(* чистый ML-DSA с пустым контекстом по всему TBSCertificate (RFC 9881); набор подписи — набор ключа издателя *)
+			IF (issuer.keyType # KeyMlDsa) OR (issuer.mldsaKey = NIL) THEN RETURN FALSE END;
+			MlDsaName(issuer.mldsaSet, nm);
+			RETURN (c.hashName = nm$) & (c.sigLen = MLDSA.SigSize(issuer.mldsaSet))
+				& MLDSA.Verify(issuer.mldsaSet, issuer.mldsaKey^, c.hashName, 0, c.tbs^, c.tbsLen, c.signature^)
 		END;
 		h := Hashes.NewHash(c.hashName);
 		IF h = NIL THEN
@@ -1053,6 +1082,19 @@ MODULE CryptoX509;
 					LEN(spki.child.next.svalue^), c.ecX, c.ecY) THEN
 				res := ErrMalformed;
 				RETURN NIL
+			END
+		ELSIF OidIs(alg.child, OidMlDsa44, 9) OR OidIs(alg.child, OidMlDsa65, 9) OR OidIs(alg.child, OidMlDsa87, 9) THEN
+			c.keyType := KeyMlDsa;
+			IF OidIs(alg.child, OidMlDsa44, 9) THEN c.mldsaSet := 44
+			ELSIF OidIs(alg.child, OidMlDsa65, 9) THEN c.mldsaSet := 65
+			ELSE c.mldsaSet := 87 END;
+			IF (alg.child.next # NIL) OR (LEN(spki.child.next.svalue^) # MLDSA.PkSize(c.mldsaSet)) THEN
+				res := ErrMalformed;
+				RETURN NIL
+			END;
+			NEW(c.mldsaKey, LEN(spki.child.next.svalue^));
+			FOR i := 0 TO LEN(spki.child.next.svalue^) - 1 DO
+				c.mldsaKey[i] := spki.child.next.svalue^[i]
 			END
 		ELSIF OidIs(alg.child, OidEd25519, 3) THEN
 			c.keyType := KeyEd25519;

@@ -1,7 +1,7 @@
 MODULE WinKernel;
 (* Windows x64 Kernel.Platform, platform services and exception recovery.
 	License: The 2-Clause BSD License (System/Rsrc/About). *)
-	IMPORT S := SYSTEM, Kernel, A := WinApi, N := WinNtdll, O := WinOle, Trace := WinTrace;
+	IMPORT S := SYSTEM, Kernel, A := WinApi, N := WinNtdll, O := WinOle, Trace := WinTrace, W := WinNative;
 	CONST
 		contextSize = 1232; contextSp = 152; contextFp = 160; contextPc = 248;
 		memCommit = 1000H; memReserve = 2000H; memDecommit = 4000H; memRelease = 8000H;
@@ -35,6 +35,7 @@ MODULE WinKernel;
 
 		platform: RECORD tag: S.ADDRESS; p: Platform END;
 		baseStack, trapTop: S.ADDRESS;
+		stopCtx: ARRAY 1264 OF BYTE;	(* контекст приостановленной нити; пишет только сборщик под замком кучи *)
 		messageBox: PROCEDURE (title, msg: ARRAY OF CHAR; buttons: SET): INTEGER;
 		logString: PROCEDURE (IN msg: ARRAY OF CHAR);
 		logLn: PROCEDURE;
@@ -481,6 +482,62 @@ MODULE WinKernel;
 		physicalMemory := MAX(INTEGER); baseStack := WkStackBase(); trapTop := 0;
 		try := Try; p.String := String; p.Ln := Ln
 	END Setup;
+	(* --- остановка нитей для сборщика (ADR 0085): Suspend/GetThreadContext/Resume --- *)
+
+	PROCEDURE InstallStop (): BOOLEAN;
+	BEGIN RETURN TRUE END InstallStop;
+
+	PROCEDURE YieldCpu;
+		VAR r: INTEGER;
+	BEGIN r := W.SwitchToThread() END YieldCpu;
+
+	PROCEDURE ThreadHandle (tcb: S.ADDRESS): S.ADDRESS;
+	(* Идентификатор нити лежит в TEB (ClientId.UniqueThread, смещение 48H). *)
+		VAR id: INTEGER;
+	BEGIN
+		S.GET(tcb + 72, id);
+		RETURN W.OpenThread(W.THREAD_SUSPEND_RESUME + W.THREAD_GET_CONTEXT + W.THREAD_QUERY_INFORMATION, 0, id)
+	END ThreadHandle;
+
+	PROCEDURE ResumeOf (tcb: S.ADDRESS): BOOLEAN;
+		VAR h: S.ADDRESS; r: INTEGER;
+	BEGIN
+		h := ThreadHandle(tcb);
+		IF h = 0 THEN RETURN FALSE END;
+		r := W.ResumeThread(h); r := W.CloseHandle(h);
+		RETURN TRUE
+	END ResumeOf;
+
+	PROCEDURE SignalThread (tcb: S.ADDRESS): BOOLEAN;
+	(* Только своя нить (конец отложенной выдачи, Kernel.StopSelf): снять свой контекст на стек и ждать в
+	   Kernel.ThreadStopped, как обработчик сигнала на Linux. Чужие нити останавливает SuspendOther. *)
+		VAR ctx: S.ADDRESS; own: ARRAY 1264 OF BYTE;
+	BEGIN
+		IF tcb # Kernel.ThisThread() THEN RETURN FALSE END;
+		ctx := (S.ADR(own) + 15) DIV 16 * 16;
+		AlignStack; N.RtlCaptureContext(ctx);
+		Kernel.ThreadStopped;
+		RETURN TRUE
+	END SignalThread;
+
+	PROCEDURE SuspendOther (tcb, buf: S.ADDRESS; size: INTEGER): BOOLEAN;
+	(* Чужая нить: приостановить, снять CONTEXT (регистры общего назначения и управление) в buf. *)
+		VAR h, ctx: S.ADDRESS; r: INTEGER;
+	BEGIN
+		h := ThreadHandle(tcb);
+		IF h = 0 THEN RETURN FALSE END;
+		IF W.SuspendThread(h) = -1 THEN r := W.CloseHandle(h); RETURN FALSE END;
+		ctx := (S.ADR(stopCtx) + 15) DIV 16 * 16;
+		S.PUT(ctx + W.contextFlagsOfs, W.CONTEXT_AMD64 + W.CONTEXT_CONTROL + W.CONTEXT_INTEGER);
+		IF W.GetThreadContext(h, ctx) = 0 THEN
+			r := W.ResumeThread(h); r := W.CloseHandle(h); RETURN FALSE
+		END;
+		IF size > W.contextSize THEN size := W.contextSize END;
+		S.MOVE(ctx, buf, size);
+		r := W.CloseHandle(h);
+		RETURN TRUE
+	END SuspendOther;
+
 BEGIN
 	Trace.Write("WinKernel body begin");
 	pageSize := WkPageSize();
@@ -489,6 +546,9 @@ BEGIN
 	Trace.Write("before Kernel.SetPlatform");
 	Kernel.SetPlatform(S.VAL(S.PTR, S.ADR(platform.p)));
 	Trace.Write("after Kernel.SetPlatform");
-	Kernel.SetErr(String, Ln)
+	Kernel.SetErr(String, Ln);
+	Kernel.WinThreads(SuspendOther, ResumeOf);	(* до SetThreadCheck: главная нить опознаётся по TEB *)
+	Kernel.SetThreadCheck(TRUE);
+	Kernel.SetThreadHooks(InstallStop, SignalThread, YieldCpu)
 (* WkExit removes the handler after Kernel.Quit has run all finalizers. *)
 END WinKernel.
