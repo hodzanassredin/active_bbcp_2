@@ -83,6 +83,7 @@ PROCEDURE [ccall16] cairo_paint* (cr: cairo_t);
 PROCEDURE [ccall16] cairo_set_source_surface* (cr: cairo_t; surface: cairo_surface_t; x, y: REAL);
 PROCEDURE [ccall16] cairo_surface_flush* (surface: cairo_surface_t);
 PROCEDURE [ccall16] cairo_surface_mark_dirty* (surface: cairo_surface_t);
+PROCEDURE [ccall16] cairo_surface_set_device_scale* (surface: cairo_surface_t; x_scale, y_scale: REAL);
 PROCEDURE [ccall16] cairo_image_surface_get_data* (surface: cairo_surface_t): SYSTEM.ADDRESS;
 PROCEDURE [ccall16] cairo_image_surface_get_stride* (surface: cairo_surface_t): INTEGER;
 PROCEDURE [ccall16] cairo_clip_extents* (cr: cairo_t; VAR x1, y1, x2, y2: REAL);

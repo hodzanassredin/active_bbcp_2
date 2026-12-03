@@ -286,7 +286,7 @@ MODULE Actor_devThreadsProbe;
 
 	(* --- трап рабочей нити: обработчик ядра LinKernel.SetWorkerTrap ---------- *)
 
-	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
+	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 	(* Зовёт LinKernel.HandleTrap, когда трап не на главной нити. *)
 		VAR self: S.ADDRESS; i: INTEGER; w: W;
 	BEGIN

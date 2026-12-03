@@ -377,6 +377,7 @@ MODULE LinBackends;
 	BEGIN
 		h.wb := paint.wb;
 		IF (h.wb.win = NIL) OR (h.wb.win.port = NIL) THEN RETURN END;
+		h.wb.win.port(HostPorts.Port).SyncScale;
 		resize.wb := h.wb; resize.width := paint.width; resize.height := paint.height; res := TrySignalHandler(resize);
 		p := h.wb.win.port(HostPorts.Port);
 		IF p.TakeInvalid(h.l,h.t,h.r,h.b) THEN

@@ -1,5 +1,5 @@
 MODULE ActorV;
-(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС НЕ СОГЛАСОВАН С ВЛАДЕЛЬЦЕМ.
+(** Интерфейс одобрен владельцем 03.12.2026.
 
 	Ядро местных акторов без выделений на горячем пути (docs/vactors-plan.md,
 	шаг 2). Письмо — запись пользователя без указателей (расширение Msg);
@@ -18,7 +18,7 @@ MODULE ActorV;
 	нитей ОС, у каждой своя очередь готовых акторов и кража работы; актор
 	исполняется не больше чем на одной нити сразу; ящики — MPSC без замков;
 	Run и Attach в этом режиме — трап; письмо заказывает Tell с любой нити.
-	Только Linux (LinLibc.mmap).
+	Платформа (память, нити, замки, откат после трапа) — ActorVOs (Linux, Windows; ADR 0085).
 
 	Память:
 	- блок = заголовок (BlockHead, 32 байта: связь, номер типа письма,
@@ -55,7 +55,7 @@ MODULE ActorV;
 	(Addrs) — массивы чисел. Сборщик обходит только массивы состояний видов
 	с указателями. *)
 
-	IMPORT S := SYSTEM, Kernel, LinKernel, Services, Loop, Libc := LinLibc, Thr := LinThreads;
+	IMPORT S := SYSTEM, Kernel, Services, Loop, Os := ActorVOs;
 
 	CONST
 		freedBit = 10000000H;	(* в hold: ячейка освобождена (Finish); младшие биты — держатели *)
@@ -98,9 +98,12 @@ MODULE ActorV;
 		mutParTrapDrop* = 17;	(** многонитевой: после трапа на нити надзор не зовётся (актор остаётся с прежним состоянием) *)
 		mutParTrapNoDone* = 18;	(** многонитевой: письмо с трапом не засчитано разобранным — InFlight не доходит до нуля *)
 		mutParBatchDrop* = 19;	(** многонитевой: пачка писем отправителя уходит в ящик одним письмом — остальные теряются *)
-		mutParFreePlain* = 20;	(** многонитевой: свободная ячейка кладётся в стек простой записью вместо Cas — ячейки теряются (hi растёт) *)
-		mutParPopPlain* = 21;	(** многонитевой: ячейку выдают без замка fl и без Cas — две нити получают одну ячейку *)
-		mutParFreeGen* = 22;	(** многонитевой: Requeue кладёт освобождённую ячейку по поколению, прочитанному после выхода из hold — две нити кладут одну ячейку дважды *)
+		mutProfNoDelay* = 20;	(** профиль: задержка письма не учитывается *)
+		mutProfMailOne* = 21;	(** профиль: длина ящика при разборе всегда 1 *)
+		mutProfNoHandler* = 22;	(** профиль: время в Receive не учитывается *)
+		mutParFreePlain* = 23;	(** многонитевой: свободная ячейка кладётся в стек простой записью вместо Cas — ячейки теряются (hi растёт) *)
+		mutParPopPlain* = 24;	(** многонитевой: ячейку выдают без замка fl и без Cas — две нити получают одну ячейку *)
+		mutParFreeGen* = 25;	(** многонитевой: Requeue кладёт освобождённую ячейку по поколению, прочитанному после выхода из hold — две нити кладут одну ячейку дважды *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -112,6 +115,23 @@ MODULE ActorV;
 		cnt30 = 40000000H;	(* счётчики писем: по модулю 2^30 *)
 		spinN = 400;	(* пустых оборотов нити до сна *)
 		wBytes = 4096;
+
+		(* профиль акторов (ADR 0086) *)
+		pfKinds = 64;	(* видов в таблице профиля: номера от pfKinds - 1 считаются вместе *)
+		pfRecBytes = 64;
+		pfBytes = (maxW + 1) * pfKinds * pfRecBytes;	(* строка на рабочую нить и строка для Run *)
+		stampUnit = 64;	(* метка времени письма — в единицах по 64 нс, по модулю 2^32 (275 с) *)
+
+		(** события отладочного крючка (SetDebugHook, ADR 0083) *)
+		evSend* = 1;	(** письмо положено в ящик: to — адресат, from — отправитель, mtype — тип *)
+		evRecv* = 2;	(** письмо разбирается: to — актор, from — отправитель, mtype — тип *)
+		evDead* = 3;	(** мёртвое письмо: x — причина (deadActor, mailboxFull, lateReply, remoteLost) *)
+		evTrap* = 4;	(** трап в Receive под надзором: to — актор, x — номер трапа *)
+
+		(** биты Info.flags *)
+		iReady* = 0; iRunning* = 1; iStopping* = 2; iWaitKids* = 3; iBackoff* = 4;
+		iPending* = 5;	(** многонитевой: в ящик положено, нить ещё не приняла *)
+		iSched* = 6;	(** многонитевой: актор в очереди готовых или у нити *)
 
 		quantum* = 32;	(** писем одному актору подряд, потом очередь следующего *)
 		sliceMs = 5;	(* порция исполнителя Services за один вход, мс; потом управление главному циклу (GTK, перерисовка) *)
@@ -167,6 +187,24 @@ MODULE ActorV;
 
 		Visitor* = ABSTRACT RECORD END;
 
+		(** Крючок наблюдения (SetDebugHook): зовётся на горячем пути, из любой нити исполнителя, без выделений. *)
+		DebugHook* = PROCEDURE (ev: INTEGER; IN to, from: Ref; mtype, x: INTEGER);
+
+		(** Крючок места трапа рабочей нити (SetPlaceHook): slot — номер рабочей нити, pc, sp, fp — её место трапа.
+			Зовётся на нити в обработчике трапа, до отката; без выделений. *)
+		PlaceHook* = PROCEDURE (slot: INTEGER; pc, sp, fp: S.ADDRESS);
+
+		(** Снимок ячейки для отладчика (Peek): читается без замков, в многонитевом режиме поля могут не
+			сходиться между собой. *)
+		Info* = RECORD
+			ref*: Ref;
+			flags*: SET;	(** биты iReady .. iSched *)
+			mailbox*, failures*: INTEGER;	(** писем в ящике (в многонитевом режиме — без непринятых); отказов за жизнь *)
+			head*: INTEGER;	(** номер блока головы ящика: не меняется — актор не берёт писем; -1 — ящик пуст или не принят *)
+			worker*: INTEGER;	(** нить, на которой идёт Receive: 0 .. Workers()-1; -1 — не идёт; -2 — на вызвавшем Run *)
+			parent*: Ref
+		END;
+
 		Addrs = POINTER TO ARRAY OF S.ADDRESS;
 		Ints = POINTER TO ARRAY OF INTEGER;
 		Anys = POINTER TO ARRAY OF ANYPTR;
@@ -208,7 +246,7 @@ MODULE ActorV;
 		CellRec = RECORD
 			gen, next, flags, mh, mt, sh, st, count, ext, hold: INTEGER;
 			inbox, sinbox, sched, inflight: INTEGER;	(* restartReq — заказ перезапуска владельцу ячейки (надзор из другой нити); многонитевой режим: входящие ящики письма и служебные (стек блоков), «в очереди или идёт», отправителей внутри Send *)
-			restartReq, pad2: INTEGER	(* ячейка — своя строка кеша: 64 байта *)
+			restartReq, mlen: INTEGER	(* ячейка — своя строка кеша: 64 байта; mlen — длина принятой цепочки писем, только при профиле (ProfileOn) *)
 		END;
 		Cell = POINTER [untagged] TO CellRec;
 
@@ -235,6 +273,8 @@ MODULE ActorV;
 		Runner = POINTER TO RECORD (Services.Action) END;
 
 		(* Рабочая нить (вне кучи, своя страница): очередь готовых акторов и частное состояние. *)
+		PMutex = POINTER [untagged] TO Os.Mutex;
+		PCond = POINTER [untagged] TO Os.Cond;
 		WorkerRec = RECORD
 			tcb, q: S.ADDRESS;
 			qLock, qHead, qCount, qCap: INTEGER;
@@ -247,6 +287,21 @@ MODULE ActorV;
 			cHead, cCnt: ARRAY nClasses OF INTEGER	(* запас блоков по классам *)
 		END;
 		W = POINTER [untagged] TO WorkerRec;
+
+		(* Счётчики вида на одной нити (профиль акторов): нить пишет только свою строку, затрат на синхронизацию нет. *)
+		PfRec = RECORD
+			msgs, mailN, hNs, hMax, mailSum, mailMax, dSum, dMax: LONGINT	(* 8 * 8 = pfRecBytes *)
+		END;
+		Pf = POINTER [untagged] TO PfRec;
+
+		(** Профиль акторов одного вида (ProfileOf) или всех (ProfileTotal): сумма по нитям. Время — нс. *)
+		ProfileRec* = RECORD
+			msgs-: LONGINT;	(** писем разобрано (с служебными) *)
+			handlerNs-, handlerMaxNs-: LONGINT;	(** время в Receive: сумма и наибольшее *)
+			mailN-: LONGINT;	(** писем из ящика (без служебных) — по ним длина ящика *)
+			mailSum-, mailMax-: LONGINT;	(** длина ящика, принятая исполнителем, в момент разбора письма (письмо входит): сумма и наибольшая *)
+			delaySumNs-, delayMaxNs-: LONGINT	(** от Tell/Send (разбор — после Receive) до начала Receive: сумма и наибольшая *)
+		END;
 
 	VAR
 		hooks: ARRAY 8 OF TrapHook; nHooks: INTEGER;
@@ -292,15 +347,21 @@ MODULE ActorV;
 
 		(* многонитевой исполнитель *)
 		par: BOOLEAN;	(* StartWorkers выполнен *)
-		jb: ARRAY maxW OF Libc.sigjmp_buf;
 		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER;
 		poolLock, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
 		slowOwner: S.ADDRESS;
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
-		threads: ARRAY maxW OF Thr.Thread;
-		mu, cv: S.ADDRESS;
+		threads: ARRAY maxW OF Os.Thread;
+		mu: PMutex; cv: PCond;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
+
+		(* профиль акторов (ADR 0086): выключен — на письмо одна проверка profOn *)
+		profOn: BOOLEAN;
+		pf: S.ADDRESS;	(* pfBytes вне кучи: строка 0 — Run, строка i + 1 — рабочая нить i *)
+		slabStamp: Addrs; stampsOn: BOOLEAN;	(* метка времени каждого блока: по участку, 4 байта на место *)
+		dbg: DebugHook;	(* отладочный крючок или NIL: на горячем пути одна проверка *)
+		placeHook: PlaceHook;	(* место трапа рабочей нити для отладчика или NIL *)
 
 		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
 		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
@@ -326,17 +387,13 @@ MODULE ActorV;
 	(* --- память вне кучи ------------------------------------------------------ *)
 
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
-		VAR a: S.ADDRESS;
 	BEGIN
-		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		IF a = Libc.MAP_FAILED THEN a := 0 END;
-		RETURN a
+		RETURN Os.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
-		VAR res: INTEGER;
 	BEGIN
-		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
+		Os.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Pages (n, unit: INTEGER): S.ADDRESS;
@@ -405,7 +462,7 @@ MODULE ActorV;
 		n := 0;
 		WHILE (NextAtP(a) # 0) OR (Xchg(a, 1) # 0) DO
 			INC(n);
-			IF n < 100 THEN Relax ELSE r := Thr.sched_yield(); n := 0 END
+			IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END
 		END
 	END LockAt;
 
@@ -491,17 +548,18 @@ MODULE ActorV;
 
 	PROCEDURE NewSlab (c: INTEGER): BOOLEAN;
 	(* Пост: TRUE — в свободном списке класса c новые блоки. *)
-		VAR a: S.ADDRESS; nb: Addrs; nc: Ints; i, n, s, first: INTEGER;
+		VAR a: S.ADDRESS; nb, ns: Addrs; nc: Ints; i, n, s, first: INTEGER;
 	BEGIN
 		IF slabs = MAX(INTEGER) DIV slabPlaces THEN RETURN FALSE END;
 		a := Map(slabBytes);
 		IF a = 0 THEN RETURN FALSE END;
 		IF slabs = LEN(slabBase) THEN
-			NEW(nb, 2 * slabs); NEW(nc, 2 * slabs);
-			FOR i := 0 TO slabs - 1 DO nb[i] := slabBase[i]; nc[i] := slabCls[i] END;
-			slabBase := nb; slabCls := nc
+			NEW(nb, 2 * slabs); NEW(nc, 2 * slabs); NEW(ns, 2 * slabs);
+			FOR i := 0 TO slabs - 1 DO nb[i] := slabBase[i]; nc[i] := slabCls[i]; ns[i] := slabStamp[i] END;
+			slabBase := nb; slabCls := nc; slabStamp := ns
 		END;
-		s := slabs; slabBase[s] := a; slabCls[s] := c; INC(slabs);
+		s := slabs; slabBase[s] := a; slabCls[s] := c; slabStamp[s] := 0; INC(slabs);
+		IF stampsOn THEN slabStamp[s] := Map(slabPlaces * 4) END;
 		n := slabBytes DIV ASH(64, c);
 		first := 0; IF s = 0 THEN first := 1 END;	(* номер 0 — «нет блока» *)
 		FOR i := n - 1 TO first BY -1 DO
@@ -1212,7 +1270,7 @@ MODULE ActorV;
 		VAR r: INTEGER;
 	BEGIN
 		IF sleepers > 0 THEN
-			r := Thr.pthread_mutex_lock(mu); r := Thr.pthread_cond_signal(cv); r := Thr.pthread_mutex_unlock(mu)
+			Os.hook.Lock(mu^); Os.hook.Signal(cv^); Os.hook.Unlock(mu^)
 		END
 	END WakeSleepers;
 
@@ -1323,6 +1381,52 @@ MODULE ActorV;
 		c.st := n
 	END AppendSys;
 
+	(* --- профиль акторов (ADR 0086) -------------------------------------------------------------------- *)
+
+	PROCEDURE NowNs (): LONGINT;
+	BEGIN
+		RETURN Os.hook.NowNs()
+	END NowNs;
+
+	PROCEDURE Stamp (n: INTEGER);
+	(* Метка «письмо отправлено» блока n; участок без таблицы (нет памяти) — без метки. *)
+		VAR st: S.ADDRESS; u: LONGINT;
+	BEGIN
+		st := slabStamp[n DIV slabPlaces];
+		IF st # 0 THEN
+			u := (NowNs() DIV stampUnit) MOD 4294967296;
+			IF u >= 2147483648 THEN u := u - 4294967296 END;
+			S.PUT(st + 4 * (n MOD slabPlaces), SHORT(u))
+		END
+	END Stamp;
+
+	PROCEDURE Delay (n: INTEGER; now: LONGINT): LONGINT;
+	(* Нс от метки блока n до now; без метки — 0. *)
+		VAR st: S.ADDRESS; x: INTEGER; u: LONGINT;
+	BEGIN
+		st := slabStamp[n DIV slabPlaces];
+		IF st = 0 THEN RETURN 0 END;
+		S.GET(st + 4 * (n MOD slabPlaces), x); u := x;
+		IF u < 0 THEN u := u + 4294967296 END;
+		RETURN (((now DIV stampUnit) - u) MOD 4294967296) * stampUnit
+	END Delay;
+
+	PROCEDURE Account (row, kid: INTEGER; hNs, dNs: LONGINT; mail: INTEGER);
+	(* Одно письмо разобрано: вид kid, строка нити row; mail < 0 — служебное письмо (длины ящика нет). *)
+		VAR r: Pf; kx: INTEGER;
+	BEGIN
+		IF mutations # {} THEN
+			IF mutProfNoDelay IN mutations THEN dNs := 0 END;
+			IF mutProfNoHandler IN mutations THEN hNs := 0 END;
+			IF (mutProfMailOne IN mutations) & (mail >= 0) THEN mail := 1 END
+		END;
+		IF kid >= pfKinds THEN kx := pfKinds - 1 ELSE kx := kid END;
+		r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
+		INC(r.msgs); INC(r.hNs, hNs); IF hNs > r.hMax THEN r.hMax := hNs END;
+		INC(r.dSum, dNs); IF dNs > r.dMax THEN r.dMax := dNs END;
+		IF mail >= 0 THEN INC(r.mailN); INC(r.mailSum, mail); IF mail > r.mailMax THEN r.mailMax := mail END END
+	END Account;
+
 	PROCEDURE MakeBlock (mtype: INTEGER; src: S.ADDRESS; used: INTEGER; IN from: Ref; rid: INTEGER): INTEGER;
 	(* Пост: номер блока с копией used байт записи типа mtype (остаток и
 	   заполнители — нули) или 0 — нет памяти. *)
@@ -1331,6 +1435,7 @@ MODULE ActorV;
 		mt := types[mtype];
 		n := Alloc(mt.cls);
 		IF n = 0 THEN RETURN 0 END;
+		IF profOn THEN Stamp(n) END;
 		a := BlockAdr(n); b := S.VAL(BH, a);
 		b.mtype := mtype; b.len := used; b.rid := rid; b.from := from;
 		p := a + headBytes;
@@ -1424,6 +1529,7 @@ MODULE ActorV;
 
 	PROCEDURE Report (mtype, reason: INTEGER; IN to, from: Ref);
 	BEGIN
+		IF dbg # NIL THEN dbg(evDead, to, from, mtype, reason) END;
 		IF par THEN
 			IF dlWatcher.kind # 0 THEN SlowLock; Report0(mtype, reason, to, from); SlowUnlock END
 		ELSE Report0(mtype, reason, to, from)
@@ -1517,7 +1623,7 @@ MODULE ActorV;
 					SlowLock; lastRes := noMemory; INC(refused); SlowUnlock;
 					RETURN FALSE
 				END;
-				IF testDelayUs > 0 THEN x := Thr.usleep(testDelayUs) END;
+				IF testDelayUs > 0 THEN Os.hook.SleepUs(testDelayUs) END;
 				w := MyW();
 				IF (w # NIL) & ~capped THEN
 					(* Второе письмо подряд тому же получателю в одном Receive начинает пачку: она уходит одной записью в
@@ -1528,6 +1634,7 @@ MODULE ActorV;
 						IF w.bufN = 0 THEN w.bufC := c; w.bufKid := to.kind; w.bufI := to.i; w.bufHead := 0; w.bufTail := n END;
 						SetNext(BlockAdr(n), w.bufHead); w.bufHead := n; INC(w.bufN);
 						INC(w.sent); IF w.sent = cnt30 THEN w.sent := 0 END;
+						IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 						RETURN TRUE
 					END;
 					w.lastC := c
@@ -1536,6 +1643,7 @@ MODULE ActorV;
 				IF capped THEN x := Xadd(S.ADR(c.count), 1) END;
 				WakePar(to.kind, to.i, c);
 				x := Xadd(S.ADR(c.inflight), -1);
+				IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 				RETURN TRUE
 			END;
 			x := Xadd(S.ADR(c.inflight), -1)
@@ -1561,6 +1669,7 @@ MODULE ActorV;
 		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), from, rid);
 		IF n = 0 THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
 		AppendMail(c, n); MakeReady(k, to.i, c);
+		IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 		RETURN TRUE
 	END Send;
 
@@ -1808,7 +1917,11 @@ MODULE ActorV;
 		chain := Xchg(a, 0);
 		IF chain # 0 THEN
 			rev := 0; last := chain;	(* самое новое письмо станет хвостом *)
-			WHILE chain # 0 DO nx := NextAt(BlockAdr(chain)); SetNext(BlockAdr(chain), rev); rev := chain; chain := nx END;
+			IF profOn & ~sys & (c.mt = 0) THEN c.mlen := 0 END;
+			WHILE chain # 0 DO
+				nx := NextAt(BlockAdr(chain)); SetNext(BlockAdr(chain), rev); rev := chain; chain := nx;
+				IF profOn & ~sys THEN INC(c.mlen) END
+			END;
 			IF sys THEN
 				IF c.st = 0 THEN c.sh := rev ELSE SetNext(BlockAdr(c.st), rev) END;
 				c.st := last
@@ -1835,7 +1948,7 @@ MODULE ActorV;
 			   (барьер), а потом читаем slowUsers и ext: либо видим его (берём замок и ждём), либо он видит наше поколение и
 			   расширения не создаёт. *)
 			IF (NextAtP(S.ADR(slowUsers)) # 0) OR (NextAtP(S.ADR(c.ext)) # 0) THEN SlowLock; locked := TRUE END;
-			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO r := Thr.sched_yield() END;
+			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO Os.hook.Yield END;
 			Take(c, FALSE); Take(c, TRUE);
 			(* письма, не дошедшие до разбора, пропадают: для счёта «в пути» они разобраны *)
 			n := c.mh; r := 0; WHILE n # 0 DO INC(r); n := NextAt(BlockAdr(n)) END;
@@ -2231,7 +2344,7 @@ MODULE ActorV;
 			s := TEAt(0).slot; p := TSAt(s); to := p.to;
 			IF p.what = sTimer THEN
 				n := p.blk;
-				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN AppendMail(c, n); MakeReady(k, to.i, c)
+				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN IF profOn THEN Stamp(n) END; AppendMail(c, n); MakeReady(k, to.i, c)
 				ELSE b := S.VAL(BH, BlockAdr(n)); Report(b.mtype, deadActor, to, b.from); Free(n); INC(dead)
 				END
 			ELSIF p.what = sStopWait THEN
@@ -2485,7 +2598,7 @@ MODULE ActorV;
 	END Done;
 
 	PROCEDURE Process (k: Kind; i: INTEGER; budget: INTEGER);
-		VAR c: Cell; n, q: INTEGER; b: BH; sa: S.ADDRESS; stopping: BOOLEAN; obj: ANYPTR;
+		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl: LONGINT;
 	BEGIN
 		c := CellOf(k, i);
 		c.flags := ORD(BITS(c.flags) - {fReady} + {fRunning});
@@ -2493,8 +2606,9 @@ MODULE ActorV;
 		Hold(k, i);
 		q := 0;
 		WHILE (q < budget) & ODD(c.gen) & (c.gen = curRef.gen) DO
+			qlen := -1;
 			IF (c.sh # 0) & SysOk(c) THEN n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
-			ELSIF (c.mh # 0) & MailOk(c) THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; DEC(c.count)
+			ELSIF (c.mh # 0) & MailOk(c) THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; qlen := c.count; DEC(c.count)
 			ELSE q := budget; n := 0
 			END;
 			IF n # 0 THEN
@@ -2505,8 +2619,12 @@ MODULE ActorV;
 					obj := k.objs[i DIV chunkCells][i MOD chunkCells];
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef, obj) END
 				END;
+				IF dbg # NIL THEN dbg(evRecv, curRef, b.from, b.mtype, 0) END;
+				prof := profOn;
+				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF prof THEN Account(0, k.id, NowNs() - t0, dl, qlen) END;
 				INC(k.delivered); INC(runN); INC(q);
 				Done(stopping);
 				IF stopping THEN Finish(k, i) END
@@ -2538,10 +2656,11 @@ MODULE ActorV;
 
 	PROCEDURE Recover;
 	(* После трапа в Receive: письмо потеряно, актор отказал. *)
-		VAR k: Kind; i: INTEGER; c: Cell; stopping: BOOLEAN;
+		VAR k: Kind; i: INTEGER; c: Cell; stopping: BOOLEAN; none: Ref;
 	BEGIN
 		k := curK; i := curI;
 		IF k = NIL THEN RETURN END;
+		IF dbg # NIL THEN Clear(none); dbg(evTrap, curRef, none, 0, Kernel.err) END;	(* первым делом: стек трапа ещё цел *)
 		c := CellOf(k, i);
 		IF curOuter # 0 THEN Free(curBlk); curBlk := curOuter; curOuter := 0 END;	(* трап в Replay *)
 		stopping := (curBlk # 0) & (MTypeAt(BlockAdr(curBlk)) = tStopping);
@@ -2705,7 +2824,7 @@ MODULE ActorV;
 	PROCEDURE ProcessPar (w: W; k: Kind; i: INTEGER);
 	(* Актор (k, i), снятый с очереди, разбирает не больше quantum писем. Актор в очереди или у нити — один (sched = 1),
 	   поэтому его цепочки и состояние трогает только эта нить; чужие нити только кладут в ящики. *)
-		VAR c: Cell; n, q, gen, x: INTEGER; b: BH; sa: S.ADDRESS; stopping: BOOLEAN; obj: ANYPTR; e: Ext;
+		VAR c: Cell; n, q, gen, x, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; e: Ext; t0, dl: LONGINT;
 	BEGIN
 		c := CellOf(k, i); gen := c.gen;
 		IF ~ODD(gen) THEN RETURN END;
@@ -2724,12 +2843,13 @@ MODULE ActorV;
 			   отдать письмо раньше аргумента) *)
 			IF (c.mh = 0) & (c.inbox # 0) & MailOk(c) THEN Take(c, FALSE) END;
 			IF c.sinbox # 0 THEN Take(c, TRUE) END;
-			n := 0;
+			n := 0; qlen := -1;
 			IF (c.sh # 0) & SysOk(c) THEN
 				n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
 			ELSE
 				IF (c.mh # 0) & MailOk(c) THEN
 					n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END;
+					IF profOn THEN qlen := c.mlen; IF c.mlen > 0 THEN DEC(c.mlen) END END;
 					IF c.ext # 0 THEN
 						e := S.VAL(Ext, BlockAdr(c.ext));
 						IF e.cap > 0 THEN x := Xadd(S.ADR(c.count), -1) END
@@ -2745,8 +2865,12 @@ MODULE ActorV;
 					obj := k.objs[i DIV chunkCells][i MOD chunkCells];
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef, obj) END
 				END;
+				IF dbg # NIL THEN dbg(evRecv, w.curRef, b.from, b.mtype, 0) END;
+				prof := profOn;
+				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF prof THEN Account(w.idx + 1, k.id, NowNs() - t0, dl, qlen) END;
 				w.lastC := NIL;
 				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
 				INC(q);
@@ -2785,26 +2909,27 @@ MODULE ActorV;
 		VAR r, x: INTEGER;
 	BEGIN
 		IF idle < 64 THEN Relax; Relax; Relax; Relax
-		ELSIF idle < spinN THEN r := Thr.sched_yield()
+		ELSIF idle < spinN THEN Os.hook.Yield
 		ELSE
-			r := Thr.pthread_mutex_lock(mu);
+			Os.hook.Lock(mu^);
 			x := Xadd(S.ADR(sleepers), 1);
 			IF AnyWork() OR (quitting # 0) THEN
-				x := Xadd(S.ADR(sleepers), -1); r := Thr.pthread_mutex_unlock(mu)
+				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^)
 			ELSIF nextDl >= 0 THEN
-				x := Xadd(S.ADR(sleepers), -1); r := Thr.pthread_mutex_unlock(mu); r := Thr.usleep(100)
+				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^); Os.hook.SleepUs(100)
 			ELSE
-				r := Thr.pthread_cond_wait(cv, mu);
-				x := Xadd(S.ADR(sleepers), -1); r := Thr.pthread_mutex_unlock(mu)
+				Os.hook.Wait(cv^, mu^);
+				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^)
 			END
 		END
 	END Park;
 
 	PROCEDURE RecoverPar (w: W);
 	(* Трап в Receive на нити w (siglongjmp из OnWorkerTrap): письмо потеряно, актор отказал — решает надзор, как в Run. *)
-		VAR k: Kind; i, gen, h: INTEGER; c: Cell; stopping: BOOLEAN;
+		VAR k: Kind; i, gen, h: INTEGER; c: Cell; stopping: BOOLEAN; none: Ref;
 	BEGIN
 		IF w.curKid = 0 THEN RETURN END;
+		IF dbg # NIL THEN Clear(none); dbg(evTrap, w.curRef, none, 0, Kernel.err) END;
 		IF w.bufN > 0 THEN FlushBuf(w) END;
 		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
 		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
@@ -2824,33 +2949,25 @@ MODULE ActorV;
 		Requeue(w, k, i, c, gen)
 	END RecoverPar;
 
-	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
-	(* Обработчик трапов рабочих нитей ядра: своя нить исполнителя — назад в WorkerMain; чужая — отчёт ядра и выход. *)
+	PROCEDURE OnWorkerTrap (pc, sp, fp: S.ADDRESS);
+	(* Обработчик трапов рабочих нитей (ActorVOs.SetTrap): своя нить исполнителя — назад в Guard; чужая — отчёт ядра
+	   и выход (на Linux Unwind не возвращается, на Windows возвращается: сразу выходим). *)
 		VAR me: S.ADDRESS; i: INTEGER; w: W;
 	BEGIN
 		me := Kernel.ThisThread();
 		FOR i := 0 TO nw - 1 DO
 			w := wrk[i];
-			IF (w.tcb = me) & (w.armed = 1) THEN w.armed := 0; Libc.siglongjmp(jb[i], 1) END
+			IF (w.tcb = me) & (w.armed = 1) THEN
+				IF placeHook # NIL THEN placeHook(i, pc, sp, fp) END;	(* отладчик снимает стек трапа, пока он цел *)
+				w.armed := 0; Os.hook.Unwind(i); RETURN
+			END
 		END
 	END OnWorkerTrap;
 
-	PROCEDURE [ccall] WorkerMain (arg: S.ADDRESS): S.ADDRESS;
-		VAR w: W; kid, i, idle, r, x, tick: INTEGER; k: Kind; set: Thr.SigSet; got: BOOLEAN;
+	PROCEDURE WorkerLoop (arg: S.ADDRESS);
+	(* Разбор писем на рабочей нити; выходит по quitting. Точка отката (Guard) — снаружи. *)
+		VAR w: W; kid, i, idle, x, tick: INTEGER; k: Kind; got: BOOLEAN;
 	BEGIN
-		w := S.VAL(W, arg);
-		r := Thr.sigemptyset(S.ADR(set));
-		r := Thr.sigaddset(S.ADR(set), Thr.SIGINT);
-		r := Thr.sigaddset(S.ADR(set), Thr.SIGTERM);
-		r := Thr.pthread_sigmask(Thr.SIG_BLOCK, S.ADR(set), 0);
-		IF ~Kernel.RegisterThread() THEN	(* зовётся из процедуры-входа нити, до всякого NEW *)
-			w.spare := 1; x := Xadd(S.ADR(started), 1); RETURN 0
-		END;
-		w.tcb := Kernel.ThisThread();
-		x := Xadd(S.ADR(started), 1);
-		IF Libc.sigsetjmp(jb[w.idx], 1) # 0 THEN	(* трап в Receive: после возврата локальные переменные не доверяем *)
-			w := S.VAL(W, arg); RecoverPar(w)
-		END;
 		w := S.VAL(W, arg); w.armed := 1;
 		idle := 0; tick := 0;
 		WHILE quitting = 0 DO
@@ -2868,9 +2985,27 @@ MODULE ActorV;
 				Park(w, idle); IF idle < 1000000 THEN INC(idle) END
 			END
 		END;
-		w.armed := 0;
-		Kernel.UnregisterThread;
-		RETURN 0
+		w.armed := 0
+	END WorkerLoop;
+
+	PROCEDURE WorkerMain (arg: S.ADDRESS);
+	(* Тело рабочей нити (ActorVOs.Start): регистрация в ядре, затем разбор под Guard; трап в Receive — откат в
+	   Guard и RecoverPar, потом снова в цикл. После отката локальные переменные не доверяем. *)
+		VAR w: W; x: INTEGER; trapped: BOOLEAN;
+	BEGIN
+		w := S.VAL(W, arg);
+		Os.hook.BlockSignals;
+		IF ~Kernel.RegisterThread() THEN	(* зовётся из процедуры-входа нити, до всякого NEW *)
+			w.spare := 1; x := Xadd(S.ADR(started), 1); RETURN
+		END;
+		w.tcb := Kernel.ThisThread();
+		x := Xadd(S.ADR(started), 1);
+		REPEAT
+			w := S.VAL(W, arg);
+			trapped := Os.hook.Guard(w.idx, WorkerLoop, arg);
+			IF trapped THEN w := S.VAL(W, arg); RecoverPar(w) END
+		UNTIL ~trapped;
+		Kernel.UnregisterThread
 	END WorkerMain;
 
 	PROCEDURE SyncStats;
@@ -2916,11 +3051,11 @@ MODULE ActorV;
 		t0 := Services.Ticks();
 		LOOP
 			IF InFlight() = 0 THEN
-				r := Thr.usleep(50);
+				Os.hook.SleepUs(50);
 				IF InFlight() = 0 THEN RETURN TRUE END
 			END;
 			IF Services.Ticks() - t0 >= timeoutMs THEN RETURN FALSE END;
-			r := Thr.sched_yield()
+			Os.hook.Yield
 		END
 	END Quiesce;
 
@@ -2983,8 +3118,8 @@ MODULE ActorV;
 		ASSERT((n >= 1) & (n <= maxW), 20); ASSERT(~par, 21); ASSERT(~running, 22);
 		IF (Kernel.ThisThread() = 0) OR ~Kernel.AllowThreads() THEN RETURN FALSE END;
 		a := Map(wBytes); IF a = 0 THEN RETURN FALSE END;
-		mu := a; cv := a + 1024;
-		IF (Thr.pthread_mutex_init(mu, 0) # 0) OR (Thr.pthread_cond_init(cv, 0) # 0) THEN Unmap(a, wBytes); RETURN FALSE END;
+		mu := S.VAL(PMutex, a); cv := S.VAL(PCond, a + 1024);
+		IF ~Os.hook.MutexInit(mu^) OR ~Os.hook.CondInit(cv^) THEN Unmap(a, wBytes); RETURN FALSE END;
 		FOR i := 0 TO n - 1 DO
 			a := Map(wBytes);
 			IF a = 0 THEN
@@ -3020,13 +3155,13 @@ MODULE ActorV;
 		nextDl := -1; PubDl;
 		par := TRUE;
 		ok := TRUE; created := 0;
-		LinKernel.SetWorkerTrap(OnWorkerTrap);
+		Os.hook.SetTrap(OnWorkerTrap);
 		FOR i := 0 TO n - 1 DO
 			IF ok THEN
-				IF Thr.pthread_create(threads[i], 0, S.ADR(WorkerMain), S.VAL(S.ADDRESS, wrk[i])) = 0 THEN INC(created) ELSE ok := FALSE END
+				IF Os.hook.Start(WorkerMain, S.VAL(S.ADDRESS, wrk[i]), threads[i]) THEN INC(created) ELSE ok := FALSE END
 			END
 		END;
-		WHILE started < created DO r := Thr.sched_yield() END;
+		WHILE started < created DO Os.hook.Yield END;
 		FOR i := 0 TO created - 1 DO IF wrk[i].spare # 0 THEN ok := FALSE END END;
 		INC(parts, created);
 		IF ~ok THEN StopWorkers; RETURN FALSE END;
@@ -3042,9 +3177,9 @@ MODULE ActorV;
 		IF ~par THEN RETURN END;
 		ASSERT(MyW() = NIL, 20);
 		quitting := 1;
-		r := Thr.pthread_mutex_lock(mu); r := Thr.pthread_cond_broadcast(cv); r := Thr.pthread_mutex_unlock(mu);
-		FOR i := 0 TO created - 1 DO r := Thr.pthread_join(threads[i], 0) END;
-		LinKernel.SetWorkerTrap(NIL);
+		Os.hook.Lock(mu^); Os.hook.Broadcast(cv^); Os.hook.Unlock(mu^);
+		FOR i := 0 TO created - 1 DO Os.hook.Join(threads[i]) END;
+		Os.hook.SetTrap(NIL);
 		par := FALSE;
 		FOR kid := 1 TO nKinds - 1 DO
 			k := kinds[kid];
@@ -3074,12 +3209,92 @@ MODULE ActorV;
 			IF wrk[i].q # 0 THEN Unmap(wrk[i].q, Pages(wrk[i].qCap, 8)) END;
 			Unmap(S.VAL(S.ADDRESS, wrk[i]), wBytes); wrk[i] := NIL
 		END;
-		Unmap(mu, wBytes); mu := 0; cv := 0;
+		Unmap(S.VAL(S.ADDRESS, mu), wBytes); mu := NIL; cv := NIL;
 		nw := 0; created := 0; quitting := 0
 	END StopWorkers;
 
 
 	(* --- посетитель и каталог ---------------------------------------------------------- *)
+
+	(* --- профиль акторов (ADR 0086) -------------------------------------------------------------------- *)
+
+	PROCEDURE ProfileOn* (on: BOOLEAN): BOOLEAN;
+	(** Включает или выключает счётчики профиля: по виду акторов — писем, время в Receive, длина ящика в момент
+		разбора, задержка письма от отправки до Receive (ProfileOf, ProfileTotal). Выключен — на письмо одна
+		проверка флага, ни часов, ни памяти. Включается при первом вызове: таблицы (135 КБ) и по 4 байта метки на
+		место письма — вне кучи, потом уже без выделений; повторное включение счётчики не обнуляет (ProfileReset).
+		Зовётся с главной нити, в многонитевом режиме тоже. Пост: FALSE — не хватило памяти, профиль выключен. *)
+		VAR s, i: INTEGER; a: S.ADDRESS; locked: BOOLEAN;
+	BEGIN
+		IF ~on THEN profOn := FALSE; RETURN TRUE END;
+		IF profOn THEN RETURN TRUE END;
+		IF pf = 0 THEN
+			a := Map(pfBytes); IF a = 0 THEN RETURN FALSE END;
+			pf := a
+		END;
+		IF ~stampsOn THEN
+			locked := par;
+			IF locked THEN LockAt(S.ADR(poolLock)) END;	(* NewSlab в многонитевом режиме идёт под этим замком *)
+			i := 0;
+			FOR s := 0 TO slabs - 1 DO
+				IF slabStamp[s] = 0 THEN slabStamp[s] := Map(slabPlaces * 4) END;
+				IF slabStamp[s] = 0 THEN i := 1 END
+			END;
+			IF i = 0 THEN stampsOn := TRUE END;
+			IF locked THEN UnlockAt(S.ADR(poolLock)) END;
+			IF i # 0 THEN RETURN FALSE END
+		END;
+		profOn := TRUE;
+		RETURN TRUE
+	END ProfileOn;
+
+	PROCEDURE Profiling* (): BOOLEAN;
+	BEGIN
+		RETURN profOn
+	END Profiling;
+
+	PROCEDURE ProfileReset*;
+	(** Обнуляет счётчики профиля. Точно при тишине (Quiesce): нить, разбирающая письмо, может дописать своё. *)
+	BEGIN
+		IF pf # 0 THEN Zero(pf, pfBytes) END
+	END ProfileReset;
+
+	PROCEDURE Sum (VAR p: ProfileRec; kx: INTEGER);
+	(* К p — вид kx (слот таблицы) по всем строкам нитей. *)
+		VAR row: INTEGER; r: Pf;
+	BEGIN
+		FOR row := 0 TO maxW DO
+			r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
+			INC(p.msgs, r.msgs); INC(p.handlerNs, r.hNs); INC(p.mailN, r.mailN); INC(p.mailSum, r.mailSum);
+			INC(p.delaySumNs, r.dSum);
+			IF r.hMax > p.handlerMaxNs THEN p.handlerMaxNs := r.hMax END;
+			IF r.mailMax > p.mailMax THEN p.mailMax := r.mailMax END;
+			IF r.dMax > p.delayMaxNs THEN p.delayMaxNs := r.dMax END
+		END
+	END Sum;
+
+	PROCEDURE Clean (VAR p: ProfileRec);
+	BEGIN
+		p.msgs := 0; p.handlerNs := 0; p.handlerMaxNs := 0; p.mailN := 0; p.mailSum := 0; p.mailMax := 0;
+		p.delaySumNs := 0; p.delayMaxNs := 0
+	END Clean;
+
+	PROCEDURE ProfileOf* (k: Kind; OUT p: ProfileRec);
+	(** Счётчики вида k (виды с номером от 63 вместе) по всем нитям с последнего ProfileReset. *)
+	BEGIN
+		Clean(p);
+		IF (pf # 0) & (k # NIL) THEN
+			IF k.id >= pfKinds THEN Sum(p, pfKinds - 1) ELSE Sum(p, k.id) END
+		END
+	END ProfileOf;
+
+	PROCEDURE ProfileTotal* (OUT p: ProfileRec);
+	(** Счётчики всех видов. *)
+		VAR kx: INTEGER;
+	BEGIN
+		Clean(p);
+		IF pf # 0 THEN FOR kx := 0 TO pfKinds - 1 DO Sum(p, kx) END END
+	END ProfileTotal;
 
 	PROCEDURE Visit (VAR v: Visitor; IN self: Ref; VAR s: State);
 	BEGIN
@@ -3135,7 +3350,7 @@ MODULE ActorV;
 				END;
 				n := 0;
 				WHILE (NextAtP(S.ADR(l.w)) # 0) OR (Xchg(S.ADR(l.w), 1) # 0) DO
-					INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END
+					INC(n); IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END
 				END;
 				l.owner := me; l.depth := 1
 			END
@@ -3175,7 +3390,7 @@ MODULE ActorV;
 	(** Уступает процессор другой нити (для ожидания занятого актора, Claim = 1). *)
 		VAR r: INTEGER;
 	BEGIN
-		r := Thr.sched_yield()
+		Os.hook.Yield
 	END Yield;
 
 	PROCEDURE Claim* (IN r: Ref): INTEGER;
@@ -3208,7 +3423,7 @@ MODULE ActorV;
 		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
 		IF ~Occupied(r, k, c) OR ~SetStopping(c) THEN RETURN FALSE END;	(* флаг — Cas с барьером (Деккер с отправителем) *)
 		n := 0;
-		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END END;
+		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END END;
 		IF Pending(c) THEN
 			n := Xchg(S.ADR(c.flags), ORD(BITS(c.flags) - {fStopping})); res0 := FALSE
 		ELSIF c.ext = 0 THEN
@@ -3292,13 +3507,107 @@ MODULE ActorV;
 		SlowLock; UnregisterX(name); SlowUnlock
 	END Unregister;
 
+	(* --- наблюдение для отладчика (ActorVDebug, ADR 0083) --------------------------------------------------- *)
+
+	PROCEDURE SetDebugHook* (h: DebugHook);
+	(** Ставит крючок наблюдения (NIL — снимает). Крючок зовётся при каждом Tell, разборе письма, мёртвом письме и
+		трапе в Receive, из любой нити исполнителя; он не выделяет память и не зовёт Tell/Spawn. Выключен — на
+		горячем пути одна проверка указателя. *)
+	BEGIN
+		dbg := h
+	END SetDebugHook;
+
+	PROCEDURE SetPlaceHook* (h: PlaceHook);
+	(** Ставит крючок места трапа рабочей нити (NIL — снимает): отладчик копирует стек трапа до отката нити. *)
+	BEGIN
+		placeHook := h
+	END SetPlaceHook;
+
+	PROCEDURE KindCount* (): INTEGER;
+	(** Пост: видов зарегистрировано; номера видов — 1 .. KindCount(). *)
+	BEGIN
+		RETURN nKinds - 1
+	END KindCount;
+
+	PROCEDURE KindAt* (no: INTEGER): Kind;
+	(** Пост: вид с номером no (Ref.kind) или NIL. *)
+	BEGIN
+		RETURN Find(no)
+	END KindAt;
+
+	PROCEDURE KindName* (k: Kind; OUT name: ARRAY OF CHAR);
+	(** Имя типа состояния вида: «Модуль.Тип». Пред: k # NIL — 20. *)
+		VAR mn, tn: Kernel.Name; i, j: INTEGER;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		Kernel.GetModName(k.typ.mod, mn); Kernel.GetTypeName(k.typ, tn);
+		j := 0; i := 0;
+		WHILE (mn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := mn[i]; INC(i); INC(j) END;
+		IF j < LEN(name) - 1 THEN name[j] := "."; INC(j) END;
+		i := 0; WHILE (tn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := tn[i]; INC(i); INC(j) END;
+		name[j] := 0X
+	END KindName;
+
+	PROCEDURE Peek* (k: Kind; i: INTEGER; VAR inf: Info): BOOLEAN;
+	(** Снимок ячейки i вида k. Пост: TRUE — ячейка занята (жив или останавливается), inf заполнен. Без замков. *)
+		VAR c: Cell; e: Ext; j: INTEGER; fl: SET;
+	BEGIN
+		IF (k = NIL) OR (i < 0) OR (i >= k.hi) THEN RETURN FALSE END;
+		c := CellOf(k, i);
+		IF ~ODD(c.gen) THEN RETURN FALSE END;
+		inf.ref.node := 0; inf.ref.kind := k.id; inf.ref.i := i; inf.ref.gen := c.gen;
+		fl := BITS(c.flags); inf.flags := {};
+		IF fReady IN fl THEN INCL(inf.flags, iReady) END;
+		IF fRunning IN fl THEN INCL(inf.flags, iRunning) END;
+		IF fStopping IN fl THEN INCL(inf.flags, iStopping) END;
+		IF fWaitKids IN fl THEN INCL(inf.flags, iWaitKids) END;
+		IF fBackoff IN fl THEN INCL(inf.flags, iBackoff) END;
+		IF (c.inbox # 0) OR (c.sinbox # 0) THEN INCL(inf.flags, iPending) END;
+		IF c.sched # 0 THEN INCL(inf.flags, iSched) END;
+		inf.mailbox := c.count;
+		IF c.mh # 0 THEN inf.head := c.mh ELSIF c.sh # 0 THEN inf.head := c.sh ELSE inf.head := -1 END;
+		inf.failures := 0; Clear(inf.parent);
+		IF c.ext # 0 THEN
+			e := S.VAL(Ext, BlockAdr(c.ext));
+			inf.failures := e.fails;
+			IF e.pk # 0 THEN inf.parent.kind := e.pk; inf.parent.i := e.pi; inf.parent.gen := e.pg END
+		END;
+		inf.worker := -1;
+		IF fRunning IN fl THEN
+			IF par THEN
+				FOR j := 0 TO nw - 1 DO
+					IF (wrk[j].curKid = k.id) & (wrk[j].curI = i) THEN inf.worker := j END
+				END
+			ELSIF (curK = k) & (curI = i) THEN inf.worker := -2
+			END
+		END;
+		RETURN TRUE
+	END Peek;
+
+	PROCEDURE MakeRef* (kind, i, gen: INTEGER; OUT r: Ref);
+	(** Адрес по числам (трасса отладчика хранит их по отдельности). Ничего не проверяет: живость — Alive. *)
+	BEGIN
+		r.node := 0; r.kind := kind; r.i := i; r.gen := gen
+	END MakeRef;
+
+	PROCEDURE WorkerInfo* (idx: INTEGER; OUT cur: Ref; OUT queued: INTEGER; OUT sent, done: LONGINT): BOOLEAN;
+	(** Рабочая нить idx: актор в разборе (пустой Ref — нить свободна), готовых в очереди нити, писем отправлено в ящики
+		и разобрано за время работы (по модулю 2^30). Пост: FALSE — нет такой нити. Без замков. *)
+	BEGIN
+		Clear(cur); queued := 0; sent := 0; done := 0;
+		IF ~par OR (idx < 0) OR (idx >= nw) THEN RETURN FALSE END;
+		IF wrk[idx].curKid # 0 THEN cur := wrk[idx].curRef END;
+		queued := wrk[idx].qCount; sent := wrk[idx].sent; done := wrk[idx].done;
+		RETURN TRUE
+	END WorkerInfo;
+
 	PROCEDURE Init;
 		VAR st: Started; sp: Stopping; tm: Terminated; to: Timeout; dl: DeadLetter; res: INTEGER;
 	BEGIN
 		NEW(kinds, 16); nKinds := 1;
 		NEW(types, 16); nTypes := 1;
 		NEW(hkeys, 64); NEW(hvals, 64);
-		NEW(slabBase, 64); NEW(slabCls, 64);
+		NEW(slabBase, 64); NEW(slabCls, 64); NEW(slabStamp, 64);
 		tsFree := -1; nextDl := -1;
 		rootStrategy := restart; rootMax := 3;
 		tStarted := Learn(Kernel.TypeOf(st), res); ASSERT(res = ok, 100);

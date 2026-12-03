@@ -60,7 +60,7 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW: ARRAY 256 OF CHAR;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
 			srv, tls: CryptoTLS.Connection;
@@ -75,6 +75,8 @@ MODULE Crypto_devTLSWeb;
 		GetPar("CRYPTO_TLS_SECS", secsW);
 		ToS(alpnW, alpn); ToS(name2, nm2);
 		ctx := CryptoTLS.NewContext();
+		GetPar("CRYPTO_TLS_CNSA", cnsaW);
+		IF cnsaW[0] # 0X THEN ctx.SetCnsa(TRUE) END;
 		LoadHost(ctx, cert, key, alpn);
 		IF hs[0] # 0X THEN ctx.SetHandshakeTimeout(Num(hs, 10000)) END;
 		IF cert2[0] # 0X THEN
@@ -128,13 +130,15 @@ MODULE Crypto_devTLSWeb;
 	END Serve;
 
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
+		VAR addr, ca, name, alpnW, cnsaW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
 			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
 	BEGIN
 		GetPar("CRYPTO_TLS_ADDR", addr); GetPar("CRYPTO_TLS_CA", ca); GetPar("CRYPTO_TLS_NAME", name);
 		GetPar("CRYPTO_TLS_ALPN", alpnW);
 		ToS(alpnW, alpn); ToS(name, nm);
 		ctx := CryptoTLS.NewContext();
+		GetPar("CRYPTO_TLS_CNSA", cnsaW);
+		IF cnsaW[0] # 0X THEN ctx.SetCnsa(TRUE) END;
 		ok := ctx.AddTrustedFile(ca);
 		IF alpn[0] # 0X THEN ctx.SetAlpn(alpn) END;
 		con := CryptoTLS.GetConnection();
@@ -143,7 +147,11 @@ MODULE Crypto_devTLSWeb;
 		con.Open("0.0.0.0:0", addr, res);
 		IF (res = TCP.Ok) & (con.State() = TCP.Established) THEN
 			con.NegotiatedAlpn(a);
-			StdLog.String("client alpn="); StdLog.String(LONG(a)); StdLog.Ln
+			StdLog.String("client alpn="); StdLog.String(LONG(a));
+			StdLog.String(" group="); StdLog.Int(con.NegotiatedGroup());
+			StdLog.String(" suite="); StdLog.Int(con.NegotiatedSuite());
+			IF con.NegotiatedCnsa() THEN StdLog.String(" cnsa=yes") ELSE StdLog.String(" cnsa=no") END;
+			StdLog.Ln
 		ELSE
 			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.Ln
 		END;
