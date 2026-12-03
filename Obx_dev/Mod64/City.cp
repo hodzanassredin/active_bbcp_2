@@ -14,7 +14,7 @@ MODULE Obx_devCity;
 	каждый житель, простоявший час, уходит в хранилище) итог не меняет.
 	Час мира выделений не делает. *)
 
-	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os := ActorVOs, ActorV, VG := ActorVGrain,
+	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os, ActorV, VG := ActorVGrain,
 		UnitAssert, City := ObxCity;
 
 	CONST

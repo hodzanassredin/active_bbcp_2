@@ -16,7 +16,7 @@ MODULE AsyncComputon;
 	запрос повторяется на живом; ошибка Do возвращается вызывающему. *)
 
 	IMPORT S := SYSTEM, Kernel, Tasks, Services, Poller, Stores, Files,
-		LinNative, LinLibc, ActorVOs, Dialog, Console, Strings, AsyncSelect, Utf,
+		LinNative, LinLibc, Os, Dialog, Console, Strings, AsyncSelect, Utf,
 		CommStreams, CommTCP;
 
 	CONST
@@ -326,9 +326,9 @@ MODULE AsyncComputon;
 		60000 — 21.
 		Пост: pid > 0 — номер процесса; pid <= 0 — не запущен. Процесс не
 		ждут (SIGCHLD в BlackBox игнорируется); гасит его владелец:
-		ActorVOs.hook.ProcKill; тело — в ActorVOs (ProcLaunch). *)
+		Os.hook.ProcKill; тело — в Os (ProcLaunch, ADR 0093). *)
 	BEGIN
-		ActorVOs.hook.ProcLaunch(exe, args, cmd, log, pid)
+		Os.hook.ProcLaunch(exe, args, cmd, log, pid)
 	END Launch;
 
 	PROCEDURE SpawnPipe (idx: INTEGER): BOOLEAN;

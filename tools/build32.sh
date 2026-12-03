@@ -30,10 +30,8 @@ for a in "$@"; do
 done
 
 SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft Web"
-SUBS_PRE="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async"
-SUBS_POST="Actor Kv Raft Web"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
-MOD64_PORTABLE="LinThreads LinNative AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
+MOD64_PORTABLE="AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
 
 [ -x "$DEV0" ] || { echo "build32: нет $DEV0" >&2; exit 2; }
 clean_host_temp
@@ -69,24 +67,12 @@ echo "build32: компиляция подсистем"
 {
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
-	if [ "$BB_KERNEL" = active ]; then
-		# ActorV (ADR 0079) импортирует LinThreads: объявления pthread из Mod64Active нужны до подсистемы Actor
-		# (CompileThis находит исходник только после того, как Lin уже разобрана).
-		echo "DevCompiler.CompileSubs @Lin $SUBS_PRE"
-		echo 'DevLibrarian.DisableDevLib'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
-		echo "DevCompiler.CompileThis LinThreads LinNative"
-		echo 'DevLibrarian.DisableDevLib'
-		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
-		echo "DevCompiler.CompileSubs @Lin $SUBS_POST"
-	else
-		echo "DevCompiler.CompileSubs @Lin $SUBS"
-	fi
+	# LinThreads и LinNative (объявления pthread и POSIX) лежат в Lin/ModActive: обход подсистемы Lin берёт их для
+	# active раньше LinOs (ADR 0093) и ActorV (ADR 0079), порядок задают импорты.
+	echo "DevCompiler.CompileSubs @Lin $SUBS"
 	echo 'DevLibrarian.DisableDevLib'
 	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
-	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,
-	# LinNative — размеры через SYSTEM.ADDRESS, записи мьютекса с запасом),
-	# рабочие нити ОС и компутоны (AsyncWork, AsyncWorkLin, AsyncComputon) и
+	# их держит и build64.sh): рабочие нити ОС и компутоны (AsyncWork, AsyncWorkLin, AsyncComputon) и
 	# фасад RobustParallel. Фильтр 'Mod64' меняет только выбор исходника:
 	# компилятор и установка остаются i386. AsyncMpi не собирается — ему
 	# нужна C-библиотека MPI (tools/bbmpi.c, tools/test-mpi.sh).

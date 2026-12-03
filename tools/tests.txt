@@ -76,7 +76,8 @@ Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec
 Actor_devDense|proc|300|ActorDense||active
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
 Actor_devVNetTcp|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp||active
-Actor_devVOs|proc|300|ActorVOs||active
+Actor_devVOs|proc|300|Os LinOs ActorVOs ActorVOs__Lin||active
+System_devOs|proc|300|Os LinOs||active
 Actor_devV|proc|300|ActorV||active
 # Надзор ActorV (пункт 6а, ADR 0052): остановка ждёт детей, oneForAll/restForOne, задержка перезапуска, мёртвая почта письмом, Failed; порчи VSUP_MUT.
 Actor_devVSup|proc|300|ActorV||active
@@ -104,11 +105,11 @@ Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
 # Отладчик акторов ActorVDebug (ADR 0081): трасса писем без выделений, нулевая цена выключенной, список акторов, письма актора, мёртвая почта, трапы со стеком, граф, зависшие; порчи VDBG_MUT=0..10 (tools/vdebug-mut.sh).
 Actor_devVDebug|proc|300|ActorV ActorVGrain ActorVDebug ActorVDebugView||active
 # Помощники нагрузочных тестов нового ядра (ADR 0091): часы, память, ряд Лемера с зерном.
-Actor_devVStressUtil||60|ActorVOs ActorVOs__Lin||active
+Actor_devVStressUtil||60|Os LinOs ActorVOs ActorVOs__Lin||active
 # Многонитевой исполнитель ActorV (ADR 0079): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
-Actor_devVPar|proc|900|ActorV ActorVOs__Lin Actor_devVStressUtil||active
+Actor_devVPar|proc|900|ActorV Os LinOs ActorVOs__Lin Actor_devVStressUtil||active
 # Зёрна ActorVGrain, напоминания и ActorV.Replay на нитях под грубым замком ActorV.Lock (ADR 0079): суммы, выгрузка и подъём серией, After, Ask, проигрыш и трап в нём.
-Actor_devVGrainPar|proc|900|ActorV ActorVGrain ActorVOs__Lin Actor_devVStressUtil||active
+Actor_devVGrainPar|proc|900|ActorV ActorVGrain Os LinOs ActorVOs__Lin Actor_devVStressUtil||active
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
@@ -124,11 +125,11 @@ Raft_devJournal|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec Act
 # Стойкие акторы на RaftJournal под ActorSim по зёрнам: запись с ответом позже, сбои, два воплощения, мутации.
 Raft_devPersist|proc|900|ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim RaftCore RaftSm RaftStorage RaftNode RaftJournal||active
 # Хранилище Kv: страницы, дерево против эталона, обрыв питания в каждой точке фиксации.
-Kv_devBasic|proc|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devTree|proc|600|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devCrash|proc|900|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devTasks|proc|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
-Kv_devBench|proc slow|300|ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devBasic|proc|300|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devTree|proc|600|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devCrash|proc|900|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devTasks|proc|300|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
+Kv_devBench|proc slow|300|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
 # Ожидания библиотеки: Once, встреча, буфер, ящик, выбор, отсутствие выделений.
 Async_devChannels|proc|300|AsyncSelect AsyncChan AsyncOnce||active
 # События первого класса: базовые, комбинаторы, nack, отмена, случайные деревья.
@@ -218,22 +219,22 @@ Lin_devForeignNew|proc|300|
 # Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
 Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
-Web_devServer|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebStatic||active
-Web_devSse|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebSse||active
+Web_devServer|proc|300|WebHttp Os LinOs WebServer WebStatic||active
+Web_devSse|proc|300|WebHttp Os LinOs WebServer WebSse||active
 # Мини-фреймворк Web (ADR 0092): ответ и потоковая разметка/JSON (WebReply), маршруты, цепочка, обратная печать (WebChain); порчи mutations.
-Web_devReply|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply||active
-Web_devChain|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply WebChain||active
+Web_devReply|proc|300|WebHttp Os LinOs WebServer WebReply||active
+Web_devChain|proc|300|WebHttp Os LinOs WebServer WebReply WebChain||active
 # Пример ObxWebApp: приложение на WebChain/WebReply (группа с журналом и проверкой заголовка, JSON, HTML, редирект по обратной печати).
-Obx_devWebApp|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply WebChain ObxWebApp||active
-Web_devClient|proc|300|WebHttp WebOs WebOs__Lin WebServer WebClient||active
+Obx_devWebApp|proc|300|WebHttp Os LinOs WebServer WebReply WebChain ObxWebApp||active
+Web_devClient|proc|300|WebHttp Os LinOs WebServer WebClient||active
 Web_devWs||180|WebWs CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 Web_devJson||180|WebJson JsonWrite||active
 Web_devJsonPkg||180|JsonBase JsonNative JsonWrite||active
-Web_devWsServer|proc|300|WebHttp WebOs WebOs__Lin WebServer WebWs WebWsServer CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
-Web_devWsClient|proc|300|WebHttp WebOs WebOs__Lin WebServer WebWs WebWsServer WebTls WebWsClient CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush||active
+Web_devWsServer|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+Web_devWsClient|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer WebTls WebWsClient CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush||active
 # wss:// и HTTPS: WebTls (TLS-автомат) на сервере и в клиенте, проверка сертификата.
-Web_devWsTls|proc|300|WebHttp WebOs WebOs__Lin WebServer WebWs WebWsServer WebTls WebWsClient CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush||active
-Web_devWsActor|proc|300|WebHttp WebOs WebOs__Lin WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+Web_devWsTls|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer WebTls WebWsClient CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush||active
+Web_devWsActor|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.

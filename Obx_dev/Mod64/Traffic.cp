@@ -7,7 +7,7 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Math, Services, Console, Strings, Os := ActorVOs, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
+	IMPORT SYSTEM, Math, Services, Console, Strings, Os, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 

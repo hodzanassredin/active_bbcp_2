@@ -12,9 +12,9 @@ MODULE ActorVNetTcp;
 	кладёт кадр в буфер и пробует отдать сокету без ожидания (MSG_DONTWAIT);
 	остаток уходит в Poll. Буфер полон — кадр теряется (сколько — dropped).
 	Обрыв — соединение закрывается, следующий кадр откроет новое; доставка
-	«не более одного раза». Poll зовёт главный цикл узла. Сокеты — через ActorVOs (Linux: poll, Windows: WSAPoll; ADR 0085). *)
+	«не более одного раза». Poll зовёт главный цикл узла. Сокеты — через Os (Linux: poll, Windows: WSAPoll; ADR 0085, 0093). *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs, ActorVNet;
+	IMPORT S := SYSTEM, Os, ActorVNet;
 
 	CONST
 		maxConns = 64;
