@@ -621,6 +621,14 @@
 - Память TLS-соединения: 3,1 -> 1,8 КБ на соединение (5000 открытых, RSS; запрос p50 28 -> 23 мкс). `TrimHandshake` отпускает параметры безопасности, ожидающие состояния записи, группу ECDHE, а при TLS 1.3 — текущие состояния записи TLS 1.2, хеши транскрипта и сессию с таймером; `CryptoGcm.GcmMode.SetKey`/`Nonce` — ключ один раз на AEAD, на AES-NI шифр отпускается (блок счётчика для неполного хвоста — гаммой AES-NI), заодно из каждой записи ушёл пересчёт H. `Session.Negotiated` в `CryptoTLSPush`. Тесты `Crypto_devTlsPush`, `Crypto_devGcm.TestSetKeyNonce`; инструмент `Crypto_devHeapHist.Show` (гистограмма кучи по типам).
 - Цель ~1 КБ не достигнута (запись `Connection` 608 Б, два AEAD около 1,1 КБ, потоки и транспорт около 0,4 КБ): нужна смена устройства, см. docs/web-bench.md.
 
+## Профилировщик Linux (03.12.2026, ветка prof, ADR 0086)
+
+- Решение владельца 03.12: профилировщик для Linux. Сделано: `DevProfiler__Lin` (SIGPROF через `setitimer`, pc и цепочка кадров из `ucontext`, amd64 и i386 одним исходником), учёт выборок по нитям ОС (`Threads`, `ThreadSamples`), стек до `ActorV.WorkerMain`,
+  выгрузка свёрнутых стеков (`WriteFolded`, `tools/profile.sh`, flamegraph.pl). Общая часть `DevProfiler` получила `Find`, `CountStack`, `Stack` и др.; `Count`/`Start` больше не выходят за массив на модуле без процедур.
+- Профиль акторов `ActorV.ProfileOn/ProfileOf/ProfileTotal/ProfileReset`: письма, время в `Receive`, длина ящика, задержка письма по виду; без выделений, выключенный — одна проверка флага на письмо.
+- Тесты: `Dev_devProfLin` (7), `Actor_devVProf` (5, active), замеры `Dev_devProfLinBench`, `Actor_devVProfBench`; порчи — `tools/prof-mut.sh` (0, 1, 2, 20, 21, 22). Цифры — в ADR 0082: профилировщик < 3 % (в шуме), счётчики включённые +70–80 нс на письмо.
+- Не сделано: профиль виртуальных акторов по ключу и типу письма; стеки для Windows; профиль ожидания (ITIMER_PROF — процессорное время); `tools/prof.sh` (LD_PRELOAD) оставлен как есть.
+
 ## Постквантовый блок, пункт 1: ML-KEM и гибрид X25519MLKEM768 (03.12.2026, ветка web, ADR 0080)
 
 - `CryptoMLKEM` (Crypto/Mod/MLKEM.cp): ML-KEM-512/768/1024 в постоянном времени, векторы NIST ACVP (KeyGen, Encaps, Decaps с неявным отказом, проверки ключей) — `Crypto_devMLKEM`, данные `Crypto_devMLKEMData` (Crypto_dev/Vectors/make-mlkem.py). `tools/ct-scan.py` просматривает и MLKEM.
@@ -651,6 +659,7 @@
 ## Постквантовый блок, пункт 3: режим CNSA (03.12.2026, ветка web, ADR 0082)
 
 - `Context.SetCnsa(TRUE)`: TLS 1.3, `TLS_AES_256_GCM_SHA384`, группы SecP384r1MLKEM1024 (0x11ED) и MLKEM1024 (0x0202), подписи ECDSA P-384 и RSA-PSS SHA-384 от 3072 бит; чужое отвергается с обеих сторон. Новая группа `KemGroup` в CryptoTLS; порядок «P-384 первой» сверен с openssl 3.5.4. Попутно `Connection.Init` не порождает ключ X25519 на каждое соединение. Тесты `Crypto_devTlsPush.TestCnsa*`, `tools/test-crypto-cnsa.sh` (openssl 3.5, иначе SKIP). Крупные доли: ClientHello 1665+ байт.
+- Пункт 3 влит (9378211d, слияние 4f3d9752).
 - Дальше: пункт 4 (ML-DSA).
 
 
@@ -660,6 +669,15 @@
 - Сделано: подложка порта с `cairo_surface_set_device_scale` (`LinPorts.Port.SyncScale`, `MarkRect`/`SaveRect`/`Scroll` с масштабом), `LinGtk4Util.GetOrigin` без глобальных координат (полоса на окно верхнего уровня), рисунки `RastersPng` в разрешении экрана. Тест `tools/test-wayland.sh` (до правки красный), инструменты `tools/wayland-tools.sh`, `tools/wl-pointer.py`, `tools/wl-sharp.py`; проба `Lin_devWaylandProbe`.
 - Не сделано: дробные масштабы на настоящем композиторе, ввод и IME на настоящей клавиатуре, перенос между окном BlackBox и диалогом (нужен `GtkDragSource`), `SDL_WINDOW_ALLOW_HIGHDPI` в окне 3D (решение — отдельно, ADR 0084).
 
+## Постквантовый блок, пункт 4: ML-DSA (03.12.2026, ветка web, ADR 0087)
+
+- `CryptoMLDSA` (Crypto/Mod/MLDSA.cp): ML-DSA-44/65/87, постоянное время (ct-scan), векторы ACVP (keygen, подпись чистая, HashML-DSA, внутренняя, по mu, с rnd; проверка) — `Crypto_devMLDSA`, данные `Crypto_devMLDSAData` (make-mldsa.py). X.509: ключи и подписи ML-DSA в `CryptoX509`, цепочка проверена на сертификатах openssl 3.5.4 (`TestCertChain`, данные `Crypto_devMLDSACerts`). Не сделано: схема подписи ML-DSA в TLS 1.3 и закрытый ключ PKCS#8.
+
+## Постквантовый блок, пункт 5: SLH-DSA и LMS/HSS (03.12.2026, ветка web, ADR 0088, 0089)
+
+- `CryptoSLHDSA` (Crypto/Mod/SLHDSA.cp): все 12 наборов FIPS 205, чистая подпись, HashSLH-DSA, внутренний интерфейс; векторы ACVP (KeyGen на 12 наборов, подпись на 12, HashSLH-DSA, внутренняя, additionalRandomness, негодные) — `Crypto_devSLHDSA`, данные `Crypto_devSLHDSAData` (make-slhdsa.py); ct-scan по `Prf`, `Chain`, `WotsPkGen`, `WotsSign`, `ForsSign`.
+- `CryptoLMS` (Crypto/Mod/LMS.cp): проверка LMS и HSS на SHA-256/n=32 по тестовым примерам RFC 8554 — `Crypto_devLMS` (make-lms.py).
+- Не сделано: подпись LMS (состояние вне процесса), XMSS (нет векторов; эталон не собран), наборы SP 800-208 с n = 24 и SHAKE, профили X.509 и TLS для SLH-DSA.
 ## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
 
 - 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
