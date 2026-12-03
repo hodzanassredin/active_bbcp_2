@@ -11,7 +11,7 @@ MODULE Actor_devVPar;
 	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..16): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..18): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, Libc := LinLibc, Thr := LinThreads, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
@@ -25,6 +25,8 @@ MODULE Actor_devVPar;
 		Ping = RECORD (ActorV.Msg) target, seq: INTEGER END;
 		Tick = RECORD (ActorV.Msg) n: INTEGER END;
 		Shoot = RECORD (ActorV.Msg) r: ActorV.Ref; id, count: INTEGER END;
+		Inc = RECORD (ActorV.Msg) a: INTEGER END;
+		Boom = RECORD (ActorV.Msg) a: INTEGER END;
 		Flood = RECORD (ActorV.Msg) sink: ActorV.Ref; id, count: INTEGER END;
 
 		Node = RECORD (ActorV.State)
@@ -47,13 +49,16 @@ MODULE Actor_devVPar;
 		END;
 
 		Sender = RECORD (ActorV.State) sent: INTEGER END;
+		Crashy = RECORD (ActorV.State) n, id: INTEGER END;
+		Boss = RECORD (ActorV.State) pad: INTEGER END;
+		GetC = RECORD (ActorV.Visitor) c: Crashy END;
 
 		Get = RECORD (ActorV.Visitor) n: Node END;
 		GetS = RECORD (ActorV.Visitor) s: Sink END;
 
 	VAR
-		nodes, spawners, children, sinks, senders: ActorV.Kind;
-		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender;
+		nodes, spawners, children, sinks, senders, crashies, bosses: ActorV.Kind;
+		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
@@ -167,6 +172,25 @@ MODULE Actor_devVPar;
 		END
 	END Receive;
 
+	PROCEDURE (VAR s: Crashy) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR x: INTEGER;
+	BEGIN
+		WITH m: Inc DO INC(s.n)
+		| m: Boom DO
+			IF ODD(m.a) THEN ASSERT(FALSE, 90) ELSE S.GET(8, x); INC(s.n, x) END	(* два вида трапа: ASSERT и разыменование NIL *)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR s: Boss) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+	END Receive;
+
+	PROCEDURE (VAR v: GetC) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
+	BEGIN
+		v.c := s(Crashy)
+	END Do;
+
 	PROCEDURE (VAR v: Get) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
 	BEGIN
 		v.n := s(Node)
@@ -188,7 +212,9 @@ MODULE Actor_devVPar;
 			ActorV.RegisterKind(sSpawn, spawners, res); ASSERT(res = ActorV.ok, 101);
 			ActorV.RegisterKind(sChild, children, res); ASSERT(res = ActorV.ok, 102);
 			ActorV.RegisterKind(sSink, sinks, res); ASSERT(res = ActorV.ok, 103);
-			ActorV.RegisterKind(sSender, senders, res); ASSERT(res = ActorV.ok, 104)
+			ActorV.RegisterKind(sSender, senders, res); ASSERT(res = ActorV.ok, 104);
+			ActorV.RegisterKind(sCrash, crashies, res); ASSERT(res = ActorV.ok, 105);
+			ActorV.RegisterKind(sBoss, bosses, res); ASSERT(res = ActorV.ok, 106)
 		END;
 		viol := 0; childWrong := 0
 	END Setup;
@@ -434,6 +460,100 @@ MODULE Actor_devVPar;
 		k := ActorV.Run(-1);
 		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
 	END TestProcModeSwitchKeepsLetters;
+
+
+	(* --- надзор на нитях: трап в Receive — отказ актора, процесс жив ------------------------------ *)
+
+	PROCEDURE CrashN (IN r: ActorV.Ref): INTEGER;
+		VAR g: GetC;
+	BEGIN
+		g.c.n := -1;
+		IF ~ActorV.With(r, g) THEN RETURN -2 END;
+		RETURN g.c.n
+	END CrashN;
+
+	PROCEDURE SupRestartRun (workers, nAct, rounds: INTEGER);
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, r, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN; inc: Inc; bm: Boom; b0: INTEGER;
+	BEGIN
+		NEW(refs, nAct);
+		ActorV.Clear(none);
+		b0 := ActorV.BlocksInUse();
+		ActorV.SetRootStrategy(ActorV.restart, 1000000);
+		FOR i := 0 TO nAct - 1 DO UnitAssert.True(ActorV.Spawn(crashies, none, refs[i]), "актор создан") END;
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		FOR r := 1 TO rounds DO
+			FOR i := 0 TO nAct - 1 DO
+				inc.a := 1; bm.a := r;
+				FOR k := 1 TO 10 DO ok := ActorV.Tell(refs[i], inc) END;
+				ok := ActorV.Tell(refs[i], bm);
+				FOR k := 1 TO 5 DO ok := ActorV.Tell(refs[i], inc) END
+			END
+		END;
+		UnitAssert.True(ActorV.Quiesce(120000), "тишина после трапов");
+		FOR i := 0 TO nAct - 1 DO
+			UnitAssert.EqualInt(rounds, ActorV.Failures(refs[i]), "каждый трап — один отказ");
+			UnitAssert.EqualInt(5, CrashN(refs[i]), "состояние обнулено перезапуском, письма после трапа дошли")
+		END;
+		UnitAssert.EqualInt(0, viol, "актор не на двух нитях сразу");
+		FOR i := 0 TO nAct - 1 DO ok := ActorV.Stop(refs[i]) END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END SupRestartRun;
+
+	PROCEDURE TestProcSupRestart1*;
+	BEGIN SupRestartRun(1, 16, 30)
+	END TestProcSupRestart1;
+
+	PROCEDURE TestProcSupRestart4*;
+	BEGIN SupRestartRun(4, 64, 40)
+	END TestProcSupRestart4;
+
+	PROCEDURE TestProcSupStopAfterMax*;
+		VAR refs: ARRAY 16 OF ActorV.Ref; i, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN; inc: Inc; bm: Boom;
+	BEGIN
+		ActorV.Clear(none);
+		ActorV.SetRootStrategy(ActorV.stop, 2);	(* третий отказ — остановка *)
+		FOR i := 0 TO 15 DO UnitAssert.True(ActorV.Spawn(crashies, none, refs[i]), "актор создан") END;
+		UnitAssert.True(ActorV.StartWorkers(3), "нити запущены");
+		FOR i := 0 TO 15 DO
+			inc.a := 1;
+			FOR k := 1 TO 2 DO bm.a := k; ok := ActorV.Tell(refs[i], bm); ok := ActorV.Tell(refs[i], inc) END;
+			bm.a := 3; ok := ActorV.Tell(refs[i], bm)
+		END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		FOR i := 0 TO 15 DO
+			inc.a := 1;
+			UnitAssert.True(~ActorV.Tell(refs[i], inc), "после третьего отказа актор остановлен")
+		END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers
+	END TestProcSupStopAfterMax;
+
+	PROCEDURE TestProcSupOneForAll*;
+		VAR boss: ARRAY 8 OF ActorV.Ref; kid: ARRAY 8, 4 OF ActorV.Ref; i, j, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN;
+			inc: Inc; bm: Boom;
+	BEGIN
+		ActorV.Clear(none);
+		ActorV.SetStrategy(bosses, ActorV.oneForAll, 1000000);
+		FOR i := 0 TO 7 DO
+			UnitAssert.True(ActorV.Spawn(bosses, none, boss[i]), "начальник создан");
+			FOR j := 0 TO 3 DO UnitAssert.True(ActorV.Spawn(crashies, boss[i], kid[i, j]), "подчинённый создан") END
+		END;
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		FOR k := 1 TO 20 DO
+			inc.a := 1;
+			FOR i := 0 TO 7 DO FOR j := 0 TO 3 DO ok := ActorV.Tell(kid[i, j], inc); ok := ActorV.Tell(kid[i, j], inc); ok := ActorV.Tell(kid[i, j], inc) END END;
+			UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+			FOR i := 0 TO 7 DO FOR j := 0 TO 3 DO UnitAssert.EqualInt(3, CrashN(kid[i, j]), "три письма разобраны") END END;
+			bm.a := k; FOR i := 0 TO 7 DO ok := ActorV.Tell(kid[i, k MOD 4], bm) END;
+			UnitAssert.True(ActorV.Quiesce(60000), "тишина после трапа");
+			FOR i := 0 TO 7 DO FOR j := 0 TO 3 DO UnitAssert.EqualInt(0, CrashN(kid[i, j]), "перезапущены все братья") END END
+		END;
+		FOR i := 0 TO 7 DO ok := ActorV.Stop(boss[i]) END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers
+	END TestProcSupOneForAll;
 
 	(* --- замеры (печатают, не проверяют; docs/measurements.md) ------------------------------ *)
 

@@ -55,7 +55,7 @@ MODULE ActorV;
 	(Addrs) — массивы чисел. Сборщик обходит только массивы состояний видов
 	с указателями. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Loop, Libc := LinLibc, Thr := LinThreads;
+	IMPORT S := SYSTEM, Kernel, LinKernel, Services, Loop, Libc := LinLibc, Thr := LinThreads;
 
 	CONST
 		(** результаты: res у RegisterMsg, RegisterKind, lastRes после отказа *)
@@ -94,6 +94,8 @@ MODULE ActorV;
 		mutParNoSched* = 13;	(** многонитевой: письмо ставит актора в очередь без проверки sched — актор на двух нитях сразу *)
 		mutParPlainPush* = 14;	(** многонитевой: письмо в ящик простой записью вместо Cas — письма теряются *)
 		mutParNoInflight* = 15;	(** многонитевой: Finish не ждёт отправителей внутри Send — письмо уходит следующему жильцу *)
+		mutParTrapDrop* = 17;	(** многонитевой: после трапа на нити надзор не зовётся (актор остаётся с прежним состоянием) *)
+		mutParTrapNoDone* = 18;	(** многонитевой: письмо с трапом не засчитано разобранным — InFlight не доходит до нуля *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -194,8 +196,8 @@ MODULE ActorV;
 
 		CellRec = RECORD
 			gen, next, flags, mh, mt, sh, st, count, ext, hold: INTEGER;
-			inbox, sinbox, sched, inflight: INTEGER;	(* многонитевой режим: входящие ящики письма и служебные (стек блоков), «в очереди или идёт», отправителей внутри Send *)
-			pad1, pad2: INTEGER	(* ячейка — своя строка кеша: 64 байта *)
+			inbox, sinbox, sched, inflight: INTEGER;	(* restartReq — заказ перезапуска владельцу ячейки (надзор из другой нити); многонитевой режим: входящие ящики письма и служебные (стек блоков), «в очереди или идёт», отправителей внутри Send *)
+			restartReq, pad2: INTEGER	(* ячейка — своя строка кеша: 64 байта *)
 		END;
 		Cell = POINTER [untagged] TO CellRec;
 
@@ -225,7 +227,7 @@ MODULE ActorV;
 		WorkerRec = RECORD
 			tcb, q: S.ADDRESS;
 			qLock, qHead, qCount, qCap: INTEGER;
-			idx, spare: INTEGER;
+			idx, spare, armed: INTEGER;	(* armed = 1: трап нити возвращается в WorkerMain (sigsetjmp) *)
 			pad: ARRAY 16 OF INTEGER;
 			curKid, curI, curBlk, curStashed, curOuter: INTEGER;	(* разбираемое письмо; curKid = 0 — вне Receive *)
 			curRef: Ref;
@@ -277,6 +279,7 @@ MODULE ActorV;
 
 		(* многонитевой исполнитель *)
 		par: BOOLEAN;	(* StartWorkers выполнен *)
+		jb: ARRAY maxW OF Libc.sigjmp_buf;
 		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER;
 		poolLock, slowLock, slowDepth, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
 		slowOwner: S.ADDRESS;
@@ -1709,6 +1712,7 @@ MODULE ActorV;
 			(* письма, не дошедшие до разбора, пропадают: для счёта «в пути» они разобраны *)
 			n := c.mh; r := 0; WHILE n # 0 DO INC(r); n := NextAt(BlockAdr(n)) END;
 			n := c.sh; WHILE n # 0 DO INC(r); n := NextAt(BlockAdr(n)) END;
+			IF Xchg(S.ADR(c.restartReq), 0) # 0 THEN INC(r) END;
 			IF r > 0 THEN n := Xadd(S.ADR(extDone), r) END
 		END;
 		DropMail(c.mh, me); c.mh := 0; c.mt := 0; c.count := 0;
@@ -2090,6 +2094,8 @@ MODULE ActorV;
 
 	PROCEDURE ^ Restart (k: Kind; i: INTEGER; c: Cell);
 
+	PROCEDURE ^ RestartCell (k: Kind; i: INTEGER; c: Cell);
+
 	PROCEDURE FireTimers;
 		VAR now: LONGINT; s, n: INTEGER; p: TS; k: Kind; c: Cell; to: Ref; t: Timeout; none: Ref; b: BH; e: Ext;
 	BEGIN
@@ -2111,7 +2117,7 @@ MODULE ActorV;
 				IF Occupied(to, k, c) & (fBackoff IN BITS(c.flags)) & ~(fStopping IN BITS(c.flags)) THEN
 					e := ExtOf(c, FALSE); e.bt := 0;
 					c.flags := ORD(BITS(c.flags) - {fBackoff});
-					Restart(k, to.i, c); MakeReady(k, to.i, c)
+					RestartCell(k, to.i, c); MakeReady(k, to.i, c)
 				END
 			ELSE
 				t.id := s * 256 + p.gen; Clear(none);
@@ -2154,8 +2160,22 @@ MODULE ActorV;
 			SetNext(BlockAdr(chain), c.sh);
 			IF c.st = 0 THEN c.st := chain END
 		END;
-		n := chain; c.sh := n
+		n := chain; c.sh := n;
+		IF par THEN
+			n := 1; IF (e # NIL) & (e.ab # 0) & (a # 0) THEN INC(n) END;
+			a := Xadd(S.ADR(extSent), n)	(* вставленные в цепочку письма числятся отправленными: разбор засчитает их *)
+		END
 	END Restart;
+
+	PROCEDURE RestartCell (k: Kind; i: INTEGER; c: Cell);
+	(* Перезапуск актора. В многонитевом режиме ячейку может разбирать другая нить: заказ уходит владельцу (ProcessPar). *)
+		VAR x: INTEGER;
+	BEGIN
+		IF par THEN
+			IF Xchg(S.ADR(c.restartReq), 1) = 0 THEN x := Xadd(S.ADR(extSent), 1) END;	(* заказ — письмо в пути: Quiesce его ждёт *)
+			WakePar(k.id, i, c)
+		ELSE Restart(k, i, c) END
+	END RestartCell;
 
 	PROCEDURE RestartLater (k: Kind; i: INTEGER; c: Cell; bmin, bmax, bf, breset: INTEGER);
 	(* Перезапуск сразу или после задержки: она растёт в bf раз до bmax и
@@ -2163,7 +2183,7 @@ MODULE ActorV;
 		VAR e: Ext; now, id: INTEGER; me: Ref;
 	BEGIN
 		e := ExtOf(c, TRUE);
-		IF (bmin <= 0) OR (e = NIL) OR (mutNoBackoff IN mutations) THEN Restart(k, i, c); RETURN END;
+		IF (bmin <= 0) OR (e = NIL) OR (mutNoBackoff IN mutations) THEN RestartCell(k, i, c); RETURN END;
 		now := SHORT(Services.Ticks() MOD ms30);
 		IF (e.bo = 0) OR ((now - e.lf) MOD ms30 > breset) & ~(mutNoReset IN mutations) THEN e.bo := bmin
 		ELSIF ~(mutNoGrowth IN mutations) THEN
@@ -2172,7 +2192,7 @@ MODULE ActorV;
 		e.lf := now;
 		IF e.bt # 0 THEN IF Cancel(e.bt) THEN END; e.bt := 0 END;
 		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
-		IF ~NewTimer(sRestart, 0, me, e.bo, id) THEN Restart(k, i, c); RETURN END;
+		IF ~NewTimer(sRestart, 0, me, e.bo, id) THEN RestartCell(k, i, c); RETURN END;
 		e.bt := id; c.flags := ORD(BITS(c.flags) + {fBackoff}); INC(delayed)
 	END RestartLater;
 
@@ -2474,7 +2494,7 @@ MODULE ActorV;
 	PROCEDURE Pending (c: Cell): BOOLEAN;
 	(* В ячейке есть письма, которые можно разбирать сейчас. *)
 	BEGIN
-		RETURN ((c.sh # 0) OR (c.sinbox # 0)) & SysOk(c) OR ((c.mh # 0) OR (c.inbox # 0)) & MailOk(c)
+		RETURN (c.restartReq # 0) OR ((c.sh # 0) OR (c.sinbox # 0)) & SysOk(c) OR ((c.mh # 0) OR (c.inbox # 0)) & MailOk(c)
 	END Pending;
 
 	PROCEDURE DonePar (w: W; c: Cell; stopped: BOOLEAN);
@@ -2499,6 +2519,25 @@ MODULE ActorV;
 		w.curStashed := 0
 	END DonePar;
 
+	PROCEDURE Requeue (w: W; k: Kind; i: INTEGER; c: Cell; gen: INTEGER);
+	(* Конец разбора ячейки нитью w: остались письма — снова в очередь, иначе актор свободен (sched = 0); ячейка,
+	   освобождённая во время разбора, — в список свободных. *)
+		VAR x: INTEGER;
+	BEGIN
+		IF c.gen = gen THEN
+			IF Pending(c) THEN QPush(w, k.id, i)	(* sched остаётся 1: актор снова в очереди, в хвосте *)
+			ELSE
+				x := Xchg(S.ADR(c.sched), 0);	(* ящики пусты: актор свободен; письмо, пришедшее до этого, увидит перепроверка *)
+				IF Pending(c) & (Xchg(S.ADR(c.sched), 1) = 0) THEN QPush(w, k.id, i) END
+			END
+		END;
+		w.curKid := 0; w.curBlk := 0;
+		DEC(c.hold);
+		IF (c.hold = 0) & ~ODD(c.gen) THEN
+			SlowLock; c.next := k.free; k.free := i; SlowUnlock
+		END
+	END Requeue;
+
 	PROCEDURE ProcessPar (w: W; k: Kind; i: INTEGER);
 	(* Актор (k, i), снятый с очереди, разбирает не больше quantum писем. Актор в очереди или у нити — один (sched = 1),
 	   поэтому его цепочки и состояние трогает только эта нить; чужие нити только кладут в ящики. *)
@@ -2511,6 +2550,11 @@ MODULE ActorV;
 		INC(c.hold);
 		q := 0;
 		WHILE (q < quantum) & (c.gen = gen) DO
+			IF c.restartReq # 0 THEN
+				x := Xchg(S.ADR(c.restartReq), 0);
+				SlowLock; Restart(k, i, c); SlowUnlock;
+				IF x # 0 THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END
+			END;
 			IF c.sinbox # 0 THEN Take(c, TRUE) END;
 			n := 0;
 			IF (c.sh # 0) & SysOk(c) THEN
@@ -2542,18 +2586,7 @@ MODULE ActorV;
 				IF stopping THEN Finish(k, i) END
 			END
 		END;
-		IF c.gen = gen THEN
-			IF Pending(c) THEN QPush(w, k.id, i)	(* sched остаётся 1: актор снова в очереди, в хвосте *)
-			ELSE
-				x := Xchg(S.ADR(c.sched), 0);	(* ящики пусты: актор свободен; письмо, пришедшее до этого, увидит перепроверка *)
-				IF Pending(c) & (Xchg(S.ADR(c.sched), 1) = 0) THEN QPush(w, k.id, i) END
-			END
-		END;
-		w.curKid := 0; w.curBlk := 0;
-		DEC(c.hold);
-		IF (c.hold = 0) & ~ODD(c.gen) THEN
-			SlowLock; c.next := k.free; k.free := i; SlowUnlock
-		END
+		Requeue(w, k, i, c, gen)
 	END ProcessPar;
 
 	PROCEDURE AnyWork (): BOOLEAN;
@@ -2598,6 +2631,36 @@ MODULE ActorV;
 		END
 	END Park;
 
+	PROCEDURE RecoverPar (w: W);
+	(* Трап в Receive на нити w (siglongjmp из OnWorkerTrap): письмо потеряно, актор отказал — решает надзор, как в Run. *)
+		VAR k: Kind; i, gen: INTEGER; c: Cell; stopping: BOOLEAN;
+	BEGIN
+		IF w.curKid = 0 THEN RETURN END;
+		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
+		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
+		stopping := (w.curBlk # 0) & (MTypeAt(BlockAdr(w.curBlk)) = tStopping);
+		IF ~(mutParTrapNoDone IN mutations) THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END;
+		w.curStashed := 0;
+		DonePar(w, c, stopping);
+		SlowLock;
+		IF stopping THEN INC(k.failed); Finish(k, i)
+		ELSIF ~(mutParTrapDrop IN mutations) THEN Fail(k, i)
+		END;
+		SlowUnlock;
+		Requeue(w, k, i, c, gen)
+	END RecoverPar;
+
+	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
+	(* Обработчик трапов рабочих нитей ядра: своя нить исполнителя — назад в WorkerMain; чужая — отчёт ядра и выход. *)
+		VAR me: S.ADDRESS; i: INTEGER; w: W;
+	BEGIN
+		me := Kernel.ThisThread();
+		FOR i := 0 TO nw - 1 DO
+			w := wrk[i];
+			IF (w.tcb = me) & (w.armed = 1) THEN w.armed := 0; Libc.siglongjmp(jb[i], 1) END
+		END
+	END OnWorkerTrap;
+
 	PROCEDURE [ccall] WorkerMain (arg: S.ADDRESS): S.ADDRESS;
 		VAR w: W; kid, i, idle, r, x, tick: INTEGER; k: Kind; set: Thr.SigSet; got: BOOLEAN;
 	BEGIN
@@ -2611,6 +2674,10 @@ MODULE ActorV;
 		END;
 		w.tcb := Kernel.ThisThread();
 		x := Xadd(S.ADR(started), 1);
+		IF Libc.sigsetjmp(jb[w.idx], 1) # 0 THEN	(* трап в Receive: после возврата локальные переменные не доверяем *)
+			w := S.VAL(W, arg); RecoverPar(w)
+		END;
+		w := S.VAL(W, arg); w.armed := 1;
 		idle := 0; tick := 0;
 		WHILE quitting = 0 DO
 			got := QPop(w, kid, i);
@@ -2627,6 +2694,7 @@ MODULE ActorV;
 				Park(w, idle); IF idle < 1000000 THEN INC(idle) END
 			END
 		END;
+		w.armed := 0;
 		Kernel.UnregisterThread;
 		RETURN 0
 	END WorkerMain;
@@ -2695,7 +2763,8 @@ MODULE ActorV;
 	(** Включает многонитевой исполнитель: n рабочих нитей ОС (ADR 0079). Готовые к этому моменту акторы
 		раздаются по очередям нитей в порядке очереди Run (n = 1 разбирает их в том же порядке). После вызова:
 		Tell, Spawn, Stop, After и прочее зовутся с любой нити; Run, Attach, Replay, Failed — трап 24; трап в
-		Receive завершает процесс (ядро: трап рабочей нити, ADR 0047); актор ActorV исполняется не больше чем на
+		Receive на рабочей нити — отказ актора, как в Run: письмо потеряно, решает надзор (siglongjmp из обработчика
+		LinKernel.SetWorkerTrap, ADR 0047; обработчик ставит StartWorkers и снимает StopWorkers); актор ActorV исполняется не больше чем на
 		одной нити сразу.
 		Пред: 1 <= n <= maxW — 20; многонитевой режим не включён — 21; Run не идёт — 22; зовётся с главной нити ОС.
 		Пост: TRUE — нити запущены и зарегистрированы в ядре (Kernel.AllowThreads, ADR 0065); FALSE — платформа не
@@ -2742,6 +2811,7 @@ MODULE ActorV;
 		nextDl := -1; PubDl;
 		par := TRUE;
 		ok := TRUE; created := 0;
+		LinKernel.SetWorkerTrap(OnWorkerTrap);
 		FOR i := 0 TO n - 1 DO
 			IF ok THEN
 				IF Thr.pthread_create(threads[i], 0, S.ADR(WorkerMain), S.VAL(S.ADDRESS, wrk[i])) = 0 THEN INC(created) ELSE ok := FALSE END
@@ -2765,6 +2835,7 @@ MODULE ActorV;
 		quitting := 1;
 		r := Thr.pthread_mutex_lock(mu); r := Thr.pthread_cond_broadcast(cv); r := Thr.pthread_mutex_unlock(mu);
 		FOR i := 0 TO created - 1 DO r := Thr.pthread_join(threads[i], 0) END;
+		LinKernel.SetWorkerTrap(NIL);
 		par := FALSE;
 		FOR kid := 1 TO nKinds - 1 DO
 			k := kinds[kid];
