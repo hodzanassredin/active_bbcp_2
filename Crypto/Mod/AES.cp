@@ -191,6 +191,16 @@ MODULE CryptoAES;
 		SELF.InvertKeys (*key expansion*)
 	END InitKey;
 
+	PROCEDURE (SELF: Cipher) RoundKeys* (OUT rk: ARRAY OF SHORTCHAR; OUT rounds: INTEGER), NEW;
+	(** Раундовые ключи шифрования в байтах (16 на раунд, rounds + 1 раундов) — вход для AES-NI. *)
+		VAR i: INTEGER;
+	BEGIN
+		rounds := SELF.rounds;
+		FOR i := 0 TO 4 * (rounds + 1) - 1 DO
+			U.SetToBufferBE(SELF.key[i], rk, 4 * i)
+		END
+	END RoundKeys;
+
 	PROCEDURE (SELF: Cipher) SetIV* (IN src : ARRAY OF SHORTCHAR; mode : AO.SIGNED8);
 
 	BEGIN
