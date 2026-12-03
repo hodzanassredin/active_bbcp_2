@@ -47,10 +47,11 @@ MODULE LinKernel;
 
 		Platform = RECORD (Kernel.Platform) END;
 		(** Обработчик трапа рабочей нити ОС (не главной): sig — сигнал, err — номер трапа
-			как у Kernel.err, pc — адрес трапа, val — адрес обращения. Зовётся в обработчике
+			как у Kernel.err, pc — адрес трапа, val — адрес обращения, sp и fp — указатель стека и базы кадра
+			этой нити в момент трапа (для разбора её стека: на потоке трапа Kernel.pc/fp не её). Зовётся в обработчике
 			сигнала на стеке рабочей нити; кучу не трогает и не возвращается (siglongjmp в точку
 			восстановления нити). Вернулся — краткий отчёт и выход процесса с кодом 3. *)
-		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val: S.ADDRESS);
+		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 		PthreadKill = PROCEDURE [ccall] (thread: S.ADDRESS; sig: INTEGER): INTEGER;
 		SchedYield = PROCEDURE [ccall] (): INTEGER;
 
@@ -550,16 +551,18 @@ MODULE LinKernel;
 
 	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 	(* Трап не на главной нити: отчёт ядра (куча, Try главной нити) здесь недопустим. *)
-		VAR wpc, wval: S.ADDRESS; werr: INTEGER; h: WorkerTrap;
+		VAR wpc, wval, wsp, wfp: S.ADDRESS; werr: INTEGER; h: WorkerTrap;
 	BEGIN
 		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
 			RETURN	(* SIGPIPE, SIGINT, SIGTERM на рабочей нити: пропуск (рабочие нити их блокируют) *)
 		END;
 		wpc := context.uc_mcontext.gregs[Libc.REG_EIP];
+		wsp := context.uc_mcontext.gregs[Libc.REG_ESP];
+		wfp := context.uc_mcontext.gregs[Libc.REG_EBP];
 		wval := siginfo._sifields._sigfault.si_addr;
 		werr := WorkerErr(sig, siginfo.si_code, wpc);
 		h := workerTrap;
-		IF h # NIL THEN h(sig, werr, wpc, wval) END;
+		IF h # NIL THEN h(sig, werr, wpc, wval, wsp, wfp) END;
 		WorkerReport(sig, werr, wpc, wval);
 		ExitGroup
 	END WorkerTrapped;

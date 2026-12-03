@@ -177,6 +177,10 @@ MODULE ActorV;
 		(** Крючок наблюдения (SetDebugHook): зовётся на горячем пути, из любой нити исполнителя, без выделений. *)
 		DebugHook* = PROCEDURE (ev: INTEGER; IN to, from: Ref; mtype, x: INTEGER);
 
+		(** Крючок места трапа рабочей нити (SetPlaceHook): slot — номер рабочей нити, pc, sp, fp — её место трапа.
+			Зовётся на нити в обработчике трапа, до отката; без выделений. *)
+		PlaceHook* = PROCEDURE (slot: INTEGER; pc, sp, fp: S.ADDRESS);
+
 		(** Снимок ячейки для отладчика (Peek): читается без замков, в многонитевом режиме поля могут не
 			сходиться между собой. *)
 		Info* = RECORD
@@ -324,6 +328,7 @@ MODULE ActorV;
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
 
 		dbg: DebugHook;	(* отладочный крючок или NIL: на горячем пути одна проверка *)
+		placeHook: PlaceHook;	(* место трапа рабочей нити для отладчика или NIL *)
 
 		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
 		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
@@ -2788,7 +2793,7 @@ MODULE ActorV;
 		Requeue(w, k, i, c, gen)
 	END RecoverPar;
 
-	PROCEDURE OnWorkerTrap;
+	PROCEDURE OnWorkerTrap (pc, sp, fp: S.ADDRESS);
 	(* Обработчик трапов рабочих нитей (ActorVOs.SetTrap): своя нить исполнителя — назад в Guard; чужая — отчёт ядра
 	   и выход (на Linux Unwind не возвращается, на Windows возвращается: сразу выходим). *)
 		VAR me: S.ADDRESS; i: INTEGER; w: W;
@@ -2796,7 +2801,10 @@ MODULE ActorV;
 		me := Kernel.ThisThread();
 		FOR i := 0 TO nw - 1 DO
 			w := wrk[i];
-			IF (w.tcb = me) & (w.armed = 1) THEN w.armed := 0; Os.hook.Unwind(i); RETURN END
+			IF (w.tcb = me) & (w.armed = 1) THEN
+				IF placeHook # NIL THEN placeHook(i, pc, sp, fp) END;	(* отладчик снимает стек трапа, пока он цел *)
+				w.armed := 0; Os.hook.Unwind(i); RETURN
+			END
 		END
 	END OnWorkerTrap;
 
@@ -3261,6 +3269,12 @@ MODULE ActorV;
 	BEGIN
 		dbg := h
 	END SetDebugHook;
+
+	PROCEDURE SetPlaceHook* (h: PlaceHook);
+	(** Ставит крючок места трапа рабочей нити (NIL — снимает): отладчик копирует стек трапа до отката нити. *)
+	BEGIN
+		placeHook := h
+	END SetPlaceHook;
 
 	PROCEDURE KindCount* (): INTEGER;
 	(** Пост: видов зарегистрировано; номера видов — 1 .. KindCount(). *)

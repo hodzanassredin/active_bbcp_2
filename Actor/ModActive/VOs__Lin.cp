@@ -136,11 +136,11 @@ MODULE ActorVOs__Lin;
 		Libc.siglongjmp(jb[slot], 1)
 	END Unwind;
 
-	PROCEDURE OnTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
+	PROCEDURE OnTrap (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 		VAR p: ActorVOs.TrapProc;
 	BEGIN
 		p := trapP;
-		IF p # NIL THEN p END
+		IF p # NIL THEN p(pc, sp, fp) END
 	END OnTrap;
 
 	PROCEDURE (h: Impl) SetTrap (p: ActorVOs.TrapProc);
