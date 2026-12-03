@@ -1223,6 +1223,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN (cert.publicKey # NIL) & Cnsa.RsaBitsOk(SHORT(cert.publicKey.modulus.BitSize()))
 		ELSIF cert.keyType = X509.KeyEc THEN
 			RETURN (cert.ecCurve # NIL) & Cnsa.CurveBitsOk(cert.ecCurve.nbits)
+		ELSIF cert.keyType = X509.KeyMlDsa THEN
+			RETURN cert.mldsaSet = 87
 		END;
 		RETURN FALSE
 	END CertKeyCnsa;

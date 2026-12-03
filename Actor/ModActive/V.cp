@@ -97,6 +97,9 @@ MODULE ActorV;
 		mutParTrapDrop* = 17;	(** многонитевой: после трапа на нити надзор не зовётся (актор остаётся с прежним состоянием) *)
 		mutParTrapNoDone* = 18;	(** многонитевой: письмо с трапом не засчитано разобранным — InFlight не доходит до нуля *)
 		mutParBatchDrop* = 19;	(** многонитевой: пачка писем отправителя уходит в ящик одним письмом — остальные теряются *)
+		mutProfNoDelay* = 20;	(** профиль: задержка письма не учитывается *)
+		mutProfMailOne* = 21;	(** профиль: длина ящика при разборе всегда 1 *)
+		mutProfNoHandler* = 22;	(** профиль: время в Receive не учитывается *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -108,6 +111,12 @@ MODULE ActorV;
 		cnt30 = 40000000H;	(* счётчики писем: по модулю 2^30 *)
 		spinN = 400;	(* пустых оборотов нити до сна *)
 		wBytes = 4096;
+
+		(* профиль акторов (ADR 0086) *)
+		pfKinds = 64;	(* видов в таблице профиля: номера от pfKinds - 1 считаются вместе *)
+		pfRecBytes = 64;
+		pfBytes = (maxW + 1) * pfKinds * pfRecBytes;	(* строка на рабочую нить и строка для Run *)
+		stampUnit = 64;	(* метка времени письма — в единицах по 64 нс, по модулю 2^32 (275 с) *)
 
 		(** события отладочного крючка (SetDebugHook, ADR 0083) *)
 		evSend* = 1;	(** письмо положено в ящик: to — адресат, from — отправитель, mtype — тип *)
@@ -232,7 +241,7 @@ MODULE ActorV;
 		CellRec = RECORD
 			gen, next, flags, mh, mt, sh, st, count, ext, hold: INTEGER;
 			inbox, sinbox, sched, inflight: INTEGER;	(* restartReq — заказ перезапуска владельцу ячейки (надзор из другой нити); многонитевой режим: входящие ящики письма и служебные (стек блоков), «в очереди или идёт», отправителей внутри Send *)
-			restartReq, pad2: INTEGER	(* ячейка — своя строка кеша: 64 байта *)
+			restartReq, mlen: INTEGER	(* ячейка — своя строка кеша: 64 байта; mlen — длина принятой цепочки писем, только при профиле (ProfileOn) *)
 		END;
 		Cell = POINTER [untagged] TO CellRec;
 
@@ -273,6 +282,21 @@ MODULE ActorV;
 			cHead, cCnt: ARRAY nClasses OF INTEGER	(* запас блоков по классам *)
 		END;
 		W = POINTER [untagged] TO WorkerRec;
+
+		(* Счётчики вида на одной нити (профиль акторов): нить пишет только свою строку, затрат на синхронизацию нет. *)
+		PfRec = RECORD
+			msgs, mailN, hNs, hMax, mailSum, mailMax, dSum, dMax: LONGINT	(* 8 * 8 = pfRecBytes *)
+		END;
+		Pf = POINTER [untagged] TO PfRec;
+
+		(** Профиль акторов одного вида (ProfileOf) или всех (ProfileTotal): сумма по нитям. Время — нс. *)
+		ProfileRec* = RECORD
+			msgs-: LONGINT;	(** писем разобрано (с служебными) *)
+			handlerNs-, handlerMaxNs-: LONGINT;	(** время в Receive: сумма и наибольшее *)
+			mailN-: LONGINT;	(** писем из ящика (без служебных) — по ним длина ящика *)
+			mailSum-, mailMax-: LONGINT;	(** длина ящика, принятая исполнителем, в момент разбора письма (письмо входит): сумма и наибольшая *)
+			delaySumNs-, delayMaxNs-: LONGINT	(** от Tell/Send (разбор — после Receive) до начала Receive: сумма и наибольшая *)
+		END;
 
 	VAR
 		hooks: ARRAY 8 OF TrapHook; nHooks: INTEGER;
@@ -327,6 +351,10 @@ MODULE ActorV;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
 
+		(* профиль акторов (ADR 0086): выключен — на письмо одна проверка profOn *)
+		profOn: BOOLEAN;
+		pf: S.ADDRESS;	(* pfBytes вне кучи: строка 0 — Run, строка i + 1 — рабочая нить i *)
+		slabStamp: Addrs; stampsOn: BOOLEAN;	(* метка времени каждого блока: по участку, 4 байта на место *)
 		dbg: DebugHook;	(* отладочный крючок или NIL: на горячем пути одна проверка *)
 		placeHook: PlaceHook;	(* место трапа рабочей нити для отладчика или NIL *)
 
@@ -512,17 +540,18 @@ MODULE ActorV;
 
 	PROCEDURE NewSlab (c: INTEGER): BOOLEAN;
 	(* Пост: TRUE — в свободном списке класса c новые блоки. *)
-		VAR a: S.ADDRESS; nb: Addrs; nc: Ints; i, n, s, first: INTEGER;
+		VAR a: S.ADDRESS; nb, ns: Addrs; nc: Ints; i, n, s, first: INTEGER;
 	BEGIN
 		IF slabs = MAX(INTEGER) DIV slabPlaces THEN RETURN FALSE END;
 		a := Map(slabBytes);
 		IF a = 0 THEN RETURN FALSE END;
 		IF slabs = LEN(slabBase) THEN
-			NEW(nb, 2 * slabs); NEW(nc, 2 * slabs);
-			FOR i := 0 TO slabs - 1 DO nb[i] := slabBase[i]; nc[i] := slabCls[i] END;
-			slabBase := nb; slabCls := nc
+			NEW(nb, 2 * slabs); NEW(nc, 2 * slabs); NEW(ns, 2 * slabs);
+			FOR i := 0 TO slabs - 1 DO nb[i] := slabBase[i]; nc[i] := slabCls[i]; ns[i] := slabStamp[i] END;
+			slabBase := nb; slabCls := nc; slabStamp := ns
 		END;
-		s := slabs; slabBase[s] := a; slabCls[s] := c; INC(slabs);
+		s := slabs; slabBase[s] := a; slabCls[s] := c; slabStamp[s] := 0; INC(slabs);
+		IF stampsOn THEN slabStamp[s] := Map(slabPlaces * 4) END;
 		n := slabBytes DIV ASH(64, c);
 		first := 0; IF s = 0 THEN first := 1 END;	(* номер 0 — «нет блока» *)
 		FOR i := n - 1 TO first BY -1 DO
@@ -1344,6 +1373,52 @@ MODULE ActorV;
 		c.st := n
 	END AppendSys;
 
+	(* --- профиль акторов (ADR 0086) -------------------------------------------------------------------- *)
+
+	PROCEDURE NowNs (): LONGINT;
+	BEGIN
+		RETURN Os.hook.NowNs()
+	END NowNs;
+
+	PROCEDURE Stamp (n: INTEGER);
+	(* Метка «письмо отправлено» блока n; участок без таблицы (нет памяти) — без метки. *)
+		VAR st: S.ADDRESS; u: LONGINT;
+	BEGIN
+		st := slabStamp[n DIV slabPlaces];
+		IF st # 0 THEN
+			u := (NowNs() DIV stampUnit) MOD 4294967296;
+			IF u >= 2147483648 THEN u := u - 4294967296 END;
+			S.PUT(st + 4 * (n MOD slabPlaces), SHORT(u))
+		END
+	END Stamp;
+
+	PROCEDURE Delay (n: INTEGER; now: LONGINT): LONGINT;
+	(* Нс от метки блока n до now; без метки — 0. *)
+		VAR st: S.ADDRESS; x: INTEGER; u: LONGINT;
+	BEGIN
+		st := slabStamp[n DIV slabPlaces];
+		IF st = 0 THEN RETURN 0 END;
+		S.GET(st + 4 * (n MOD slabPlaces), x); u := x;
+		IF u < 0 THEN u := u + 4294967296 END;
+		RETURN (((now DIV stampUnit) - u) MOD 4294967296) * stampUnit
+	END Delay;
+
+	PROCEDURE Account (row, kid: INTEGER; hNs, dNs: LONGINT; mail: INTEGER);
+	(* Одно письмо разобрано: вид kid, строка нити row; mail < 0 — служебное письмо (длины ящика нет). *)
+		VAR r: Pf; kx: INTEGER;
+	BEGIN
+		IF mutations # {} THEN
+			IF mutProfNoDelay IN mutations THEN dNs := 0 END;
+			IF mutProfNoHandler IN mutations THEN hNs := 0 END;
+			IF (mutProfMailOne IN mutations) & (mail >= 0) THEN mail := 1 END
+		END;
+		IF kid >= pfKinds THEN kx := pfKinds - 1 ELSE kx := kid END;
+		r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
+		INC(r.msgs); INC(r.hNs, hNs); IF hNs > r.hMax THEN r.hMax := hNs END;
+		INC(r.dSum, dNs); IF dNs > r.dMax THEN r.dMax := dNs END;
+		IF mail >= 0 THEN INC(r.mailN); INC(r.mailSum, mail); IF mail > r.mailMax THEN r.mailMax := mail END END
+	END Account;
+
 	PROCEDURE MakeBlock (mtype: INTEGER; src: S.ADDRESS; used: INTEGER; IN from: Ref; rid: INTEGER): INTEGER;
 	(* Пост: номер блока с копией used байт записи типа mtype (остаток и
 	   заполнители — нули) или 0 — нет памяти. *)
@@ -1352,6 +1427,7 @@ MODULE ActorV;
 		mt := types[mtype];
 		n := Alloc(mt.cls);
 		IF n = 0 THEN RETURN 0 END;
+		IF profOn THEN Stamp(n) END;
 		a := BlockAdr(n); b := S.VAL(BH, a);
 		b.mtype := mtype; b.len := used; b.rid := rid; b.from := from;
 		p := a + headBytes;
@@ -1780,7 +1856,11 @@ MODULE ActorV;
 		chain := Xchg(a, 0);
 		IF chain # 0 THEN
 			rev := 0; last := chain;	(* самое новое письмо станет хвостом *)
-			WHILE chain # 0 DO nx := NextAt(BlockAdr(chain)); SetNext(BlockAdr(chain), rev); rev := chain; chain := nx END;
+			IF profOn & ~sys & (c.mt = 0) THEN c.mlen := 0 END;
+			WHILE chain # 0 DO
+				nx := NextAt(BlockAdr(chain)); SetNext(BlockAdr(chain), rev); rev := chain; chain := nx;
+				IF profOn & ~sys THEN INC(c.mlen) END
+			END;
 			IF sys THEN
 				IF c.st = 0 THEN c.sh := rev ELSE SetNext(BlockAdr(c.st), rev) END;
 				c.st := last
@@ -2199,7 +2279,7 @@ MODULE ActorV;
 			s := TEAt(0).slot; p := TSAt(s); to := p.to;
 			IF p.what = sTimer THEN
 				n := p.blk;
-				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN AppendMail(c, n); MakeReady(k, to.i, c)
+				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN IF profOn THEN Stamp(n) END; AppendMail(c, n); MakeReady(k, to.i, c)
 				ELSE b := S.VAL(BH, BlockAdr(n)); Report(b.mtype, deadActor, to, b.from); Free(n); INC(dead)
 				END
 			ELSIF p.what = sStopWait THEN
@@ -2453,7 +2533,7 @@ MODULE ActorV;
 	END Done;
 
 	PROCEDURE Process (k: Kind; i: INTEGER; budget: INTEGER);
-		VAR c: Cell; n, q: INTEGER; b: BH; sa: S.ADDRESS; stopping: BOOLEAN; obj: ANYPTR;
+		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl: LONGINT;
 	BEGIN
 		c := CellOf(k, i);
 		c.flags := ORD(BITS(c.flags) - {fReady} + {fRunning});
@@ -2461,8 +2541,9 @@ MODULE ActorV;
 		Hold(k, i);
 		q := 0;
 		WHILE (q < budget) & ODD(c.gen) & (c.gen = curRef.gen) DO
+			qlen := -1;
 			IF (c.sh # 0) & SysOk(c) THEN n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
-			ELSIF (c.mh # 0) & MailOk(c) THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; DEC(c.count)
+			ELSIF (c.mh # 0) & MailOk(c) THEN n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END; qlen := c.count; DEC(c.count)
 			ELSE q := budget; n := 0
 			END;
 			IF n # 0 THEN
@@ -2474,8 +2555,11 @@ MODULE ActorV;
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef, obj) END
 				END;
 				IF dbg # NIL THEN dbg(evRecv, curRef, b.from, b.mtype, 0) END;
+				prof := profOn;
+				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF prof THEN Account(0, k.id, NowNs() - t0, dl, qlen) END;
 				INC(k.delivered); INC(runN); INC(q);
 				Done(stopping);
 				IF stopping THEN Finish(k, i) END
@@ -2672,7 +2756,7 @@ MODULE ActorV;
 	PROCEDURE ProcessPar (w: W; k: Kind; i: INTEGER);
 	(* Актор (k, i), снятый с очереди, разбирает не больше quantum писем. Актор в очереди или у нити — один (sched = 1),
 	   поэтому его цепочки и состояние трогает только эта нить; чужие нити только кладут в ящики. *)
-		VAR c: Cell; n, q, gen, x: INTEGER; b: BH; sa: S.ADDRESS; stopping: BOOLEAN; obj: ANYPTR; e: Ext;
+		VAR c: Cell; n, q, gen, x, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; e: Ext; t0, dl: LONGINT;
 	BEGIN
 		c := CellOf(k, i); gen := c.gen;
 		IF ~ODD(gen) THEN RETURN END;
@@ -2691,12 +2775,13 @@ MODULE ActorV;
 			   отдать письмо раньше аргумента) *)
 			IF (c.mh = 0) & (c.inbox # 0) & MailOk(c) THEN Take(c, FALSE) END;
 			IF c.sinbox # 0 THEN Take(c, TRUE) END;
-			n := 0;
+			n := 0; qlen := -1;
 			IF (c.sh # 0) & SysOk(c) THEN
 				n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
 			ELSE
 				IF (c.mh # 0) & MailOk(c) THEN
 					n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END;
+					IF profOn THEN qlen := c.mlen; IF c.mlen > 0 THEN DEC(c.mlen) END END;
 					IF c.ext # 0 THEN
 						e := S.VAL(Ext, BlockAdr(c.ext));
 						IF e.cap > 0 THEN x := Xadd(S.ADR(c.count), -1) END
@@ -2713,8 +2798,11 @@ MODULE ActorV;
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef, obj) END
 				END;
 				IF dbg # NIL THEN dbg(evRecv, w.curRef, b.from, b.mtype, 0) END;
+				prof := profOn;
+				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF prof THEN Account(w.idx + 1, k.id, NowNs() - t0, dl, qlen) END;
 				w.lastC := NIL;
 				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
 				INC(q);
@@ -3060,6 +3148,86 @@ MODULE ActorV;
 
 	(* --- посетитель и каталог ---------------------------------------------------------- *)
 
+	(* --- профиль акторов (ADR 0086) -------------------------------------------------------------------- *)
+
+	PROCEDURE ProfileOn* (on: BOOLEAN): BOOLEAN;
+	(** Включает или выключает счётчики профиля: по виду акторов — писем, время в Receive, длина ящика в момент
+		разбора, задержка письма от отправки до Receive (ProfileOf, ProfileTotal). Выключен — на письмо одна
+		проверка флага, ни часов, ни памяти. Включается при первом вызове: таблицы (135 КБ) и по 4 байта метки на
+		место письма — вне кучи, потом уже без выделений; повторное включение счётчики не обнуляет (ProfileReset).
+		Зовётся с главной нити, в многонитевом режиме тоже. Пост: FALSE — не хватило памяти, профиль выключен. *)
+		VAR s, i: INTEGER; a: S.ADDRESS; locked: BOOLEAN;
+	BEGIN
+		IF ~on THEN profOn := FALSE; RETURN TRUE END;
+		IF profOn THEN RETURN TRUE END;
+		IF pf = 0 THEN
+			a := Map(pfBytes); IF a = 0 THEN RETURN FALSE END;
+			pf := a
+		END;
+		IF ~stampsOn THEN
+			locked := par;
+			IF locked THEN LockAt(S.ADR(poolLock)) END;	(* NewSlab в многонитевом режиме идёт под этим замком *)
+			i := 0;
+			FOR s := 0 TO slabs - 1 DO
+				IF slabStamp[s] = 0 THEN slabStamp[s] := Map(slabPlaces * 4) END;
+				IF slabStamp[s] = 0 THEN i := 1 END
+			END;
+			IF i = 0 THEN stampsOn := TRUE END;
+			IF locked THEN UnlockAt(S.ADR(poolLock)) END;
+			IF i # 0 THEN RETURN FALSE END
+		END;
+		profOn := TRUE;
+		RETURN TRUE
+	END ProfileOn;
+
+	PROCEDURE Profiling* (): BOOLEAN;
+	BEGIN
+		RETURN profOn
+	END Profiling;
+
+	PROCEDURE ProfileReset*;
+	(** Обнуляет счётчики профиля. Точно при тишине (Quiesce): нить, разбирающая письмо, может дописать своё. *)
+	BEGIN
+		IF pf # 0 THEN Zero(pf, pfBytes) END
+	END ProfileReset;
+
+	PROCEDURE Sum (VAR p: ProfileRec; kx: INTEGER);
+	(* К p — вид kx (слот таблицы) по всем строкам нитей. *)
+		VAR row: INTEGER; r: Pf;
+	BEGIN
+		FOR row := 0 TO maxW DO
+			r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
+			INC(p.msgs, r.msgs); INC(p.handlerNs, r.hNs); INC(p.mailN, r.mailN); INC(p.mailSum, r.mailSum);
+			INC(p.delaySumNs, r.dSum);
+			IF r.hMax > p.handlerMaxNs THEN p.handlerMaxNs := r.hMax END;
+			IF r.mailMax > p.mailMax THEN p.mailMax := r.mailMax END;
+			IF r.dMax > p.delayMaxNs THEN p.delayMaxNs := r.dMax END
+		END
+	END Sum;
+
+	PROCEDURE Clean (VAR p: ProfileRec);
+	BEGIN
+		p.msgs := 0; p.handlerNs := 0; p.handlerMaxNs := 0; p.mailN := 0; p.mailSum := 0; p.mailMax := 0;
+		p.delaySumNs := 0; p.delayMaxNs := 0
+	END Clean;
+
+	PROCEDURE ProfileOf* (k: Kind; OUT p: ProfileRec);
+	(** Счётчики вида k (виды с номером от 63 вместе) по всем нитям с последнего ProfileReset. *)
+	BEGIN
+		Clean(p);
+		IF (pf # 0) & (k # NIL) THEN
+			IF k.id >= pfKinds THEN Sum(p, pfKinds - 1) ELSE Sum(p, k.id) END
+		END
+	END ProfileOf;
+
+	PROCEDURE ProfileTotal* (OUT p: ProfileRec);
+	(** Счётчики всех видов. *)
+		VAR kx: INTEGER;
+	BEGIN
+		Clean(p);
+		IF pf # 0 THEN FOR kx := 0 TO pfKinds - 1 DO Sum(p, kx) END END
+	END ProfileTotal;
+
 	PROCEDURE Visit (VAR v: Visitor; IN self: Ref; VAR s: State);
 	BEGIN
 		v.Do(self, s)
@@ -3360,7 +3528,7 @@ MODULE ActorV;
 		NEW(kinds, 16); nKinds := 1;
 		NEW(types, 16); nTypes := 1;
 		NEW(hkeys, 64); NEW(hvals, 64);
-		NEW(slabBase, 64); NEW(slabCls, 64);
+		NEW(slabBase, 64); NEW(slabCls, 64); NEW(slabStamp, 64);
 		tsFree := -1; nextDl := -1;
 		rootStrategy := restart; rootMax := 3;
 		tStarted := Learn(Kernel.TypeOf(st), res); ASSERT(res = ok, 100);

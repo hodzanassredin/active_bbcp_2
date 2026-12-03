@@ -2919,6 +2919,19 @@ only burns the processor if it is restarted at once.
 The backoff and the wait for children are `ActorV` timers, a dead letter is a pool block: these
 paths allocate nothing (`Actor_devVSup.TestProcSupervisionNoAllocations`). Tests — `Actor_devVSup`.
 
+### 17.3. Actor profile and sampling on the worker threads (experimental)
+
+`ActorV.ProfileOn(TRUE)` turns on per-kind counters; when off, the profile costs one flag test per message (ADR 0086).
+
+- `ProfileOn(on): BOOLEAN`, `Profiling()`; the first call maps memory outside the heap (135 KB plus 4 bytes of send stamp per message place), after that nothing is allocated.
+- `ProfileOf(k, p)`, `ProfileTotal(p)` fill a `ProfileRec`: `msgs` (including `Started` and `Stopping`), `handlerNs`/`handlerMaxNs` (time inside `Receive`, ns), `mailN`, `mailSum`, `mailMax`
+  (mailbox length when the message is taken, the message included; mean = `mailSum / mailN`), `delaySumNs`/`delayMaxNs` (from `Tell` to the start of `Receive`). Summed over all threads, exact at quiescence; `ProfileReset` clears.
+- Limits: kinds numbered 63 and above share one slot; the delay stamp wraps at 275 s; with worker threads the mailbox length is the chain the executor has already taken (a lower bound), with `Run` it is exact.
+- Cost: +70-80 ns per message when on (three `CLOCK_MONOTONIC` reads); when off, within noise (measurements in ADR 0086).
+
+For where the CPU time goes use the sampling profiler `DevProfiler__Lin` (`Dev/Docu/ru/Profiler__Lin.md`): SIGPROF interrupts any worker thread, the sample stack reaches `ActorV.WorkerMain`, output is the folded
+stack format for flamegraph (`tools/profile.sh`).
+
 ## 18. Virtual actors without allocations (experimental)
 
 The module `ActorVGrain` is experimental: its interface is not agreed with the owner and may change
