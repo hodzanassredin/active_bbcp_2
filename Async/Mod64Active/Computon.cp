@@ -16,7 +16,7 @@ MODULE AsyncComputon;
 	запрос повторяется на живом; ошибка Do возвращается вызывающему. *)
 
 	IMPORT S := SYSTEM, Kernel, Tasks, Services, Poller, Stores, Files,
-		LinNative, LinLibc, Dialog, Console, Strings, AsyncSelect, Utf,
+		LinNative, LinLibc, ActorVOs, Dialog, Console, Strings, AsyncSelect, Utf,
 		CommStreams, CommTCP;
 
 	CONST
@@ -96,10 +96,6 @@ MODULE AsyncComputon;
 		argTcp: ARRAY [untagged] 64 OF SHORTCHAR;
 		argv: ARRAY [untagged] 4 OF LinLibc.PtrSTR;
 		cmdLine: ARRAY [untagged] 32 OF SHORTCHAR;
-		(* Launch: строки аргументов должны жить до execv в потомке *)
-		launchExe: ARRAY 512 OF SHORTCHAR;
-		launchArgs: ARRAY 4096 OF SHORTCHAR;
-		launchArgv: ARRAY [untagged] maxLaunchArgs + 1 OF LinLibc.PtrSTR;
 
 	(* абстрактные методы *)
 
@@ -330,37 +326,9 @@ MODULE AsyncComputon;
 		60000 — 21.
 		Пост: pid > 0 — номер процесса; pid <= 0 — не запущен. Процесс не
 		ждут (SIGCHLD в BlackBox игнорируется); гасит его владелец:
-		LinNative.kill. *)
-		VAR cmdP: ARRAY 2 OF INTEGER; res, i, n, k, out: INTEGER; ok: BOOLEAN;
-			path: ARRAY 512 OF SHORTCHAR;
+		ActorVOs.hook.ProcKill; тело — в ActorVOs (ProcLaunch). *)
 	BEGIN
-		ASSERT(exe # "", 20);
-		pid := -1;
-		Utf.StringToUtf8(exe, launchExe, res); ASSERT(res = 0, 21);
-		Utf.StringToUtf8(args, launchArgs, res); ASSERT(res = 0, 21);
-		Utf.StringToUtf8(cmd, payload, res); ASSERT(res = 0, 21);
-		launchArgv[0] := S.VAL(LinLibc.PtrSTR, S.ADR(launchExe[0]));
-		n := 1; i := 0;
-		WHILE (launchArgs[i] # 0X) & (n < maxLaunchArgs) DO
-			launchArgv[n] := S.VAL(LinLibc.PtrSTR, S.ADR(launchArgs[i])); INC(n);
-			WHILE (launchArgs[i] # 0X) & (launchArgs[i] # 0AX) DO INC(i) END;
-			IF launchArgs[i] = 0AX THEN launchArgs[i] := 0X; INC(i) END
-		END;
-		launchArgv[n] := NIL;
-		out := -1;
-		IF log # "" THEN
-			Utf.StringToUtf8(log, path, res); ASSERT(res = 0, 21);
-			out := LinLibc.open(path, LinLibc.O_WRONLY + LinLibc.O_CREAT + LinLibc.O_APPEND, {2, 5, 7, 8});
-			IF out < 0 THEN RETURN END
-		END;
-		res := LinNative.pipe(S.VAL(LinNative.IntPtr, S.ADR(cmdP[0])));
-		IF res # 0 THEN IF out >= 0 THEN CloseFd(out) END; RETURN END;
-		k := 0; WHILE payload[k] # 0X DO INC(k) END;
-		ok := WriteAll(cmdP[1], payload, k);
-		pid := ForkExec(S.VAL(LinLibc.PtrSTR, S.ADR(launchExe[0])), S.VAL(Argv, S.ADR(launchArgv[0])),
-			cmdP[0], out, cmdP[1], -1);
-		CloseFd(cmdP[0]); CloseFd(cmdP[1]);
-		IF out >= 0 THEN CloseFd(out) END
+		ActorVOs.hook.ProcLaunch(exe, args, cmd, log, pid)
 	END Launch;
 
 	PROCEDURE SpawnPipe (idx: INTEGER): BOOLEAN;

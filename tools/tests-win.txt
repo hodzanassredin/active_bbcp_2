@@ -10,7 +10,7 @@ System_devWinTasks|proc|passed 5|Taskarch Tasks|active
 Async_devWinWorkers|proc|passed 4|AsyncWinSock AsyncWork WinAsyncWork|active
 Async_devStm|proc|passed 19|AsyncProto AsyncSelect AsyncChan AsyncStm|active
 System_devWinThreadHeap|proc|passed 4||active
-Actor_devVOs|proc|passed 9|ActorVOs ActorVOs__Win|active
+Actor_devVOs|proc|passed 12|ActorVOs ActorVOs__Win|active
 Actor_devVNetTcp|proc|passed 2|ActorV ActorVGrain ActorVRemind ActorJournal ActorCodec ActorCore ActorHash ActorPersist ActorNet ActorGrain ActorVNet ActorVNetTcp|active
 Actor_devV|proc|passed 28|ActorVOs ActorVOs__Win ActorV|active
 Actor_devVSup|proc|passed 14|ActorV|active
