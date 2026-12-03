@@ -3,7 +3,7 @@ MODULE Web_devServer;
 	тем же главным циклом (Poller.Wait), задач нет. *)
 
 	IMPORT S := SYSTEM, Kernel, Console, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebStatic,
-		Libc := LinLibc, UnitAssert;
+		WebOs, UnitAssert;
 
 	CONST
 		rxCap = 2 * 1024 * 1024;
@@ -73,24 +73,24 @@ MODULE Web_devServer;
 
 	PROCEDURE WriteFile (IN path: ARRAY OF SHORTCHAR; n: INTEGER; first: INTEGER);
 		(* файл из n байт: цифры 0..9 по кругу, начиная с first *)
-		VAR fd, i, res: INTEGER; b: ARRAY 65536 OF BYTE; left, k: INTEGER; w: LONGINT;
+		VAR fd, i, res: INTEGER; b: ARRAY 65536 OF BYTE; left, k: INTEGER;
 	BEGIN
-		fd := Libc.open(S.VAL(Libc.PtrSTR, S.ADR(path)), Libc.O_WRONLY + Libc.O_CREAT + Libc.O_TRUNC, S.VAL(Libc.mode_t, 1A4H));
+		fd := WebOs.Create(path);
 		left := n; i := 0;
 		WHILE left > 0 DO
 			k := LEN(b); IF k > left THEN k := left END;
 			FOR res := 0 TO k - 1 DO b[res] := S.VAL(BYTE, 48 + (i + res + first) MOD 10) END;
-			w := Libc.write(fd, S.ADR(b[0]), k);
+			res := WebOs.Write(fd, S.ADR(b[0]), k);
 			INC(i, k); DEC(left, k)
 		END;
-		res := Libc.close(fd)
+		WebOs.Close(fd)
 	END WriteFile;
 
 	PROCEDURE MakeFiles;
-		VAR res: INTEGER; p: ARRAY 32 OF SHORTCHAR;
 	BEGIN
-		p := "/tmp/webstatic"; res := Libc.mkdir(S.VAL(Libc.PtrSTR, S.ADR(p)), S.VAL(Libc.mode_t, 1EDH));
-		p := "/tmp/webstatic/sub"; res := Libc.mkdir(S.VAL(Libc.PtrSTR, S.ADR(p)), S.VAL(Libc.mode_t, 1EDH));
+		WebOs.MakeDir("/tmp");
+		WebOs.MakeDir("/tmp/webstatic");
+		WebOs.MakeDir("/tmp/webstatic/sub");
 		WriteFile("/tmp/webstatic/a.txt", 10, 0);
 		WriteFile("/tmp/webstatic/big.bin", 1048576, 0);
 		WriteFile("/tmp/webstatic/sub/index.html", 5, 0)

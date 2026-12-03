@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto — готовы и проверены под wine 9.0; Web, Kv, Obx, Gl3d, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, сервер Web (Poller на WSAPoll, WebOs, статические файлы) — готовы и проверены под wine 9.0; WebClient/WebTls, Kv, Obx, Gl3d, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -57,12 +57,18 @@
 
 ## Web на Windows: решение владельца 03.12.2026 и разбор
 
-Windows-сервер под нагрузкой не нужен, делаем проще: порт завершения (IOCP) не делаем. `Poller` на Windows — хук на `WSAPoll`, только сокеты; файлы `WebStatic` читаются синхронно. Что для этого нужно (не сделано, порядок работ):
-1. Хук `Poller` для Windows: активный `Win/Mod64Active/Console.cp` (поверх `Win/Mod64/Console.cp`, как `Lin/ModActive/Console.cp`) ставит его через `Poller.SetHook`; реестр записей фиксированного размера, `Wait` — `WSAPoll` (без сокетов — `Sleep`), одноразовая регистрация, как у Linux-хука.
-2. `CommTCP__Win`: `Stream.Handle` и `Listener.Handle` на Windows не реализованы (их читает `WebServer` как дескриптор для `Poller`); проверить `CommTCP__Win` на x64 под wine (`Comm_devFixes` в `tests-win.txt` нет).
-3. Фасад `WebOs` с делегатами `__Lin`/`__Win` для того, что `Server` и `Static` берут из Libc: `time`, `TCP_NODELAY`, `stat` (размер, время, каталог), `open`, `lseek`, `read`, `close`.
-4. Тесты `Web_dev*` берут `LinLibc` напрямую: перевести на `WebOs`/`ActorVOs`, затем добавить в `tests-win.txt`.
-5. `WebClient` и `WebTls` — после п. 1–4 (`AsyncIO`, `Tasks`).
+Windows-сервер под нагрузкой не нужен, делаем проще: порт завершения (IOCP) не делаем. `Poller` на Windows — хук на `WSAPoll`, только сокеты; файлы `WebStatic` читаются синхронно. Порядок работ и итог (04.12.2026, пункты 1–4 сделаны, под wine 9.0 `Web_devHttp` 11, `Web_devServer` 17, `Web_devSse` 4 теста зелёные):
+1. **Хук `Poller` для Windows — сделан.** Активный `Win/Mod64Active/Console.cp` (`WinConsole`, поверх `Win/Mod64/Console.cp`, как `Lin/ModActive/Console.cp`) ставит его через `Poller.SetHook`. Реестр — массив из 4096 записей фиксированного размера со списком свободных; регистрация одноразовая; заполненный реестр или дескриптор < 0 — немедленный `Ready` (ожидающий повторит действие и увидит ошибку сам). `Wait` — `WSAPoll` по всем занятым записям; без записей `Sleep` (`WSAPoll` с нулём сокетов на Windows отказывает). События `WSAPoll` (`POLLRDNORM|POLLRDBAND`, `POLLWRNORM`, `POLLERR|POLLNVAL`, `POLLHUP`) переводятся в `Poller.In/Out/Err/Hup`. stdin опрашивается срезами по 10 мс вместе с сокетами: канал — `PeekNamedPipe` (обрыв канала — конец ввода, объявляется один раз), консоль — `WaitForSingleObject`, файл — всегда готов. `Console.WaitInput` теперь идёт через `Poller.WaitConsole` (раньше на Windows возвращал TRUE сразу и главный цикл блокировался в `ReadLn`). Модуль зовёт `WSAStartup` сам (счётчик ссылок, другие модули зовут его же).
+2. **`CommTCP__Win` — сделан.** `Stream.Handle` и `Listener.Handle` возвращают значение сокета (на Windows сокет — 32 значащих бита, `INVALID_SOCKET` даёт -1). Красный тест на Windows нашёл ещё одно расхождение: `WriteBytes` не закрывал поток на `WSAECONNRESET`/`WSAECONNABORTED`, как Linux-вариант после исправления А6 (`FIXES.md`); цикл «пока соединено — пиши» не кончался (`Comm_devFixes.TestProcWriteToClosedPeer`, 3,4 с и провал). Исправлено так же, как в `CommTCP__Lin`. `Comm_devFixes` разделён: А6 — платформенно-независимый `Comm_devFixes` (в `tests-win.txt`), А7 (сокет с номером от 1024; про `fd_set` Linux, открывает `/dev/null` через `LinLibc`) — `Comm_devFixesLin` (только Linux).
+3. **Фасад `WebOs` — сделан** (`Web/ModActive/Os.cp`, `Os__Lin.cp`, `Os__Win.cp`; та же схема, что `ActorVOs`: делегат подгружается телом фасада по `Dialog.platform`): `Time`, `NoDelay`, `Stat` (вид, размер, время), `Open`, `Seek`, `Read`, `Close`, а для подготовки каталогов тестов `MakeDir`, `Create`, `Write`. Windows-делегат: `CreateFileW`, `ReadFile`, `SetFilePointerEx`, `GetFileAttributesExW`, `CreateDirectoryW`, `GetSystemTimeAsFileTime`, `setsockopt(TCP_NODELAY)`; путь UTF-8 переводится в UTF-16; дескриптор — значение `HANDLE` (32 значащих бита). `WebServer` и `WebStatic` больше не импортируют `LinLibc`/`LinNet`. Литералы шире 32 бит компилятор не берёт («number too large»): 2^32 и разность эпох собираются в `Init` делегата.
+4. **Тесты `Web_dev*` — сделаны** для `Http`, `Server`, `Sse`: `Web_devServer` пишет файлы через `WebOs`, а не `LinLibc`; три теста добавлены в `tools/tests-win.txt`. `Web_dev*`, которые остались на Linux (`Bench`, `WsEcho`, `Scale`) — программы, а не тесты.
+5. `WebClient` и `WebTls` — после п. 1–4 (`AsyncIO`, `Tasks`); см. раздел ниже.
+
+Ловушка имени файла: модуль `WinSock` лежал в `Win/Mod64Active/WinSock.cp`, а компилятор ищет исходник импортируемого модуля по имени без префикса подсистемы (`Sock.cp`). `WinConsole` теперь импортирует `WinSock`, а сборка `CompileSubs` берёт `Console` раньше его, поэтому «sourcefile for WinSock not found». Файл переименован в `Sock.cp` (как `Native.cp` и `BCrypt.cp`). Модуль подсистемы `System` (`Poller`), который импортирует `WinConsole`, собирается в начале (`PRE` в `tools/test-win64.sh`).
+
+## Последний шаг переноса: оценка дублирования платформенных прослоек (решение владельца 03.12.2026)
+
+`WebOs` — отдельная прослойка (решение владельца 03.12.2026), как `ActorVOs`. После переноса Web, Kv, Obx и 3D (Gl3d, звук, Pace) — посчитать, сколько процедур и строк повторяется между `ActorVOs`, `WebOs`, `Kv`-прослойкой и прочими платформенными делегатами (файлы: открыть/читать/писать/seek/close, время, сокеты, `Sleep`, окружение). Если повторов много — предложить общую прослойку ОС в нижнем слое с размерами (процедур, строк, модулей, кого она заменяет). Предложение идёт в отчёт, решение за владельцем; до решения прослойки не сливаем.
 
 ## Замер ThreadReg (03.12.2026, Linux, ядро active)
 

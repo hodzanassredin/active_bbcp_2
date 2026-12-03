@@ -1,20 +1,17 @@
 MODULE Comm_devFixes;
-(** CommTCP (Linux): две ошибки исходного кода, исправленные в ядре std (FIXES.md, А6 и А7).
+(** CommTCP: ошибка исходного кода, исправленная в ядре std (FIXES.md, А6); тест не зависит от платформы
+	(Linux и Windows под wine). А7 — отдельный модуль Comm_devFixesLin: он про fd_set Linux.
 
 	А6. Запись в соединение, закрытое другой стороной, закрывает поток. Исходный CommTCP
 	на ошибке send возвращает written = 0 и сокет не закрывает, а IsConnected видит
 	непрочитанные байты и отвечает TRUE: цикл «пока соединено — пиши» не кончается.
-	А7. Сокет с номером от 1024 не роняет Accept и IsConnected: исходный код ставил бит
-	в fd_set на 1024 дескриптора (select) и получал трап индекса в FD_SET. Тест открывает
-	1100 дескрипторов /dev/null; нужен предел открытых файлов больше 1200 (ulimit -n). *)
+*)
 
-	IMPORT Kernel, CommStreams, LinLibc, UnitAssert;
+	IMPORT Kernel, CommStreams, UnitAssert;
 
 	CONST
 		adrWrite = "127.0.0.1:47821";
-		adrMany = "127.0.0.1:47822";
 		maxWrites = 200;
-		nofFds = 1100;
 
 	PROCEDURE Pause (ms: INTEGER);
 		VAR t: LONGINT;
@@ -45,28 +42,5 @@ MODULE Comm_devFixes;
 		UnitAssert.True(n < maxWrites, "stream closed only at the write limit");
 		c.Close; l.Close
 	END TestProcWriteToClosedPeer;
-
-	PROCEDURE TestProcSocketAbove1023*;
-		VAR l: CommStreams.Listener; s: CommStreams.Stream; res, i, last: INTEGER;
-			fds: ARRAY nofFds OF INTEGER;
-	BEGIN
-		FOR i := 0 TO nofFds - 1 DO fds[i] := LinLibc.open("/dev/null", LinLibc.O_RDONLY, {}) END;
-		last := fds[nofFds - 1];
-		IF last >= 1024 THEN
-			CommStreams.NewListener("CommTCP", adrMany, l, res);
-			IF l = NIL THEN UnitAssert.Fail("cannot listen")
-			ELSE
-				l.Accept(s);	(* соединений нет: s = NIL, но poll уже вызван; на старом коде — трап *)
-				UnitAssert.True(s = NIL, "unexpected connection");
-				UnitAssert.True(l.Handle() >= 1024, "listener socket is not above 1023");
-				l.Close
-			END
-		ELSE
-			UnitAssert.Fail("cannot open enough descriptors, raise ulimit -n above 1200")
-		END;
-		FOR i := 0 TO nofFds - 1 DO
-			IF fds[i] >= 0 THEN res := LinLibc.close(fds[i]) END
-		END
-	END TestProcSocketAbove1023;
 
 END Comm_devFixes.
