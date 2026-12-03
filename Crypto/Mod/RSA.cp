@@ -86,7 +86,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 					INC(tries)
 				UNTIL (~rinv.IsZero()) OR (tries > 8);
 				IF ~rinv.IsZero() THEN
-					rb := B.ModExp(r, SELF.pubExp, SELF.modulus);
+					rb := MX.ModExp(r, SELF.pubExp, SELF.modulus);
 					m1 := B.Mod(B.Mul(B.Mod(msg, SELF.modulus), rb), SELF.modulus);
 					IF chinese THEN s1 := ChineseRemainder(m1, SELF.exponent, SELF.p, SELF.q, SELF.u)
 					ELSE s1 := MX.ModExp(m1, SELF.exponent, SELF.modulus) END;
@@ -133,7 +133,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 	BEGIN
 		ASSERT(~SELF.private & (dlen >= 16));
-		msg := B.ModExp(signature, SELF.exponent, SELF.modulus);
+		msg := MX.ModExp(signature, SELF.exponent, SELF.modulus);
 		l := msg.len;
 		FOR i := 0 TO 3 DO
 			l2n(msg.d[l - 1 - i], buf, 4 * i)
@@ -150,7 +150,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 	BEGIN
 		ASSERT(~SELF.private);
-		RETURN B.ModExp(msg, SELF.exponent, SELF.modulus)
+		RETURN MX.ModExp(msg, SELF.exponent, SELF.modulus)
 	END Encrypt;
 
 	PROCEDURE (SELF: Key) Decrypt* (msg : Number): Number, NEW;

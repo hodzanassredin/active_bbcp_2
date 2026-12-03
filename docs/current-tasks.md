@@ -606,6 +606,10 @@
 
 - Починены списки tests.txt Crypto_dev* (1bff358f): полное замыкание импортов; X509/TLS13/PRF/X509Modern — ещё и хеши, которые модуль грузит по имени (CryptoSHA1/256/384/512, CryptoMD5).
 - SHA-512/384 на SSE2 (tools/crypto-ni/sha.S, ts.py), ModAdd/ModSub (mod.S, tmod.py), Монтгомери до 64 разрядов (mont.S, tm.py), `CryptoModExp` для RSA. Рукопожатие 7,4 мс, подпись RSA-2048 в 134 раза быстрее.
-- Не сделано: X25519/FieldElement в постоянном времени, сжатие Connection до 1 КБ (3,2 КБ), публичный `ModExp` и DH на `BigNumber` (эталон расходится с Python на части входов).
+- Не сделано: X25519/FieldElement в постоянном времени, сжатие Connection до 1 КБ (3,2 КБ), (публичный ModExp и DH теперь на CryptoModExp, старый ModExp исправлен — см. «Срочное: BigNumbers»).
+
+## Срочное: BigNumbers.ModExp и NewRand (03.12.2026)
+
+- `CryptoAosBigNumbers`: `div96` (займ `<=` вместо `<`), `Montgomery.Reduce` (старшие разряды прошлого произведения), `mul` на 64-битном накоплении; `NewRand` останавливается без энтропии ОС; `CryptoOsRandom` — постоянный дескриптор. Красные тесты на векторах Python — `Crypto_devBigNumbers`. RSA (проверка и подпись) и DH — через `CryptoModExp`. Подробности — Crypto/Docu/Security-Review.md §7а. «Повтор хвоста NewRand» был артефактом отладочного вывода.
 
 - 03.12: решения владельца (ветка `mtexec`, ADR 0079): (1) `ObxTraffic.SetParPlans` включён по умолчанию (действует с `StartThreads(n > 0)`; `--PLANS 0` в окне; точный режим — `SetParPlans(FALSE)`); золотой хеш не менялся: на тестовых мирах планы на нитях дают тот же 305117747, `TestParHashAnyThreads` явно берёт точный режим; docs/traffic.md и ADR обновлены. (2) Замок зёрен по ключу вместо одного `ActorV.Lock`: обработчик обычного письма без общего замка, таблица вида по 16 шардам, `Tell` поднятому зерну без общего замка, выгрузка через `ActorV.Claim`/`StopQuiet`/`Unclaim` (письмо не теряется), `SpinLock`, `SelfRef`, `Yield`. Кольцо зёрен тыс/с N=1/8: до 3183/1262, после 3765/13844 (`measurements.md` 44.2); выгрузка+подъём серией не изменилась (хранилище и пачка журнала общие). Тесты `Actor_devVGrainPar` 9 (+ выгрузка при идущих письмах и в кольце); порча «Claim не проверяет занятость» красная по таймауту. Прогоны: build64, test.sh active 129/129, std 45/45, test32 active 110/110, std 39/39, variants 0, окно THREADS=4 ok=1.

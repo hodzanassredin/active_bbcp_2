@@ -1,7 +1,7 @@
 MODULE CryptoDiffieHellman;
 
 	IMPORT B := CryptoAosBigNumbers, Log := (*CONV FROM KernelLog*)
-StdLog, AO := CryptoAosCompat;
+StdLog, AO := CryptoAosCompat, MX := CryptoModExp;
 
 	TYPE
 		DH* = POINTER TO EXTENSIBLE RECORD
@@ -181,13 +181,13 @@ StdLog, AO := CryptoAosCompat;
 
 	BEGIN
 		ASSERT(SELF.initstate = {1, 2, 3});
-		RETURN B.ModExp(pub, SELF.priv, SELF.p)
+		RETURN MX.ModExp(pub, SELF.priv, SELF.p)
 	END ComputeKey;
 
 	PROCEDURE (SELF: DH) GenPubKey* (): B.BigNumber, NEW;
 	BEGIN
 		ASSERT(SELF.initstate = {1, 2, 3});
-		RETURN B.ModExp(SELF.g, SELF.priv, SELF.p)
+		RETURN MX.ModExp(SELF.g, SELF.priv, SELF.p)
 	END GenPubKey;
 
 	PROCEDURE (SELF: DH) SetPrime* (prime, gen : B.BigNumber), NEW;
