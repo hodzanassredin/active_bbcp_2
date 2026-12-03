@@ -9,7 +9,10 @@ MODULE Gl3dWin;
 
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
-		width-, height-: INTEGER;
+		width-, height-: INTEGER;	(* размер поверхности GL в пикселях (SDL_GL_GetDrawableSize) *)
+		winWidth-, winHeight-: INTEGER;	(* размер окна в логических пикселях (SDL_GetWindowSize) *)
+		scale-: INTEGER;	(* пикселей поверхности на логический пиксель окна: 1, на HiDPI с включённым HiDpi — 2 и больше *)
+		highDpi: BOOLEAN;
 		fullscreen-: BOOLEAN;	(* окно на весь экран (Fullscreen) *)
 		quit-: BOOLEAN;	(* закрыто окно, F10 или (escExit) Esc *)
 		down: ARRAY 512 OF BOOLEAN;	(* свои нажатия по KEYDOWN/KEYUP: массив SDL_GetKeyboardState не нужен *)
@@ -28,8 +31,20 @@ MODULE Gl3dWin;
 		s[i] := 0X; Log.String("SDL: " + s); Log.Ln; Console.WriteStr("SDL: " + s); Console.WriteLn
 	END SdlError;
 
+	PROCEDURE HiDpi* (on: BOOLEAN);
+	(** До Open: поверхность GL в физических пикселях (SDL_WINDOW_ALLOW_HIGHDPI). По умолчанию выключено: окно рисуется в логическом
+		размере и растягивается композитором. Вьюпорт и проекция идут от width и height, надписи HUD — от scale. **)
+	BEGIN highDpi := on
+	END HiDpi;
+
+	PROCEDURE Measure;
+	BEGIN
+		Sdl.GL_GetDrawableSize(win, width, height); Sdl.GetWindowSize(win, winWidth, winHeight);
+		IF (winWidth > 0) & (width > winWidth) THEN scale := width DIV winWidth ELSE scale := 1 END
+	END Measure;
+
 	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
-		VAR r: INTEGER; t, hn, hv: ARRAY 128 OF SHORTCHAR;
+		VAR r, flags: INTEGER; t, hn, hv: ARRAY 128 OF SHORTCHAR;
 	BEGIN
 		t := SHORT(title$);
 		(* GL-контекст SDL через EGL: GTK4 в том же процессе (окно BlackBox) держит свой GL-контекст, и GLX-контекст SDL не становился текущим
@@ -43,14 +58,16 @@ MODULE Gl3dWin;
 			r := Sdl.GL_SetAttribute(Sdl.GL_CONTEXT_MINOR_VERSION, 3);
 			r := Sdl.GL_SetAttribute(Sdl.GL_CONTEXT_PROFILE_MASK, Sdl.GL_CONTEXT_PROFILE_CORE)
 		END;
+		flags := Sdl.WINDOW_OPENGL + Sdl.WINDOW_SHOWN;
+		IF highDpi THEN flags := flags + Sdl.WINDOW_ALLOW_HIGHDPI END;
 		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w, h,
-			Sdl.WINDOW_OPENGL + Sdl.WINDOW_SHOWN);
+			flags);
 		IF win = 0 THEN SdlError; Sdl.Quit; RETURN FALSE END;
 		ctx := Sdl.GL_CreateContext(win);
 		IF ctx = 0 THEN SdlError; Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE END;
 		r := Sdl.GL_MakeCurrent(win, ctx);
 		IF vsync THEN r := Sdl.GL_SetSwapInterval(1) ELSE r := Sdl.GL_SetSwapInterval(0) END;
-		Sdl.GL_GetDrawableSize(win, width, height);
+		Measure;
 		freq := Sdl.GetPerformanceFrequency();
 		Sdl.RaiseWindow(win);
 		FOR r := 0 TO 511 DO down[r] := FALSE END; rightHeld := FALSE; r := Sdl.SetRelativeMouseMode(0);
@@ -66,7 +83,7 @@ MODULE Gl3dWin;
 		IF win = 0 THEN RETURN END;
 		IF on THEN r := Sdl.SetWindowFullscreen(win, Sdl.WINDOW_FULLSCREEN_DESKTOP) ELSE r := Sdl.SetWindowFullscreen(win, 0) END;
 		IF r = 0 THEN fullscreen := on END;
-		Sdl.GL_GetDrawableSize(win, width, height)
+		Measure
 	END Fullscreen;
 
 	PROCEDURE Close*;
@@ -116,7 +133,7 @@ MODULE Gl3dWin;
 				IF b = 3 THEN rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0) END
 			ELSIF type = Sdl.EV_WINDOW THEN
 				SYSTEM.GET(SYSTEM.ADR(ev) + 12, b);	(* SDL_WindowEvent.event *)
-				IF b = Sdl.WIN_SIZE_CHANGED THEN Sdl.GL_GetDrawableSize(win, width, height)
+				IF b = Sdl.WIN_SIZE_CHANGED THEN Measure
 				ELSIF b = Sdl.WIN_FOCUS_LOST THEN
 					FOR i := 0 TO 511 DO down[i] := FALSE END; rightHeld := FALSE; i := Sdl.SetRelativeMouseMode(0)
 				END
@@ -158,4 +175,6 @@ MODULE Gl3dWin;
 		Sdl.Delay(ms)
 	END Delay;
 
+BEGIN
+	scale := 1
 END Gl3dWin.
