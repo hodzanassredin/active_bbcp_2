@@ -38,10 +38,10 @@ MODULE Actor_devVProf;
 	END EnvMut;
 
 	PROCEDURE Spin (n: INTEGER);
-		VAR x: LONGINT; i: INTEGER;
+		VAR x, i: INTEGER;
 	BEGIN
 		x := 1;
-		FOR i := 1 TO n DO x := x * 3 + i END;
+		FOR i := 1 TO n DO x := x DIV 2 + i END;	(* без переполнения: на i386 оно трапает *)
 		sink := x
 	END Spin;
 
