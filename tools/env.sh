@@ -63,7 +63,7 @@ unset _kn _ka _kpend
 
 # Подсистемы, которые собираются по умолчанию (порядок как у Ивана; Cas —
 # до Obx: её импортируют примеры ObxCas).
-DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Crypto Cas Obx Xhtml Sql Paket Unit Async Robust Kv Actor Raft Demo"
+DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Crypto Cas Obx Xhtml Sql Paket Unit Async Robust Kv Actor Raft Web Demo"
 
 # Запуск консольного 64-битного BlackBox из каталога установки: StdLoader
 # ищет <Подсистема>/Code рядом с процессом.
