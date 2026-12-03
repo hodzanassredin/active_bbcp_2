@@ -52,6 +52,41 @@ MODULE Crypto_devGcm;
 		UnitAssert.True(ok, "AES-NI и программный GCM совпадают, обратное расшифрование верно")
 	END TestNiAgainstSoftware;
 
+	PROCEDURE TestSetKeyNonce*;
+		(* ключ задан один раз (SetKey; на AES-NI шифр отпущен), на каждую запись — Nonce: шифртекст и тег как у Init
+			с шифром, 0..130 байт (в том числе неполный последний блок), несколько nonce подряд, оба режима AES-NI *)
+		VAR g1, g2: CryptoGcm.GcmMode; c: CryptoCiphers.Cipher; key, iv, a: ARRAY 32 OF SHORTCHAR;
+			p, ct1, ct2, back: ARRAY 200 OF SHORTCHAR; t1, t2: ARRAY 16 OF SHORTCHAR;
+			n, i, kb, res, seed, mode: INTEGER; ok: BOOLEAN;
+	BEGIN
+		seed := 11; ok := TRUE;
+		FOR mode := 0 TO 1 DO
+			CryptoAesNi.Enabled := (mode = 0);
+			FOR kb := 0 TO 1 DO
+				FOR i := 0 TO 31 DO seed := seed * 1103515245 + 12345; key[i] := SHORT(CHR(seed DIV 65536 MOD 256)) END;
+				FOR i := 0 TO 4 DO a[i] := SHORT(CHR(31 + i)) END;
+				c := CryptoCiphers.NewCipher("CryptoAES");
+				IF kb = 0 THEN c.InitKey(key, 128) ELSE c.InitKey(key, 256) END;
+				NEW(g2); g2.SetKey(c); c := NIL;
+				c := CryptoCiphers.NewCipher("CryptoAES");
+				IF kb = 0 THEN c.InitKey(key, 128) ELSE c.InitKey(key, 256) END;
+				FOR n := 0 TO 130 DO
+					FOR i := 0 TO 11 DO seed := seed * 1103515245 + 12345; iv[i] := SHORT(CHR(seed DIV 65536 MOD 256)) END;
+					FOR i := 0 TO n DO seed := seed * 1103515245 + 12345; p[i] := SHORT(CHR(seed DIV 65536 MOD 256)) END;
+					Seal(g1, c, iv, p, a, n, ct1, t1);
+					g2.Nonce(iv, 12);
+					g2.Encrypt(p, a, 0, n, 5, 128, ct2, t2, 0);
+					IF ~Equal(ct1, ct2, n) OR ~Equal(t1, t2, 16) THEN ok := FALSE END;
+					g2.Nonce(iv, 12);
+					g2.Decrypt(ct2, a, t2, 0, n, 5, 128, back, 0, res);
+					IF (res # 0) OR ~Equal(back, p, n) THEN ok := FALSE END
+				END
+			END
+		END;
+		CryptoAesNi.Enabled := TRUE;
+		UnitAssert.True(ok, "SetKey и Nonce дают тот же шифртекст и тег, что Init с шифром")
+	END TestSetKeyNonce;
+
 	PROCEDURE TestEmpty*;
 		VAR key, iv, plain, aad, tag, want: ARRAY 32 OF SHORTCHAR;
 			g: CryptoGcm.GcmMode; c: CryptoCiphers.Cipher;

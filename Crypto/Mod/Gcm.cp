@@ -255,6 +255,16 @@ MODULE CryptoGcm;
 		RETURN res;
 	END Ceil;
 
+	PROCEDURE (g: GcmMode) EncryptBlock (VAR b: ARRAY OF SHORTCHAR), NEW;
+		(* один блок: шифр режима, а если он отпущен (SetKey на AES-NI) — гаммой по состоянию AES-NI *)
+		VAR zero: ARRAY 16 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		IF g.cipher # NIL THEN g.cipher.Encrypt(b, 0, 16); RETURN END;
+		FOR i := 0 TO 15 DO g.cst[272 + i] := b[i]; zero[i] := 0X END;
+		g.cst[292] := 10X; g.cst[293] := 0X; g.cst[294] := 0X; g.cst[295] := 0X;
+		Ni.CtrRun(SYSTEM.ADR(g.cst[0]), SYSTEM.ADR(zero[0]), SYSTEM.ADR(b[0]))
+	END EncryptBlock;
+
 	PROCEDURE (g: GcmMode) GCTR (
 	CB: FieldElement;
 	IN X: ARRAY OF SHORTCHAR; xOfs, xLen: INTEGER;
@@ -294,7 +304,7 @@ MODULE CryptoGcm;
 			ToBytes(CB, tmp, 0);
 			(*StdLog.String('  CB_i=');
 			U.PrintHex(tmp, 0, 16); StdLog.Ln;*)
-			g.cipher.Encrypt(tmp, 0, 16);
+			g.EncryptBlock(tmp);
 			(*StdLog.String('  AES=');
 			U.PrintHex(tmp, 0, 16); StdLog.Ln;*)
 
@@ -310,16 +320,10 @@ MODULE CryptoGcm;
 
 
 
-	PROCEDURE (g: GcmMode) Init* (cipher: Ciphers.Cipher; nonce: ARRAY OF SHORTCHAR; nonceLen: INTEGER), NEW;
-		VAR i, len_IV_bits, s, pos: INTEGER;
-			zero, J_0: ARRAY 16 OF SHORTCHAR;
-			tmp: POINTER TO ARRAY OF SHORTCHAR;
-
+	PROCEDURE (g: GcmMode) Key (cipher: Ciphers.Cipher), NEW;
+		(* ключ: H и состояния под него (AES-NI или таблица) *)
+		VAR i: INTEGER; zero: ARRAY 16 OF SHORTCHAR;
 	BEGIN
-		(*StdLog.String('IV');
-		U.PrintHex(nonce, 0, nonceLen); StdLog.Ln;*)
-
-
 		g.cipher := cipher;
 
 		FOR i := 0 TO(cipher.blockSize) - 1 DO
@@ -327,8 +331,6 @@ MODULE CryptoGcm;
 		END;
 
 		g.cipher.Encrypt(zero, 0, 16);
-		(*StdLog.String('H=');
-		U.PrintHex(zero, 0, 16); StdLog.Ln;*)
 		FromBytes(zero, 0, g.H);
 		IF ~g.haveTbl OR (g.H[0] # g.tblH[0]) OR (g.H[1] # g.tblH[1]) OR (g.H[2] # g.tblH[2]) OR (g.H[3] # g.tblH[3]) THEN
 			Copy(g.H, g.tblH); g.haveTbl := TRUE;	(* новый ключ: состояния и таблица строятся заново *)
@@ -339,8 +341,23 @@ MODULE CryptoGcm;
 		ELSE
 			g.useNi := FALSE
 		END;
-		IF ~g.useNi & (g.tbl = NIL) THEN g.BuildTable END;
+		IF ~g.useNi & (g.tbl = NIL) THEN g.BuildTable END
+	END Key;
 
+	PROCEDURE (g: GcmMode) SetKey* (cipher: Ciphers.Cipher), NEW;
+	(** Ключ на всё время режима: дальше только Nonce на каждую запись. На AES-NI шифр не нужен (раундовые
+		ключи в состоянии режима) и отпускается — килобайт на запись TLS-соединения; без AES-NI режим держит
+		шифр сам. Вызывающий ключ шифра больше не меняет. *)
+	BEGIN
+		g.Key(cipher);
+		IF g.useNi THEN g.cipher := NIL END
+	END SetKey;
+
+	PROCEDURE (g: GcmMode) Nonce* (nonce: ARRAY OF SHORTCHAR; nonceLen: INTEGER), NEW;
+		VAR i, len_IV_bits, s, pos: INTEGER;
+			J_0: ARRAY 16 OF SHORTCHAR;
+			tmp: POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
 		len_IV_bits := nonceLen * 8;
 		IF len_IV_bits = 96 THEN
 			FOR i := 0 TO nonceLen - 1 DO
@@ -375,6 +392,12 @@ MODULE CryptoGcm;
 		FromBytes(J_0, 0, g.J0);
 		(*StdLog.String('J0=');
 		PrintFEHex(g.J0); StdLog.Ln;*)
+	END Nonce;
+
+	PROCEDURE (g: GcmMode) Init* (cipher: Ciphers.Cipher; nonce: ARRAY OF SHORTCHAR; nonceLen: INTEGER), NEW;
+	BEGIN
+		g.Key(cipher);
+		g.Nonce(nonce, nonceLen)
 	END Init;
 	
 	
