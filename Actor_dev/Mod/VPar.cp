@@ -13,11 +13,11 @@ MODULE Actor_devVPar;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны (в том числе запас главной нити после StopWorkers);
 	- спящая нить просыпается от письма главной нити (один непринятый сигнал за раз не теряет пробуждений);
 	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен;
-	- пачка главной нити (BeginBatch/EndBatch, ADR 0093): до публикации письма лежат в ящиках, но не разбираются; после —
+	- пачка главной нити (BeginBatch/EndBatch, ADR 0094): до публикации письма лежат в ящиках, но не разбираются; после —
 	  разобраны все; ожидание главной нити (Quiesce) публикует пачку само; полная пачка публикуется сама.
 	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..31): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
+	IMPORT S := SYSTEM, VOs := ActorVOs, Os, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
 
 	CONST
 		maxSenders = 64;
@@ -643,7 +643,7 @@ MODULE Actor_devVPar;
 		ActorV.StopWorkers; i := ActorV.Run(-1)
 	END TestProcSleepWake;
 
-	(* Пачка главной нити (ADR 0093). *)
+	(* Пачка главной нити (ADR 0094). *)
 
 	PROCEDURE BatchTell (VAR refs: ARRAY OF ActorV.Ref; n, each: INTEGER);
 		VAR i, j: INTEGER; inc: Inc;
@@ -718,13 +718,13 @@ MODULE Actor_devVPar;
 	END CounterBody;
 
 	PROCEDURE TestProcAtomicCounters*;
-		VAR t: ARRAY 4 OF Os.Thread; i, started: INTEGER;
+		VAR t: ARRAY 4 OF VOs.Thread; i, started: INTEGER;
 	BEGIN
 		cntL := 4294967296 - 400000; cntI := 0;
 		started := 0;
-		FOR i := 0 TO 3 DO IF Os.hook.Start(CounterBody, 0, t[i]) THEN INC(started) END END;
+		FOR i := 0 TO 3 DO IF VOs.hook.Start(CounterBody, 0, t[i]) THEN INC(started) END END;
 		UnitAssert.EqualInt(4, started, "нити запущены");
-		FOR i := 0 TO 3 DO Os.hook.Join(t[i]) END;
+		FOR i := 0 TO 3 DO VOs.hook.Join(t[i]) END;
 		UnitAssert.True(cntL = 4294967296 + 400000, "AtomicInc: 800000 приращений через перенос в старшие байты");
 		UnitAssert.EqualInt(1600000, cntI, "AtomicAdd: 800000 приращений по 2")
 	END TestProcAtomicCounters;

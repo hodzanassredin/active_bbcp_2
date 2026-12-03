@@ -2828,7 +2828,7 @@ waiting and timers, and the hot path creates no heap object.
   id)`, cancelled by `Cancel(id)`.
 - The *executor* is `Run(max)` (at most `quantum` letters to one actor in a row) or a `Services`
   action after `Attach`.
-- The *main-thread batch* (worker-thread mode `StartWorkers`, ADR 0079 and 0093). Between `BeginBatch`
+- The *main-thread batch* (worker-thread mode `StartWorkers`, ADR 0079 and 0094). Between `BeginBatch`
   and `EndBatch` letters from the main thread go into mailboxes at once, while the actors they make ready
   wait in the batch and enter the worker queues in one pass. Therefore cell cache lines do not move
   between cores on every letter. The batch is published by the outermost `EndBatch`, by `Flush`, by a

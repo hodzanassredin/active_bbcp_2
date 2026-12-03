@@ -4,7 +4,7 @@ MODULE Actor_devVGrain;
 	соседи) и прочитать переменную среды VGRAIN_MUT: номер порчи
 	ActorVGrain.mutations на весь прогон (проверка, что тесты её ловят). *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs, ActorV, VG := ActorVGrain, UnitAssert;
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os, ActorV, VG := ActorVGrain, UnitAssert;
 
 	TYPE
 		Acc = RECORD (VG.State)

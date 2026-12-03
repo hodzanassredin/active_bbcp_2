@@ -6,7 +6,7 @@ MODULE Actor_devVJournal;
 	и читать переменные среды VGRAIN_MUT (порча ActorVGrain.mutations) и
 	VJ_MUT (порча ActorVJournal.mutations). Файлы — в каталоге запуска. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs,
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os,
 		ActorJournal, ActorV, VG := ActorVGrain, VJ := ActorVJournal, UnitAssert;
 
 	CONST

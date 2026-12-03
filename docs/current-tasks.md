@@ -689,6 +689,14 @@
 - Уроки: (1) `tools/test-kernel-variants.sh` видит первые 20 сообщений компилятора о символьном файле — новые экспорты `Kernel` называть после `Time`; (2) Windows не заменяет открытый файл при rename — старый дескриптор закрывать; (3) `Actor_devDense.TestProcCollectorDoesNotSeeActors` (пауза сборки) краснеет под нагрузкой машины и зеленеет в тишине.
 - 03.12: шаг 4 исполнителя (ветка `mtexec`, ADR 0079 «Без замка в рождении и остановке», `measurements.md` 44.2): `Spawn`/`StopQuiet`/`Finish` без `SlowLock` (стек свободных на `Cas`, `slowUsers`, `Xadd`-счётчики), `MemStore` по 16 долям и `Store.Concurrent`; пачка журнала осталась под `gl` (решение, обратимо). Найдено и исправлено: ячейка клалась в стек свободных дважды (`Requeue` читал поколение после выхода из `hold`) — редкое зависание `TestProcUnderRingRepeat` (1–4 %); теперь метка `freedBit` в `hold`. Тесты `TestProcChurn8`, `TestProcChurnFree4`; порчи 23, 24, 25 красные. Серии 30 одновременно: amd64 по 250 прогонов `Actor_devVPar` и `Actor_devVGrainPar`, i386 по 150, 0 провалов. Масштаб выгрузки на N=8 выше `Run` не показан: машина под load 120+ (чужие процессы), замер шумный; повторить на тихой.
 
+## Общий модуль Os ниже подсистем (04.12.2026, ветка os, ADR 0093)
+
+- Готово: фасад `Os` (`System/ModActive/Os.cp`), делегаты `LinOs` (amd64 — `Lin/Mod64Active`, i386 — `Lin/ModActive`) и
+  `WinOs` (`Win/Mod64Active`); часы, окружение, процессы, файлы и TCP перенесены из `ActorVOs` и `WebOs`, `WebOs` удалён.
+  В `ActorVOs` — память, нити, замки, откат. `LinThreads`/`LinNative` — в `Lin/ModActive`, мир i386 — один `CompileSubs`.
+  Проверки — `System_devOs` (Linux 64/32, wine), `Actor_devVOs` — только память, нити и откат.
+- Имена делегатов: `Os__Lin` невозможно — `SplitName` даёт подсистему `Os__` (ADR 0093, п. 5).
+
 ## ML-DSA в TLS 1.3 (03.12.2026, ветка web, ADR 0090)
 
 - Схемы mldsa44/65/87 (0x0904-0x0906) в signature_algorithms, CertificateRequest и CertificateVerify у клиента и сервера; закрытый ключ PKCS#8 (seed, расширенный, обе формы) — `CryptoX509.ReadPemMlDsaPrivateKey`, `Context.LoadMlDsaPrivateKeyPem/File`, `LoadClientMlDsaPrivateKeyPem/File`; режим CNSA — только mldsa87.
@@ -769,6 +777,11 @@ Reliable, Router, Persist (+ Hash после переноса `Weight`). Про�
   `Actor_devStress` остаётся до удаления (его режимы и `StressNode`).
 - `WebWsActor` на `ActorV`: письма-записи без указателей, `Letter` по использованной длине (короткое проходит в ящик
   `ActorVTask`), непринятое — в счёте `lost`; `Web_devWsActor` — актор, задача, переносимость писем, счёт lost.
+
+**Этап 3 (Raft на новом ядре), начат 04.12.2026:** `RaftVNode` (узел — актор `ActorV`, кадры байтов через `Wire`/`Deliver`)
+и `RaftVMembers` (состав `ActorVNet` из Raft: аренда, участник, `Sync` -> `SetAlive`), тесты `Raft_devVNode`, `Raft_devVMembers`.
+Осталось до удаления старой обвязки: журнал стойких акторов на Raft (`RaftJournal` -> `ActorVJournal`), провод TCP узла и клиент
+службы из другого процесса, сетевой сценарий вместо `test-cluster.sh`, перенос сценариев `Raft_devNode`/`Membership`/`Grain*`/`Journal`/`Persist`.
 
 **Тесты `Actor_dev` (удалить):** Main, Router, Event, Persist, Net, Grain, Reliable, Bounded, Tls (+TlsData), Bench, Cluster,
 Stress, StressNode, ZeroProbe, DenseStress (проверить: Dense новый), Cluster. **`Raft_dev`:** Node, Membership, Grain,

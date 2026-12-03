@@ -42,7 +42,7 @@ MODULE ActorVRemind;
 	Без выделений на горячем пути (Register, Cancel, Fire): буферы —
 	переменные модуля, куча сроков — mmap. Только Linux. *)
 
-	IMPORT S := SYSTEM, Kernel, Os := ActorVOs, ActorV, VG := ActorVGrain;
+	IMPORT S := SYSTEM, Kernel, VOs := ActorVOs, Os, ActorV, VG := ActorVGrain;
 
 	CONST
 		(** lastRes *)
@@ -141,13 +141,13 @@ MODULE ActorVRemind;
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
 		VAR a: S.ADDRESS;
 	BEGIN
-		RETURN Os.hook.Map(bytes)
+		RETURN VOs.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 		VAR res: INTEGER;
 	BEGIN
-		Os.hook.Unmap(a, bytes)
+		VOs.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Pages (n: INTEGER): S.ADDRESS;

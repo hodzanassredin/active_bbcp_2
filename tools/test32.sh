@@ -64,7 +64,7 @@ Kv_devTasks|proc|300'
 # Модули, общие с tools/test.sh: пометки, таймаут и зависимости для
 # компиляции берутся из tools/tests.txt (столбцы 2–4), чтобы списки двух
 # миров не расходились. Порядок — как здесь.
-SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread System_devThreadHeap System_devTryTrap Comm_devFixes Comm_devFixesLin Lin_devForeignNew Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
+SHARED='System_devInt64 System_devMain System_devOs System_devGcMany System_devWorkerThread System_devThreadHeap System_devTryTrap Comm_devFixes Comm_devFixesLin Lin_devForeignNew Crypto_devArch Crypto_devHashes Crypto_devSHA512 Crypto_devHMAC Crypto_devHKDF
 Crypto_devCiphers Crypto_devGcm Crypto_devBigNumbers Crypto_devDH Crypto_devRSA
 Crypto_devX25519 Crypto_devX509 Crypto_devPKCS1 Crypto_devTLS13 Crypto_devPRF
 Crypto_devEC Crypto_devECDSA Crypto_devChaCha20 Crypto_devEd25519 Crypto_devPSS
@@ -75,7 +75,7 @@ Actor_devMain Actor_devRouter Actor_devEvent Actor_devPersist Actor_devNet Actor
 Obx_devSun Actor_devReliable Actor_devBounded Actor_devTls Raft_devSim Raft_devNode Raft_devMembership Raft_devGrain
 Raft_devGrainJournal Raft_devJournal Raft_devPersist
 Web_devHttp Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor Web_devJson Web_devJsonPkg
-Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Dev_devProfLin'
+Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Raft_devVNode Raft_devVMembers Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {
