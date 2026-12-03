@@ -6,7 +6,7 @@ MODULE ObxTrafficLc;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc;
+	IMPORT S := SYSTEM, F := ObxFile;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;
@@ -20,18 +20,6 @@ MODULE ObxTrafficLc;
 	VAR
 		cols-, rows-, texel-: INTEGER;
 		cls-: Bytes;	(** класс текселя (i, j): cls[j * cols + i], 0..7 *)
-
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
 
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
@@ -51,21 +39,19 @@ MODULE ObxTrafficLc;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл покрова (путь от каталога процесса, затем от корня репозитория на два каталога выше).
 		Пост: res = ok и cols, rows, texel, cls; noFile — файла нет; badFile — не тот формат или серии не сходятся с размером. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, size, cp, o, j, i, run, c, k: INTEGER; head: ARRAY 20 OF BYTE;
+		VAR fd: F.File; size, cp, o, j, i, run, c, k: INTEGER; head: ARRAY 20 OF BYTE;
 			body: Bytes;
 	BEGIN
 		cols := 0; rows := 0; res := noFile;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, headLen) & (Word(head, 0) = magic) THEN
+		IF F.ReadAll(fd, head, headLen) & (Word(head, 0) = magic) THEN
 			cols := Word(head, 4); rows := Word(head, 8); texel := Word(head, 12); size := Word(head, 16);
 			IF (cols > 0) & (cols < 8192) & (rows > 0) & (rows < 8192) & (texel > 0) THEN
 				IF (size > 0) & (size < 64000000) THEN
 					NEW(body, size);
-					IF ReadAll(fd, body^, size) THEN
+					IF F.ReadAll(fd, body^, size) THEN
 						NEW(cls, cols * rows); o := 0; res := ok; j := 0;
 						WHILE (j < rows) & (res = ok) DO
 							i := 0;
@@ -87,7 +73,7 @@ MODULE ObxTrafficLc;
 			END
 		END;
 		IF res # ok THEN cols := 0; rows := 0 END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 	PROCEDURE Class* (i, j: INTEGER): INTEGER;

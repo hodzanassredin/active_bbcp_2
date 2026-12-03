@@ -9,7 +9,7 @@ MODULE ObxTrafficDem;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc;
+	IMPORT S := SYSTEM, F := ObxFile;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;
@@ -23,18 +23,6 @@ MODULE ObxTrafficDem;
 	VAR
 		cols-, rows-, step-, minDm-: INTEGER;
 		hdm-: Ints;	(** высоты узлов в дециметрах от минимума, строка j (с юга) по столбцам i (с запада): hdm[j * cols + i] *)
-
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
 
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
@@ -54,21 +42,19 @@ MODULE ObxTrafficDem;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл рельефа (путь от каталога процесса, затем от корня репозитория на два каталога выше).
 		Пост: res = ok и cols, rows, step, hdm; noFile — файла нет; badFile — не тот формат. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, n, v, cp: INTEGER; head: ARRAY 20 OF BYTE;
+		VAR fd: F.File; i, n, v, cp: INTEGER; head: ARRAY 20 OF BYTE;
 			body: POINTER TO ARRAY OF BYTE;
 	BEGIN
 		cols := 0; rows := 0; res := noFile;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, headLen) & (Word(head, 0) = magic) THEN
+		IF F.ReadAll(fd, head, headLen) & (Word(head, 0) = magic) THEN
 			cols := Word(head, 4); rows := Word(head, 8); step := Word(head, 12); minDm := Word(head, 16);
 			n := cols * rows;
 			IF (cols > 1) & (rows > 1) & (cols < 4000) & (rows < 4000) & (step > 0) THEN
 				NEW(body, 2 * n);
-				IF ReadAll(fd, body^, 2 * n) THEN
+				IF F.ReadAll(fd, body^, 2 * n) THEN
 					NEW(hdm, n);
 					FOR i := 0 TO n - 1 DO
 						v := U8(body[2 * i]) + 256 * U8(body[2 * i + 1]); IF v >= 32768 THEN DEC(v, 65536) END;
@@ -79,7 +65,7 @@ MODULE ObxTrafficDem;
 			END
 		END;
 		IF res # ok THEN cols := 0; rows := 0 END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 	PROCEDURE Node* (i, j: INTEGER): REAL;

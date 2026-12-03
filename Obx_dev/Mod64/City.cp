@@ -14,7 +14,7 @@ MODULE Obx_devCity;
 	каждый житель, простоявший час, уходит в хранилище) итог не меняет.
 	Час мира выделений не делает. *)
 
-	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Libc := LinLibc, ActorV, VG := ActorVGrain,
+	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os := ActorVOs, ActorV, VG := ActorVGrain,
 		UnitAssert, City := ObxCity;
 
 	CONST
@@ -29,15 +29,11 @@ MODULE Obx_devCity;
 		rS-, rE-, rI-, rR-: Ints;	(* ряды эталона по часам *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Setup*;

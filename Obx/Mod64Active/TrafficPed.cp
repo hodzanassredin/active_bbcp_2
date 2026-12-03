@@ -13,7 +13,7 @@ MODULE ObxTrafficPed;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Math, Libc := LinLibc, Map := ObxTrafficMap, T := ObxTraffic;
+	IMPORT S := SYSTEM, Math, F := ObxFile, Map := ObxTrafficMap, T := ObxTraffic;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;	(** результаты Open: noFile — граф из одних улиц **)
@@ -37,18 +37,6 @@ MODULE ObxTrafficPed;
 		dnWho, dnTag: Ints; dnHead, dnCount: INTEGER;
 		active-, started-, arrived-, unreachable-, lightWaits-: INTEGER;	(** идут сейчас; начато; пришло; не нашлось пути; ожиданий на светофоре **)
 		hiMark-: INTEGER;	(** число занятых слотов массивов (для обхода при рисовании: слоты 0 .. hiMark-1, занят — Walking) **)
-
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
 
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
@@ -96,25 +84,23 @@ MODULE ObxTrafficPed;
 	PROCEDURE Open* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Строит пешеходный граф: улицы дорожного графа (должен быть загружен) и, если файл есть, тропы. Путь файла — от каталога процесса,
 		затем от корня репозитория. Пост: res = ok или noFile (граф из одних улиц; badFile — файл не тот, граф из одних улиц). Пешеходов нет. **)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, o, cp, pass, e, nf, ne, a, b, ln, kd, nnFile: INTEGER;
+		VAR fd: F.File; i, o, cp, pass, e, nf, ne, a, b, ln, kd, nnFile: INTEGER;
 			head: ARRAY 32 OF BYTE; body: POINTER TO ARRAY OF BYTE; fill: Ints; good: BOOLEAN;
 	BEGIN
 		ASSERT(Map.nn > 1, 20);
 		res := noFile; nf := 0; ne := 0; body := NIL; trails := FALSE;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd >= 0 THEN
+		fd := F.OpenUp(path);
+		IF fd # NIL THEN
 			res := badFile;
-			IF ReadAll(fd, head, 32) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
+			IF F.ReadAll(fd, head, 32) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
 				nf := Word(head, 8); ne := Word(head, 12); nnFile := Word(head, 24);
 				IF (nf >= 0) & (nf < 1000000) & (ne >= 0) & (ne < 4000000) & (nnFile = Map.nn) THEN
 					NEW(body, nf * 4 + ne * 12);
-					IF ReadAll(fd, body^, LEN(body^)) THEN res := ok ELSE body := NIL; nf := 0; ne := 0 END
+					IF F.ReadAll(fd, body^, LEN(body^)) THEN res := ok ELSE body := NIL; nf := 0; ne := 0 END
 				ELSE nf := 0; ne := 0
 				END
 			END;
-			cp := Libc.close(fd)
+			F.Close(fd)
 		END;
 		nRoad := Map.nn; nFoot := nf; nTot := nRoad + nf; trails := res = ok;
 		NEW(nx, nTot); NEW(ny, nTot);

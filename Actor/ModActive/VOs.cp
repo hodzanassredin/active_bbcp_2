@@ -78,11 +78,18 @@ MODULE ActorVOs;
 	PROCEDURE (h: Hook) EnvInt* (IN name: ARRAY OF SHORTCHAR): LONGINT, NEW, ABSTRACT;
 	(** Пост: значение переменной окружения name как неотрицательное десятичное число; -1 — нет переменной или не число. *)
 
+	PROCEDURE (h: Hook) EnvStr* (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR), NEW, ABSTRACT;
+	(** Значение переменной окружения name; пусто, если нет переменной. *)
+
 	(* --- файлы журнала (ActorVJournal, ADR 0085): дескрипторы — числа; -1 — нет --- *)
 
 	PROCEDURE (h: Hook) FOpen* (IN path: ARRAY OF CHAR; trunc: BOOLEAN): INTEGER, NEW, ABSTRACT;
 	(** Читать и писать, создать, trunc — обнулить. Пост: дескриптор >= 0 или -1. Разделение с другими процессами не
 		запрещается; rename и удаление открытого файла Windows допускает. *)
+	PROCEDURE (h: Hook) FOpenRead* (IN path: ARRAY OF CHAR): INTEGER, NEW, ABSTRACT;
+	(** Только чтение, файл не создаётся. Пост: дескриптор >= 0 или -1. *)
+	PROCEDURE (h: Hook) TempDir* (OUT dir: ARRAY OF CHAR), NEW, ABSTRACT;
+	(** Временный каталог ОС без замыкающего разделителя: Linux — TMPDIR или /tmp, Windows — GetTempPathW. *)
 	PROCEDURE (h: Hook) FClose* (fd: INTEGER), NEW, ABSTRACT;
 	PROCEDURE (h: Hook) FWriteAt* (fd: INTEGER; off: LONGINT; a: S.ADDRESS; n: INTEGER): BOOLEAN, NEW, ABSTRACT;
 	PROCEDURE (h: Hook) FReadAt* (fd: INTEGER; off: LONGINT; a: S.ADDRESS; n: INTEGER): INTEGER, NEW, ABSTRACT;

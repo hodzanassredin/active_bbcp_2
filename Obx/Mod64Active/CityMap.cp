@@ -22,7 +22,7 @@ MODULE ObxCityMap;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc;
+	IMPORT S := SYSTEM, F := ObxFile;
 
 	CONST
 		kRes* = 0; kWork* = 1; kSchool* = 2; kShop* = 3;	(** виды зданий и мест; те же числа, что kHome, kWork, kSchool, kShop у ObxCity *)
@@ -94,18 +94,6 @@ MODULE ObxCityMap;
 
 	(* --- файл ----------------------------------------------------------------------- *)
 
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
-
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
 	BEGIN
@@ -125,23 +113,18 @@ MODULE ObxCityMap;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл зданий (путь от каталога процесса, затем от корня репозитория на два каталога выше).
 		Пост: res = ok и карта в nb, bx, by, bcap, bkind, mapW, mapH; noFile — файла нет; badFile — не тот формат. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, n, o, cp: INTEGER; head: ARRAY 32 OF BYTE;
+		VAR fd: F.File; i, n, o, cp: INTEGER; head: ARRAY 32 OF BYTE;
 			body: POINTER TO ARRAY OF BYTE; good: BOOLEAN;
 	BEGIN
 		nb := 0; res := noFile;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN	(* процесс идёт из .work/BB64LIN или build/BB32LIN: корень репозитория — на два каталога выше *)
-			q := "../../" + path; p := SHORT(q$);
-			fd := Libc.open(p, Libc.O_RDONLY, {})
-		END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, 32) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
+		IF F.ReadAll(fd, head, 32) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
 			n := Word(head, 8); mapW := Word(head, 16); mapH := Word(head, 20); lat0 := Word(head, 24); lon0 := Word(head, 28);
 			IF (n > 0) & (n < 4000000) & (mapW > 0) & (mapH > 0) THEN
 				NEW(body, n * 8);
-				good := ReadAll(fd, body^, n * 8);
+				good := F.ReadAll(fd, body^, n * 8);
 				IF good THEN
 					NEW(bx, n); NEW(by, n); NEW(bcap, n); NEW(bkind, n);
 					FOR i := 0 TO n - 1 DO
@@ -153,7 +136,7 @@ MODULE ObxCityMap;
 				END
 			END
 		END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 	PROCEDURE Crop* (x0, y0, x1, y1: INTEGER);

@@ -16,7 +16,7 @@ MODULE ObxTrafficBus;
 
 	Всё целое: результат один и тот же на i386 и amd64. Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Math, Libc := LinLibc, Map := ObxTrafficMap;
+	IMPORT S := SYSTEM, Math, F := ObxFile, Map := ObxTrafficMap;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;	(** результаты Load *)
@@ -37,18 +37,6 @@ MODULE ObxTrafficBus;
 		uNode-: Ints;	(** различные перекрёстки с остановками (для рисования) **)
 		gw, gh: INTEGER; gStart, gList: Ints;	(* сетка мест остановок 300 м *)
 		stampA, aDist, aSlot: Ints; gen: INTEGER;
-
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
 
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
@@ -93,20 +81,18 @@ MODULE ObxTrafficBus;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл маршрутов (путь от каталога процесса, затем от корня репозитория на два каталога выше). Пред: граф ObxTrafficMap загружен.
 		Пост: res = ok и маршруты в nl, l*, s*; noFile — файла нет; badFile — не тот формат или графа нет. **)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, k, o, cp, fl, cnt, ivl, col, nlRaw, nsRaw, x, y, nd, last, c, j, rt, ssum: INTEGER;
+		VAR fd: F.File; i, k, o, cp, fl, cnt, ivl, col, nlRaw, nsRaw, x, y, nd, last, c, j, rt, ssum: INTEGER;
 			head: ARRAY 32 OF BYTE; body: POINTER TO ARRAY OF BYTE; good: BOOLEAN; tmpN: Ints; seen: POINTER TO ARRAY OF BOOLEAN; fill: Ints;
 	BEGIN
 		nl := 0; ns := 0; nu := 0; res := noFile;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF (Map.nn > 1) & ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
+		IF (Map.nn > 1) & F.ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
 			nlRaw := Word(head, 8); nsRaw := Word(head, 12);
 			IF (nlRaw > 0) & (nlRaw < 10000) & (nsRaw > 0) & (nsRaw < 400000) THEN
 				NEW(body, nlRaw * lineRec + nsRaw * 4);
-				good := ReadAll(fd, body^, LEN(body^));
+				good := F.ReadAll(fd, body^, LEN(body^));
 				IF good THEN
 					NEW(lFirst, nlRaw); NEW(lCount, nlRaw); NEW(lInterval, nlRaw); NEW(lColor, nlRaw); NEW(lFleet, nlRaw); NEW(lRun, nlRaw);
 					NEW(lRef, nlRaw * 8);
@@ -161,7 +147,7 @@ MODULE ObxTrafficBus;
 				END
 			END
 		END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 	PROCEDURE Ride* (ax, ay, bx, by, radius: INTEGER; OUT line, si, sj, secs: INTEGER): BOOLEAN;

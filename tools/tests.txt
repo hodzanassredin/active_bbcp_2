@@ -214,8 +214,8 @@ Lin_devForeignNew|proc|300|
 # Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
 Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
-Web_devServer|proc|300|WebHttp WebOs WebOs__Lin WebServer WebStatic||active
-Web_devSse|proc|300|WebHttp WebOs WebOs__Lin WebServer WebSse||active
+Web_devServer|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebStatic||active
+Web_devSse|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebSse||active
 Web_devClient|proc|300|WebHttp WebOs WebOs__Lin WebServer WebClient||active
 Web_devWs||180|WebWs CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 Web_devJson||180|WebJson JsonWrite||active

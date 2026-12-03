@@ -8,7 +8,7 @@ MODULE ObxTrafficBld;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc;
+	IMPORT S := SYSTEM, F := ObxFile;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;
@@ -23,18 +23,6 @@ MODULE ObxTrafficBld;
 		nb-, nv-, mapW-, mapH-: INTEGER;
 		bid-, bx-, by-, bkind-, bh-, bn-, bv-: Ints;	(** здание: номер пути OSM, центр x и y (м), вид, высота (0,5 м), число вершин, первая вершина *)
 		vx-, vy-: Ints;	(** вершины контуров, м *)
-
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
 
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
@@ -59,20 +47,18 @@ MODULE ObxTrafficBld;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл зданий (путь от каталога процесса, затем от корня репозитория на два каталога выше).
 		Пост: res = ok и здания в nb, nv, b*, vx, vy; noFile — файла нет; badFile — не тот формат. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, o, cp, n, m, k, f: INTEGER; head: ARRAY 32 OF BYTE;
+		VAR fd: F.File; i, o, cp, n, m, k, f: INTEGER; head: ARRAY 32 OF BYTE;
 			body: POINTER TO ARRAY OF BYTE;
 	BEGIN
 		nb := 0; res := noFile;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
+		IF F.ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
 			n := Word(head, 8); m := Word(head, 12);
 			IF (n > 0) & (n < 1000000) & (m >= 3 * n) & (m < 20000000) THEN
 				NEW(body, n * recLen + m * 4);
-				IF ReadAll(fd, body^, LEN(body^)) THEN
+				IF F.ReadAll(fd, body^, LEN(body^)) THEN
 					mapW := Word(head, 16); mapH := Word(head, 20);
 					NEW(bid, n); NEW(bx, n); NEW(by, n); NEW(bkind, n); NEW(bh, n); NEW(bn, n); NEW(bv, n); NEW(vx, m); NEW(vy, m);
 					o := 0; f := 0; res := ok;
@@ -89,7 +75,7 @@ MODULE ObxTrafficBld;
 				END
 			END
 		END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 END ObxTrafficBld.

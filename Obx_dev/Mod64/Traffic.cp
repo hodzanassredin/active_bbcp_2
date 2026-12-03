@@ -7,20 +7,16 @@ MODULE Obx_devTraffic;
 	без места не допускается (порча 1); число машин на дорогах и в гаражах постоянно; участки копят время проезда, и
 	маршрут обходит перегруженный участок (A* по текущим стоимостям); поездка Trip извне принимается. *)
 
-	IMPORT SYSTEM, Math, Services, Console, Strings, Libc := LinLibc, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
+	IMPORT SYSTEM, Math, Services, Console, Strings, Os := ActorVOs, ActorV, UnitAssert, Map := ObxTrafficMap, Dem := ObxTrafficDem, Bld := ObxTrafficBld, Lc := ObxTrafficLc, T := ObxTraffic;
 
 	CONST cars = 600; steps = 480;	(* 480 шагов = 2 минуты модельного времени *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Setup*;
@@ -193,7 +189,7 @@ MODULE Obx_devTraffic;
 
 	PROCEDURE TestForecastDeterministic*;
 	(* Режим прогноза: тот же хеш при том же зерне; таблица сохраняется и поднимается без потерь. *)
-		VAR h1, h2: LONGINT; res, i, before, cells: INTEGER; saved: POINTER TO ARRAY OF INTEGER; tmpName: ARRAY 40 OF SHORTCHAR;
+		VAR h1, h2: LONGINT; res, i, before, cells: INTEGER; saved: POINTER TO ARRAY OF INTEGER; tmpName: ARRAY 40 OF CHAR;
 	BEGIN
 		Make(cars, 5); Run(steps); cells := Map.profCells;
 		NEW(saved, LEN(Map.prof^)); FOR i := 0 TO LEN(Map.prof^) - 1 DO saved[i] := (Map.prof[i] + 5) DIV 10 * 10 END;
@@ -206,7 +202,7 @@ MODULE Obx_devTraffic;
 		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h1 := T.Hash();
 		Make(cars, 5); Map.LoadProfile("obx-traffic-profile.test", res); Map.useProfile := TRUE; Run(steps); h2 := T.Hash();
 		Map.useProfile := FALSE;
-		tmpName := "obx-traffic-profile.test"; res := Libc.remove(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(tmpName)));
+		tmpName := "obx-traffic-profile.test"; Os.hook.FRemove(tmpName);
 		UnitAssert.True(h1 = h2, "в режиме прогноза хеш воспроизводится")
 	END TestForecastDeterministic;
 
@@ -296,11 +292,8 @@ MODULE Obx_devTraffic;
 	END Say;
 
 	PROCEDURE NowNs (): LONGINT;
-		VAR ts: Libc.timespec_t; sec: LONGINT;
 	BEGIN
-		IF Libc.clock_gettime(Libc.CLOCK_MONOTONIC, ts) # 0 THEN RETURN 0 END;
-		sec := ts.tv_sec;
-		RETURN sec * 1000000000 + ts.tv_nsec
+		RETURN Os.hook.NowNs()
 	END NowNs;
 
 	PROCEDURE BenchPar (nCars, n, warm, k: INTEGER; pp: BOOLEAN);
