@@ -627,3 +627,10 @@
 - Профиль акторов `ActorV.ProfileOn/ProfileOf/ProfileTotal/ProfileReset`: письма, время в `Receive`, длина ящика, задержка письма по виду; без выделений, выключенный — одна проверка флага на письмо.
 - Тесты: `Dev_devProfLin` (7), `Actor_devVProf` (5, active), замеры `Dev_devProfLinBench`, `Actor_devVProfBench`; порчи — `tools/prof-mut.sh` (0, 1, 2, 20, 21, 22). Цифры — в ADR 0082: профилировщик < 3 % (в шуме), счётчики включённые +70–80 нс на письмо.
 - Не сделано: профиль виртуальных акторов по ключу и типу письма; стеки для Windows; профиль ожидания (ITIMER_PROF — процессорное время); `tools/prof.sh` (LD_PRELOAD) оставлен как есть.
+
+## Постквантовый блок, пункт 1: ML-KEM и гибрид X25519MLKEM768 (03.12.2026, ветка web, ADR 0080)
+
+- `CryptoMLKEM` (Crypto/Mod/MLKEM.cp): ML-KEM-512/768/1024 в постоянном времени, векторы NIST ACVP (KeyGen, Encaps, Decaps с неявным отказом, проверки ключей) — `Crypto_devMLKEM`, данные `Crypto_devMLKEMData` (Crypto_dev/Vectors/make-mlkem.py). `tools/ct-scan.py` просматривает и MLKEM.
+- Гибрид X25519MLKEM768 (0x11EC) в key_share TLS 1.3, клиент и сервер, по умолчанию; `Context.SetPqHybrid(FALSE)` — без него. Клиент шлёт две доли (гибрид и X25519). Проверено с OpenSSL 3.5.4 (s_client, s_server) в обе стороны. Рукопожатие +2,6 мс (три операции ML-KEM-768 по 0,65–0,75 мс).
+- Дальше: пункт 2 (инвентарь алгоритмов и пометки «не CNSA»), 3 (режим CNSA), 4 (ML-DSA), 5 (SLH-DSA, LMS/XMSS).
+

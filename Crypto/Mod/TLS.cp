@@ -5,7 +5,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	IMPORT SYSTEM, IP := CryptoAosIP, TCP := CryptoAosTCP, Streams := CryptoAosStreams, Files := CryptoAosFileStreams, StdLog, Kernel, BIT:= CryptoAosBIT, Dates:= CryptoAosDates, Strings := CryptoAosStrings, Ciphers := CryptoCiphers, HMAC := CryptoHMAC, Rng := CryptoFortunaRng, CryptoHashes, CryptoMD5, CryptoSHA1, CryptoRSA, AosBigNumbers := CryptoAosBigNumbers, PKCS1 := CryptoPKCS1, X509 := CryptoX509, AO := CryptoAosCompat, Pipes := CryptoAosPipes, Services, X25519 := CryptoX25519, Gcm := CryptoGcm, U := CryptoUtils, SysFiles := Files,
 		EC := CryptoEC, ECDSA := CryptoECDSA, PSS := CryptoPSS, Ed25519 := CryptoEd25519, ChaCha20 := CryptoChaCha20,
-		HKDF := CryptoHKDF;
+		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM;
 
 	CONST
 		MaxSniContexts = 16;
@@ -95,8 +95,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		GroupSecp256r1* = 23;
 		GroupSecp384r1* = 24;
 		GroupX25519* = 29;
-		MaxGroupPublic = 97;
-		MaxSharedSecret = 48;
+		(* Гибрид X25519MLKEM768 (кодовая точка 0x11EC): доля клиента — ключ ML-KEM-768 (1184) || открытый X25519 (32),
+		   доля сервера — шифртекст ML-KEM-768 (1088) || открытый X25519 (32), общий секрет — ключ ML-KEM (32) || X25519 (32). *)
+		GroupX25519MLKEM768* = 4588;
+		HybridClientShare = 1216;
+		HybridServerShare = 1120;
+		MaxGroupPublic = 1216;	(* наибольшая доля key_share (гибрид клиента) *)
+		MaxEcPublic = 97;	(* наибольшая точка ECDHE TLS 1.2 (P-384) *)
+		MaxShareBytes = 1216 + 97 + 65 + 32;	(* доли всех известных групп, по одной *)
+		MaxSharedSecret = 64;
 
 		(* SignatureScheme (RFC 8446, 4.2.3); в TLS 1.2 те же пары
 		   (hash, signature) для PKCS#1/ECDSA. *)
@@ -195,10 +202,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		Group = POINTER TO ABSTRACT RECORD
 			id : AO.SIGNED32;
 			publicLen, secretLen : AO.SIZE;
-			publicKey : ARRAY MaxGroupPublic OF SHORTCHAR
+			client : BOOLEAN;	(* сторона клиента: гибрид сам порождает ключ ML-KEM; сервер получает долю ответом на Shared *)
+			publicKey : POINTER TO ARRAY OF SHORTCHAR
 		END;
 		X25519Group = POINTER TO RECORD(Group)
 			keys : X25519.X25519KeyPair
+		END;
+		(* X25519MLKEM768: у клиента — ключи X25519 и ML-KEM-768, у сервера — только ключ X25519, доля ответа появляется
+		   после Shared (инкапсуляция по ключу клиента). *)
+		HybridGroup = POINTER TO RECORD(Group)
+			keys : X25519.X25519KeyPair;
+			kemDk : POINTER TO ARRAY OF SHORTCHAR
 		END;
 		EcGroup = POINTER TO RECORD(Group)
 			curve : EC.Curve;
@@ -305,7 +319,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			clientEcPrivate : EC.BigInt;
 			requireClientCert : BOOLEAN;
 			verifyFlags : SET;
-			owned : BOOLEAN
+			owned : BOOLEAN;
+			noPqHybrid : BOOLEAN	(* политика: гибрид X25519MLKEM768 выключен (по умолчанию включён и предпочитается) *)
 		END;
 		(** Приёмник открытого текста автомата: вместо трубы приложения. *)
 		PlainSink* = POINTER TO ABSTRACT RECORD END;
@@ -327,7 +342,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			shareCount : AO.SIZE;
 			shareGroup : ARRAY MaxTLS13Shares OF AO.SIGNED32;
 			shareLen : ARRAY MaxTLS13Shares OF AO.SIZE;
-			sharePub : ARRAY MaxTLS13Shares * MaxGroupPublic OF SHORTCHAR;
+			shareOfs : ARRAY MaxTLS13Shares OF AO.SIZE;
+			sharePub : POINTER TO ARRAY OF SHORTCHAR;	(* доли известных групп подряд; ответ сервера у клиента — с нуля *)
 			targetGroup : AO.SIGNED32;
 			appDigest : ARRAY 64 OF SHORTCHAR;
 			appDigestLen : AO.SIZE
@@ -360,6 +376,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			clientName : POINTER TO ARRAY OF SHORTCHAR;	(* SNI, присланное клиентом (сторона сервера); NIL — не прислано *)
 			alpnChosen : ARRAY 32 OF SHORTCHAR;	(* согласованный протокол ALPN; пусто — не согласован *)
 			group : Group;
+			group2 : Group;	(* клиент: вторая доля ClientHello (X25519 рядом с гибридом) *)
 			(* Выбор второй стороны из ClientHello. *)
 			(* Результаты проверки сертификатов. *)
 			serverCert, clientCert : X509.Certificate;
@@ -441,6 +458,46 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END Shared;
 
+	PROCEDURE (g: HybridGroup) Generate ;
+		VAR i : AO.SIZE; ek : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		X25519.GenerateKeyPair(g.keys);
+		g.secretLen := 64;
+		IF g.client THEN
+			NEW(ek, MLKEM.EkSize(768)); NEW(g.kemDk, MLKEM.DkSize(768));
+			IF ~MLKEM.GenerateKey(768, ek^, g.kemDk^) THEN g.publicLen := 0; RETURN END;
+			FOR i := 0 TO 1183 DO g.publicKey[i] := ek[i] END;
+			FOR i := 0 TO 31 DO g.publicKey[1184 + i] := g.keys.PublicKey[i] END;
+			g.publicLen := HybridClientShare
+		ELSE
+			g.publicLen := 0
+		END
+	END Generate;
+
+	PROCEDURE (g: HybridGroup) Shared (IN peer : ARRAY OF SHORTCHAR; peerLen : AO.SIZE;
+			VAR secret : ARRAY OF SHORTCHAR; VAR secretLen : AO.SIZE): BOOLEAN;
+		VAR i, kemLen : AO.SIZE; sk, pk, x : ARRAY 32 OF SHORTCHAR; kem, ct : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		secretLen := 0;
+		IF g.client THEN kemLen := 1088 ELSE kemLen := 1184 END;
+		IF (peerLen # kemLen + 32) OR (g.client & (g.kemDk = NIL)) THEN RETURN FALSE END;
+		FOR i := 0 TO 31 DO pk[i] := peer[kemLen + i]; sk[i] := g.keys.PrivateKey[i] END;
+		IF ~X25519.AgreementChecked(sk, pk, x) THEN RETURN FALSE END;
+		NEW(kem, 32);
+		IF g.client THEN
+			IF ~MLKEM.Decaps(768, g.kemDk^, peer, kem^) THEN RETURN FALSE END
+		ELSE
+			NEW(ct, MLKEM.CtSize(768));
+			IF ~MLKEM.Encapsulate(768, peer, kem^, ct^) THEN RETURN FALSE END;
+			FOR i := 0 TO 1087 DO g.publicKey[i] := ct[i] END;
+			FOR i := 0 TO 31 DO g.publicKey[1088 + i] := g.keys.PublicKey[i] END;
+			g.publicLen := HybridServerShare
+		END;
+		FOR i := 0 TO 31 DO secret[i] := kem[i]; secret[32 + i] := x[i]; kem[i] := 0X; sk[i] := 0X; x[i] := 0X END;
+		secretLen := 64;
+		RETURN TRUE
+	END Shared;
+
 	PROCEDURE (g: EcGroup) Generate ;
 		VAR raw : ARRAY 64 OF SHORTCHAR; x, y : EC.BigInt;
 			n, tries : AO.SIZE; ok : BOOLEAN;
@@ -461,7 +518,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			g.publicLen := 0;
 			RETURN
 		END;
-		EC.PointToBytes(g.curve, x, y, g.publicKey);
+		EC.PointToBytes(g.curve, x, y, g.publicKey^);
 		g.publicLen := 1 + 8 * g.curve.n;
 		g.secretLen := n
 	END Generate;
@@ -486,11 +543,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END Shared;
 
-	PROCEDURE NewGroup* (id : AO.SIGNED32): Group;
-		VAR g : X25519Group; e : EcGroup;
+	PROCEDURE NewGroupFor (id : AO.SIGNED32; client : BOOLEAN): Group;
+		VAR g : X25519Group; e : EcGroup; h : HybridGroup;
 	BEGIN
-		IF id = GroupX25519 THEN
+		IF id = GroupX25519MLKEM768 THEN
+			NEW(h);
+			h.id := id; h.client := client;
+			NEW(h.publicKey, HybridClientShare);
+			h.secretLen := 64;
+			RETURN h
+		ELSIF id = GroupX25519 THEN
 			NEW(g);
+			NEW(g.publicKey, 32);
 			g.id := GroupX25519;
 			g.publicLen := 32;
 			g.secretLen := 32;
@@ -505,9 +569,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END;
 			e.publicLen := 1 + 8 * e.curve.n;
 			e.secretLen := 4 * e.curve.n;
+			NEW(e.publicKey, e.publicLen);
 			RETURN e
 		END;
 		RETURN NIL
+	END NewGroupFor;
+
+	PROCEDURE NewGroup* (id : AO.SIGNED32): Group;
+	BEGIN
+		RETURN NewGroupFor(id, FALSE)
 	END NewGroup;
 
 	(* ------------------- AEAD записи ------------------- *)
@@ -1061,6 +1131,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			GroupX25519 : RETURN 0
 		|       GroupSecp256r1 : RETURN 1
 		|       GroupSecp384r1 : RETURN 2
+		|       GroupX25519MLKEM768 : RETURN 3
 		ELSE
 			RETURN (-1)
 		END
@@ -2396,6 +2467,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.writeSeq.Init
 	END UpdateWriteKeys13;
 
+	PROCEDURE (SELF: Connection) PqOn (): BOOLEAN, NEW;
+	BEGIN
+		RETURN (SELF.context # NIL) & ~SELF.context.noPqHybrid
+	END PqOn;
+
+	PROCEDURE (SELF: Connection) ShareLenOk (group, len : AO.SIZE): BOOLEAN, NEW;
+		(* доля известной группы нужной длины; гибрид — только когда он не выключен политикой *)
+	BEGIN
+		RETURN ((group = GroupX25519) & (len = 32))
+			OR ((group = GroupSecp256r1) & (len = 65))
+			OR ((group = GroupSecp384r1) & (len = 97))
+			OR ((group = GroupX25519MLKEM768) & (len = HybridClientShare) & SELF.PqOn())
+	END ShareLenOk;
+
 	PROCEDURE (SELF: Connection) FindShare (group : AO.SIGNED32;
 			VAR pub : ARRAY OF SHORTCHAR; VAR len : AO.SIZE): BOOLEAN, NEW;
 		VAR i, j : AO.SIZE;
@@ -2405,7 +2490,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			IF SELF.hs.shareGroup[i] = group THEN
 				len := SELF.hs.shareLen[i];
 				FOR j := 0 TO len - 1 DO
-					pub[j] := SELF.hs.sharePub[i * MaxGroupPublic + j]
+					pub[j] := SELF.hs.sharePub[SELF.hs.shareOfs[i] + j]
 				END;
 				RETURN TRUE
 			END
@@ -3339,8 +3424,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) SendServerKeyExchange (VAR data : ARRAY OF SHORTCHAR; ofs : AO.SIZE): BOOLEAN, NEW;
 		VAR
-			params : ARRAY 4 + MaxGroupPublic OF SHORTCHAR;
-			signedData : ARRAY 64 + 4 + MaxGroupPublic OF SHORTCHAR;
+			params : ARRAY 4 + MaxEcPublic OF SHORTCHAR;
+			signedData : ARRAY 64 + 4 + MaxEcPublic OF SHORTCHAR;
 			scheme : AO.SIGNED32;
 			i, sigLen, signedLen : AO.SIZE;
 	BEGIN
@@ -3608,7 +3693,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) ReceiveClientHello (VAR data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): AO.SIGNED32, NEW;
 		VAR
 			nofSuites, i, idLen, cipherSuite, major, minor, suiteBytes, chosen: AO.SIGNED32;
-			idPos, pos, endPos, compPos, extPos, extEnd, epos, extType, elen, listLen, ipos, klen, k: AO.SIZE;
+			idPos, pos, endPos, compPos, extPos, extEnd, epos, extType, elen, listLen, ipos, klen, k, total, cnt: AO.SIZE;
 			gid, scheme, b: AO.SIGNED32;
 			pub : ARRAY MaxGroupPublic OF SHORTCHAR;
 			pubLen, g : AO.SIZE;
@@ -3768,23 +3853,33 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						listLen := 256 * ORD(data[epos + 4]) + ORD(data[epos + 5]);
 						IF listLen + 2 <= elen THEN
 							ipos := epos + 6;
-							WHILE (ipos + 4 <= epos + 6 + listLen)
-								& (SELF.hs.shareCount < MaxTLS13Shares) DO
+							(* Первый проход: сколько байтов нужно долям известных групп (длина точно по группе); второй — копия. *)
+							total := 0; cnt := 0; ipos := epos + 6;
+							WHILE (ipos + 4 <= epos + 6 + listLen) & (cnt < MaxTLS13Shares) DO
 								gid := 256 * ORD(data[ipos]) + ORD(data[ipos + 1]);
 								klen := 256 * ORD(data[ipos + 2]) + ORD(data[ipos + 3]);
 								IF ipos + 4 + klen > epos + 6 + listLen THEN
 									SELF.SendError(DecodeError);
 									RETURN (-1)
 								END;
-								(* Доля длиннее нашей группы (гибрид X25519+ML-KEM у Go и браузеров) — чужая
-								   группа: пропускаем, не отказываем; выберется x25519 из следующей. *)
-								IF klen <= MaxGroupPublic THEN
+								IF SELF.ShareLenOk(gid, klen) THEN INC(total, klen); INC(cnt) END;
+								INC(ipos, 4 + klen)
+							END;
+							SELF.hs.shareCount := 0;
+							IF total > 0 THEN NEW(SELF.hs.sharePub, total) ELSE SELF.hs.sharePub := NIL END;
+							total := 0; cnt := 0; ipos := epos + 6;
+							WHILE (ipos + 4 <= epos + 6 + listLen) & (cnt < MaxTLS13Shares) DO
+								gid := 256 * ORD(data[ipos]) + ORD(data[ipos + 1]);
+								klen := 256 * ORD(data[ipos + 2]) + ORD(data[ipos + 3]);
+								(* Доля чужой группы (или иной длины) — пропускаем, не отказываем: выберется доля известной. *)
+								IF SELF.ShareLenOk(gid, klen) THEN
 									SELF.hs.shareGroup[SELF.hs.shareCount] := gid;
 									SELF.hs.shareLen[SELF.hs.shareCount] := klen;
+									SELF.hs.shareOfs[SELF.hs.shareCount] := total;
 									FOR k := 0 TO klen - 1 DO
-										SELF.hs.sharePub[SELF.hs.shareCount * MaxGroupPublic + k] :=
-											data[ipos + 4 + k]
+										SELF.hs.sharePub[total + k] := data[ipos + 4 + k]
 									END;
+									INC(total, klen); INC(cnt);
 									INC(SELF.hs.shareCount)
 								END;
 								INC(ipos, 4 + klen)
@@ -3842,12 +3937,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					g := SELF.hs.targetGroup;
 					haveShare := SELF.FindShare(g, pub, pubLen)
 				ELSE
-					IF SELF.FindShare(GroupX25519, pub, pubLen) THEN
+					IF SELF.PqOn() & SELF.FindShare(GroupX25519MLKEM768, pub, pubLen) THEN
+						g := GroupX25519MLKEM768; haveShare := TRUE
+					ELSIF SELF.FindShare(GroupX25519, pub, pubLen) THEN
 						g := GroupX25519; haveShare := TRUE
 					ELSIF SELF.FindShare(GroupSecp256r1, pub, pubLen) THEN
 						g := GroupSecp256r1; haveShare := TRUE
 					ELSIF SELF.FindShare(GroupSecp384r1, pub, pubLen) THEN
 						g := GroupSecp384r1; haveShare := TRUE
+					ELSIF SELF.PqOn() & SELF.hs.haveGroups & (3 IN SELF.hs.clientGroups) THEN
+						g := GroupX25519MLKEM768
 					ELSIF SELF.hs.haveGroups & (0 IN SELF.hs.clientGroups) THEN
 						g := GroupX25519
 					ELSIF SELF.hs.haveGroups & (1 IN SELF.hs.clientGroups) THEN
@@ -4177,7 +4276,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ReceiveClientKeyExchange (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): BOOLEAN, NEW;
 		VAR
-			remotePubKey: ARRAY MaxGroupPublic OF SHORTCHAR;
+			remotePubKey: ARRAY MaxEcPublic OF SHORTCHAR;
 			tmp: ARRAY 512 OF SHORTCHAR;
 			rnd: ARRAY 48 OF SHORTCHAR;
 			i, plen: AO.SIZE;
@@ -4516,7 +4615,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				RETURN (-1)
 			END;
 			IF (ksGroup # GroupX25519) & (ksGroup # GroupSecp256r1)
-				& (ksGroup # GroupSecp384r1) THEN
+				& (ksGroup # GroupSecp384r1) & ~((ksGroup = GroupX25519MLKEM768) & SELF.PqOn()) THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
@@ -4546,7 +4645,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
-			(* Без HRR сервер обязан взять группу из нашего key_share. *)
+			(* Без HRR сервер обязан взять группу из нашего key_share (из первой или из второй доли). *)
+			IF (SELF.group2 # NIL) & (ksGroup = SELF.group2.id) & (SELF.group # NIL) & (ksGroup # SELF.group.id) THEN
+				SELF.group := SELF.group2
+			END;
+			SELF.group2 := NIL;
 			IF (SELF.group = NIL) OR (ksGroup # SELF.group.id) THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
@@ -4555,10 +4658,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				SELF.SendError(DecodeError);
 				RETURN (-1)
 			END;
+			NEW(SELF.hs.sharePub, ksLen);
 			FOR i := 0 TO ksLen - 1 DO
 				SELF.hs.sharePub[i] := data[ksPos + i]
 			END;
-			IF ~SELF.group.Shared(SELF.hs.sharePub, ksLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
+			IF ~SELF.group.Shared(SELF.hs.sharePub^, ksLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
@@ -4615,7 +4719,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) SendClientHello (VAR data : ARRAY OF SHORTCHAR; ofs : AO.SIGNED32), NEW;
 		VAR
 			pos, i, sniLen, extLenPos, extStart, extLen: AO.SIZE;
-			n, id, pubLen, bodyLen: AO.SIGNED32;
+			n, id, pubLen, bodyLen, ng, shift, totalBody, e: AO.SIGNED32; g : Group;
 	BEGIN
 		IF Trace THEN
 			SELF.PrintDirection(TRUE);
@@ -4701,14 +4805,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			INC(pos, sniLen)
 		END;
 		IF SELF.context.alpn[0] # 0X THEN PutAlpn(data, pos, SELF.context.alpn) END;
-		(* supported_groups: x25519, secp256r1, secp384r1. *)
+		(* supported_groups: гибрид X25519MLKEM768 (если не выключен), x25519, secp256r1, secp384r1. *)
+		IF SELF.PqOn() & SELF.clientOffered13 THEN ng := 4; shift := 1 ELSE ng := 3; shift := 0 END;
 		data[pos] := 0X; data[pos + 1] := 0AX; INC(pos, 2);
-		data[pos] := 0X; data[pos + 1] := 8X; INC(pos, 2);
-		data[pos] := 0X; data[pos + 1] := 6X; INC(pos, 2);
-		FOR i := 0 TO 2 DO
-			CASE i OF
-				0 : id := GroupX25519
-			| 1 : id := GroupSecp256r1
+		n := 2 + 2 * ng;
+		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
+		n := 2 * ng;
+		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
+		FOR i := 0 TO ng - 1 DO
+			e := i - shift;
+			IF e < 0 THEN id := GroupX25519MLKEM768
+			ELSIF e = 0 THEN id := GroupX25519
+			ELSIF e = 1 THEN id := GroupSecp256r1
 			ELSE id := GroupSecp384r1
 			END;
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(id DIV 256));
@@ -4745,35 +4853,51 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos] := 4X; INC(pos);
 			data[pos] := 3X; data[pos + 1] := 4X; INC(pos, 2);
 			data[pos] := 3X; data[pos + 1] := 3X; INC(pos, 2);
-			(* key_share: x25519, либо группа из HelloRetryRequest. *)
-			IF SELF.hrrSeen THEN id := SELF.hs.targetGroup ELSE id := GroupX25519 END;
-			IF (SELF.group = NIL) OR (SELF.group.id # id) OR SELF.hrrSeen THEN
-				SELF.group := NewGroup(id);
+			(* key_share: гибрид и x25519 (две доли, как у браузеров; X25519 отдельно — на случай сервера без гибрида),
+			   либо одна группа из HelloRetryRequest. *)
+			SELF.group2 := NIL;
+			IF SELF.hrrSeen THEN
+				SELF.group := NewGroupFor(SELF.hs.targetGroup, TRUE);
+				IF SELF.group # NIL THEN SELF.group.Generate END
+			ELSIF SELF.PqOn() THEN
+				SELF.group := NewGroupFor(GroupX25519MLKEM768, TRUE);
+				IF SELF.group # NIL THEN SELF.group.Generate END;
+				SELF.group2 := NewGroupFor(GroupX25519, TRUE);
+				IF SELF.group2 # NIL THEN SELF.group2.Generate END
+			ELSIF (SELF.group = NIL) OR (SELF.group.id # GroupX25519) THEN
+				SELF.group := NewGroupFor(GroupX25519, TRUE);
 				IF SELF.group # NIL THEN SELF.group.Generate END
 			END;
-			IF SELF.group = NIL THEN
+			IF (SELF.group = NIL) OR (SELF.group.publicLen = 0)
+				OR (SELF.PqOn() & ~SELF.hrrSeen & ((SELF.group2 = NIL) OR (SELF.group2.publicLen = 0))) THEN
 				SELF.SendError(InternalError);
 				RETURN
 			END;
-			pubLen := SELF.group.publicLen;
-			bodyLen := 2 + 4 + pubLen;
+			totalBody := 4 + SELF.group.publicLen;
+			IF SELF.group2 # NIL THEN INC(totalBody, 4 + SELF.group2.publicLen) END;
+			bodyLen := 2 + totalBody;
 			data[pos] := 0X; data[pos + 1] := 33X; INC(pos, 2);
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(bodyLen DIV 256));
 			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(bodyLen MOD 256));
 			INC(pos, 2);
-			data[pos] := (*WARN CONV CAST*)SHORT(CHR((4 + pubLen) DIV 256));
-			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR((4 + pubLen) MOD 256));
+			data[pos] := (*WARN CONV CAST*)SHORT(CHR(totalBody DIV 256));
+			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(totalBody MOD 256));
 			INC(pos, 2);
-			data[pos] := (*WARN CONV CAST*)SHORT(CHR(id DIV 256));
-			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(id MOD 256));
-			INC(pos, 2);
-			data[pos] := (*WARN CONV CAST*)SHORT(CHR(pubLen DIV 256));
-			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(pubLen MOD 256));
-			INC(pos, 2);
-			FOR i := 0 TO pubLen - 1 DO
-				data[pos + i] := SELF.group.publicKey[i]
-			END;
-			INC(pos, pubLen)
+			g := SELF.group;
+			WHILE g # NIL DO
+				id := g.id; pubLen := g.publicLen;
+				data[pos] := (*WARN CONV CAST*)SHORT(CHR(id DIV 256));
+				data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(id MOD 256));
+				INC(pos, 2);
+				data[pos] := (*WARN CONV CAST*)SHORT(CHR(pubLen DIV 256));
+				data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(pubLen MOD 256));
+				INC(pos, 2);
+				FOR i := 0 TO pubLen - 1 DO
+					data[pos + i] := g.publicKey[i]
+				END;
+				INC(pos, pubLen);
+				IF g = SELF.group THEN g := SELF.group2 ELSE g := NIL END
+			END
 		ELSE
 			(* renegotiation_info (RFC 5746), пустая связка. *)
 			data[pos] := 0FFX; data[pos + 1] := 01X; INC(pos, 2);
@@ -4862,8 +4986,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ReceiveServerKeyExchange (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): AO.SIGNED32, NEW;
 			VAR
-				remotePubKey : ARRAY MaxGroupPublic OF SHORTCHAR;
-				signedData : ARRAY 64 + 4 + MaxGroupPublic OF SHORTCHAR;
+				remotePubKey : ARRAY MaxEcPublic OF SHORTCHAR;
+				signedData : ARRAY 64 + 4 + MaxEcPublic OF SHORTCHAR;
 				curveId, scheme, pubLen, pos, sigLen, signedLen, paramsLen : AO.SIZE;
 				ok : BOOLEAN;
 	BEGIN
@@ -6111,7 +6235,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.pendingSecurityParameters # NIL THEN SELF.doneSuite := SELF.pendingSecurityParameters.cipherSuite END;
 		IF SELF.group # NIL THEN SELF.doneGroup := SELF.group.id END;
 		(* Нужны только рукопожатию: параметры и ожидающие состояния записи TLS 1.2, эфемерная группа ECDHE. *)
-		SELF.pendingSecurityParameters := NIL; SELF.group := NIL;
+		SELF.pendingSecurityParameters := NIL; SELF.group := NIL; SELF.group2 := NIL;
 		SELF.pendingWriteState := NIL; SELF.pendingReadState := NIL;
 		IF SELF.tls13 & (SELF.session # NIL) THEN
 			(* TLS 1.3: возобновления по идентификатору сессии нет; запись и таймер её срока не нужны. *)
@@ -6144,6 +6268,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		NEW(con); con.push := TRUE; con.sink := sink; con.Init();
 		RETURN con
 	END GetPushConnection;
+
+	PROCEDURE (SELF: Context) SetPqHybrid* (on : BOOLEAN), NEW;
+	(** Гибрид X25519MLKEM768 (постквантовый обмен ключами TLS 1.3, ML-KEM-768 вместе с X25519): по умолчанию включён и
+		предпочитается; клиент предлагает его первым, сервер выбирает при предложении клиента. Выключение возвращает
+		прежний набор групп. *)
+	BEGIN
+		SELF.noPqHybrid := ~on
+	END SetPqHybrid;
 
 	PROCEDURE NewContext* (): Context;
 		VAR
