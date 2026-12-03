@@ -34,7 +34,7 @@ Web_devWs||passed 9|WebWs|active
 Web_devWsServer|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer|active
 Web_devWsClient|proc|passed 6|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
 Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
-Web_devWsActor|proc|passed 4|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
+Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
 Kv_devBasic|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devTree|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devCrash|proc|passed 2|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active

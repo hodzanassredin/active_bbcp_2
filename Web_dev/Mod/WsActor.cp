@@ -10,6 +10,14 @@ MODULE Web_devWsActor;
 		(* актор-задача: ждёт Opened, затем отвечает на письмо верхним регистром и ждёт Closed *)
 		TaskUpper = POINTER TO RECORD (VT.Task) done: BOOLEAN END;
 
+		(* актор-задача со сборкой кусков: длинное сообщение эхом целиком, прерванные считает *)
+		TaskBig = POINTER TO RECORD (VT.Task)
+			done: BOOLEAN;
+			buf: ARRAY 4096 OF BYTE;
+			asm: WebWsActor.Asm;
+			whole, bad: INTEGER
+		END;
+
 	VAR
 		srv: WebServer.Server;
 		ep: WebWsServer.Endpoint;
@@ -54,6 +62,26 @@ MODULE Web_devWsActor;
 		t.done := TRUE
 	END Main;
 
+	PROCEDURE (t: TaskBig) Main-;
+		VAR o: WebWsActor.Opened; l: WebWsActor.Letter; ck: WebWsActor.Chunk; c: WebWsActor.Closed; r: INTEGER;
+	BEGIN
+		WebWsActor.Clear(t.asm);
+		LOOP
+			IF t.Wait(3000) # VT.ok THEN EXIT END;
+			IF t.Get(o) THEN INC(opened)
+			ELSIF t.Get(l) THEN Answer(l)
+			ELSIF t.Get(ck) THEN
+				r := WebWsActor.Assemble(t.asm, ck, t.buf);
+				IF r = WebWsActor.done THEN
+					INC(t.whole); bridge.Send(ck.id, t.buf, 0, t.asm.len, t.asm.binary)
+				ELSIF (r = WebWsActor.badOrder) OR (r = WebWsActor.tooBig) THEN INC(t.bad)
+				END
+			ELSIF t.Get(c) THEN INC(closed); EXIT
+			END
+		END;
+		t.done := TRUE
+	END Main;
+
 	PROCEDURE Pump (ms: INTEGER);
 		VAR t0: LONGINT;
 	BEGIN
@@ -72,6 +100,15 @@ MODULE Web_devWsActor;
 		srv.Handle("/ws", {1}, TRUE, ep);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель")
 	END Serve;
+
+	PROCEDURE ServeTask (IN to: ActorV.Ref; maxLen: INTEGER);
+	BEGIN
+		bridge := WebWsActor.NewTask(to, maxLen);
+		srv := WebServer.NewServer();
+		ep := WebWsServer.NewEndpoint(bridge);
+		srv.Handle("/ws", {1}, TRUE, ep);
+		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель")
+	END ServeTask;
 
 	PROCEDURE Setup*;
 		VAR res: INTEGER;
@@ -139,6 +176,16 @@ MODULE Web_devWsActor;
 		Send(f, pos + 5)
 	END SendText;
 
+	PROCEDURE SendLong (n: INTEGER);
+	(* кадр текста из n байт: байт i = 65 + i MOD 26 *)
+		VAR f: ARRAY 4200 OF BYTE; pos, i, k: INTEGER;
+	BEGIN
+		pos := 0; k := WebWs.PutHeader(f, pos, TRUE, WebWs.opText, n, TRUE, 01020304H);
+		FOR i := 0 TO n - 1 DO f[pos + i] := S.VAL(BYTE, 65 + i MOD 26) END;
+		WebWs.Unmask(f, pos - 4, pos, n);
+		Send(f, pos + n)
+	END SendLong;
+
 	PROCEDURE CloseClient;
 	(* кадр закрытия с кодом 1000 *)
 		VAR f: ARRAY 16 OF BYTE; pos, n: INTEGER;
@@ -199,6 +246,124 @@ MODULE Web_devWsActor;
 		UnitAssert.True(t.done, "задача кончилась по Closed");
 		UnitAssert.EqualInt(0, t.Dropped(), "ящик задачи ничего не отбросил")
 	END TestTaskUpper;
+
+	PROCEDURE StartBig (mailCap, maxLen: INTEGER; OUT t: TaskBig);
+	BEGIN
+		NEW(t); UnitAssert.True(VT.Start(t, none, mailCap), "задача");
+		t.Self(ref); ServeTask(ref, maxLen)
+	END StartBig;
+
+	PROCEDURE TestChunkSizeMatchesSlot*;
+	BEGIN
+		UnitAssert.EqualInt(VT.slotMax - 16, WebWsActor.chunkData, "кусок ровно в ящик");
+		UnitAssert.EqualInt(VT.slotMax, 16 + WebWsActor.chunkData, "Chunk")
+	END TestChunkSizeMatchesSlot;
+
+	PROCEDURE TestChunksPortable*;
+		VAR c: WebWsActor.Chunk; res: INTEGER;
+	BEGIN
+		ActorV.RegisterMsg(c, res); UnitAssert.EqualInt(ActorV.ok, res, ActorV.hint)
+	END TestChunksPortable;
+
+	PROCEDURE TestTaskLong*;
+	(* 1000 байт в задачу — пять кусков, собраны в буфере задачи и возвращены целиком *)
+		VAR t: TaskBig; i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		StartBig(64, 3000, t);
+		Handshake; WaitFor(opened, 1, 2000);
+		SendLong(1000);
+		UnitAssert.True(WaitLen(1004, 2000), "ответ");
+		UnitAssert.EqualInt(1, t.whole, "одно целое сообщение");
+		UnitAssert.EqualInt(1000, t.asm.len, "длина");
+		ok := TRUE;
+		FOR i := 0 TO 999 DO IF rx[4 + i] MOD 256 # 65 + i MOD 26 THEN ok := FALSE END END;
+		UnitAssert.True(ok, "содержимое без искажений");
+		UnitAssert.EqualInt(0, t.bad, "порядок цел");
+		UnitAssert.EqualInt(0, bridge.lost, "ничего не потеряно");
+		UnitAssert.EqualInt(0, t.Dropped(), "ящик не отбросил");
+		CloseClient; WaitFor(closed, 1, 2000);
+		Pump(20); UnitAssert.True(t.done, "задача кончилась")
+	END TestTaskLong;
+
+	PROCEDURE TestTaskTooLong*;
+	(* длиннее maxLen — закрытие 1009, ничего в ящик *)
+		VAR t: TaskBig;
+	BEGIN
+		StartBig(64, 500, t);
+		Handshake; WaitFor(opened, 1, 2000);
+		SendLong(1000); Pump(50);
+		UnitAssert.EqualInt(0, t.whole, "не принято");
+		UnitAssert.EqualInt(0, bridge.lost, "не потеря, а отказ")
+	END TestTaskTooLong;
+
+	PROCEDURE TestTaskRingOverflow*;
+	(* кольцо задачи на 2 письма: куски сверх него отброшены и посчитаны в Dropped задачи, обрывок не собран,
+		следующее короткое письмо проходит *)
+		VAR t: TaskBig;
+	BEGIN
+		StartBig(2, 3000, t);
+		Handshake; WaitFor(opened, 1, 2000);
+		SendLong(1000); Pump(50);
+		UnitAssert.EqualInt(0, bridge.lost, "ящик ActorV принял все куски");
+		UnitAssert.True(t.Dropped() >= 1, "кольцо задачи отбросило куски");
+		UnitAssert.EqualInt(0, t.whole, "обрывок не собран");
+		SendText(104);
+		UnitAssert.True(WaitLen(7, 2000), "короткое проходит");
+		UnitAssert.EqualInt(1, letters, "письмо")
+	END TestTaskRingOverflow;
+
+	PROCEDURE TestTaskLostCounted*;
+	(* адресат-задача не жив: длинное сообщение в lost один раз, а не по куску *)
+		VAR t: TaskBig;
+	BEGIN
+		StartBig(64, 3000, t);
+		UnitAssert.True(VT.Stop(ref), "остановка"); Pump(5);
+		Handshake;
+		SendLong(1000); Pump(50);
+		UnitAssert.EqualInt(2, bridge.lost, "Opened и длинное сообщение: по одному")
+	END TestTaskLostCounted;
+
+	PROCEDURE Piece (VAR c: WebWsActor.Chunk; seq, len: INTEGER; last: BOOLEAN);
+		VAR i: INTEGER;
+	BEGIN
+		c.id := 1; c.seq := seq; c.len := len; c.last := last; c.binary := FALSE;
+		FOR i := 0 TO len - 1 DO c.data[i] := S.VAL(BYTE, 65 + (seq * 10 + i) MOD 26) END
+	END Piece;
+
+	PROCEDURE TestAssembleDamaged*;
+	(* порча потока кусков: потерян кусок, неверный порядок, дубликат, не влезает; после порчи работа с seq 0 *)
+		VAR a: WebWsActor.Asm; c: WebWsActor.Chunk; buf: ARRAY 64 OF BYTE; small: ARRAY 15 OF BYTE;
+	BEGIN
+		WebWsActor.Clear(a);
+		(* целое *)
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "0");
+		Piece(c, 1, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "1");
+		Piece(c, 2, 5, TRUE); UnitAssert.EqualInt(WebWsActor.done, WebWsActor.Assemble(a, c, buf), "2 последний");
+		UnitAssert.EqualInt(25, a.len, "длина"); UnitAssert.EqualInt(0, a.broken, "цело");
+		(* потерян кусок 1 *)
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "потеря: 0");
+		Piece(c, 2, 5, TRUE); UnitAssert.EqualInt(WebWsActor.badOrder, WebWsActor.Assemble(a, c, buf), "потеря: 2");
+		UnitAssert.EqualInt(1, a.broken, "прервано");
+		(* хвост после порчи игнорируется, пока нет seq 0 *)
+		Piece(c, 3, 5, TRUE); UnitAssert.EqualInt(WebWsActor.badOrder, WebWsActor.Assemble(a, c, buf), "хвост");
+		UnitAssert.EqualInt(1, a.broken, "не считается дважды");
+		(* неверный порядок: 1 раньше 0 *)
+		Piece(c, 1, 10, FALSE); UnitAssert.EqualInt(WebWsActor.badOrder, WebWsActor.Assemble(a, c, buf), "1 раньше 0");
+		(* дубликат куска 1: сборка брошена *)
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "дубль: 0");
+		Piece(c, 1, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "дубль: 1");
+		UnitAssert.EqualInt(WebWsActor.badOrder, WebWsActor.Assemble(a, c, buf), "дубль: 1 снова");
+		UnitAssert.EqualInt(2, a.broken, "дубль прервал сборку");
+		(* потерян последний кусок: следующее сообщение начинается с 0 и прерывает начатое *)
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "новое: 0");
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, buf), "новое: 0 после обрыва");
+		UnitAssert.EqualInt(3, a.broken, "обрыв без последнего куска");
+		Piece(c, 1, 10, TRUE); UnitAssert.EqualInt(WebWsActor.done, WebWsActor.Assemble(a, c, buf), "после порчи собирается");
+		UnitAssert.EqualInt(20, a.len, "длина после порчи");
+		(* не влезает в буфер *)
+		Piece(c, 0, 10, FALSE); UnitAssert.EqualInt(WebWsActor.more, WebWsActor.Assemble(a, c, small), "малый: 0");
+		Piece(c, 1, 10, TRUE); UnitAssert.EqualInt(WebWsActor.tooBig, WebWsActor.Assemble(a, c, small), "малый: не влезло")
+	END TestAssembleDamaged;
 
 	PROCEDURE TestLostCounted*;
 	(* адресат не жив: письма в счёте lost, сервер жив *)
