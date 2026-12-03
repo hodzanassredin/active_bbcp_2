@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, Crypto — готовы и проверены под wine 9.0; сеть, Web, Gl3d, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto — готовы и проверены под wine 9.0; Web, Kv, Obx, Gl3d, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -49,7 +49,11 @@
 - `tools/test-kernel-variants.sh` читает только первые 20 сообщений компилятора о символьном файле; «Time is no longer» должно попасть в них. Новые экспорты `Kernel` с именем меньше `Time` по алфавиту
   вытеснили бы его (проверка зеленела бы вхолостую): новое имя — после `Time` (`WinThreads`). Лимит 20 — свойство `Compiler`, не гейта.
 - `ThreadReg` теперь процедура с проверкой `winThreads`, а не встроенная вставка: на горячем пути `NEW` в многонитевом режиме добавляется вызов и сравнение (замер — в «Не установлено»).
-- GUI Windows (окно, GL, звук) и `Pace` на Windows не сделаны; сеть `ActorVNetTcp`, `Web`, `Kv`, `Obx` под Windows не собирались.
+- GUI Windows (окно, GL, звук) и `Pace` на Windows не сделаны; `Web`, `Kv`, `Obx` под Windows не собирались.
+
+## Сеть (03.12.2026)
+
+`ActorVOs` получил TCP без ожидания: `NetListen`, `NetConnect`, `NetAccept`, `NetSend`, `NetRecv`, `NetClose`, `NetPoll` (IPv4, адрес — четыре байта в порядке сети в `INTEGER`, `PollItem` с `evIn`/`evOut`). Linux: `LinNet` и `poll`; Windows: `WinSock` (`WS2_32.dll`, `WSAPoll`, сокеты неблокирующие через `ioctlsocket`). `ActorVNetTcp` не знает ОС, адрес разбирает сам. Проверки: `Actor_devVOs` (9: память, нити, замок, условная переменная, трап, часы, файлы, TCP) и `Actor_devVNetTcp` (кадр между двумя проводами в одном процессе, обрыв) — зелёные на Linux и под wine.
 
 ## Замер ThreadReg (03.12.2026, Linux, ядро active)
 
@@ -63,4 +67,4 @@
 ## Источники
 
 - ADR 0008, 0047, 0065, 0070, 0079; `Win/Mod64Active/Kernel.cp` (`WkRun`, `Catch`); `System/Mod64Active/Kernel.cp` (`StopThread`, `WinThreads`).
-- Прогоны 03.12.2026: `tools/test-win64.sh --kernel active --rebuild` — 15 из 15 под wine 9.0.
+- Прогоны 03.12.2026: `tools/test-win64.sh --kernel active --rebuild` — 15 из 15 под wine 9.0; после сети (`ActorVOs` Net, `WinSock`, `Actor_devVOs`, `Actor_devVNetTcp`) — 17 из 17.

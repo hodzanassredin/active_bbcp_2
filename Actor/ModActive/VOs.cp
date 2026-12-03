@@ -13,6 +13,7 @@ MODULE ActorVOs;
 	IMPORT S := SYSTEM, Kernel, Dialog;
 
 	CONST
+		evIn* = 1; evOut* = 4;	(* события NetPoll *)
 		maxSlots* = 64;	(* слотов Guard: по числу рабочих нитей исполнителя *)
 
 	TYPE
@@ -21,6 +22,11 @@ MODULE ActorVOs;
 		Thread* = S.ADDRESS;
 		Body* = PROCEDURE (arg: S.ADDRESS);
 		TrapProc* = PROCEDURE;
+
+		PollItem* = RECORD
+			fd*: INTEGER;	(* дескриптор сокета (NetListen, NetConnect, NetAccept) *)
+			events*, revents*: SHORTINT	(* evIn, evOut; revents # 0 — событие или ошибка *)
+		END;
 
 		Hook* = POINTER TO ABSTRACT RECORD END;
 
@@ -91,6 +97,22 @@ MODULE ActorVOs;
 	(** Поверх существующего to. *)
 	PROCEDURE (h: Hook) FRemove* (IN path: ARRAY OF CHAR), NEW, ABSTRACT;
 	(** Нет файла — не ошибка. *)
+
+	(* --- TCP без ожидания (ActorVNetTcp, ADR 0085): IPv4, адрес — четыре байта в порядке сети как INTEGER --- *)
+
+	PROCEDURE (h: Hook) NetListen* (ip, port, backlog: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Слушающий сокет (повторное использование адреса). Пост: дескриптор >= 0; -2 — сокет не создан; -3 — bind или listen. *)
+	PROCEDURE (h: Hook) NetConnect* (ip, port: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Соединение (connect с ожиданием), без задержки Нейгла, дальше — без ожидания. Пост: дескриптор >= 0 или -1. *)
+	PROCEDURE (h: Hook) NetAccept* (ls: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Принять одно соединение (без задержки Нейгла, без ожидания). Пост: дескриптор >= 0 или -1. *)
+	PROCEDURE (h: Hook) NetSend* (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Пост: отправлено байт (> 0); 0 — сейчас нельзя (буфер ОС полон); -1 — ошибка. Сигнал обрыва не приходит. *)
+	PROCEDURE (h: Hook) NetRecv* (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Пост: прочитано байт (> 0); 0 — собеседник закрыл; -1 — сейчас нечего; -2 — ошибка. *)
+	PROCEDURE (h: Hook) NetClose* (fd: INTEGER), NEW, ABSTRACT;
+	PROCEDURE (h: Hook) NetPoll* (VAR items: ARRAY OF PollItem; n, ms: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Ждать до ms мс события на первых n элементах. Пост: число элементов с событием; 0 — тишина или ошибка. *)
 
 	PROCEDURE Set* (h: Hook);
 	BEGIN

@@ -75,6 +75,8 @@ Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec
 # Плотные акторы ActorDense (опытный модуль): ячейки и очередь вне кучи, сборщик их не видит.
 Actor_devDense|proc|300|ActorDense||active
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
+Actor_devVNetTcp|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet ActorVNetTcp||active
+Actor_devVOs|proc|300|ActorVOs||active
 Actor_devV|proc|300|ActorV||active
 # Надзор ActorV (пункт 6а, ADR 0052): остановка ждёт детей, oneForAll/restForOne, задержка перезапуска, мёртвая почта письмом, Failed; порчи VSUP_MUT.
 Actor_devVSup|proc|300|ActorV||active

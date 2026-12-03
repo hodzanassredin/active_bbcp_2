@@ -662,8 +662,8 @@
 ## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
 
 - 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
-- Готово и проверено под wine (`tools/test-win64.sh --kernel active --rebuild`, 15 из 15): нити ОС и многонитевая куча (`Kernel.WinThreads`, остановка `SuspendThread`/`GetThreadContext`, `ThreadReg` по TEB; тест `System_devWinThreadHeap`);
+- Готово и проверено под wine (`tools/test-win64.sh --kernel active --rebuild`, 17 из 17): сеть `ActorVNetTcp` через `ActorVOs`/`WinSock` (`Actor_devVOs`, `Actor_devVNetTcp`); нити ОС и многонитевая куча (`Kernel.WinThreads`, остановка `SuspendThread`/`GetThreadContext`, `ThreadReg` по TEB; тест `System_devWinThreadHeap`);
   `ActorV` через `ActorVOs` (память, нити, замок, откат после трапа — векторный обработчик + `RtlCaptureContext`; `Actor_devV/VSup/VGrain/VPar`); журнал `ActorVJournal` через `ActorVOs` (файлы, `FlushFileBuffers`, rename со сквозной записью; `Actor_devVJournal`);
   `CryptoOsRandom` (`BCryptGenRandom`; тест `Crypto_devOsRandom`; под wine куски по 64 КБ не заполняют буфер — делегат берёт 4 КБ).
-- Осталось по порядку: сеть (`ActorVNetTcp`, `VNet`, `VRemind` на Windows), Web/HTTP/TLS, Kv, Obx на акторах, Gl3d/Pace.
+- Осталось по порядку: Web/HTTP/TLS, Kv, Obx на акторах, Gl3d/Pace.
 - Уроки: (1) `tools/test-kernel-variants.sh` видит первые 20 сообщений компилятора о символьном файле — новые экспорты `Kernel` называть после `Time`; (2) Windows не заменяет открытый файл при rename — старый дескриптор закрывать; (3) `Actor_devDense.TestProcCollectorDoesNotSeeActors` (пауза сборки) краснеет под нагрузкой машины и зеленеет в тишине.
