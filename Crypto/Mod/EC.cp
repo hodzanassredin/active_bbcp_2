@@ -9,7 +9,7 @@ MODULE CryptoEC;
 	   противоположных точек, поэтому в умножении на скаляр нет особых
 	   случаев и ветвлений по секрету. *)
 
-	IMPORT SYSTEM, U := CryptoUtils, AO := CryptoAosCompat, Arch := CryptoArch, MontAsm := CryptoMontAsm;
+	IMPORT SYSTEM, Cnsa := CryptoCnsa, U := CryptoUtils, AO := CryptoAosCompat, Arch := CryptoArch, MontAsm := CryptoMontAsm;
 
 	CONST
 		MaxLimbs = 12;
@@ -710,6 +710,7 @@ MODULE CryptoEC;
 		IF p256 = NIL THEN
 			p256 := MakeP256()
 		END;
+		Cnsa.Note("ECC P-256");
 		RETURN p256
 	END P256;
 

@@ -627,6 +627,11 @@
 - Гибрид X25519MLKEM768 (0x11EC) в key_share TLS 1.3, клиент и сервер, по умолчанию; `Context.SetPqHybrid(FALSE)` — без него. Клиент шлёт две доли (гибрид и X25519). Проверено с OpenSSL 3.5.4 (s_client, s_server) в обе стороны. Рукопожатие +2,6 мс (три операции ML-KEM-768 по 0,65–0,75 мс).
 - Дальше: пункт 2 (инвентарь алгоритмов и пометки «не CNSA»), 3 (режим CNSA), 4 (ML-DSA), 5 (SLH-DSA, LMS/XMSS).
 
+## Постквантовый блок, пункт 2: инвентарь и пометки «не CNSA» (03.12.2026, ветка web, ADR 0081)
+
+- 6684d30b (пункт 1) влит в main-obx и web. Инвентарь — Crypto/Docu/Algorithms.md; `CryptoCnsa` (Note, Count, Distinct, WarnHook, SetStrict, проверки списка CNSA); хуки в NewHash, NewCipher, AES.InitKey, EC.P256, X25519, Ed25519.Verify, DiffieHellman.Init, RSA Sign/Verify; `Connection.CnsaReasons/NegotiatedCnsa/NonCnsaReasons`, `Session.Cnsa/NonCnsaReasons`; предупреждения по окончании рукопожатия. Старое не отключено. Тесты `Crypto_devCnsa`, `Crypto_devTlsPush.TestCnsaFlag`; замыкания в tools/tests.txt обновлены (все модули, тянущие Hashes/Ciphers/EC/X25519/Ed25519/DiffieHellman/RSA).
+- Дальше: пункт 3 (режим CNSA, ADR 0082).
+
 
 ## GTK4 на Wayland и HiDPI (03.12.2026, ветка wayland, ADR 0083)
 
