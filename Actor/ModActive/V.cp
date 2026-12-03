@@ -1371,10 +1371,8 @@ MODULE ActorV;
 	(* --- профиль акторов (ADR 0086) -------------------------------------------------------------------- *)
 
 	PROCEDURE NowNs (): LONGINT;
-		VAR tp: Libc.timespec_t; res: INTEGER;
 	BEGIN
-		res := Libc.clock_gettime(Libc.CLOCK_MONOTONIC, tp);
-		RETURN tp.tv_sec * 1000000000 + tp.tv_nsec
+		RETURN Os.hook.NowNs()
 	END NowNs;
 
 	PROCEDURE Stamp (n: INTEGER);
