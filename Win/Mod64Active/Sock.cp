@@ -1,5 +1,5 @@
 MODULE WinSock ["WS2_32.dll"];
-(** WinSock 2 для ActorVOs__Win (ADR 0085): сокеты без ожидания, TCP IPv4. Только объявления; сокет — SYSTEM.ADDRESS
+(** WinSock 2 для WinOs (ADR 0085, 0093): сокеты без ожидания, TCP IPv4. Только объявления; сокет — SYSTEM.ADDRESS
 	(UINT_PTR), раскладки — Windows x64. *)
 
 	IMPORT S := SYSTEM;

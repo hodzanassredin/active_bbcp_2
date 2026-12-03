@@ -1,6 +1,6 @@
 MODULE Actor_devVNetTcp;
 (** Провод ActorVNetTcp внутри одного процесса: два провода на 127.0.0.1, рукопожатие, кадр доходит до Deliver,
-	обрыв замечается. Сокеты — через ActorVOs, поэтому тот же тест идёт на Linux и на Windows (wine), ADR 0085. *)
+	обрыв замечается. Сокеты — через Os (ADR 0093), поэтому тот же тест идёт на Linux и на Windows (wine), ADR 0085. *)
 
 	IMPORT ActorVNet, ActorVNetTcp, UnitAssert;
 

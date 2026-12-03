@@ -5,7 +5,7 @@ MODULE Actor_devVSup;
 	VSUP_MUT=n включает порчу ActorV.mutations n (проверка, что тесты её
 	видят). SYSTEM — только чтобы читать переменную среды. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs, ActorV, UnitAssert;
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os, ActorV, UnitAssert;
 
 	CONST
 		opBoom = 1; opHold = 2; opRelease = 3; opAsk = 4;

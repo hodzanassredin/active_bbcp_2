@@ -31,7 +31,7 @@ MODULE ObxAntsNode;
 	стада; stop — всем узлам выйти; leave-N<IDX> — узлу выйти из состава
 	и завершиться; pause — стадам стоять. *)
 
-	IMPORT S := SYSTEM, Utf, Os := ActorVOs, F := ObxFile, Services, Files, Dialog, Strings, CommStreams,
+	IMPORT S := SYSTEM, Utf, Os, F := ObxFile, Services, Files, Dialog, Strings, CommStreams,
 		AsyncIO, ActorCore, ActorRun, ActorNet, ActorNetTcp, ActorNetTls, ActorGrain,
 		KvLin, KvStore, KvDb, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
 		RaftMembership, RaftGrainMembership, ObxAnts;
