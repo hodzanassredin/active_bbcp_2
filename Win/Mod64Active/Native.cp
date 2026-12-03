@@ -49,6 +49,8 @@ MODULE WinNative ["KERNEL32.dll"];
 	PROCEDURE [ms64] SetFilePointerEx* (h: S.ADDRESS; off: LONGINT; newPos: S.ADDRESS; method: INTEGER): INTEGER;
 	PROCEDURE [ms64] WriteFile* (h: S.ADDRESS; buf: S.ADDRESS; n: INTEGER; VAR written: INTEGER; ovl: S.ADDRESS): INTEGER;
 	PROCEDURE [ms64] ReadFile* (h: S.ADDRESS; buf: S.ADDRESS; n: INTEGER; VAR got: INTEGER; ovl: S.ADDRESS): INTEGER;
+	PROCEDURE [ms64] CreateDirectoryW* (name: S.ADDRESS; sec: S.ADDRESS): INTEGER;
+	PROCEDURE [ms64] GetFileAttributesExW* (name: S.ADDRESS; level: INTEGER; data: S.ADDRESS): INTEGER;
 	PROCEDURE [ms64] GetFileSizeEx* (h: S.ADDRESS; VAR size: LONGINT): INTEGER;
 	PROCEDURE [ms64] FlushFileBuffers* (h: S.ADDRESS): INTEGER;
 	PROCEDURE [ms64] MoveFileExW* (from, to: S.ADDRESS; flags: INTEGER): INTEGER;
