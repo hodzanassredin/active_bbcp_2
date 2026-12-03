@@ -9,6 +9,8 @@ MODULE CryptoTLSPush;
 
 	IMPORT CryptoTLS, TCP := CryptoAosTCP, Streams := CryptoAosStreams, AO := CryptoAosCompat, SYSTEM;
 
+	(* Копирование между очередями и массивами — SYSTEM.MOVE (байты одного размера), не по байту. *)
+
 	CONST
 		maxQueue = 4 * 1024 * 1024;	(* потолок очереди шифрованного вывода: дальше Write отказывает *)
 
@@ -35,14 +37,14 @@ MODULE CryptoTLSPush;
 			IF beg = end THEN beg := 0; end := 0 END;
 			IF end + add > LEN(q^) THEN
 				IF beg > 0 THEN
-					FOR i := 0 TO end - beg - 1 DO q[i] := q[beg + i] END;
+					SYSTEM.MOVE(SYSTEM.ADR(q[beg]), SYSTEM.ADR(q[0]), end - beg);
 					DEC(end, beg); beg := 0
 				END;
 				IF end + add > LEN(q^) THEN
 					n := LEN(q^) * 2;
 					WHILE n < end + add DO n := n * 2 END;
 					NEW(nq, n);
-					FOR i := 0 TO end - 1 DO nq[i] := q[i] END;
+					IF end > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(q[0]), SYSTEM.ADR(nq[0]), end) END;
 					q := nq
 				END
 			END
@@ -53,7 +55,7 @@ MODULE CryptoTLSPush;
 		VAR i: INTEGER;
 	BEGIN
 		Need(s.plq, s.plBeg, s.plEnd, SHORT(len));
-		FOR i := 0 TO SHORT(len) - 1 DO s.plq[s.plEnd + i] := data[ofs + i] END;
+		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(data[ofs]), SYSTEM.ADR(s.plq[s.plEnd]), len) END;
 		INC(s.plEnd, SHORT(len))
 	END Plain;
 
@@ -66,7 +68,7 @@ MODULE CryptoTLSPush;
 		END;
 		IF n > s.recLeft THEN n := s.recLeft END;
 		IF n > size THEN n := SHORT(size) END;
-		FOR i := 0 TO n - 1 DO buf[ofs + i] := s.inq[s.inBeg + i] END;
+		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.inq[s.inBeg]), SYSTEM.ADR(buf[ofs]), n) END;
 		INC(s.inBeg, n); DEC(s.recLeft, n);
 		len := n;
 		IF n >= min THEN res := Streams.Ok ELSE res := Streams.EOF END
@@ -77,7 +79,7 @@ MODULE CryptoTLSPush;
 	BEGIN
 		s := w.s;
 		Need(s.outq, s.outBeg, s.outEnd, SHORT(len));
-		FOR i := 0 TO SHORT(len) - 1 DO s.outq[s.outEnd + i] := buf[ofs + i] END;
+		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(buf[ofs]), SYSTEM.ADR(s.outq[s.outEnd]), len) END;
 		INC(s.outEnd, SHORT(len));
 		res := Streams.Ok
 	END Send;
@@ -111,7 +113,7 @@ MODULE CryptoTLSPush;
 	BEGIN
 		IF s.dead THEN RETURN END;
 		Need(s.inq, s.inBeg, s.inEnd, len);
-		FOR i := 0 TO len - 1 DO s.inq[s.inEnd + i] := SHORT(CHR(b[beg + i] MOD 256)) END;
+		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(b[beg]), SYSTEM.ADR(s.inq[s.inEnd]), len) END;
 		INC(s.inEnd, len)
 	END Feed;
 
@@ -142,7 +144,7 @@ MODULE CryptoTLSPush;
 		VAR i: INTEGER;
 	BEGIN
 		n := s.plEnd - s.plBeg; IF n > len THEN n := len END;
-		FOR i := 0 TO n - 1 DO b[beg + i] := SYSTEM.VAL(BYTE, ORD(s.plq[s.plBeg + i]) MOD 256) END;
+		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.plq[s.plBeg]), SYSTEM.ADR(b[beg]), n) END;
 		INC(s.plBeg, n);
 		IF s.plBeg >= s.plEnd THEN s.plq := NIL; s.plBeg := 0; s.plEnd := 0 END
 	END ReadPlain;
@@ -159,7 +161,7 @@ MODULE CryptoTLSPush;
 		IF s.dead OR (s.tls.State() # TCP.Established) OR (s.outEnd - s.outBeg > maxQueue) THEN RETURN FALSE END;
 		WHILE len > 0 DO
 			k := len; IF k > LEN(buf) THEN k := LEN(buf) END;
-			FOR i := 0 TO k - 1 DO buf[i] := SHORT(CHR(b[beg + i] MOD 256)) END;
+			SYSTEM.MOVE(SYSTEM.ADR(b[beg]), SYSTEM.ADR(buf[0]), k);
 			s.tls.Send(buf, 0, k, TRUE, res);
 			INC(beg, k); DEC(len, k)
 		END;
@@ -177,7 +179,7 @@ MODULE CryptoTLSPush;
 		VAR i: INTEGER;
 	BEGIN
 		n := s.outEnd - s.outBeg; IF n > max THEN n := max END;
-		FOR i := 0 TO n - 1 DO b[beg + i] := SYSTEM.VAL(BYTE, ORD(s.outq[s.outBeg + i]) MOD 256) END
+		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.outq[s.outBeg]), SYSTEM.ADR(b[beg]), n) END
 	END Output;
 
 	PROCEDURE (s: Session) Consumed* (n: INTEGER), NEW;

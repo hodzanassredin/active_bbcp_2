@@ -4,7 +4,7 @@ MODULE CryptoGcm;
 
 	
 
-	IMPORT SYSTEM, U := CryptoUtils, StdLog, Ciphers := CryptoCiphers;
+	IMPORT SYSTEM, U := CryptoUtils, StdLog, Ciphers := CryptoCiphers, AES := CryptoAES, Ni := CryptoAesNi;
 
 	TYPE
 		FieldElement = ARRAY 4 OF SET;
@@ -12,8 +12,11 @@ MODULE CryptoGcm;
 		GcmMode* = POINTER TO RECORD
 			cipher: Ciphers.Cipher;
 			H(*authKey*), J0(*iv*) : FieldElement;
-			tbl: ARRAY 16 OF FieldElement;	(* i·H для 4-битных i (метод Шоупа); строится при смене H *)
-			tblH: FieldElement; haveTbl: BOOLEAN
+			tbl: POINTER TO ARRAY OF FieldElement;	(* 16 строк i·H для 4-битных i (метод Шоупа); только когда нет AES-NI *)
+			tblH: FieldElement; haveTbl: BOOLEAN;
+			useNi: BOOLEAN;	(* AES-NI и PCLMULQDQ: состояния ниже заполнены под текущие H и ключ *)
+			cst: POINTER TO ARRAY OF SHORTCHAR;	(* раундовые ключи 0, маска 240, единица 256, счётчик 272, раунды 288, байты 292 *)
+			gst: POINTER TO ARRAY OF SHORTCHAR	(* H 0, y 16, маска 32, байты 48 *)
 		END;
 
 	VAR
@@ -136,10 +139,30 @@ MODULE CryptoGcm;
 	END Mul;
 
 
+	PROCEDURE (g: GcmMode) SetupNi (): BOOLEAN, NEW;
+		(* состояние AES-NI под ключ шифра g.cipher; FALSE — шифр не AES, остаёмся на Паскале *)
+		VAR rk: ARRAY 240 OF SHORTCHAR; rounds, i: INTEGER;
+	BEGIN
+		IF ~(g.cipher IS AES.Cipher) THEN RETURN FALSE END;
+		g.cipher(AES.Cipher).RoundKeys(rk, rounds);
+		IF g.cst = NIL THEN NEW(g.cst, 304); NEW(g.gst, 64) END;
+		FOR i := 0 TO 239 DO g.cst[i] := rk[i] END;
+		FOR i := 240 TO 303 DO g.cst[i] := 0X END;
+		FOR i := 0 TO 11 DO g.cst[240 + i] := SHORT(CHR(i)) END;
+		FOR i := 0 TO 3 DO g.cst[252 + i] := SHORT(CHR(15 - i)) END;
+		g.cst[268] := 1X;
+		g.cst[288] := SHORT(CHR(rounds));
+		FOR i := 0 TO 63 DO g.gst[i] := 0X END;
+		ToBytes(g.H, g.gst, 0);
+		FOR i := 0 TO 15 DO g.gst[32 + i] := SHORT(CHR(15 - i)) END;
+		RETURN TRUE
+	END SetupNi;
+
 	PROCEDURE (g: GcmMode) BuildTable, NEW;
 		(* tbl[i] = i·H: индекс 8 — x^0 (H), 4 — x^1, 2 — x^2, 1 — x^3; остальные — суммы *)
 		VAR i, j: INTEGER;
 	BEGIN
+		IF g.tbl = NIL THEN NEW(g.tbl, 16) END;
 		Zero(g.tbl[0]);
 		Copy(g.H, g.tbl[8]);
 		MulP(g.tbl[8], g.tbl[4]); MulP(g.tbl[4], g.tbl[2]); MulP(g.tbl[2], g.tbl[1]);
@@ -171,9 +194,17 @@ MODULE CryptoGcm;
 
 	PROCEDURE (g: GcmMode) GhashPart (VAR y: FieldElement; IN d: ARRAY OF SHORTCHAR; ofs, len: INTEGER), NEW;
 		(* y := (y ^ блок)·H по блокам d[ofs, ofs+len); последний неполный блок дополняется нулями *)
-		VAR i, k: INTEGER; x: FieldElement; pad: ARRAY 16 OF SHORTCHAR;
+		VAR i, k, nb: INTEGER; x: FieldElement; pad: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		i := 0;
+		nb := len DIV 16 * 16;
+		IF g.useNi & (nb > 0) THEN
+			ToBytes(y, g.gst, 16);
+			g.gst[48] := SHORT(CHR(nb MOD 256)); g.gst[49] := SHORT(CHR(nb DIV 256 MOD 256)); g.gst[50] := SHORT(CHR(nb DIV 65536 MOD 256)); g.gst[51] := 0X;
+			Ni.GhRun(SYSTEM.ADR(g.gst[0]), SYSTEM.ADR(d[ofs]));
+			FromBytes(g.gst, 16, y);
+			i := nb
+		END;
 		WHILE i + 16 <= len DO
 			FromBytes(d, ofs + i, x);
 			y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
@@ -183,9 +214,16 @@ MODULE CryptoGcm;
 		IF i < len THEN
 			FOR k := 0 TO 15 DO pad[k] := 0X END;
 			FOR k := 0 TO len - i - 1 DO pad[k] := d[ofs + i + k] END;
-			FromBytes(pad, 0, x);
-			y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
-			g.MulH(y)
+			IF g.useNi THEN
+				ToBytes(y, g.gst, 16);
+				g.gst[48] := 10X; g.gst[49] := 0X; g.gst[50] := 0X; g.gst[51] := 0X;
+				Ni.GhRun(SYSTEM.ADR(g.gst[0]), SYSTEM.ADR(pad[0]));
+				FromBytes(g.gst, 16, y)
+			ELSE
+				FromBytes(pad, 0, x);
+				y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
+				g.MulH(y)
+			END
 		END
 	END GhashPart;
 
@@ -221,7 +259,7 @@ MODULE CryptoGcm;
 	CB: FieldElement;
 	IN X: ARRAY OF SHORTCHAR; xOfs, xLen: INTEGER;
 	VAR Y: ARRAY OF SHORTCHAR; yOfs:INTEGER), NEW;
-		VAR n, i, len, lastOfset: INTEGER;
+		VAR n, i, len, lastOfset, nb: INTEGER;
 			tmp: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		(*StdLog.String('GCTR'); StdLog.Ln;*)
@@ -229,6 +267,15 @@ MODULE CryptoGcm;
 		IF xLen = 0 THEN
 
 			RETURN;
+		END;
+		nb := xLen DIV 16 * 16;
+		IF g.useNi & (nb > 0) THEN
+			ToBytes(CB, g.cst, 272);
+			g.cst[292] := SHORT(CHR(nb MOD 256)); g.cst[293] := SHORT(CHR(nb DIV 256 MOD 256)); g.cst[294] := SHORT(CHR(nb DIV 65536 MOD 256)); g.cst[295] := 0X;
+			Ni.CtrRun(SYSTEM.ADR(g.cst[0]), SYSTEM.ADR(X[xOfs]), SYSTEM.ADR(Y[yOfs]));
+			FromBytes(g.cst, 272, CB);
+			INC(xOfs, nb); INC(yOfs, nb); DEC(xLen, nb);
+			IF xLen = 0 THEN RETURN END
 		END;
 
 		n := xLen DIV 16;
@@ -284,8 +331,15 @@ MODULE CryptoGcm;
 		U.PrintHex(zero, 0, 16); StdLog.Ln;*)
 		FromBytes(zero, 0, g.H);
 		IF ~g.haveTbl OR (g.H[0] # g.tblH[0]) OR (g.H[1] # g.tblH[1]) OR (g.H[2] # g.tblH[2]) OR (g.H[3] # g.tblH[3]) THEN
-			g.BuildTable
+			Copy(g.H, g.tblH); g.haveTbl := TRUE;	(* новый ключ: состояния и таблица строятся заново *)
+			g.useNi := FALSE; g.tbl := NIL
 		END;
+		IF Ni.Use() THEN
+			IF ~g.useNi THEN g.useNi := g.SetupNi() END
+		ELSE
+			g.useNi := FALSE
+		END;
+		IF ~g.useNi & (g.tbl = NIL) THEN g.BuildTable END;
 
 		len_IV_bits := nonceLen * 8;
 		IF len_IV_bits = 96 THEN

@@ -4,7 +4,7 @@ MODULE Crypto_devGcm;
 	Проверяются тег пустого сообщения, шифрование с AAD и дешифрование,
 	а также работа на месте. *)
 
-	IMPORT CryptoGcm, CryptoCiphers, CryptoUtils, BIT := CryptoAosBIT, UnitAssert;
+	IMPORT CryptoGcm, CryptoAesNi, CryptoCiphers, CryptoUtils, BIT := CryptoAosBIT, UnitAssert;
 
 	PROCEDURE Equal (IN a, b: ARRAY OF SHORTCHAR; len: INTEGER): BOOLEAN;
 		VAR i: INTEGER;
@@ -18,6 +18,39 @@ MODULE Crypto_devGcm;
 	BEGIN
 		UnitAssert.True(CryptoGcm.TestTableMul(), "умножение на H по таблице совпадает с побитовым")
 	END TestTableMul;
+
+	PROCEDURE Seal (VAR g: CryptoGcm.GcmMode; c: CryptoCiphers.Cipher; IN iv, p, a: ARRAY OF SHORTCHAR; n: INTEGER;
+			VAR ct, tag: ARRAY OF SHORTCHAR);
+	BEGIN
+		NEW(g); g.Init(c, iv, 12);
+		g.Encrypt(p, a, 0, n, 5, 128, ct, tag, 0)
+	END Seal;
+
+	PROCEDURE TestNiAgainstSoftware*;
+		(* AES-NI/PCLMULQDQ и программный путь дают один шифртекст и тег, 0..130 байт, ключи 128 и 256 бит *)
+		VAR g1, g2: CryptoGcm.GcmMode; c: CryptoCiphers.Cipher; key, iv, a: ARRAY 32 OF SHORTCHAR;
+			p, ct1, ct2, back: ARRAY 200 OF SHORTCHAR; t1, t2: ARRAY 16 OF SHORTCHAR; n, i, kb, res, seed: INTEGER; ok: BOOLEAN;
+	BEGIN
+		IF ~CryptoAesNi.Available THEN RETURN END;
+		seed := 7; ok := TRUE;
+		FOR kb := 0 TO 1 DO
+			FOR i := 0 TO 31 DO seed := seed * 1103515245 + 12345; key[i] := SHORT(CHR(seed DIV 65536 MOD 256)) END;
+			FOR i := 0 TO 11 DO iv[i] := SHORT(CHR(i * 7)) END;
+			FOR i := 0 TO 4 DO a[i] := SHORT(CHR(23 + i)) END;
+			c := CryptoCiphers.NewCipher("CryptoAES");
+			IF kb = 0 THEN c.InitKey(key, 128) ELSE c.InitKey(key, 256) END;
+			FOR n := 0 TO 130 DO
+				FOR i := 0 TO n DO seed := seed * 1103515245 + 12345; p[i] := SHORT(CHR(seed DIV 65536 MOD 256)) END;
+				CryptoAesNi.Enabled := TRUE; Seal(g1, c, iv, p, a, n, ct1, t1);
+				CryptoAesNi.Enabled := FALSE; Seal(g2, c, iv, p, a, n, ct2, t2);
+				CryptoAesNi.Enabled := TRUE;
+				IF ~Equal(ct1, ct2, n) OR ~Equal(t1, t2, 16) THEN ok := FALSE END;
+				g1.Decrypt(ct1, a, t1, 0, n, 5, 128, back, 0, res);
+				IF (res # 0) OR ~Equal(back, p, n) THEN ok := FALSE END
+			END
+		END;
+		UnitAssert.True(ok, "AES-NI и программный GCM совпадают, обратное расшифрование верно")
+	END TestNiAgainstSoftware;
 
 	PROCEDURE TestEmpty*;
 		VAR key, iv, plain, aad, tag, want: ARRAY 32 OF SHORTCHAR;

@@ -85,4 +85,26 @@ MODULE Crypto_devArch;
 		END
 	END TestRandom;
 
+	PROCEDURE TestMontCoreAsm*;
+		(* машинное ядро Монтгомери и образец на Паскале дают одно и то же, n = 1..12, случайные и краевые входы *)
+		VAR n, i, r, k, n0: INTEGER; a, b, p, t1, t2: ARRAY 12 OF INTEGER; u1, u2: ARRAY 25 OF INTEGER; same: BOOLEAN;
+	BEGIN
+		seed := 777; same := TRUE;
+		FOR n := 1 TO 12 DO
+			FOR r := 0 TO 60 DO
+				FOR i := 0 TO n - 1 DO
+					a[i] := Next(); b[i] := Next(); p[i] := Next();
+					IF r MOD 7 = 3 THEN a[i] := -1; b[i] := -1 END;
+					IF r MOD 11 = 5 THEN a[i] := 0 END
+				END;
+				IF ~ODD(p[0]) THEN INC(p[0]) END;	(* нечётный модуль *)
+				n0 := Next();
+				CryptoArch.MontCore(n, n0, a, b, p, u1);
+				CryptoArch.MontCorePas(n, n0, a, b, p, u2);
+				FOR k := 0 TO 2 * n DO IF u1[k] # u2[k] THEN same := FALSE END END
+			END
+		END;
+		UnitAssert.True(same, "MontCore (машинный код) = MontCorePas")
+	END TestMontCoreAsm;
+
 END Crypto_devArch.
