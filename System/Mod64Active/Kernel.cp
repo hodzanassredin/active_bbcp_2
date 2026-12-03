@@ -420,7 +420,7 @@ MODULE Kernel;
 		hookInstall: InstallProc;
 		hookSignal: SignalProc;
 		hookYield: Command;
-		winThreads: BOOLEAN;	(* Windows: идентификатор нити — TEB, остановка через Suspend/Resume (ADR 0082) *)
+		winThreads: BOOLEAN;	(* Windows: идентификатор нити — TEB, остановка через Suspend/Resume (ADR 0085) *)
 		hookResume: SignalProc;
 		hookSuspend: SuspendProc;
 		
@@ -593,7 +593,7 @@ MODULE Kernel;
 	PROCEDURE [code] ThreadRegLin (): S.ADDRESS
 		064H, 048H, 08BH, 004H, 025H, 0, 0, 0, 0;	(* mov rax, fs:[0] — указатель TCB = pthread_self (glibc x86-64) *)
 
-	(* Windows x64: gs:[30h] — адрес TEB нити (ADR 0082). *)
+	(* Windows x64: gs:[30h] — адрес TEB нити (ADR 0085). *)
 	PROCEDURE [code] ThreadRegWin (): S.ADDRESS
 		065H, 048H, 08BH, 004H, 025H, 030H, 0, 0, 0;	(* mov rax, gs:[30h] *)
 
@@ -1327,7 +1327,7 @@ MODULE Kernel;
 		для сборки приостанавливает suspend (снимает CONTEXT в ctx, size байт; Rsp по смещению 152; FALSE — нити нет),
 		возобновляет resume (ResumeThread). Свою нить останавливает hookSignal (SetThreadHooks): контекст на стек,
 		затем ThreadStopped. Имя стоит после Time по алфавиту: tools/test-kernel-variants.sh читает первые 20
-		сообщений компилятора о символьном файле, и «Time is no longer» не должно уйти за них (ADR 0082). *)
+		сообщений компилятора о символьном файле, и «Time is no longer» не должно уйти за них (ADR 0085). *)
 	BEGIN
 		winThreads := TRUE; hookSuspend := suspend; hookResume := resume
 	END WinThreads;

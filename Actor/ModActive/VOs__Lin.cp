@@ -1,5 +1,5 @@
 MODULE ActorVOs__Lin;
-(** Linux-делегат ActorVOs (ADR 0082): mmap, pthread, sigsetjmp. Те же вызовы, что стояли в ActorV. *)
+(** Linux-делегат ActorVOs (ADR 0085): mmap, pthread, sigsetjmp. Те же вызовы, что стояли в ActorV. *)
 
 	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Thr := LinThreads, LinKernel, ActorVOs;
 
