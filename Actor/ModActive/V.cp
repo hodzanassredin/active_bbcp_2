@@ -104,6 +104,10 @@ MODULE ActorV;
 		mutParFreePlain* = 23;	(** многонитевой: свободная ячейка кладётся в стек простой записью вместо Cas — ячейки теряются (hi растёт) *)
 		mutParPopPlain* = 24;	(** многонитевой: ячейку выдают без замка fl и без Cas — две нити получают одну ячейку *)
 		mutParFreeGen* = 25;	(** многонитевой: Requeue кладёт освобождённую ячейку по поколению, прочитанному после выхода из hold — две нити кладут одну ячейку дважды *)
+		mutParExtNoFlush* = 26;	(** многонитевой: StopWorkers не возвращает запас блоков внешних нитей в общий список — BlocksInUse завышен *)
+		mutParWakeStuck* = 27;	(** многонитевой: проснувшаяся нить не снимает wakePend — следующие письма не будят спящих (Quiesce не доходит) *)
+		mutParSpinStuck* = 28;	(** многонитевой: нить, уходя спать, остаётся в spinners — письма не будят спящих *)
+		mutParPlainCount* = 29;	(** AtomicAdd/AtomicInc простой записью вместо lock xadd — счёт теряется *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -159,7 +163,8 @@ MODULE ActorV;
 
 	TYPE
 		RLock* = RECORD	(** Рекурсивный спин-замок надстроек (ADR 0079): свой на вид, шард, напоминания. Нулевое значение — свободен. *)
-			w, depth: INTEGER; owner: S.ADDRESS
+			w, depth: INTEGER; owner: S.ADDRESS;
+			pad: ARRAY 12 OF INTEGER	(* до 64 байт: замки шардов лежат массивом, и каждому — своя строка кеша *)
 		END;
 		TrapHook* = PROCEDURE;
 		(** Адрес актора: узел (0 — этот процесс), вид, ячейка, поколение.
@@ -278,7 +283,7 @@ MODULE ActorV;
 		WorkerRec = RECORD
 			tcb, q: S.ADDRESS;
 			qLock, qHead, qCount, qCap: INTEGER;
-			idx, spare, armed: INTEGER;	(* armed = 1: трап нити возвращается в WorkerMain (sigsetjmp) *)
+			idx, spare, armed, spin: INTEGER;	(* armed = 1: трап нити возвращается в WorkerMain (sigsetjmp); spin = 1: нить числится в spinners *)
 			pad: ARRAY 16 OF INTEGER;
 			curKid, curI, curBlk, curStashed, curOuter: INTEGER;	(* разбираемое письмо; curKid = 0 — вне Receive *)
 			curRef: Ref;
@@ -347,10 +352,11 @@ MODULE ActorV;
 
 		(* многонитевой исполнитель *)
 		par: BOOLEAN;	(* StartWorkers выполнен *)
-		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER;
-		poolLock, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
-		slowOwner: S.ADDRESS;
+		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER; wneg: ARRAY 128 OF S.ADDRESS;	(* нити, которых в wrk нет (главная нить): обход wrk на каждый вызов дорог *)
+		poolLock, extLock, spinners, wakePend, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
+		slowOwner, extT: S.ADDRESS;
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
+		extHead, extCnt: ARRAY nClasses OF INTEGER;	(* запас блоков нитей вне исполнителя (главная нить), под extLock: без общего poolLock на каждое письмо *)
 		threads: ARRAY maxW OF Os.Thread;
 		mu: PMutex; cv: PCond;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
@@ -448,6 +454,7 @@ MODULE ActorV;
 		089H, 0C8H;	(* mov eax, ecx *)
 
 	PROCEDURE [code] Relax 0F3H, 090H;	(* pause *)
+	PROCEDURE [code] Fence 00FH, 0AEH, 0F0H;	(* mfence: запись в очередь видна раньше последующего чтения sleepers/spinners *)
 
 	PROCEDURE NextAtP (a: S.ADDRESS): INTEGER;
 		VAR x: INTEGER;
@@ -509,14 +516,17 @@ MODULE ActorV;
 		VAR t: S.ADDRESS; h, i: INTEGER;
 	BEGIN
 		t := Kernel.ThisThread();
-		h := Lo((t DIV 4096 + t DIV 131072) MOD 128);
+		IF t = extT THEN RETURN NIL END;	(* главная нить, включившая исполнитель: самый частый отправитель вне нитей *)
+		h := Lo(ASH(t, -12) + ASH(t, -17)) MOD 128;
 		i := whint[h];
 		IF (i >= 0) & (i < nw) & (wrk[i].tcb = t) THEN RETURN wrk[i] END;
+		IF wneg[h] = t THEN RETURN NIL END;
 		i := 0;
 		WHILE i < nw DO
 			IF wrk[i].tcb = t THEN whint[h] := i; RETURN wrk[i] END;
 			INC(i)
 		END;
+		wneg[h] := t;
 		RETURN NIL
 	END MyW;
 
@@ -597,10 +607,19 @@ MODULE ActorV;
 			n := w.cHead[c]; w.cHead[c] := NextAt(BlockAdr(n)); DEC(w.cCnt[c]);
 			RETURN n
 		END;
-		LockAt(S.ADR(poolLock));
-		IF (freeBlk[c] = 0) & ~NewSlab(c) THEN UnlockAt(S.ADR(poolLock)); RETURN 0 END;
-		n := freeBlk[c]; freeBlk[c] := NextAt(BlockAdr(n)); DEC(freeCnt[c]);
-		UnlockAt(S.ADR(poolLock));
+		LockAt(S.ADR(extLock));
+		IF extHead[c] = 0 THEN
+			LockAt(S.ADR(poolLock));
+			IF (freeBlk[c] = 0) & ~NewSlab(c) THEN UnlockAt(S.ADR(poolLock)); UnlockAt(S.ADR(extLock)); RETURN 0 END;
+			i := 0;
+			WHILE (i < refillN) & (freeBlk[c] # 0) DO
+				nx := freeBlk[c]; freeBlk[c] := NextAt(BlockAdr(nx)); DEC(freeCnt[c]);
+				SetNext(BlockAdr(nx), extHead[c]); extHead[c] := nx; INC(extCnt[c]); INC(i)
+			END;
+			UnlockAt(S.ADR(poolLock))
+		END;
+		n := extHead[c]; extHead[c] := NextAt(BlockAdr(n)); DEC(extCnt[c]);
+		UnlockAt(S.ADR(extLock));
 		RETURN n
 	END AllocPar;
 
@@ -620,9 +639,17 @@ MODULE ActorV;
 				UnlockAt(S.ADR(poolLock))
 			END
 		ELSE
-			LockAt(S.ADR(poolLock));
-			SetNext(BlockAdr(n), freeBlk[c]); freeBlk[c] := n; INC(freeCnt[c]);
-			UnlockAt(S.ADR(poolLock))
+			LockAt(S.ADR(extLock));
+			SetNext(BlockAdr(n), extHead[c]); extHead[c] := n; INC(extCnt[c]);
+			IF extCnt[c] > cacheMax THEN
+				LockAt(S.ADR(poolLock));
+				FOR i := 1 TO cacheMax DIV 2 DO
+					k := extHead[c]; extHead[c] := NextAt(BlockAdr(k)); DEC(extCnt[c]);
+					SetNext(BlockAdr(k), freeBlk[c]); freeBlk[c] := k; INC(freeCnt[c])
+				END;
+				UnlockAt(S.ADR(poolLock))
+			END;
+			UnlockAt(S.ADR(extLock))
 		END
 	END FreePar;
 
@@ -1269,8 +1296,13 @@ MODULE ActorV;
 	(* Работа появилась: разбудить спящую нить. Без спящих — одно чтение. *)
 		VAR r: INTEGER;
 	BEGIN
-		IF sleepers > 0 THEN
-			Os.hook.Lock(mu^); Os.hook.Signal(cv^); Os.hook.Unlock(mu^)
+		Fence;
+		IF (sleepers > 0) & (spinners = 0) THEN
+			(* Крутящаяся нить сама увидит работу (перед сном она перечитывает очереди после sleepers); будить спящую
+			   сигналом дорого (futex), поэтому один непринятый сигнал за раз: wakePend снимает проснувшаяся нить. *)
+			Os.hook.Lock(mu^);
+			IF (sleepers > 0) & (wakePend = 0) THEN wakePend := 1; Os.hook.Signal(cv^) END;
+			Os.hook.Unlock(mu^)
 		END
 	END WakeSleepers;
 
@@ -2908,9 +2940,11 @@ MODULE ActorV;
 	   вместо сна короткие паузы (срок надо заметить). *)
 		VAR r, x: INTEGER;
 	BEGIN
-		IF idle < 64 THEN Relax; Relax; Relax; Relax
-		ELSIF idle < spinN THEN Os.hook.Yield
+		IF idle < spinN THEN
+			IF w.spin = 0 THEN w.spin := 1; x := Xadd(S.ADR(spinners), 1) END;
+			IF idle < 64 THEN Relax; Relax; Relax; Relax ELSE Os.hook.Yield END
 		ELSE
+			IF w.spin # 0 THEN w.spin := 0; IF ~(mutParSpinStuck IN mutations) THEN x := Xadd(S.ADR(spinners), -1) END END;
 			Os.hook.Lock(mu^);
 			x := Xadd(S.ADR(sleepers), 1);
 			IF AnyWork() OR (quitting # 0) THEN
@@ -2919,6 +2953,7 @@ MODULE ActorV;
 				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^); Os.hook.SleepUs(100)
 			ELSE
 				Os.hook.Wait(cv^, mu^);
+				IF ~(mutParWakeStuck IN mutations) THEN wakePend := 0 END;
 				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^)
 			END
 		END
@@ -2975,6 +3010,8 @@ MODULE ActorV;
 			IF ~got THEN got := Steal(w, kid, i) END;
 			IF got THEN
 				k := Find(kid);
+				IF w.spin # 0 THEN w.spin := 0; x := Xadd(S.ADR(spinners), -1) END;
+				IF (sleepers > 0) & (w.qCount > 0) THEN WakeSleepers END;	(* работы больше, чем мы разберём: будим следующую *)
 				IF (k # NIL) & (i < k.hi) THEN ProcessPar(w, k, i) END;
 				idle := 0; tick := (tick + 1) MOD 64
 			END;
@@ -3014,7 +3051,7 @@ MODULE ActorV;
 	BEGIN
 		n := blkTotal;
 		FOR c := 0 TO nClasses - 1 DO
-			DEC(n, freeCnt[c]);
+			DEC(n, freeCnt[c]); DEC(n, extCnt[c]);
 			FOR i := 0 TO nw - 1 DO DEC(n, wrk[i].cCnt[c]) END
 		END;
 		blocksUsed := n
@@ -3128,8 +3165,9 @@ MODULE ActorV;
 			END;
 			wrk[i] := S.VAL(W, a); wrk[i].idx := i; wrk[i].seed := 12345 + 7919 * i
 		END;
-		FOR i := 0 TO 127 DO whint[i] := 0 END;
-		nw := n; quitting := 0; started := 0; sleepers := 0; extSent := 0; extDone := 0; rr := 0;
+		FOR i := 0 TO 127 DO whint[i] := 0; wneg[i] := 0 END;
+		extT := Kernel.ThisThread();
+		nw := n; quitting := 0; started := 0; sleepers := 0; spinners := 0; wakePend := 0; extSent := 0; extDone := 0; rr := 0;
 		(* очередь готовых Run -> очереди нитей; sched = 1 у тех, кто в очереди *)
 		FOR kid := 1 TO nKinds - 1 DO
 			k := kinds[kid];
@@ -3195,6 +3233,10 @@ MODULE ActorV;
 			END
 		END;
 		FOR cls := 0 TO nClasses - 1 DO
+			WHILE (extHead[cls] # 0) & ~(mutParExtNoFlush IN mutations) DO
+				x := extHead[cls]; extHead[cls] := NextAt(BlockAdr(x)); DEC(extCnt[cls]);
+				SetNext(BlockAdr(x), freeBlk[cls]); freeBlk[cls] := x; INC(freeCnt[cls])
+			END;
 			FOR i := 0 TO nw - 1 DO
 				WHILE wrk[i].cHead[cls] # 0 DO
 					x := wrk[i].cHead[cls]; wrk[i].cHead[cls] := NextAt(BlockAdr(x));
@@ -3210,7 +3252,7 @@ MODULE ActorV;
 			Unmap(S.VAL(S.ADDRESS, wrk[i]), wBytes); wrk[i] := NIL
 		END;
 		Unmap(S.VAL(S.ADDRESS, mu), wBytes); mu := NIL; cv := NIL;
-		nw := 0; created := 0; quitting := 0
+		nw := 0; created := 0; quitting := 0; extT := 0
 	END StopWorkers;
 
 
@@ -3324,6 +3366,24 @@ MODULE ActorV;
 	BEGIN
 		LockAt(S.ADR(w))
 	END SpinLock;
+
+	PROCEDURE AtomicAdd* (VAR n: INTEGER; d: INTEGER);
+	(** n := n + d одной атомарной операцией (счётчики надстроек: общий замок на каждый счёт делал из них узкое место нитей). *)
+		VAR x: INTEGER;
+	BEGIN
+		IF mutParPlainCount IN mutations THEN INC(n, d); RETURN END;
+		x := Xadd(S.ADR(n), d)
+	END AtomicAdd;
+
+	PROCEDURE AtomicInc* (VAR n: LONGINT);
+	(** n := n + 1: младшие четыре байта атомарно, перенос в старшие — отдельной операцией (читатель в этот миг может
+		увидеть счёт на 2^32 меньше: счётчики читают при тишине). *)
+		VAR x: INTEGER;
+	BEGIN
+		IF mutParPlainCount IN mutations THEN INC(n); RETURN END;
+		x := Xadd(S.ADR(n), 1);
+		IF x = -1 THEN x := Xadd(S.ADR(n) + 4, 1) END
+	END AtomicInc;
 
 	PROCEDURE SpinUnlock* (VAR w: INTEGER);
 	BEGIN
