@@ -650,6 +650,7 @@
 ## Постквантовый блок, пункт 3: режим CNSA (03.12.2026, ветка web, ADR 0082)
 
 - `Context.SetCnsa(TRUE)`: TLS 1.3, `TLS_AES_256_GCM_SHA384`, группы SecP384r1MLKEM1024 (0x11ED) и MLKEM1024 (0x0202), подписи ECDSA P-384 и RSA-PSS SHA-384 от 3072 бит; чужое отвергается с обеих сторон. Новая группа `KemGroup` в CryptoTLS; порядок «P-384 первой» сверен с openssl 3.5.4. Попутно `Connection.Init` не порождает ключ X25519 на каждое соединение. Тесты `Crypto_devTlsPush.TestCnsa*`, `tools/test-crypto-cnsa.sh` (openssl 3.5, иначе SKIP). Крупные доли: ClientHello 1665+ байт.
+- Пункт 3 влит (9378211d, слияние 4f3d9752).
 - Дальше: пункт 4 (ML-DSA).
 
 
@@ -658,3 +659,13 @@
 - Решение владельца 03.12: проверить и починить BlackBox под Wayland и HiDPI. Вложенный sway (headless), масштабы 1 и 2, и X11 с `GDK_SCALE=2`: окно, ввод, выделение мышью, меню, диалоги, буфер обмена, окно SDL/OpenGL на `SDL_VIDEODRIVER=wayland` работают; поломок три — размытый документ при масштабе больше 1, неизвестное начало окна на Wayland (перетаскивание из окна в окно), рисунки в двойном растяжении.
 - Сделано: подложка порта с `cairo_surface_set_device_scale` (`LinPorts.Port.SyncScale`, `MarkRect`/`SaveRect`/`Scroll` с масштабом), `LinGtk4Util.GetOrigin` без глобальных координат (полоса на окно верхнего уровня), рисунки `RastersPng` в разрешении экрана. Тест `tools/test-wayland.sh` (до правки красный), инструменты `tools/wayland-tools.sh`, `tools/wl-pointer.py`, `tools/wl-sharp.py`; проба `Lin_devWaylandProbe`.
 - Не сделано: дробные масштабы на настоящем композиторе, ввод и IME на настоящей клавиатуре, перенос между окном BlackBox и диалогом (нужен `GtkDragSource`), `SDL_WINDOW_ALLOW_HIGHDPI` в окне 3D (решение — отдельно, ADR 0084).
+
+## Постквантовый блок, пункт 4: ML-DSA (03.12.2026, ветка web, ADR 0087)
+
+- `CryptoMLDSA` (Crypto/Mod/MLDSA.cp): ML-DSA-44/65/87, постоянное время (ct-scan), векторы ACVP (keygen, подпись чистая, HashML-DSA, внутренняя, по mu, с rnd; проверка) — `Crypto_devMLDSA`, данные `Crypto_devMLDSAData` (make-mldsa.py). X.509: ключи и подписи ML-DSA в `CryptoX509`, цепочка проверена на сертификатах openssl 3.5.4 (`TestCertChain`, данные `Crypto_devMLDSACerts`). Не сделано: схема подписи ML-DSA в TLS 1.3 и закрытый ключ PKCS#8.
+
+## Постквантовый блок, пункт 5: SLH-DSA и LMS/HSS (03.12.2026, ветка web, ADR 0088, 0089)
+
+- `CryptoSLHDSA` (Crypto/Mod/SLHDSA.cp): все 12 наборов FIPS 205, чистая подпись, HashSLH-DSA, внутренний интерфейс; векторы ACVP (KeyGen на 12 наборов, подпись на 12, HashSLH-DSA, внутренняя, additionalRandomness, негодные) — `Crypto_devSLHDSA`, данные `Crypto_devSLHDSAData` (make-slhdsa.py); ct-scan по `Prf`, `Chain`, `WotsPkGen`, `WotsSign`, `ForsSign`.
+- `CryptoLMS` (Crypto/Mod/LMS.cp): проверка LMS и HSS на SHA-256/n=32 по тестовым примерам RFC 8554 — `Crypto_devLMS` (make-lms.py).
+- Не сделано: подпись LMS (состояние вне процесса), XMSS (нет векторов; эталон не собран), наборы SP 800-208 с n = 24 и SHAKE, профили X.509 и TLS для SLH-DSA.

@@ -2,7 +2,7 @@
 """Поиск зависимости от секрета по исходнику: ветвления и индексы массивов в горячих процедурах постоянного времени.
 
   tools/ct-scan.py            проверяет Crypto/Mod/FieldElement.cp (все процедуры), X25519.cp (ScalarMult, AgreementChecked) и
-                              MLKEM.cp (арифметика, сжатие, CBD, кодирование, K-PKE)
+                              MLKEM.cp (арифметика, сжатие, CBD, кодирование, K-PKE) и MLDSA.cp (арифметика, NTT, упаковка)
   tools/ct-scan.py --self     самопроверка: IF по значению должен быть найден
 
 Правила: в теле процедуры нет IF, WHILE, REPEAT, CASE, LOOP, EXIT (кроме `IF Trace` — константа FALSE) и нет индексов
@@ -24,6 +24,20 @@ TARGETS = [
         "Cbd", "ByteEncode", "ByteDecode", "KpkeKeyGen", "KpkeEncrypt", "KpkeDecrypt"},
         {"i", "l", "s", "pos", "nb", "ofs", "ekOfs", "rOfs", "k", "d", "du", "dv", "nn"},
         {"NTT", "INTT", "ByteEncode", "ByteDecode"}),
+    # ML-DSA: арифметика по модулю q, знак и норма масками, NTT, умножение матрицы, упаковка битов. Не просматриваются:
+    # отбраковка (ExpandS, SignW) ветвится по значениям, не раскрывающим секрет, как в стандарте; Decompose и UseHint
+    # ветвятся по открытому параметру gamma2 (UseHint — только при проверке подписи, по открытым данным).
+    ("Crypto/Mod/MLDSA.cp", {"Red", "Mul", "Add", "Sub", "Rep", "Center", "Abs", "Over", "NTT", "INTT", "MatVec",
+        "PackBits", "UnpackBits"},
+        {"i", "l", "s", "j", "k", "m", "w", "par", "ofs"},
+        {"NTT", "INTT", "PackBits", "UnpackBits"}),
+    # SLH-DSA: секрет (sk_seed, sk_prf) входит только в хеши и в HMAC; ветвления и индексы — по номерам циклов, открытым
+    # параметрам набора и цифрам, взятым из дайджеста сообщения (он есть в подписи). Не просматриваются Thash, PrfMsg, Hmac и
+    # ForsNode: их IF выбирает семейство хеша (SHAKE или SHA-2), размер блока и высоту узла — открытые параметры набора.
+    ("Crypto/Mod/SLHDSA.cp", {"Prf", "Chain", "WotsPkGen", "WotsSign", "ForsSign"},
+        {"i", "j", "q", "n", "a", "o", "z", "k", "ind", "idx", "block", "hl", "klen", "olen", "mlen", "pad", "oofs", "sofs",
+         "mofs", "xofs", "s"},
+        set()),
 ]
 
 # Параметры-смещения, которые вызывающий задаёт сам (позиция в байтах входа), а не секрет.
