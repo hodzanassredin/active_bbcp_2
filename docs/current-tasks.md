@@ -621,7 +621,7 @@
 - Память TLS-соединения: 3,1 -> 1,8 КБ на соединение (5000 открытых, RSS; запрос p50 28 -> 23 мкс). `TrimHandshake` отпускает параметры безопасности, ожидающие состояния записи, группу ECDHE, а при TLS 1.3 — текущие состояния записи TLS 1.2, хеши транскрипта и сессию с таймером; `CryptoGcm.GcmMode.SetKey`/`Nonce` — ключ один раз на AEAD, на AES-NI шифр отпускается (блок счётчика для неполного хвоста — гаммой AES-NI), заодно из каждой записи ушёл пересчёт H. `Session.Negotiated` в `CryptoTLSPush`. Тесты `Crypto_devTlsPush`, `Crypto_devGcm.TestSetKeyNonce`; инструмент `Crypto_devHeapHist.Show` (гистограмма кучи по типам).
 - Цель ~1 КБ не достигнута (запись `Connection` 608 Б, два AEAD около 1,1 КБ, потоки и транспорт около 0,4 КБ): нужна смена устройства, см. docs/web-bench.md.
 
-## Профилировщик Linux (03.12.2026, ветка prof, ADR 0082)
+## Профилировщик Linux (03.12.2026, ветка prof, ADR 0086)
 
 - Решение владельца 03.12: профилировщик для Linux. Сделано: `DevProfiler__Lin` (SIGPROF через `setitimer`, pc и цепочка кадров из `ucontext`, amd64 и i386 одним исходником), учёт выборок по нитям ОС (`Threads`, `ThreadSamples`), стек до `ActorV.WorkerMain`,
   выгрузка свёрнутых стеков (`WriteFolded`, `tools/profile.sh`, flamegraph.pl). Общая часть `DevProfiler` получила `Find`, `CountStack`, `Stack` и др.; `Count`/`Start` больше не выходят за массив на модуле без процедур.

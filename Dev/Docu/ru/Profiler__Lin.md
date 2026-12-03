@@ -1,6 +1,6 @@
 # DevProfiler__Lin: выборочный профилировщик Linux
 
-[Исходник](../../Mod/Profiler__Lin.cp) · [Команды профилировщика](Profiler.md) · решение — `docs/adr/0082-linux-sampling-profiler.md`
+[Исходник](../../Mod/Profiler__Lin.cp) · [Команды профилировщика](Profiler.md) · решение — `docs/adr/0086-linux-sampling-profiler.md`
 
 Платформенная реализация `DevProfiler.ProfilerHook` для Linux (amd64 и i386, один исходник). Загружается из `DevProfiler` на Linux сам; `DevProfiler.Start/Stop/ShowProfile`
 работают как на Windows. Дополнительно — стек вызовов, учёт нитей ОС и свёрнутые стеки для flamegraph.

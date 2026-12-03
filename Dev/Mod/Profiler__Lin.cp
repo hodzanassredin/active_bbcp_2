@@ -10,7 +10,7 @@ MODULE DevProfiler__Lin;
 	issues	= ""
 
 **)
-	(* Sampling profiler for Linux (amd64 and i386, one source; ADR 0080). A SIGPROF timer (setitimer,
+	(* Sampling profiler for Linux (amd64 and i386, one source; ADR 0086). A SIGPROF timer (setitimer,
 	   ITIMER_PROF: CPU time of the whole process) interrupts whichever OS thread is running; the handler
 	   runs on that thread, takes pc and frame pointer from the ucontext and walks the frame chain
 	   ([fp] = caller's fp, [fp + SIZE(ADDRESS)] = return address) while the return address lies in a
