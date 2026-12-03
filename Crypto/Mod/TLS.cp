@@ -372,6 +372,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			(* TLS 1.3 (RFC 8446): ключевое расписание HKDF, эпохи
 			   ключей записи и выбор второй стороны. *)
 			tls13, clientOffered13, hrrSeen, clientRandomSet : BOOLEAN;
+			doneSuite, doneGroup : AO.SIGNED32;	(* набор и группа, согласованные рукопожатием (после TrimHandshake объекты отпущены) *)
 			hash13 : ARRAY 32 OF SHORTCHAR;
 			readAEAD, writeAEAD, appReadAEAD, appWriteAEAD : RecordAEAD13;
 			readSeq, writeSeq : DoubleLong;
@@ -691,6 +692,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		a.cipher := Ciphers.NewCipher("CryptoAES");
 		a.cipher.InitKey(key, 8 * keyLen);
+		a.mode.SetKey(a.cipher);	(* ключ один на AEAD: шифр дальше держит режим, на AES-NI — никто *)
+		a.cipher := NIL;
 		FOR i := 0 TO MaxTLS13IV - 1 DO
 			a.iv[i] := iv[i]
 		END
@@ -706,7 +709,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		total := plainLen + 1 + a.tagLen;
 		BuildAAD13(total, aad);
 		plain[plainOfs + plainLen] := (*WARN CONV CAST*)SHORT(CHR(innerType));
-		a.mode.Init(a.cipher, nonce, MaxTLS13IV);
+		a.mode.Nonce(nonce, MaxTLS13IV);
 		a.mode.Encrypt(plain, aad, plainOfs, plainLen + 1, 5, 8 * a.tagLen, out, tag, outOfs)
 	END Seal;
 
@@ -721,7 +724,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF cipherLen < 1 THEN RETURN FALSE END;
 		BuildNonce13(a.iv, seq, nonce);
 		BuildAAD13(cipherLen + a.tagLen, aad);
-		a.mode.Init(a.cipher, nonce, MaxTLS13IV);
+		a.mode.Nonce(nonce, MaxTLS13IV);
 		a.mode.Decrypt(cipherText, aad, tag, cipherOfs, cipherLen, 5,
 			8 * a.tagLen, plain, plainOfs, res);
 		IF res # 0 THEN RETURN FALSE END;
@@ -2718,7 +2721,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.pendingSecurityParameters # NIL THEN
 			RETURN SELF.pendingSecurityParameters.cipherSuite
 		END;
-		RETURN 0
+		RETURN SELF.doneSuite
 	END NegotiatedSuite;
 
 	PROCEDURE (SELF: Connection) NegotiatedGroup* (): AO.SIGNED32, NEW;
@@ -2726,7 +2729,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.group # NIL THEN
 			RETURN SELF.group.id
 		END;
-		RETURN 0
+		RETURN SELF.doneGroup
 	END NegotiatedGroup;
 
 	PROCEDURE (SELF: Connection) NegotiatedScheme* (): AO.SIGNED32, NEW;
@@ -6103,7 +6106,23 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(** После рукопожатия: отпустить то, что нужно только ему (запись транскрипта — килобайты на соединение). *)
 	BEGIN
 		SELF.transcript := NIL; SELF.transcriptLen := 0; SELF.transcriptCap := 0;
-		SELF.hs := NIL
+		SELF.hs := NIL;
+		(* Итоги согласования для NegotiatedSuite/NegotiatedGroup — до того, как объекты отпущены. *)
+		IF SELF.pendingSecurityParameters # NIL THEN SELF.doneSuite := SELF.pendingSecurityParameters.cipherSuite END;
+		IF SELF.group # NIL THEN SELF.doneGroup := SELF.group.id END;
+		(* Нужны только рукопожатию: параметры и ожидающие состояния записи TLS 1.2, эфемерная группа ECDHE. *)
+		SELF.pendingSecurityParameters := NIL; SELF.group := NIL;
+		SELF.pendingWriteState := NIL; SELF.pendingReadState := NIL;
+		IF SELF.tls13 & (SELF.session # NIL) THEN
+			(* TLS 1.3: возобновления по идентификатору сессии нет; запись и таймер её срока не нужны. *)
+			Services.RemoveAction(SELF.session.sessionInvalidator); SELF.session := NIL
+		END;
+		IF SELF.tls13 & (SELF.readAEAD # NIL) & (SELF.writeAEAD # NIL) THEN
+			(* TLS 1.3: записи ведут AEAD эпохи приложения; состояния записи и хеши транскрипта TLS 1.2 не читаются. *)
+			SELF.currentWriteState := NIL; SELF.currentReadState := NIL;
+			SELF.hsMD5send := NIL; SELF.hsMD5verify := NIL; SELF.hsSHAsend := NIL; SELF.hsSHAverify := NIL;
+			SELF.hsHashSend := NIL; SELF.hsHashVerify := NIL
+		END
 	END TrimHandshake;
 
 	PROCEDURE (SELF: Connection) StartPushClient* (IN name : ARRAY OF SHORTCHAR), NEW;
