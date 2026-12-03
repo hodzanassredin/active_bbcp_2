@@ -4,7 +4,7 @@ MODULE Crypto_devX25519;
 	Проверяются генерация пары, совпадение общего секрета, вывод открытого
 	ключа из закрытого и два известных набора ключей. *)
 
-	IMPORT CryptoX25519, CryptoBase64, CryptoUtils, UnitAssert;
+	IMPORT CryptoX25519, CryptoBase64, CryptoUtils, Kernel, UnitAssert;
 
 	PROCEDURE NonZero (IN a: ARRAY OF SHORTCHAR; len: INTEGER): BOOLEAN;
 		VAR i: INTEGER;
@@ -100,5 +100,37 @@ MODULE Crypto_devX25519;
 		CryptoX25519.GenerateKeyFromPrivateKey(priv, key);
 		UnitAssert.True(Equal(key.PublicKey, pub, 32), "X25519 known public key")
 	END TestKnownPublic;
+
+	(* Малый порядок: u = 0 даёт нулевой общий секрет, AgreementChecked отвечает FALSE; обычная пара — TRUE. *)
+	PROCEDURE TestAgreementChecked*;
+		VAR a, b: CryptoX25519.X25519KeyPair; z, r: ARRAY 32 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		CryptoX25519.GenerateKeyPair(a);
+		CryptoX25519.GenerateKeyPair(b);
+		FOR i := 0 TO 31 DO z[i] := 0X END;
+		UnitAssert.True(~CryptoX25519.AgreementChecked(a.PrivateKey, z, r), "zero point rejected");
+		UnitAssert.True(CryptoX25519.AgreementChecked(a.PrivateKey, b.PublicKey, r), "normal point accepted")
+	END TestAgreementChecked;
+
+	(* Время скалярного умножения не зависит от закрытого ключа: ключи с одним и со многими единичными битами идут за
+	   одно время (минимум из пяти серий, допуск 25 %: машина занята другими задачами). Поиск ветвлений и таблиц по
+	   исходнику — tools/ct-scan.py. *)
+	PROCEDURE TestTimingIndependence*;
+		VAR lo, hi, p, r: ARRAY 32 OF SHORTCHAR; i, k, j: INTEGER; t0, tl, th, d: LONGINT;
+	BEGIN
+		FOR i := 0 TO 31 DO lo[i] := 0X; hi[i] := 0FFX; p[i] := SHORT(CHR(i + 9)) END;
+		lo[31] := 40X; lo[0] := 0X;          (* после обрезки бит 254 — единственный единичный бит *)
+		hi[0] := 0F8X; hi[31] := 07FX;
+		tl := MAX(LONGINT); th := MAX(LONGINT);
+		FOR k := 1 TO 5 DO
+			t0 := Kernel.Time();
+			FOR j := 1 TO 300 DO CryptoX25519.ScalarMultiplication(lo, p, r) END;
+			d := Kernel.Time() - t0; IF d < tl THEN tl := d END;
+			t0 := Kernel.Time();
+			FOR j := 1 TO 300 DO CryptoX25519.ScalarMultiplication(hi, p, r) END;
+			d := Kernel.Time() - t0; IF d < th THEN th := d END
+		END;
+		UnitAssert.True((tl * 4 >= th * 3) & (th * 4 >= tl * 3), "X25519 time does not depend on the key bits")
+	END TestTimingIndependence;
 
 END Crypto_devX25519.
