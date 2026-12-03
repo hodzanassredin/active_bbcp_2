@@ -33,7 +33,7 @@ on a HiDPI display, Wayland or X11 with `GDK_SCALE=2`, text and lines are
 rasterized at the device resolution while all drawing stays in BlackBox pixels.
 The scale is re-read on every draw; moving the window to another monitor
 recreates the surface. Raster images are drawn by Cairo from the original
-pixbuf at that resolution (ADR 0083). Queuing a widget redraw does not invalidate BlackBox
+pixbuf at that resolution (ADR 0084). Queuing a widget redraw does not invalidate BlackBox
 content; only accumulated dirty regions cause StdWindows updates. XOR marks,
 saved rectangles, scrolling and Pango/Cairo text drawing retain their existing
 semantics. Text and space decorations use the same Pango rendering path,
@@ -63,7 +63,7 @@ different toplevels never overlap. Dragging between separate toplevels
 (a dialog and the main window) is not available on Wayland. The 3D window
 (`Gl3dWin`, SDL2) runs with `SDL_VIDEODRIVER=wayland` without changes; it is
 drawn at the logical size (no `SDL_WINDOW_ALLOW_HIGHDPI`). `tools/test-wayland.sh`
-checks scales 1 and 2 on a nested sway and on Xephyr (ADR 0083).
+checks scales 1 and 2 on a nested sway and on Xephyr (ADR 0084).
 
 ## Clipboard and native dialogs
 
