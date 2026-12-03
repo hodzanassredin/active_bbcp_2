@@ -1,5 +1,5 @@
 MODULE Crypto_devOsRandom;
-(** Источник энтропии ОС (CryptoOsRandom, ADR 0082): на Linux /dev/urandom, на Windows BCryptGenRandom.
+(** Источник энтропии ОС (CryptoOsRandom, ADR 0085): на Linux /dev/urandom, на Windows BCryptGenRandom.
 	Проверки не зависят от платформы: заполнение без повторов, границы, кусок больше внутреннего шага, нулевая длина. *)
 
 	IMPORT OsRandom := CryptoOsRandom, UnitAssert;

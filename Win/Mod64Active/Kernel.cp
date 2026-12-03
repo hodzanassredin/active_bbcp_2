@@ -482,7 +482,7 @@ MODULE WinKernel;
 		physicalMemory := MAX(INTEGER); baseStack := WkStackBase(); trapTop := 0;
 		try := Try; p.String := String; p.Ln := Ln
 	END Setup;
-	(* --- остановка нитей для сборщика (ADR 0082): Suspend/GetThreadContext/Resume --- *)
+	(* --- остановка нитей для сборщика (ADR 0085): Suspend/GetThreadContext/Resume --- *)
 
 	PROCEDURE InstallStop (): BOOLEAN;
 	BEGIN RETURN TRUE END InstallStop;

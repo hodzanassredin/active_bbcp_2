@@ -1,5 +1,5 @@
 MODULE System_devWinThreadHeap;
-(** Куча для рабочих нитей ОС на Windows x64 под wine (ADR 0082; Linux-вариант — System_devThreadHeap): NEW и
+(** Куча для рабочих нитей ОС на Windows x64 под wine (ADR 0085; Linux-вариант — System_devThreadHeap): NEW и
 	сборка законны на нитях CreateThread, зарегистрированных в ядре (Kernel.AllowThreads, RegisterThread);
 	остановка нитей для сборщика — SuspendThread/GetThreadContext, регистры нити — корни сборщика.
 	Тело проверок то же, что у Linux-варианта (проверка живых объектов, главная нить собирает параллельно);
