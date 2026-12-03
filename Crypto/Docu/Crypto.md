@@ -264,7 +264,7 @@ checked against the context's roots). Also fixed on this path: a ClientHello `ke
 longer asserts on an already invalidated session, and AES-GCM runs on AES-NI and PCLMULQDQ through code
 inserts (`CryptoAesNi`, CPUID check, a Pascal fallback with a 4-bit table per key, checked against each other in
 `Crypto_devGcm.TestNiAgainstSoftware`). The Montgomery multiplication core is a code insert too (`CryptoMontAsm`,
-fallback `CryptoArch.MontCorePas`); a TLS 1.3 handshake of both sides in one process dropped from 56 to 22 ms.
+fallback `CryptoArch.MontCorePas`), as are modular add/subtract (`CryptoMontAsm.ModAdd/ModSub`) and the SHA-512/384 compression function on SSE2 (`CryptoSha512Sse`, CPUID check, Pascal fallback); a TLS 1.3 handshake of both sides in one process dropped from 56 to 7.4 ms. RSA private operations use `CryptoModExp` (fixed-size arrays, 4-bit window with a scanned table, Montgomery core in machine code): 87-134 times faster than the `BigNumber` exponentiation.
 
 ## Limitations
 
