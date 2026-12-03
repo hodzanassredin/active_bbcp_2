@@ -16,7 +16,7 @@
 > | А4 — цепочка кадров в отчёте о трапе | `Lin_devTrapChain` (дочерний процесс, разбор вывода) |
 > | А5 — временные файлы `/tmp/odcNNNNN` | `Lin_devFiles` |
 > | А6 — запись в закрытое соединение | `Comm_devFixes.TestProcWriteToClosedPeer` |
-> | А7 — сокет с номером от 1024 | `Comm_devFixes.TestProcSocketAbove1023` (нужен `ulimit -n` больше 1200) |
+> | А7 — сокет с номером от 1024 | `Comm_devFixesLin.TestProcSocketAbove1023` (нужен `ulimit -n` больше 1200) |
 > | А8 — кириллица в консоли Windows | `Unit_devCyr` под wine (`tools/test-win64.sh`) |
 > | А9 — 4-байтный параметр из памяти | `Dev_devPushInt` |
 > | А10 — `[ccall]`-переменная из массива | `Dev_devCCallVar` |

@@ -20,7 +20,7 @@ MODULE WebServer;
 	Один процесс, одна нить: Server и Conn трогает только главная нить. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp,
-		Libc := LinLibc, Net := LinNet, Strings;
+		WebOs, Strings;
 
 	CONST
 		(* состояние соединения *)
@@ -214,13 +214,11 @@ MODULE WebServer;
 	END Touch;
 
 	PROCEDURE (srv: Server) Clock, NEW;
-		VAR t: LONGINT;
 	BEGIN
 		srv.now := Kernel.Time();
 		IF srv.now DIV 1000 # srv.dateSec THEN
 			srv.dateSec := srv.now DIV 1000;
-			t := Libc.time(t);
-			WebHttp.FormatDate(t, srv.date)
+			WebHttp.FormatDate(WebOs.Time(), srv.date)
 		END
 	END Clock;
 
@@ -743,10 +741,8 @@ MODULE WebServer;
 	(* --- принятие ---------------------------------------------------------------------------- *)
 
 	PROCEDURE SetNoDelay (fd: INTEGER);
-		VAR one, res: INTEGER;
 	BEGIN
-		one := 1;
-		res := Net.setsockopt(fd, Net.IPPROTO_TCP, S.VAL(Net.intFlags, 1), S.ADR(one), 4)	(* TCP_NODELAY = 1 *)
+		WebOs.NoDelay(fd)
 	END SetNoDelay;
 
 	PROCEDURE (w: StreamWrap) Wrap* (s: CommStreams.Stream): CommStreams.Stream, NEW, ABSTRACT;

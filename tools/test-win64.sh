@@ -45,7 +45,7 @@ export WINEPREFIX="$PREFIX" WINEARCH=win64
 #    примеры на акторах, подсистем Actor и Async в Windows-обходе нет.
 if [ "$BB_KERNEL" = active ]; then
 	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Xhtml Sql Paket Crypto"
-	PRE="DevCompiler64.CompileThis Console Kernel Services Fonts Ports Files Log Math Strings Librarian Dialog AsyncWork AsyncWinSock\n"
+	PRE="DevCompiler64.CompileThis Console Kernel Services Fonts Ports Files Log Math Strings Librarian Dialog AsyncWork AsyncWinSock Poller\n"
 else
 	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket"
 	PRE=""
