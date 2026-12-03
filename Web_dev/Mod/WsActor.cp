@@ -149,16 +149,24 @@ MODULE Web_devWsActor;
 		Send(f, pos + 2); Pump(50)
 	END CloseClient;
 
+	PROCEDURE WaitFor (VAR x: INTEGER; want, ms: INTEGER);
+	(* актор-задача просыпается на шаге планировщика Tasks: на Windows позже, чем исполнитель ActorV *)
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := Kernel.Time();
+		WHILE (x < want) & (Kernel.Time() - t0 < ms) DO Pump(2) END
+	END WaitFor;
+
 	PROCEDURE CheckUpper;
 	BEGIN
-		Handshake;
+		Handshake; WaitFor(opened, 1, 2000);
 		UnitAssert.EqualInt(1, opened, "письмо Opened");
 		SendText(104);	(* hijkl *)
 		UnitAssert.True(WaitLen(7, 2000), "ответ актора");
 		UnitAssert.EqualInt(1, letters, "одно письмо");
 		UnitAssert.EqualInt(ORD("H"), rx[2] MOD 256, "верхний регистр");
 		UnitAssert.EqualInt(ORD("L"), rx[6] MOD 256, "последний");
-		CloseClient;
+		CloseClient; WaitFor(closed, 1, 2000);
 		UnitAssert.EqualInt(1, closed, "письмо Closed");
 		UnitAssert.EqualInt(0, bridge.lost, "все письма приняты")
 	END CheckUpper;
