@@ -5,7 +5,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	IMPORT SYSTEM, Cnsa := CryptoCnsa, IP := CryptoAosIP, TCP := CryptoAosTCP, Streams := CryptoAosStreams, Files := CryptoAosFileStreams, StdLog, Kernel, BIT:= CryptoAosBIT, Dates:= CryptoAosDates, Strings := CryptoAosStrings, Ciphers := CryptoCiphers, HMAC := CryptoHMAC, Rng := CryptoFortunaRng, CryptoHashes, CryptoMD5, CryptoSHA1, CryptoRSA, AosBigNumbers := CryptoAosBigNumbers, PKCS1 := CryptoPKCS1, X509 := CryptoX509, AO := CryptoAosCompat, Pipes := CryptoAosPipes, Services, X25519 := CryptoX25519, Gcm := CryptoGcm, U := CryptoUtils, SysFiles := Files,
 		EC := CryptoEC, ECDSA := CryptoECDSA, PSS := CryptoPSS, Ed25519 := CryptoEd25519, ChaCha20 := CryptoChaCha20,
-		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM;
+		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM, MLDSA := CryptoMLDSA;
 
 	CONST
 		MaxSniContexts = 16;
@@ -119,6 +119,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SigRsaPssRsaeSha256* = 0804H;
 		SigRsaPssRsaeSha384* = 0805H;
 		SigEd25519* = 0807H;
+		SigMlDsa44* = 0904H;
+		SigMlDsa65* = 0905H;
+		SigMlDsa87* = 0906H;
 				
 				(* not supported
 				TlsDhDssWithAes256CbcSha* = 0036H; 
@@ -191,7 +194,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SessionCleanUpInterval = 60;
 		DefaultSessionLifetime = 3600;
 		DefaultSuitesNbr = 9;
-		MaxSignatureLength = 512;
+		MaxSignatureLength = 5000;	(* ML-DSA-87: 4627 *)
 		MaxCertificateChain = 8;
 	(* TLS 1.3: длины ключей и секретов, число key_share в ClientHello. *)
 		MaxTLS13Secret = 48;
@@ -312,6 +315,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			rsaPrivateKey, rsaPublicKey : CryptoRSA.Key;
 			ecCurve : EC.Curve;
 			ecPrivate : EC.BigInt;
+			mldsaSet : AO.SIGNED32;	(* закрытый ключ ML-DSA сервера: набор 44/65/87 и разобранный ключ *)
+			mldsaSk : X509.MlDsaKey;
 			lengthOfRsaCertificate : AO.SIZE;
 			sessionCache : ARRAY SessionHashtableSize OF Session;
 			active : BOOLEAN;
@@ -329,6 +334,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			clientPrivateKey : CryptoRSA.Key;
 			clientEcCurve : EC.Curve;
 			clientEcPrivate : EC.BigInt;
+			clientMldsaSet : AO.SIGNED32;
+			clientMldsaSk : X509.MlDsaKey;
 			requireClientCert : BOOLEAN;
 			verifyFlags : SET;
 			owned : BOOLEAN;
@@ -1196,6 +1203,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		|       SigRsaPssRsaeSha256 : RETURN 4
 		|       SigRsaPssRsaeSha384 : RETURN 5
 		|       SigEd25519 : RETURN 6
+		|       SigMlDsa44 : RETURN 7
+		|       SigMlDsa65 : RETURN 8
+		|       SigMlDsa87 : RETURN 9
 		ELSE
 			RETURN (-1)
 		END
@@ -1233,7 +1243,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR b : AO.SIGNED32;
 	BEGIN
 		b := SchemeBit(scheme);
-		RETURN b >= 0
+		RETURN (b >= 0) & (b <= 6)
 	END ClientSchemeSupported;
 
 	(* RFC 8446, 4.4.3: в CertificateVerify TLS 1.3 RSA-подпись обязана
@@ -1247,7 +1257,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		CASE scheme OF
 			SigEcdsaP256Sha256, SigEcdsaP384Sha384,
 			SigRsaPssRsaeSha256, SigRsaPssRsaeSha384,
-			SigEd25519 : RETURN TRUE
+			SigEd25519, SigMlDsa44, SigMlDsa65, SigMlDsa87 : RETURN TRUE
 		ELSE
 			RETURN FALSE
 		END
@@ -1523,6 +1533,54 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TLSSignDigest(scheme, rsaKey, ecCurve, ecPriv, digest, h.size, sig, sigOfs, sigLen)
 	END TLSSign;
 
+	PROCEDURE MlDsaSetOf (scheme : AO.SIGNED32): AO.SIGNED32;
+		(* набор ML-DSA схемы подписи TLS; 0 для остальных схем *)
+	BEGIN
+		CASE scheme OF
+			SigMlDsa44 : RETURN 44
+		|       SigMlDsa65 : RETURN 65
+		|       SigMlDsa87 : RETURN 87
+		ELSE RETURN 0
+		END
+	END MlDsaSetOf;
+
+	PROCEDURE MlDsaScheme (set : AO.SIGNED32): AO.SIGNED32;
+	BEGIN
+		CASE set OF
+			44 : RETURN SigMlDsa44
+		|       65 : RETURN SigMlDsa65
+		|       87 : RETURN SigMlDsa87
+		ELSE RETURN 0
+		END
+	END MlDsaScheme;
+
+	(* Подпись ML-DSA для CertificateVerify (draft-ietf-tls-mldsa): чистый ML-DSA с пустым контекстом над содержимым. *)
+	PROCEDURE TLSSignMlDsa (set : AO.SIGNED32; sk : X509.MlDsaKey; IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
+			VAR sig : ARRAY OF SHORTCHAR; sigOfs : AO.SIZE; VAR sigLen : AO.SIZE): BOOLEAN;
+		VAR tmp : POINTER TO ARRAY OF SHORTCHAR; i, n : AO.SIZE; ctx : ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		n := MLDSA.SigSize(set);
+		IF (sk = NIL) OR (n = 0) OR (sigOfs + n > LEN(sig)) THEN RETURN FALSE END;
+		NEW(tmp, n);
+		IF ~MLDSA.SignRandom(set, sk^, ctx, 0, data, dataLen, tmp^) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO sig[sigOfs + i] := tmp[i] END;
+		sigLen := n;
+		RETURN TRUE
+	END TLSSignMlDsa;
+
+	PROCEDURE TLSVerifyMlDsa (scheme : AO.SIGNED32; cert : X509.Certificate;
+			IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
+			IN sig : ARRAY OF SHORTCHAR; sigOfs, sigLen : AO.SIZE): BOOLEAN;
+		VAR tmp : POINTER TO ARRAY OF SHORTCHAR; i : AO.SIZE; set : AO.SIGNED32; ctx : ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		set := MlDsaSetOf(scheme);
+		IF (cert.keyType # X509.KeyMlDsa) OR (cert.mldsaKey = NIL) OR (cert.mldsaSet # set)
+			OR (sigLen # MLDSA.SigSize(set)) OR (sigOfs + sigLen > LEN(sig)) THEN RETURN FALSE END;
+		NEW(tmp, sigLen);
+		FOR i := 0 TO sigLen - 1 DO tmp[i] := sig[sigOfs + i] END;
+		RETURN MLDSA.Verify(set, cert.mldsaKey^, ctx, 0, data, dataLen, tmp^)
+	END TLSVerifyMlDsa;
+
 	PROCEDURE TLSVerify (scheme : AO.SIGNED32; cert : X509.Certificate;
 			IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
 			IN sig : ARRAY OF SHORTCHAR; sigOfs, sigLen : AO.SIZE): BOOLEAN;
@@ -1530,6 +1588,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			edSig : ARRAY 64 OF SHORTCHAR; i : AO.SIZE;
 	BEGIN
 		IF (cert = NIL) OR (sigLen <= 0) THEN RETURN FALSE END;
+		IF MlDsaSetOf(scheme) # 0 THEN RETURN TLSVerifyMlDsa(scheme, cert, data, dataLen, sig, sigOfs, sigLen) END;
 		IF scheme = SigEd25519 THEN
 			IF (cert.keyType # X509.KeyEd25519) OR (sigLen # 64)
 				OR (sigOfs + sigLen > LEN(sig)) THEN
@@ -1974,6 +2033,35 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		RETURN SELF.LoadEcPrivateKeyPem(pem)
 	END LoadEcPrivateKeyFile;
+
+	(* Закрытый ключ ML-DSA (PKCS#8, PEM; seed, расширенный или оба вида) для CertificateVerify в TLS 1.3. *)
+	PROCEDURE (SELF: Context) LoadMlDsaPrivateKeyPem* (IN pem : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR res : AO.SIGNED32;
+	BEGIN
+		SELF.mldsaSk := NIL;
+		RETURN X509.ReadPemMlDsaPrivateKey(pem, SELF.mldsaSet, SELF.mldsaSk, res)
+	END LoadMlDsaPrivateKeyPem;
+
+	PROCEDURE (SELF: Context) LoadMlDsaPrivateKeyFile* (IN path : ARRAY OF CHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadMlDsaPrivateKeyPem(pem)
+	END LoadMlDsaPrivateKeyFile;
+
+	PROCEDURE (SELF: Context) LoadClientMlDsaPrivateKeyPem* (IN pem : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR res : AO.SIGNED32;
+	BEGIN
+		SELF.clientMldsaSk := NIL;
+		RETURN X509.ReadPemMlDsaPrivateKey(pem, SELF.clientMldsaSet, SELF.clientMldsaSk, res)
+	END LoadClientMlDsaPrivateKeyPem;
+
+	PROCEDURE (SELF: Context) LoadClientMlDsaPrivateKeyFile* (IN path : ARRAY OF CHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadClientMlDsaPrivateKeyPem(pem)
+	END LoadClientMlDsaPrivateKeyFile;
 
 	PROCEDURE (SELF: Context) LoadClientCertificatePem* (IN pem : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
 		VAR c : X509.Certificate; res : AO.SIGNED32;
@@ -4413,11 +4501,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 0X;	(* certificate_request_context *)
 		INC(pos);
 		(* extensions: signature_algorithms (13). *)
-		data[pos] := 0X; data[pos + 1] := 12X;
+		data[pos] := 0X; data[pos + 1] := 18X;
 		INC(pos, 2);
 		data[pos] := 0X; data[pos + 1] := 0DX;
-		data[pos + 2] := 0X; data[pos + 3] := 0EX;
-		data[pos + 4] := 0X; data[pos + 5] := 0CX;
+		data[pos + 2] := 0X; data[pos + 3] := 14X;
+		data[pos + 4] := 0X; data[pos + 5] := 12X;
 		INC(pos, 6);
 		(* P-256, P-384, PSS-256, PSS-384, Ed25519, PKCS#1-256. *)
 		data[pos] := 04X; data[pos + 1] := 03X; INC(pos, 2);
@@ -4426,6 +4514,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 08X; data[pos + 1] := 05X; INC(pos, 2);
 		data[pos] := 08X; data[pos + 1] := 07X; INC(pos, 2);
 		data[pos] := 04X; data[pos + 1] := 01X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 04X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 05X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 06X; INC(pos, 2);
 		SELF.SendHandshake(data, CertificateRequest, ofs - 4, pos - ofs)
 	END SendCertificateRequest13;
 
@@ -5011,7 +5102,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 0X; INC(pos);
 		(* signature_algorithms: ECDSA P-256/P-384, RSA-PSS 256/384,
 		   RSA PKCS#1 SHA-256, Ed25519 (только проверка). *)
-		IF SELF.CnsaOn() THEN nsig := 2 ELSE nsig := 6 END;
+		IF SELF.CnsaOn() THEN nsig := 3 ELSE nsig := 9 END;
 		data[pos] := 0X; data[pos + 1] := 0DX; INC(pos, 2);
 		n := 2 + 2 * nsig;
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
@@ -5019,7 +5110,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
 		FOR i := 0 TO nsig - 1 DO
 			IF SELF.CnsaOn() THEN
-				IF i = 0 THEN n := SigEcdsaP384Sha384 ELSE n := SigRsaPssRsaeSha384 END
+				IF i = 0 THEN n := SigEcdsaP384Sha384 ELSIF i = 1 THEN n := SigRsaPssRsaeSha384 ELSE n := SigMlDsa87 END
 			ELSE
 			CASE i OF
 				0 : n := SigEcdsaP256Sha256
@@ -5027,7 +5118,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			| 2 : n := SigRsaPssRsaeSha256
 			| 3 : n := SigRsaPssRsaeSha384
 			| 4 : n := SigRsaPkcs1Sha256
-			ELSE n := SigEd25519
+			| 5 : n := SigEd25519
+			| 6 : n := SigMlDsa44
+			| 7 : n := SigMlDsa65
+			ELSE n := SigMlDsa87
 			END
 			END;
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256));
@@ -5456,9 +5550,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	END ReceiveCertificateVerify13;
 
 	PROCEDURE (SELF: Connection) ServerScheme13 (): AO.SIGNED32, NEW;
-		VAR offered : SET;
+		VAR offered : SET; b : AO.SIGNED32;
 	BEGIN
 		offered := SELF.hs.clientSigSchemes;
+		IF (SELF.context # NIL) & (SELF.context.mldsaSk # NIL) & (SELF.context.certChain # NIL)
+				& (SELF.context.certChain.keyType = X509.KeyMlDsa) THEN
+			(* ключ ML-DSA: набор сертификата; клиент обязан назвать схему; в режиме CNSA — только ML-DSA-87 *)
+			IF SELF.context.mldsaSet # SELF.context.certChain.mldsaSet THEN RETURN 0 END;
+			IF SELF.CnsaOn() & (SELF.context.mldsaSet # 87) THEN RETURN 0 END;
+			b := SchemeBit(MlDsaScheme(SELF.context.mldsaSet));
+			IF SELF.hs.haveSigSchemes & (b >= 0) & (SHORT(b) IN offered) THEN RETURN MlDsaScheme(SELF.context.mldsaSet) END;
+			RETURN 0
+		END;
 		IF SELF.CnsaOn() THEN
 			(* режим CNSA: ECDSA P-384 с SHA-384 или RSA-PSS с SHA-384 при ключе от 3072 бит; клиент должен их назвать *)
 			IF ServerHasEc(SELF.context) THEN
@@ -5486,6 +5589,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ClientSignScheme13 (): AO.SIGNED32, NEW;
 	BEGIN
+		IF (SELF.context # NIL) & (SELF.context.clientMldsaSk # NIL) THEN RETURN MlDsaScheme(SELF.context.clientMldsaSet) END;
 		IF (SELF.context # NIL) & (SELF.context.clientEcCurve # NIL) THEN
 			IF SELF.context.clientEcCurve.n = 8 THEN RETURN SigEcdsaP256Sha256 END;
 			IF SELF.context.clientEcCurve.n = 12 THEN RETURN SigEcdsaP384Sha384 END;
@@ -5574,7 +5678,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.TranscriptHash13(digest, digestLen);
 		CertVerifyContent(context, 33, digest, digestLen, content, contentLen);
 		sigLen := 0;
-		IF SELF.client THEN
+		IF MlDsaSetOf(scheme) # 0 THEN
+			IF SELF.client THEN
+				IF ~TLSSignMlDsa(MlDsaSetOf(scheme), SELF.context.clientMldsaSk, content, contentLen, data, ofs + 4, sigLen) THEN
+					SELF.SendError(InternalError); RETURN FALSE
+				END
+			ELSIF ~TLSSignMlDsa(MlDsaSetOf(scheme), SELF.context.mldsaSk, content, contentLen, data, ofs + 4, sigLen) THEN
+				SELF.SendError(InternalError); RETURN FALSE
+			END
+		ELSIF SELF.client THEN
 			IF ~TLSSign(scheme, SELF.context.clientPrivateKey, SELF.context.clientEcCurve,
 					SELF.context.clientEcPrivate, content, contentLen,
 					data, ofs + 4, sigLen) THEN
