@@ -84,8 +84,14 @@ MODULE RaftVMembers;
 	END Put;
 
 	PROCEDURE PutL (VAR b: ARRAY OF BYTE; VAR p: INTEGER; x: LONGINT);
+	(* 8 байтов от младшего, кусками по 16 бит: деление LONGINT только на степени двойки (на i386 деление
+		на 100000000L давало трап 143) *)
+		VAR k, v: INTEGER;
 	BEGIN
-		Put(b, p, SHORT(x MOD 100000000L)); Put(b, p, SHORT(x DIV 100000000L))
+		FOR k := 0 TO 3 DO
+			v := SHORT(x MOD 10000H); x := x DIV 10000H;
+			b[p] := Byte(v); b[p + 1] := Byte(v DIV 256); INC(p, 2)
+		END
 	END PutL;
 
 	PROCEDURE PutName (VAR b: ARRAY OF BYTE; VAR p: INTEGER; IN s: ARRAY OF CHAR);
@@ -105,10 +111,16 @@ MODULE RaftVMembers;
 	END Get;
 
 	PROCEDURE GetL (IN b: ARRAY OF BYTE; len: INTEGER; VAR p: INTEGER; VAR good: BOOLEAN): LONGINT;
-		VAR lo, hi: INTEGER;
+		VAR k, v: INTEGER; x: LONGINT;
 	BEGIN
-		lo := Get(b, len, p, good); hi := Get(b, len, p, good);
-		RETURN LONG(hi) * 100000000L + (lo MOD 100000000L)
+		IF ~good OR (p + 8 > len) THEN good := FALSE; RETURN 0 END;
+		x := 0;
+		FOR k := 3 TO 0 BY -1 DO
+			v := b[p + 2 * k] MOD 256 + b[p + 2 * k + 1] MOD 256 * 256;
+			IF (k = 3) & (v >= 8000H) THEN DEC(v, 10000H) END;
+			x := x * 10000H + v
+		END;
+		INC(p, 8); RETURN x
 	END GetL;
 
 	PROCEDURE GetName (IN b: ARRAY OF BYTE; len: INTEGER; VAR p: INTEGER; VAR good: BOOLEAN; OUT s: Name);

@@ -90,6 +90,19 @@ MODULE Raft_devVMembers;
 		UnitAssert.EqualInt(1, n, "уборка")
 	END TestMachine;
 
+	PROCEDURE TestLongTimes*;
+	(* время и аренда — LONGINT за пределами INTEGER и отрицательные: кодирование без трапа на обеих разрядностях *)
+		VAR m: RaftSm.StateMachine; b: ARRAY 256 OF BYTE; len: INTEGER; l: VM.List; big: LONGINT;
+	BEGIN
+		VM.mutations := {}; m := VM.NewMachine(); big := 123456789012345L;
+		VM.JoinCmd("A", big, 10, b, len); Cmd(m, b, len);
+		VM.JoinCmd("B", -50, 10, b, len); Cmd(m, b, len);
+		ListAt(m, big + 9, l); UnitAssert.True(l.m[Idx(l, "A")].alive, "A жив до big + 10");
+		ListAt(m, big + 10, l); UnitAssert.True(~l.m[Idx(l, "A")].alive, "A мёртв с big + 10");
+		ListAt(m, -45, l); UnitAssert.True(l.m[Idx(l, "B")].alive, "B жив до -40");
+		m.Restore(m.Snapshot()); ListAt(m, big + 9, l); UnitAssert.True(l.m[Idx(l, "A")].alive, "снимок хранит аренду")
+	END TestLongTimes;
+
 	PROCEDURE TestMutNoExpire*;
 		VAR alive: BOOLEAN; inc: LONGINT; n, r: INTEGER;
 	BEGIN
@@ -156,10 +169,22 @@ MODULE Raft_devVMembers;
 		RETURN -1
 	END Leader;
 
+	PROCEDURE Traps (): INTEGER;
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0;
+		FOR i := 0 TO 2 DO
+			IF svc[i].running THEN INC(n, ActorV.Failures(svc[i].ref)) END;
+			IF ActorV.Alive(part[i].ref) THEN INC(n, ActorV.Failures(part[i].ref)) END
+		END;
+		RETURN n
+	END Traps;
+
 	PROCEDURE LeaveRun (mut: SET): BOOLEAN;
 	(* все вступили; B вышел; итог — жив ли B в ActorVNet *)
 	BEGIN
 		Setup; Steps(60); Sync;
+		UnitAssert.EqualInt(0, Traps(), "трапов в службе и участниках нет");
 		UnitAssert.EqualInt(3, ActorVNet.Members(), "трое в ActorVNet");
 		UnitAssert.True(ActorVNet.Alive("B") & ActorVNet.Alive("C"), "B и C живы");
 		VM.mutations := mut; VM.Leave(part[1]); Steps(30); Sync; VM.mutations := {};
