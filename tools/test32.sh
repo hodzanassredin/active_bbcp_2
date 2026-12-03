@@ -73,7 +73,7 @@ Async_devEvents
 Actor_devMain Actor_devRouter Actor_devEvent Actor_devPersist Actor_devNet Actor_devGrain
 Obx_devSun Actor_devReliable Actor_devBounded Actor_devTls Raft_devSim Raft_devNode Raft_devMembership Raft_devGrain
 Raft_devGrainJournal Raft_devJournal Raft_devPersist
-Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVWindow Actor_devVDebug Actor_devVProf Dev_devProfLin'
+Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {
@@ -85,7 +85,7 @@ std_ok() {
 	[ "$BB_KERNEL" = active ] && return 0
 	case "$1" in
 		System_devTasks|System_devCoTests|System_devUnloadGuard*|System_devUnloadCode|System_devClock|System_devSupport|System_devCRaw|System_devCo|System_devBasic|System_devGcStack|System_devTrapStack) return 1;;
-		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxCluster|ObxLife|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap|ObxTrafficBld|ObxTrafficDem|ObxTrafficLc|ObxTrafficBus|ObxTrafficPed|ObxTrafficCity) return 1;;
+		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxCluster|ObxLife|ObxFile|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap|ObxTrafficBld|ObxTrafficDem|ObxTrafficLc|ObxTrafficBus|ObxTrafficPed|ObxTrafficCity) return 1;;
 	esac
 	case "$(tests_line "$1")" in *"|active") return 1;; esac
 	return 0

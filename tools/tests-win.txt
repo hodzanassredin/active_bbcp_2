@@ -14,6 +14,7 @@ Actor_devVOs|proc|passed 9|ActorVOs ActorVOs__Win|active
 Actor_devVNetTcp|proc|passed 2|ActorV ActorVGrain ActorVRemind ActorJournal ActorCodec ActorCore ActorHash ActorPersist ActorNet ActorGrain ActorVNet ActorVNetTcp|active
 Actor_devV|proc|passed 28|ActorVOs ActorVOs__Win ActorV|active
 Actor_devVSup|proc|passed 14|ActorV|active
+Actor_devVTask|proc|passed 11|ActorV ActorVTask|active
 Actor_devVGrain|proc|passed 21|ActorV ActorVGrain|active
 Actor_devVPar|proc|passed 22|ActorV ActorCore ActorRun Actor_devStress|active
 Crypto_devOsRandom||passed 4||active
