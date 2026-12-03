@@ -20,7 +20,7 @@ MODULE ActorVOs;
 		Cond* = RECORD [align8] data: ARRAY 64 OF SHORTCHAR END;
 		Thread* = S.ADDRESS;
 		Body* = PROCEDURE (arg: S.ADDRESS);
-		TrapProc* = PROCEDURE;
+		TrapProc* = PROCEDURE (pc, sp, fp: S.ADDRESS);	(* место трапа этой нити: адрес команды, указатель стека, база кадра *)
 
 		Hook* = POINTER TO ABSTRACT RECORD END;
 
@@ -59,7 +59,8 @@ MODULE ActorVOs;
 	PROCEDURE (h: Hook) Guard* (slot: INTEGER; body: Body; arg: S.ADDRESS): BOOLEAN, NEW, ABSTRACT;
 	PROCEDURE (h: Hook) Unwind* (slot: INTEGER), NEW, ABSTRACT;
 	PROCEDURE (h: Hook) SetTrap* (p: TrapProc), NEW, ABSTRACT;
-	(** p зовётся на нити, у которой трап (аппаратное исключение или трап ядра); NIL снимает. Внутри p допустим только
+	(** p(pc, sp, fp) зовётся на нити, у которой трап (аппаратное исключение или трап ядра); pc, sp, fp — место трапа
+		этой нити (по ним читают её стек; Kernel.pc/fp — главной нити); NIL снимает. Внутри p допустим только
 		Unwind и чтение чисел: куча и замки недоступны. *)
 
 	(* --- часы, окружение, память процесса (проверки и замеры) --- *)

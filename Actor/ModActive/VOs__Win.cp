@@ -151,7 +151,7 @@ MODULE ActorVOs__Win;
 	END Unwind;
 
 	PROCEDURE [ms64] Veh (info: S.ADDRESS): INTEGER;
-		VAR rec, c: S.ADDRESS; code, me, i, slot: INTEGER; p: ActorVOs.TrapProc;
+		VAR rec, c, pc, sp, fp: S.ADDRESS; code, me, i, slot: INTEGER; p: ActorVOs.TrapProc;
 	BEGIN
 		p := trapP;
 		IF p = NIL THEN RETURN 0 END;
@@ -162,7 +162,8 @@ MODULE ActorVOs__Win;
 		FOR i := 0 TO ActorVOs.maxSlots - 1 DO IF (tid[i] = me) & (armed[i] = 1) THEN slot := i END END;
 		IF slot < 0 THEN RETURN 0 END;	(* не наша нить: дальше по цепочке (WinKernel.Catch, система) *)
 		trapCtx[slot] := c; unwound[slot] := 0;
-		p;
+		S.GET(c + W.contextPc, pc); S.GET(c + W.contextSp, sp); S.GET(c + W.contextFp, fp);
+		p(pc, sp, fp);
 		IF unwound[slot] = 1 THEN RETURN -1 END;	(* EXCEPTION_CONTINUE_EXECUTION: контекст подменён *)
 		RETURN 0
 	END Veh;
