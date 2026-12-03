@@ -6,7 +6,7 @@ MODULE Actor_devVNet;
 	VGRAIN_MUT (ActorVGrain.mutations). Кластер по TCP — tools/test-vcluster.sh. *)
 
 	IMPORT SYSTEM, Kernel, Console, Strings, Libc := LinLibc,
-		ActorV, VG := ActorVGrain, VN := ActorVNet, ActorHash, UnitAssert;
+		ActorV, VG := ActorVGrain, VN := ActorVNet, ActorVHash, UnitAssert;
 
 	CONST maxCap = 64;
 
@@ -133,14 +133,22 @@ MODULE Actor_devVNet;
 		UnitAssert.EqualInt(1224, VN.Bucket(-987654321), "корзина отрицательного")
 	END TestBucketSameOnBothWidths;
 
+	PROCEDURE TestWeightGolden*;
+	(* вес ActorVHash не меняется: от него зависит, где лежат ключи кластера (и у старого ActorGrain) *)
+	BEGIN
+		UnitAssert.EqualInt(12423882438687911, ActorVHash.Weight("A", "vgrain", "0"), "вес A/vgrain/0");
+		UnitAssert.EqualInt(43154935341047581, ActorVHash.Weight("node-2", "vgrain", "4095"), "вес node-2/vgrain/4095");
+		UnitAssert.True(ActorVHash.Weight("A", "vgrain", "1") # ActorVHash.Weight("A", "vgrain1", ""), "границы строк в весе")
+	END TestWeightGolden;
+
 	PROCEDURE TestOwnerIsMaxWeight*;
-	(* владелец корзины — наибольший вес рандеву-хеша ActorHash, как у ActorGrain *)
+	(* владелец корзины — наибольший вес рандеву-хеша ActorVHash, как у ActorGrain *)
 		VAR b: INTEGER; key: LONGINT; o: VN.Name; s: ARRAY 12 OF CHAR; wa, wb: LONGINT; want: VN.Name; bad: INTEGER;
 	BEGIN
 		Be("A", "B"); bad := 0;
 		FOR key := 1 TO 200 DO
 			b := VN.Bucket(key); Strings.IntToString(b, s);
-			wa := ActorHash.Weight("A", "vgrain", s); wb := ActorHash.Weight("B", "vgrain", s);
+			wa := ActorVHash.Weight("A", "vgrain", s); wb := ActorVHash.Weight("B", "vgrain", s);
 			IF (wa > wb) OR (wa = wb) THEN want := "A" ELSE want := "B" END;
 			VN.OwnerOf(key, o); IF o # want THEN INC(bad) END
 		END;

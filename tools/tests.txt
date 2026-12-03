@@ -63,11 +63,11 @@ Cas_devChange||180|CasHash CasStore CasChange
 Cas_devBench|slow|300|CasHash CasChunk
 # Подсистема Actor: акторы, супервизор, исполнители (amd64).
 Actor_devMain|proc|300|ActorCore ActorSup ActorRun||active
-Actor_devRouter|proc|300|ActorCore ActorSup ActorRun ActorHash ActorRouter||active
+Actor_devRouter|proc|300|ActorCore ActorSup ActorRun ActorVHash ActorHash ActorRouter||active
 Actor_devEvent|proc|300|ActorCore ActorSup ActorRun ActorEvent||active
 Actor_devPersist|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal||active
 Actor_devNet|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorNetTcp AsyncIO||active
-Actor_devGrain|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorGrain ActorHash||active
+Actor_devGrain|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorVHash ActorHash ActorGrain||active
 Actor_devReliable|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorReliable||active
 Actor_devBounded|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorSim||active
 Actor_devTls|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet AsyncIO ActorNetTls Actor_devTlsData CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS||active
@@ -75,7 +75,7 @@ Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec
 # Плотные акторы ActorDense (опытный модуль): ячейки и очередь вне кучи, сборщик их не видит.
 Actor_devDense|proc|300|ActorDense||active
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
-Actor_devVNetTcp|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet ActorVNetTcp||active
+Actor_devVNetTcp|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp||active
 Actor_devVOs|proc|300|ActorVOs||active
 Actor_devV|proc|300|ActorV||active
 # Надзор ActorV (пункт 6а, ADR 0052): остановка ждёт детей, oneForAll/restForOne, задержка перезапуска, мёртвая почта письмом, Failed; порчи VSUP_MUT.
@@ -85,9 +85,9 @@ Actor_devVGrain|proc|300|ActorV ActorVGrain||active
 # Журнал пачками виртуальных акторов: подъём из журнала, файловые хранилище и журнал, порчи VGRAIN_MUT/VJ_MUT.
 Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal||active
 # Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
-Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet||active
+Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet||active
 # Напоминания виртуальных акторов (шаг 6, ADR 0050): корзины времени, подъём, «хотя бы раз», переезд; таймер After выгруженному; порчи VREMIND_MUT, VGRAIN_MUT=21, VNET_MUT=10.
-Actor_devVRemind|proc|300|ActorV ActorVGrain ActorVRemind ActorVNet||active
+Actor_devVRemind|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet||active
 # Муравьи на виртуальных акторах (шаг 7): ход, еда, феромон, выгрузка в FileStore, ход без выделений; порчи VANTS_MUT.
 Actor_devVAntsTest|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal Actor_devVAnts||active
 # Последовательности ActorSeq (П1 раздела 5а, ADR 0053): цепочки pull без выделений, источники Range/Array/Keys/Journal; порчи SEQ_MUT.
@@ -97,7 +97,7 @@ Actor_devRx|proc|300|ActorV ActorRx||active
 # Стадии со спросом ActorFlow (П3 раздела 5а, ADR 0055): Demand(n) письмами, источник/поток/приёмник, broadcast, слияние, звенья потока — цепочкой ActorRx; порчи FLOW_MUT.
 Actor_devFlow|proc|300|ActorV ActorRx ActorFlow||active
 # Потоки ActorVStream как Orleans Streams (П4 раздела 5а, ADR 0056): подписка по Id, страницы подписчиков в хранилище, надёжный поток на журнале (pos, догоняние, повторы, подъём), лёгкий, у владельца корзины; порчи VSTREAM_MUT.
-Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVNet ActorVStream||active
+Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVHash ActorVNet ActorVStream||active
 # Актор-задача ActorVTask (ADR 0091): Wait, Ask без остановки соседних задач, Reply, остановка, трап, нити.
 Actor_devVTask|proc|300|ActorV ActorVTask||active
 Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
