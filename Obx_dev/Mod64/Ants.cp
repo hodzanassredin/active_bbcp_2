@@ -1,39 +1,36 @@
 MODULE Obx_devAnts;
-(** Тесты ObxAnts без процессов.
+(** Тесты ObxAnts на ActorVGrain и кластер в процессах (ADR 0095).
 
-	Проверяются шаг муравья (Next): поле, соседняя клетка, еда и гнездо;
-	раскладка муравьёв по стадам; событие и снимок стада, счётчик гнезда
-	на повторе; и стада на трёх узлах в памяти: вступление узла уводит
-	часть стад к нему, падение узла поднимает его стада у соседей,
-	счётчики шагов не убывают, еда в гнезде равна принесённой, клетки
-	муравьёв после переезда те же, что у стада, которое не переезжало.
-	Сценарий идёт дважды: муравей на актор (60 стад по одному) и стада по
-	тысяче. Кластер в процессах проверяет tools/test-ants.sh; его
-	последний шаг — команда Check: принесённое каждым стадом равно пути
-	тех же шагов без переездов. Bench — замер памяти и времени шага, не
-	тест. *)
+	Без процессов: шаг муравья (Next) — поле, соседняя клетка, еда и
+	гнездо; раскладка муравьёв по стадам; Go с чужим счётчиком не шагает
+	(порча mutNoFence ловится); гнездо считает повтор Food один раз (порча
+	mutNestAdds ловится); выгрузка стад и переезд снимка (TakeOut, PutIn)
+	не меняют путь: принесённое равно пути без них (Replay), еда в гнезде —
+	сумме принесённого (порча mutNoFood ловится).
 
-	IMPORT Kernel, Services, Tasks, Console, Strings, Stores, Dialog, UnitAssert, ActorCore, ActorJournal, ActorCodec,
-		ActorNet, ActorNetMem, ActorSim, ActorGrain, ObxAnts, ObxAntsNode;
+	Cluster — кластер в процессах через Os (ProcLaunch, ProcAlive,
+	ProcKill; Linux и Windows): три узла ObxAntsNode, вступают N3 и N4,
+	N1 убит, N3 выходит, пауза, сверка пути; печатает «ObxAntsCluster: ok»
+	или «ObxAntsCluster: FAIL …». Его зовёт tools/test-ants.sh. Check —
+	сверка файла check.txt по Replay (для ручного разбора каталога). *)
+
+	IMPORT Os, Dialog, Console, Strings, UnitAssert, ActorV, VG := ActorVGrain, ObxAnts, ObxAntsNode;
 
 	CONST
-		units = 60; nodes = 3;
-
-	TYPE
-		Driver = POINTER TO RECORD (Tasks.Task) END;
-		Bencher = POINTER TO RECORD (Tasks.Task) END;
+		slots = ObxAntsNode.slots;
 
 	VAR
-		net: ActorNetMem.Net;
-		herd: ARRAY nodes OF ObxAnts.Shepherd; ref: ARRAY nodes OF ActorCore.Ref;
-		up: ARRAY nodes OF BOOLEAN;
-		owner: ARRAY units OF INTEGER; top: ARRAY units OF INTEGER;
-		driverDone: BOOLEAN; all: INTEGER;
-		lost, twice, back, gaps, sum: INTEGER;
-		(* итоги стада для проверок вне задачи *)
-		lost1, twice1, onC, movedC, stayed, lost2, twice2, fromA, lost3, twice3, back3, gaps3, sum3, nest3: INTEGER;
-		stepsBefore, stepsAfter, heads1, heads2, heads3, wrong: INTEGER;
-		benchAnts, benchHerds, benchRounds, benchFood, benchBrought: INTEGER; benchBytes, benchMs: LONGINT;
+		store: VG.MemStore;
+		(* кластер *)
+		dir: ARRAY 512 OF CHAR;
+		args: ARRAY 1024 OF CHAR;
+		pid: ARRAY slots OF INTEGER;
+		text: ObxAntsNode.Text;
+		cNode, cSteps, cN, cBrought, cCount: ARRAY ObxAnts.maxHerds OF INTEGER;
+		before, after: ARRAY ObxAnts.maxHerds OF INTEGER;	(* шаги стад: снимок до и после *)
+		bNode, aNode: ARRAY ObxAnts.maxHerds OF INTEGER;
+		failed: BOOLEAN; why: ARRAY 256 OF CHAR;
+		meas: ARRAY 1024 OF CHAR;
 
 	(* --- шаг ----------------------------------------------------------------- *)
 
@@ -110,289 +107,125 @@ MODULE Obx_devAnts;
 		дают число муравьёв и отличаются не больше чем на единицу. *)
 		VAR h, sum, min, max: INTEGER;
 	BEGIN
-		ObxAnts.Configure(1000003, 100);
+		ObxAnts.Configure(1000003, 1000);
 		sum := 0; min := MAX(INTEGER); max := 0;
-		FOR h := 0 TO 99 DO
+		FOR h := 0 TO 999 DO
 			INC(sum, ObxAnts.Size(h));
 			IF ObxAnts.Size(h) < min THEN min := ObxAnts.Size(h) END;
 			IF ObxAnts.Size(h) > max THEN max := ObxAnts.Size(h) END
 		END;
 		UnitAssert.EqualInt(1000003, sum, "sizes sum to the ants");
 		UnitAssert.True(max - min <= 1, "sizes differ by one at most");
-		UnitAssert.EqualInt(10001, ObxAnts.Size(0), "first herds take the rest");
-		UnitAssert.EqualInt(10000, ObxAnts.Size(99), "last herd");
+		UnitAssert.EqualInt(1001, ObxAnts.Size(0), "first herds take the rest");
+		UnitAssert.EqualInt(1000, ObxAnts.Size(999), "last herd");
 		ObxAnts.Configure(7, 7);
 		UnitAssert.EqualInt(1, ObxAnts.Size(3), "one ant per herd")
 	END TestHerdSizes;
 
-	PROCEDURE NewStep (steps: INTEGER): ObxAnts.Stepped;
-		VAR e: ObxAnts.Stepped;
-	BEGIN
-		NEW(e); e.steps := steps; RETURN e
-	END NewStep;
+	(* --- стада и гнездо на ActorVGrain ---------------------------------------- *)
 
-	PROCEDURE NewFed (herd, count: INTEGER): ObxAnts.Fed;
-		VAR e: ObxAnts.Fed;
+	PROCEDURE Setup (nAnts, nHerds: INTEGER);
+	(* виды — один раз на процесс, в памяти; стада и гнездо прежнего теста забыты (TakeOut выгружает и стирает снимок) *)
+		VAR h, k, len, ver: INTEGER; id: VG.Id; ok: BOOLEAN; b: ARRAY 8192 OF BYTE;
 	BEGIN
-		NEW(e); e.n := 1; NEW(e.herd, 1); NEW(e.count, 1); e.herd[0] := herd; e.count[0] := count; RETURN e
-	END NewFed;
+		ObxAnts.mutations := {};
+		IF ObxAnts.herdKind = NIL THEN store := VG.NewMemStore(); ObxAnts.Register(store, store) END;
+		k := ActorV.Run(-1);
+		FOR h := 0 TO ObxAnts.maxHerds - 1 DO
+			ObxAnts.HerdId(h, id); ok := VG.TakeOut(ObxAnts.herdKind, id.key, b, len, ver)
+		END;
+		ObxAnts.NestId(id); ok := VG.TakeOut(ObxAnts.nestKind, id.key, b, len, ver);
+		k := ActorV.Run(-1);
+		ObxAnts.Configure(nAnts, nHerds)
+	END Setup;
 
-	PROCEDURE TestHerdEvents*;
-	(** Событие с номером шага двигает каждого муравья стада по Next; шаг
-		не по порядку учтён в gaps; снимок восстанавливает всё состояние. *)
-		CONST herds = 3; n = 4; steps = 50;
-		VAR act: ActorCore.Actor; a, b: ObxAnts.Herd; i, s, x, y, nx, ny, bx, by, brought: INTEGER;
-			c, nc, bc, got, same, copy: BOOLEAN;
-			px, py: ARRAY n OF INTEGER; pc: ARRAY n OF BOOLEAN;
-			data: ActorJournal.Bytes; len, res: INTEGER; st: Stores.Store;
+	PROCEDURE Herd (h: INTEGER; OUT v: ObxAnts.HerdView): BOOLEAN;
+		VAR id: VG.Id;
 	BEGIN
-		ObxAnts.Configure(10, herds);	(* стадо 0: муравьи 0, 3, 6, 9 *)
-		act := ObxAnts.NewHerd(); a := act(ObxAnts.Herd);
-		a.Ant(1, x, y, c);
-		UnitAssert.EqualInt(n, a.n, "herd size");
-		ObxAnts.Start(herds, nx, ny);
-		UnitAssert.EqualInt(nx, x, "starts at the start cell x");
-		UnitAssert.EqualInt(ny, y, "starts at the start cell y");
-		FOR i := 0 TO n - 1 DO ObxAnts.Start(i * herds, px[i], py[i]); pc[i] := FALSE END;
-		brought := 0; same := TRUE;
-		FOR s := 1 TO steps DO
-			a.Apply(NewStep(s));
-			FOR i := 0 TO n - 1 DO
-				ObxAnts.Next(i * herds, s, px[i], py[i], pc[i], nx, ny, nc, got);
-				px[i] := nx; py[i] := ny; pc[i] := nc; IF got THEN INC(brought) END;
-				a.Ant(i, x, y, c);
-				IF (x # nx) OR (y # ny) OR (c # nc) THEN same := FALSE END
-			END
-		END;
-		UnitAssert.True(same, "every ant follows Next");
-		UnitAssert.EqualInt(steps, a.steps, "steps"); UnitAssert.EqualInt(brought, a.brought, "brought");
-		UnitAssert.EqualInt(0, a.gaps, "steps in order");
-		(* снимок проходит через кадр, как в журнале *)
-		ActorCodec.dir.Encode(a.Snapshot(), data, len);
-		ActorCodec.dir.Decode(data^, len, st, res);
-		UnitAssert.EqualInt(ActorCodec.ok, res, "snapshot frame read");
-		act := ObxAnts.NewHerd(); b := act(ObxAnts.Herd);
-		b.Restore(st);
-		UnitAssert.EqualInt(a.steps, b.steps, "restore steps");
-		UnitAssert.EqualInt(a.brought, b.brought, "restore brought");
-		copy := TRUE;
-		FOR i := 0 TO n - 1 DO
-			a.Ant(i, x, y, c); b.Ant(i, bx, by, bc);
-			IF (x # bx) OR (y # by) OR (c # bc) THEN copy := FALSE END
-		END;
-		UnitAssert.True(copy, "restore cells and food");
-		(* восстановленное стадо идёт дальше так же, как исходное *)
-		a.Apply(NewStep(steps + 1)); b.Apply(NewStep(steps + 1));
-		copy := TRUE;
-		FOR i := 0 TO n - 1 DO
-			a.Ant(i, x, y, c); b.Ant(i, bx, by, bc);
-			IF (x # bx) OR (y # by) OR (c # bc) THEN copy := FALSE END
-		END;
-		UnitAssert.True(copy, "restored herd walks the same way");
-		b.Apply(NewStep(steps + 1));	(* тот же шаг второй раз *)
-		UnitAssert.EqualInt(1, b.gaps, "repeated step counted");
-		b.Apply(NewStep(steps + 3));	(* шаг пропущен *)
-		UnitAssert.EqualInt(2, b.gaps, "skipped step counted")
-	END TestHerdEvents;
+		ObxAnts.HerdId(h, id); RETURN VG.With(id, v)
+	END Herd;
+
+	PROCEDURE GoTwice (): BOOLEAN;
+	(* Go с тем же счётчиком дважды: стадо шагает один раз *)
+		VAR id: VG.Id; g: ObxAnts.Go; v: ObxAnts.HerdView; k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ObxAnts.HerdId(0, id); g.round := 0;
+		ok := VG.Tell(id, g) & VG.Tell(id, g); k := ActorV.Run(-1);
+		RETURN ok & Herd(0, v) & (v.h.steps = 1) & (v.h.ignored = 1)
+	END GoTwice;
+
+	PROCEDURE TestGoFence*;
+	(** Повтор письма Go лишнего шага не делает; порча mutNoFence ловится. *)
+	BEGIN
+		Setup(60, 6);
+		UnitAssert.True(GoTwice(), "one step for two letters");
+		Setup(60, 6); ObxAnts.mutations := {ObxAnts.mutNoFence};
+		UnitAssert.True(~GoTwice(), "mutNoFence is caught");
+		ObxAnts.mutations := {}
+	END TestGoFence;
+
+	PROCEDURE FoodTwice (): BOOLEAN;
+		VAR id: VG.Id; f: ObxAnts.Food; k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ObxAnts.NestId(id); f.herd := 3; f.count := 5;
+		ok := VG.Tell(id, f) & VG.Tell(id, f); f.count := 4; ok := ok & VG.Tell(id, f);
+		f.herd := 4; f.count := 2; ok := ok & VG.Tell(id, f);
+		k := ActorV.Run(-1);
+		RETURN ok & (ObxAnts.Total() = 7)
+	END FoodTwice;
 
 	PROCEDURE TestNestCountsOnce*;
-	(** Гнездо считает еду стада один раз: повтор и меньшее число счёт
-		не меняют; снимок восстанавливает счёт и учтённое. *)
-		VAR x: ActorCore.Actor; n, m: ObxAnts.Nest;
+	(** Гнездо берёт от стада наибольшее число: повтор и старое письмо счёт не меняют;
+		порча mutNestAdds ловится. *)
 	BEGIN
-		x := ObxAnts.NewNest(); n := x(ObxAnts.Nest);
-		n.Apply(NewFed(3, 2)); n.Apply(NewFed(5, 1));
-		UnitAssert.EqualInt(3, n.total, "two herds");
-		n.Apply(NewFed(3, 2));
-		UnitAssert.EqualInt(3, n.total, "repeat changes nothing");
-		n.Apply(NewFed(3, 1));
-		UnitAssert.EqualInt(3, n.total, "smaller count changes nothing");
-		n.Apply(NewFed(3, 4));
-		UnitAssert.EqualInt(5, n.total, "growth adds the difference");
-		n.Apply(NewFed(-1, 9)); n.Apply(NewFed(ObxAnts.maxHerds, 9));
-		UnitAssert.EqualInt(5, n.total, "number out of range ignored");
-		x := ObxAnts.NewNest(); m := x(ObxAnts.Nest);
-		m.Restore(n.Snapshot());
-		UnitAssert.EqualInt(5, m.total, "restore total");
-		m.Apply(NewFed(3, 4));
-		UnitAssert.EqualInt(5, m.total, "restore remembers the herd")
+		Setup(60, 6);
+		UnitAssert.True(FoodTwice(), "nest total 7");
+		Setup(60, 6); ObxAnts.mutations := {ObxAnts.mutNestAdds};
+		UnitAssert.True(~FoodTwice(), "mutNestAdds is caught");
+		ObxAnts.mutations := {}
 	END TestNestCountsOnce;
 
-	(* --- стада на трёх узлах в памяти ----------------------------------------- *)
-
-	PROCEDURE Settle;
+	PROCEDURE Journey (move: BOOLEAN): BOOLEAN;
+	(* 30 обходов, выгрузка всех стад (move — ещё и переезд снимка TakeOut/PutIn), 30 обходов:
+	   принесённое каждым стадом равно пути без выгрузок, еда в гнезде — сумме *)
+		VAR h, k, len, ver, steps, brought, bad: INTEGER; id: VG.Id; ok: BOOLEAN; b: ARRAY 8192 OF BYTE;
 	BEGIN
-		REPEAT IF ActorSim.Drain(100000) THEN END UNTIL ~ActorNetMem.Pump(net) & ActorSim.Idle()
-	END Settle;
-
-	PROCEDURE Run (n: INTEGER; step: BOOLEAN);
-		VAR r, i: INTEGER;
-	BEGIN
-		FOR r := 1 TO n DO
-			FOR i := 0 TO nodes - 1 DO
-				IF up[i] THEN ObxAnts.Walk(ref[i], step) END
-			END;
-			Settle
-		END
-	END Run;
-
-	PROCEDURE Survey (OUT heads: INTEGER);
-	(* heads — муравьёв в стадах, у которых есть ведущий узел. *)
-		VAR a, i: INTEGER;
-	BEGIN
-		lost := 0; twice := 0; gaps := 0; sum := 0; heads := 0;
-		FOR a := 0 TO units - 1 DO
-			owner[a] := -1;
-			FOR i := 0 TO nodes - 1 DO
-				IF up[i] & herd[i].Owns(a) & herd[i].known[a] THEN
-					IF owner[a] >= 0 THEN INC(twice) END;
-					owner[a] := i; INC(heads, herd[i].size[a]);
-					IF herd[i].steps[a] < top[a] THEN INC(back) ELSE top[a] := herd[i].steps[a] END;
-					INC(gaps, herd[i].gaps[a]); INC(sum, herd[i].brought[a])
-				END
-			END;
-			IF owner[a] < 0 THEN INC(lost) END
-		END
-	END Survey;
-
-	PROCEDURE Steps (): INTEGER;
-		VAR a, s: INTEGER;
-	BEGIN
-		s := 0; FOR a := 0 TO units - 1 DO INC(s, top[a]) END; RETURN s
-	END Steps;
-
-	PROCEDURE HerdBody;
-		VAR j: ActorJournal.Journal; nd: ARRAY nodes OF ActorNet.Node; cl: ARRAY nodes OF ActorGrain.Cluster;
-			cap: ARRAY ActorGrain.capLen OF CHAR; name: ARRAY 8 OF CHAR; before: ARRAY units OF INTEGER;
-			i, a: INTEGER;
-	BEGIN
-		ObxAnts.Configure(all, units);
-		ActorSim.Install; net := ActorNetMem.New(7);
-		j := ActorJournal.NewMem();
-		FOR i := 0 TO nodes - 1 DO
-			name := "AntA"; name[3] := CHR(ORD("A") + i);
-			nd[i] := ActorNet.New(name, net, 100 + i); ActorNetMem.Add(net, nd[i]);
-			cl[i] := ActorGrain.New(nd[i], j); ObxAnts.Register(cl[i]);
-			ref[i] := ObxAnts.SpawnShepherd(cl[i], i, herd[i]);
-			up[i] := i < 2
+		ObxAnts.Walk(30);
+		FOR h := 0 TO ObxAnts.herds - 1 DO
+			ObxAnts.HerdId(h, id); ok := VG.Passivate(id);
+			IF move & VG.TakeOut(ObxAnts.herdKind, id.key, b, len, ver) THEN ok := VG.PutIn(ObxAnts.herdKind, id.key, b, len, ver) END
 		END;
-		FOR a := 0 TO units - 1 DO top[a] := 0 END;
-		back := 0;
-		ActorGrain.HostCap(cl[0], cap); ActorGrain.Member(cl[1], cap);
-		ActorGrain.HostCap(cl[1], cap); ActorGrain.Member(cl[0], cap);
-		Run(30, TRUE); Survey(heads1);
-		lost1 := lost; twice1 := twice; stepsBefore := Steps();
-		FOR a := 0 TO units - 1 DO before[a] := owner[a] END;
+		k := ActorV.Run(-1);
+		ObxAnts.Walk(30);
+		ObxAnts.Sum(steps, brought, bad);
+		RETURN (bad = 0) & (steps = 60 * ObxAnts.herds) & (brought > 0) & (ObxAnts.Total() = brought)
+	END Journey;
 
-		(* вступает третий узел *)
-		FOR i := 0 TO 1 DO
-			ActorGrain.HostCap(cl[2], cap); ActorGrain.Member(cl[i], cap);
-			ActorGrain.HostCap(cl[i], cap); ActorGrain.Member(cl[2], cap)
-		END;
-		up[2] := TRUE;
-		Run(30, TRUE); Survey(heads2);
-		lost2 := lost; twice2 := twice; onC := 0; movedC := 0; stayed := 0; stepsAfter := Steps();
-		FOR a := 0 TO units - 1 DO
-			IF owner[a] = 2 THEN INC(onC) END;
-			IF owner[a] # before[a] THEN
-				IF owner[a] = 2 THEN INC(movedC) END
-			ELSE INC(stayed)
-			END
-		END;
-		FOR a := 0 TO units - 1 DO before[a] := owner[a] END;
-
-		(* первый узел падает *)
-		ActorNetMem.Crash(net, "AntA"); up[0] := FALSE; Settle;
-		Run(30, TRUE);
-		Run(4, FALSE); Survey(heads3);
-		lost3 := lost; twice3 := twice; back3 := back; gaps3 := gaps; sum3 := sum;
-		fromA := 0;
-		FOR a := 0 TO units - 1 DO IF (before[a] = 0) & (owner[a] > 0) THEN INC(fromA) END END;
-		nest3 := herd[1].total; IF herd[2].total > nest3 THEN nest3 := herd[2].total END;
-		a := 0; FOR i := 0 TO units - 1 DO IF before[i] = 0 THEN INC(a) END END;
-		IF a # fromA THEN lost3 := lost3 + 1000 END;	(* стадо упавшего узла не поднято *)
-		FOR i := 0 TO nodes - 1 DO	(* имена узлов свободны для следующего прогона *)
-			IF nd[i].up THEN ActorNet.Down(nd[i]) END
-		END;
-		Settle
-	END HerdBody;
-
-	PROCEDURE Replay (): INTEGER;
-	(* Пост: сколько стад принесло не столько еды, сколько приносит стадо,
-		прошедшее те же шаги на одном месте. Клетки и ноша после переездов
-		те же, что без них, только если совпадает и принесённое. *)
-		VAR act: ActorCore.Actor; h: ObxAnts.Herd; a, i, s, x, y, nx, ny, n, brought, bad: INTEGER;
-			c, nc, got: BOOLEAN;
+	PROCEDURE TestPassivateKeepsPath*;
+	(** Выгрузка и подъём стада не меняют его путь; еда в гнезде равна принесённому. *)
 	BEGIN
-		bad := 0;
-		FOR a := 0 TO units - 1 DO
-			IF owner[a] >= 0 THEN
-				brought := 0; n := ObxAnts.Size(a);
-				FOR i := 0 TO n - 1 DO
-					ObxAnts.Start(a + i * units, x, y); c := FALSE;
-					FOR s := 1 TO top[a] DO
-						ObxAnts.Next(a + i * units, s, x, y, c, nx, ny, nc, got);
-						x := nx; y := ny; c := nc; IF got THEN INC(brought) END
-					END
-				END;
-				IF brought # herd[owner[a]].brought[a] THEN INC(bad) END
-			ELSE INC(bad)
-			END
-		END;
-		RETURN bad
-	END Replay;
+		Setup(1200, 12);
+		UnitAssert.True(Journey(FALSE), "passivate and raise")
+	END TestPassivateKeepsPath;
 
-	PROCEDURE (d: Driver) Run;
+	PROCEDURE TestMoveKeepsPath*;
+	(** Переезд снимка стада (TakeOut, PutIn — как при Rebalance) не меняет путь; муравей на актор. *)
 	BEGIN
-		HerdBody; wrong := Replay(); driverDone := TRUE
-	END Run;
+		Setup(60, 60);
+		UnitAssert.True(Journey(TRUE), "move snapshots, ant per actor");
+		Setup(5000, 5);
+		UnitAssert.True(Journey(TRUE), "move snapshots, 1000 ants per herd")
+	END TestMoveKeepsPath;
 
-	PROCEDURE Scenario (nAnts: INTEGER);
-		VAR d: Driver; t: LONGINT;
+	PROCEDURE TestNoFoodCaught*;
+	(** Порча mutNoFood (стадо не пишет гнезду) ловится той же проверкой. *)
 	BEGIN
-		all := nAnts;
-		driverDone := FALSE; NEW(d); Tasks.Start(d);
-		t := Services.Ticks();
-		WHILE ~driverDone & (Services.Ticks() - t < 120000) DO Services.actionHook.Step END;
-		UnitAssert.True(driverDone, "scenario finished");
-		UnitAssert.EqualInt(0, lost1, "two nodes: nobody lost");
-		UnitAssert.EqualInt(0, twice1, "two nodes: nobody driven twice");
-		UnitAssert.EqualInt(all, heads1, "two nodes: every ant counted");
-		UnitAssert.EqualInt(0, lost2, "join: nobody lost");
-		UnitAssert.EqualInt(0, twice2, "join: nobody driven twice");
-		UnitAssert.EqualInt(all, heads2, "join: every ant counted");
-		UnitAssert.True((onC >= units DIV 6) & (onC <= units DIV 2), "join: the new node has a fair share");
-		UnitAssert.EqualInt(onC, movedC, "join: herds moved only to the new node");
-		UnitAssert.EqualInt(units - onC, stayed, "join: the others stayed");
-		UnitAssert.True(stepsAfter > stepsBefore + units * 20, "join: herds keep walking");
-		UnitAssert.EqualInt(0, lost3, "crash: nobody lost");
-		UnitAssert.EqualInt(0, twice3, "crash: nobody driven twice");
-		UnitAssert.EqualInt(all, heads3, "crash: every ant counted");
-		UnitAssert.True(fromA > 0, "crash: the node had herds");
-		UnitAssert.EqualInt(0, back3, "step counters never go back");
-		UnitAssert.EqualInt(0, gaps3, "steps recorded in order");
-		UnitAssert.True(sum3 > 0, "food brought");
-		UnitAssert.EqualInt(sum3, nest3, "nest equals food brought");
-		UnitAssert.EqualInt(0, wrong, "state after the moves equals a walk without moves")
-	END Scenario;
+		Setup(1200, 12); ObxAnts.mutations := {ObxAnts.mutNoFood};
+		UnitAssert.True(~Journey(FALSE), "mutNoFood is caught");
+		ObxAnts.mutations := {}
+	END TestNoFoodCaught;
 
-	PROCEDURE TestAntsMoveAndRevive*;
-	(** Муравей на актор: 60 муравьёв в 60 стадах по одному. Вступивший
-		третий узел получает свою долю, остальные остаются у прежних;
-		упавший узел отдаёт своих соседям. Никто не потерян и не ведётся
-		дважды, шаги не убывают и идут по порядку, еда в гнезде равна
-		принесённой, состояние то же, что без переездов. *)
-	BEGIN
-		Scenario(units)
-	END TestAntsMoveAndRevive;
-
-	PROCEDURE TestHerdsMoveAndRevive*;
-	(** То же для 60 000 муравьёв в 60 стадах по тысяче. *)
-	BEGIN
-		Scenario(60000)
-	END TestHerdsMoveAndRevive;
-
-	(* --- сверка прогона в процессах ------------------------------------------- *)
+	(* --- кластер в процессах ------------------------------------------------- *)
 
 	PROCEDURE WInt (x: LONGINT);
 		VAR s: ARRAY 24 OF CHAR;
@@ -400,130 +233,308 @@ MODULE Obx_devAnts;
 		Strings.IntToString(x, s); Console.WriteStr(s)
 	END WInt;
 
-	PROCEDURE ParInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
-		VAR s: ARRAY 32 OF CHAR; v, res: INTEGER;
+	PROCEDURE Say (IN s: ARRAY OF CHAR);
 	BEGIN
-		Dialog.GetPar(key, s, res);
-		IF res # 0 THEN RETURN def END;
-		Strings.StringToInt(s, v, res);
-		IF res # 0 THEN RETURN def END;
-		RETURN v
-	END ParInt;
+		Console.WriteStr("ObxAntsCluster: "); Console.WriteStr(s); Console.WriteLn
+	END Say;
 
-	PROCEDURE Check*;
-	(** Сверка для tools/test-ants.sh. Параметры командной строки: --DIR,
-		--ANTS, --HERDS. Файл check.txt каталога — строки «стадо шаги
-		принесено» по сводкам узлов. Каждое стадо проходит свои шаги заново
-		с клеток Start, без кластера; печатается «ObxAntsCheck: herds=<стад>
-		ants=<муравьёв> bad=<стад с другим числом принесённого>». Клетки и
-		ноша после переездов и подъёма из журнала те же, что без них, только
-		если совпадает принесённое. *)
-		VAR text: POINTER TO ARRAY OF CHAR; pos, h, steps, got, n, bad, seen, heads, i, s, x, y, nx, ny, brought: INTEGER;
-			c, nc, g: BOOLEAN;
+	PROCEDURE Fail (IN s: ARRAY OF CHAR);
+	BEGIN
+		IF ~failed THEN failed := TRUE; why := s$ END
+	END Fail;
+
+	PROCEDURE Sleep (ms: INTEGER);
+	BEGIN
+		Os.hook.SleepUs(ms * 1000)
+	END Sleep;
+
+	PROCEDURE Status (i: INTEGER; IN key: ARRAY OF CHAR): INTEGER;
+		VAR name: ARRAY 12 OF CHAR;
+	BEGIN
+		ObxAntsNode.NodeName(i, name);
+		IF ~ObxAntsNode.GetText(dir, name + ".status", text^) THEN RETURN -1 END;
+		RETURN ObxAntsNode.Field(text^, key)
+	END Status;
+
+	PROCEDURE Census (live: SET): INTEGER;
+	(* стада живых узлов по файлам N<i>.ants; результат — муравьёв в стадах *)
+		VAR i, h, pos, heads, s, n, b: INTEGER; name: ARRAY 12 OF CHAR;
 
 		PROCEDURE Int (): INTEGER;
 			VAR v: INTEGER;
 		BEGIN
-			WHILE (text[pos] = " ") OR (text[pos] = 0AX) OR (text[pos] = 0DX) DO INC(pos) END;
-			IF text[pos] = 0X THEN RETURN -1 END;
+			WHILE (text[pos] = " ") OR (text[pos] = 0AX) DO INC(pos) END;
+			IF (text[pos] < "0") OR (text[pos] > "9") THEN RETURN -1 END;
 			v := 0;
 			WHILE (text[pos] >= "0") & (text[pos] <= "9") DO v := v * 10 + ORD(text[pos]) - ORD("0"); INC(pos) END;
 			RETURN v
 		END Int;
 
 	BEGIN
-		ObxAntsNode.SetupFromPars;
-		ObxAnts.Configure(ParInt("ANTS", 60), ParInt("HERDS", 60));
-		NEW(text, 65536); ObxAntsNode.GetText("check.txt", text);
+		FOR h := 0 TO ObxAnts.herds - 1 DO cCount[h] := 0; cNode[h] := -1; cSteps[h] := -1 END;
+		heads := 0;
+		FOR i := 0 TO slots - 1 DO
+			IF i IN live THEN
+				ObxAntsNode.NodeName(i, name);
+				IF ObxAntsNode.GetText(dir, name + ".ants", text^) THEN
+					pos := 0;
+					LOOP
+						h := Int(); IF h < 0 THEN EXIT END;
+						s := Int(); n := Int(); b := Int();
+						IF (h < ObxAnts.herds) & (b >= 0) THEN
+							INC(cCount[h]); cNode[h] := i; cSteps[h] := s; cN[h] := n; cBrought[h] := b; INC(heads, n)
+						END
+					END
+				END
+			END
+		END;
+		RETURN heads
+	END Census;
+
+	PROCEDURE Count (live: SET): INTEGER;
+		VAR i, k: INTEGER;
+	BEGIN
+		k := 0; FOR i := 0 TO slots - 1 DO IF i IN live THEN INC(k) END END;
+		RETURN k
+	END Count;
+
+	PROCEDURE Settled (live: SET): BOOLEAN;
+	(* каждый живой видит всех живых и вступил; каждое стадо водит ровно один узел; муравьёв — сколько задано *)
+		VAR i, h, k: INTEGER;
+	BEGIN
+		k := Count(live);
+		FOR i := 0 TO slots - 1 DO
+			IF i IN live THEN
+				IF (Status(i, "alive") # k) OR (Status(i, "joined") # 1) THEN RETURN FALSE END
+			END
+		END;
+		IF Census(live) # ObxAnts.ants THEN RETURN FALSE END;
+		FOR h := 0 TO ObxAnts.herds - 1 DO IF cCount[h] # 1 THEN RETURN FALSE END END;
+		RETURN TRUE
+	END Settled;
+
+	PROCEDURE WaitSettled (live: SET; sec: INTEGER): BOOLEAN;
+		VAR n, good: INTEGER;
+	BEGIN
+		n := sec * 10; good := 0;
+		WHILE n > 0 DO
+			IF Settled(live) THEN INC(good); IF good >= 2 THEN RETURN TRUE END ELSE good := 0 END;
+			Sleep(100); DEC(n)
+		END;
+		RETURN FALSE
+	END WaitSettled;
+
+	PROCEDURE MinSteps (): INTEGER;
+		VAR h, m: INTEGER;
+	BEGIN
+		m := MAX(INTEGER);
+		FOR h := 0 TO ObxAnts.herds - 1 DO IF cSteps[h] < m THEN m := cSteps[h] END END;
+		RETURN m
+	END MinSteps;
+
+	PROCEDURE WaitSteps (live: SET; min, sec: INTEGER): BOOLEAN;
+		VAR n, h: INTEGER; all: BOOLEAN;
+	BEGIN
+		n := sec * 5;
+		WHILE n > 0 DO
+			h := Census(live); all := TRUE;
+			FOR h := 0 TO ObxAnts.herds - 1 DO IF cCount[h] = 0 THEN all := FALSE END END;
+			IF all & (MinSteps() >= min) THEN RETURN TRUE END;
+			Sleep(200); DEC(n)
+		END;
+		RETURN FALSE
+	END WaitSteps;
+
+	PROCEDURE Shot (VAR st, nd: ARRAY OF INTEGER);
+		VAR h: INTEGER;
+	BEGIN
+		FOR h := 0 TO ObxAnts.herds - 1 DO st[h] := cSteps[h]; nd[h] := cNode[h] END
+	END Shot;
+
+	PROCEDURE NotBack (): BOOLEAN;
+		VAR h: INTEGER;
+	BEGIN
+		FOR h := 0 TO ObxAnts.herds - 1 DO IF after[h] < before[h] THEN RETURN FALSE END END;
+		RETURN TRUE
+	END NotBack;
+
+	PROCEDURE Migrations (live: SET): INTEGER;
+		VAR i, m: INTEGER;
+	BEGIN
+		m := 0; FOR i := 0 TO slots - 1 DO IF i IN live THEN INC(m, Status(i, "migrations")) END END;
+		RETURN m
+	END Migrations;
+
+	PROCEDURE Note (IN key: ARRAY OF CHAR; a, b: LONGINT);
+		VAR d: ARRAY 24 OF CHAR;
+	BEGIN
+		meas := meas + " " + key + "="; Strings.IntToString(a, d); meas := meas + d;
+		IF b >= 0 THEN Strings.IntToString(b, d); meas := meas + "/" + d + "ms" END
+	END Note;
+
+	PROCEDURE AddNode (i: INTEGER; live: SET): BOOLEAN;
+	(* вступление: доля нового узла — около herds/k, переезжают только к нему, прежние отдали снимки *)
+		VAR k, h, share, moved, wrong, migr: INTEGER; t0: LONGINT;
+	BEGIN
+		IF ~WaitSteps(live, 5, 30) THEN Fail("before join: herds do not walk"); RETURN FALSE END;
+		Shot(before, bNode); migr := Migrations(live);
+		t0 := Os.hook.NowMs();
+		ObxAntsNode.Launch(dir, i, args, pid[i]);
+		IF pid[i] <= 0 THEN Fail("node did not start"); RETURN FALSE END;
+		INCL(live, i);
+		IF ~WaitSettled(live, 60) THEN Fail("join: membership did not settle"); RETURN FALSE END;
+		Shot(after, aNode);
+		IF ~NotBack() THEN Fail("join: steps went back"); RETURN FALSE END;
+		share := 0; moved := 0; wrong := 0;
+		FOR h := 0 TO ObxAnts.herds - 1 DO
+			IF aNode[h] = i THEN INC(share) END;
+			IF aNode[h] # bNode[h] THEN INC(moved); IF aNode[h] # i THEN INC(wrong) END END
+		END;
+		k := Count(live);
+		IF (share < ObxAnts.herds DIV (3 * k)) OR (share > 2 * ObxAnts.herds DIV k + 1) THEN Fail("join: share out of range"); RETURN FALSE END;
+		IF wrong # 0 THEN Fail("join: herds moved not to the new node"); RETURN FALSE END;
+		Sleep(500);
+		IF Migrations(live - {i}) - migr < share THEN Fail("join: old nodes gave fewer snapshots than moved"); RETURN FALSE END;
+		Note("join", share, Os.hook.NowMs() - t0);
+		RETURN TRUE
+	END AddNode;
+
+	PROCEDURE HasTrap (): BOOLEAN;
+		VAR i, j: INTEGER; name: ARRAY 12 OF CHAR;
+	BEGIN
+		FOR i := 0 TO slots - 1 DO
+			ObxAntsNode.NodeName(i, name);
+			IF ObxAntsNode.GetText(dir, "log-" + name + ".txt", text^) THEN
+				Strings.Find(text^, "TRAP", 0, j); IF j >= 0 THEN RETURN TRUE END
+			END
+		END;
+		RETURN FALSE
+	END HasTrap;
+
+	PROCEDURE Scenario;
+		VAR live: SET; i, h, lost, k, sum, total, bad, regress: INTEGER; t0: LONGINT; name: ARRAY 12 OF CHAR;
+	BEGIN
+		live := {0 .. 2};
+		FOR i := 0 TO 2 DO ObxAntsNode.Launch(dir, i, args, pid[i]); IF pid[i] <= 0 THEN Fail("node did not start"); RETURN END END;
+		IF ~WaitSettled(live, 90) THEN Fail("three nodes did not settle"); RETURN END;
+		Say("three nodes settled");
+		IF ~AddNode(3, live) THEN RETURN END; INCL(live, 3); Say("N3 joined");
+		IF ~AddNode(4, live) THEN RETURN END; INCL(live, 4); Say("N4 joined");
+		(* N1 убит *)
+		k := Census(live);
+		IF ~WaitSteps(live, MinSteps() + 3, 30) THEN Fail("before kill: herds do not walk"); RETURN END;
+		Shot(before, bNode); lost := 0; FOR h := 0 TO ObxAnts.herds - 1 DO IF bNode[h] = 1 THEN INC(lost) END END;
+		t0 := Os.hook.NowMs();
+		Os.hook.ProcKill(pid[1]); pid[1] := 0; EXCL(live, 1);
+		ObxAntsNode.Remove(dir, "N1.ants"); ObxAntsNode.Remove(dir, "N1.status");
+		IF ~WaitSettled(live, 90) THEN Fail("after kill: membership did not settle"); RETURN END;
+		Shot(after, aNode);
+		IF ~NotBack() THEN Fail("kill: steps went back"); RETURN END;
+		IF lost = 0 THEN Fail("N1 had no herds"); RETURN END;
+		Note("kill", lost, Os.hook.NowMs() - t0); Say("N1 killed, its herds revived");
+		(* N3 выходит *)
+		k := Census(live);
+		IF ~WaitSteps(live, MinSteps() + 3, 30) THEN Fail("before leave: herds do not walk"); RETURN END;
+		Shot(before, bNode); lost := 0; FOR h := 0 TO ObxAnts.herds - 1 DO IF bNode[h] = 3 THEN INC(lost) END END;
+		t0 := Os.hook.NowMs();
+		ObxAntsNode.PutText(dir, "leave-N3", "1");
+		k := 100; WHILE Os.hook.ProcAlive(pid[3]) & (k > 0) DO Sleep(100); DEC(k) END;
+		IF Os.hook.ProcAlive(pid[3]) THEN Fail("N3 did not exit after leave"); RETURN END;
+		pid[3] := 0; EXCL(live, 3);
+		ObxAntsNode.Remove(dir, "N3.ants"); ObxAntsNode.Remove(dir, "N3.status");
+		IF ~WaitSettled(live, 60) THEN Fail("after leave: membership did not settle"); RETURN END;
+		Shot(after, aNode);
+		IF ~NotBack() THEN Fail("leave: steps went back"); RETURN END;
+		Note("leave", lost, Os.hook.NowMs() - t0); Say("N3 left, its herds moved");
+		(* пауза: гнездо получает всю еду *)
+		k := Census(live);
+		IF ~WaitSteps(live, MinSteps() + 3, 30) THEN Fail("after leave: herds do not walk"); RETURN END;
+		ObxAntsNode.PutText(dir, "pause", "1");
+		k := 150; sum := -1; total := -2;
+		WHILE (k > 0) & ~((sum = total) & (sum > 0)) DO
+			Sleep(200); DEC(k);
+			IF Settled(live) THEN
+				sum := 0; FOR h := 0 TO ObxAnts.herds - 1 DO INC(sum, cBrought[h]) END;
+				total := 0; FOR i := 0 TO slots - 1 DO IF (i IN live) & (Status(i, "total") > total) THEN total := Status(i, "total") END END
+			END
+		END;
+		IF (sum # total) OR (sum <= 0) THEN Fail("food: herds brought differs from the nest"); RETURN END;
+		regress := 0; FOR i := 0 TO slots - 1 DO IF i IN live THEN INC(regress, Status(i, "regress")) END END;
+		IF regress # 0 THEN Fail("a shepherd saw steps go back"); RETURN END;
+		IF HasTrap() THEN Fail("trap in a node log"); RETURN END;
+		bad := 0; FOR h := 0 TO ObxAnts.herds - 1 DO IF ObxAnts.Replay(h, cSteps[h]) # cBrought[h] THEN INC(bad) END END;
+		IF bad # 0 THEN Fail("herd state differs from the path without moves"); RETURN END;
+		Note("food", sum, -1); Note("minsteps", MinSteps(), -1)
+	END Scenario;
+
+	PROCEDURE DirPar (VAR d: ARRAY OF CHAR);
+		VAR v: ARRAY 512 OF CHAR; res: INTEGER;
+	BEGIN
+		Dialog.GetPar("DIR", v, res); IF (res = 0) & (v # "") THEN d := v$ END
+	END DirPar;
+
+	PROCEDURE Cluster*;
+	(** Кластер в процессах (Os.hook.ProcLaunch). Параметры командной строки: --ANTS (60),
+		--HERDS (как ANTS, не больше 100), --STEP (150), --TICK (20), --PORT (21000), --MUT (0),
+		--DIR (иначе <временный каталог ОС>/ObxAntsCluster-<мс>); каталог не чистится. *)
+		VAR ants, herds, i: INTEGER; d: ARRAY 24 OF CHAR; lf: ARRAY 2 OF CHAR; tmp: ARRAY 512 OF CHAR; res: INTEGER;
+	BEGIN
+		lf[0] := 0AX; lf[1] := 0X;
+		ants := ObxAntsNode.ParInt("ANTS", 60); herds := ObxAntsNode.ParInt("HERDS", MIN(ants, 100));
+		ObxAnts.Configure(ants, herds);
+		Os.hook.TempDir(tmp); Strings.IntToString(Os.hook.NowMs(), d);
+		dir := tmp + "/ObxAntsCluster-" + d;
+		DirPar(dir);
+		Os.hook.MakeDir(dir);
+		IF text = NIL THEN NEW(text, ObxAntsNode.maxText) END;
+		Strings.IntToString(ants, d); args := "--ANTS=" + d;
+		Strings.IntToString(herds, d); args := args + lf + "--HERDS=" + d;
+		Strings.IntToString(ObxAntsNode.ParInt("STEP", 150), d); args := args + lf + "--STEP=" + d;
+		Strings.IntToString(ObxAntsNode.ParInt("TICK", 20), d); args := args + lf + "--TICK=" + d;
+		Strings.IntToString(ObxAntsNode.ParInt("PORT", 21000), d); args := args + lf + "--PORT=" + d;
+		Strings.IntToString(ObxAntsNode.ParInt("MUT", 0), d); args := args + lf + "--MUT=" + d;
+		args := args + lf + "--VIEW=0" + lf + "--LIFE=900";
+		FOR i := 0 TO slots - 1 DO pid[i] := 0 END;
+		failed := FALSE; why := ""; meas := "";
+		Say("dir " + dir);
+		Scenario;
+		ObxAntsNode.PutText(dir, "stop", "1"); Sleep(500);
+		FOR i := 0 TO slots - 1 DO IF (pid[i] > 0) & Os.hook.ProcAlive(pid[i]) THEN Os.hook.ProcKill(pid[i]) END END;
+		IF failed THEN Say("FAIL " + why) ELSE Say("ok" + meas) END;
+		res := 0
+	END Cluster;
+
+	PROCEDURE Check*;
+	(** Сверка: --DIR, --ANTS, --HERDS; файл check.txt — строки «стадо шаги принесено». Печатает
+		«ObxAntsCheck: herds=<стад> ants=<муравьёв> bad=<стад с другим числом принесённого>». *)
+		VAR pos, h, steps, got, bad, seen, heads: INTEGER;
+
+		PROCEDURE Int (): INTEGER;
+			VAR v: INTEGER;
+		BEGIN
+			WHILE (text[pos] = " ") OR (text[pos] = 0AX) OR (text[pos] = 0DX) DO INC(pos) END;
+			IF (text[pos] < "0") OR (text[pos] > "9") THEN RETURN -1 END;
+			v := 0;
+			WHILE (text[pos] >= "0") & (text[pos] <= "9") DO v := v * 10 + ORD(text[pos]) - ORD("0"); INC(pos) END;
+			RETURN v
+		END Int;
+
+	BEGIN
+		DirPar(dir);
+		ObxAnts.Configure(ObxAntsNode.ParInt("ANTS", 60), ObxAntsNode.ParInt("HERDS", 60));
+		IF text = NIL THEN NEW(text, ObxAntsNode.maxText) END;
+		IF ~ObxAntsNode.GetText(dir, "check.txt", text^) THEN text[0] := 0X END;
 		pos := 0; bad := 0; seen := 0; heads := 0;
 		LOOP
 			h := Int(); IF h < 0 THEN EXIT END;
 			steps := Int(); got := Int();
 			IF (h >= ObxAnts.herds) OR (steps < 0) OR (got < 0) THEN INC(bad); EXIT END;
-			n := ObxAnts.Size(h); brought := 0;
-			FOR i := 0 TO n - 1 DO
-				ObxAnts.Start(h + i * ObxAnts.herds, x, y); c := FALSE;
-				FOR s := 1 TO steps DO
-					ObxAnts.Next(h + i * ObxAnts.herds, s, x, y, c, nx, ny, nc, g);
-					x := nx; y := ny; c := nc; IF g THEN INC(brought) END
-				END
-			END;
-			IF brought # got THEN INC(bad) END;
-			INC(seen); INC(heads, n)
+			IF ObxAnts.Replay(h, steps) # got THEN INC(bad) END;
+			INC(seen); INC(heads, ObxAnts.Size(h))
 		END;
 		Console.WriteStr("ObxAntsCheck: herds="); WInt(seen);
 		Console.WriteStr(" ants="); WInt(heads);
 		Console.WriteStr(" bad="); WInt(bad); Console.WriteLn
 	END Check;
-
-	(* --- замер ---------------------------------------------------------------- *)
-
-	PROCEDURE BenchBody;
-		VAR j: ActorJournal.Journal; nd: ARRAY 2 OF ActorNet.Node; cl: ARRAY 2 OF ActorGrain.Cluster;
-			sh: ARRAY 2 OF ObxAnts.Shepherd; r: ARRAY 2 OF ActorCore.Ref;
-			cap: ARRAY ActorGrain.capLen OF CHAR; i, k: INTEGER; before: LONGINT; t: LONGINT;
-	BEGIN
-		Kernel.Collect; before := Kernel.Allocated();
-		ObxAnts.Configure(benchAnts, benchHerds);
-		ActorSim.Install; net := ActorNetMem.New(9);
-		j := ActorJournal.NewMem();
-		FOR i := 0 TO 1 DO
-			IF i = 0 THEN nd[i] := ActorNet.New("BenchA", net, 31) ELSE nd[i] := ActorNet.New("BenchB", net, 32) END;
-			ActorNetMem.Add(net, nd[i]);
-			cl[i] := ActorGrain.New(nd[i], j); ObxAnts.Register(cl[i]);
-			r[i] := ObxAnts.SpawnShepherd(cl[i], i, sh[i]); sh[i].patience := 1
-		END;
-		ActorGrain.HostCap(cl[0], cap); ActorGrain.Member(cl[1], cap);
-		ActorGrain.HostCap(cl[1], cap); ActorGrain.Member(cl[0], cap);
-		FOR k := 1 TO 3 DO	(* воплощения подняты, массивы заведены *)
-			FOR i := 0 TO 1 DO ObxAnts.Walk(r[i], TRUE) END; Settle
-		END;
-		Kernel.Collect; benchBytes := Kernel.Allocated() - before;
-		t := Services.Ticks();
-		FOR k := 1 TO benchRounds DO
-			FOR i := 0 TO 1 DO ObxAnts.Walk(r[i], TRUE) END; Settle
-		END;
-		benchMs := Services.Ticks() - t;
-		benchFood := MAX(sh[0].total, sh[1].total); benchBrought := 0;
-		FOR i := 0 TO 1 DO
-			FOR k := 0 TO benchHerds - 1 DO
-				IF sh[i].Owns(k) & sh[i].known[k] THEN INC(benchBrought, sh[i].brought[k]) END
-			END
-		END;
-		FOR i := 0 TO 1 DO ActorNet.Down(nd[i]) END;
-		Settle; net := NIL
-	END BenchBody;
-
-	PROCEDURE (d: Bencher) Run;
-	BEGIN
-		BenchBody; driverDone := TRUE
-	END Run;
-
-	PROCEDURE BenchOne (nAnts, nHerds, rounds: INTEGER);
-		VAR d: Bencher;
-	BEGIN
-		benchAnts := nAnts; benchHerds := nHerds; benchRounds := rounds;
-		driverDone := FALSE; NEW(d); Tasks.Start(d);
-		WHILE ~driverDone DO Services.actionHook.Step END;
-		Console.WriteStr("ObxAnts bench: ants="); WInt(nAnts); Console.WriteStr(" herds="); WInt(nHerds);
-		Console.WriteStr(" bytes="); WInt(benchBytes);
-		Console.WriteStr(" per herd="); WInt(benchBytes DIV nHerds);
-		Console.WriteStr(" rounds="); WInt(rounds); Console.WriteStr(" ms="); WInt(benchMs);
-		Console.WriteStr(" us per round="); WInt(benchMs * 1000 DIV rounds);
-		Console.WriteStr(" ns per ant step="); WInt(benchMs * 1000000 DIV (LONG(rounds) * nAnts));
-		Console.WriteStr(" brought="); WInt(benchBrought); Console.WriteStr(" nest="); WInt(benchFood);
-		Console.WriteLn
-	END BenchOne;
-
-	PROCEDURE Bench*;
-	(** Замер для docs/measurements.md: два узла в памяти, журнал в памяти.
-		Память — прирост кучи после сборки мусора на все стада, пастухов и
-		журнал первых трёх шагов; время — обход всех стад с записью шага. *)
-	BEGIN
-		BenchOne(1000, 1000, 100);	(* муравей на актор *)
-		BenchOne(100000, 100, 100);
-		BenchOne(1000000, 100, 20);
-		BenchOne(1000000, 1000, 20)
-	END Bench;
 
 END Obx_devAnts.

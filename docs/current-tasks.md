@@ -787,6 +787,11 @@ GrainJournal, Journal, Persist — решение отдельно (перепи
 `ObxAnts`, `ObxAntsNode`, `ObxAntsView`, `Obx_devAnts`, `Obx_devAntsGui`, `Obx_devCluster` — переписать на новое
 ядро (этап 4), старое удалить. Документы `Obx/Docu/{,ru/}Actor0..11.md`, `Cluster.md`, `Raft0/1.md`, `Ants.md`.
 
+**Муравьи — сделано 04.12.2026 (ветка vants, ADR 0095):** `ObxAnts`, `ObxAntsNode`, `ObxAntsView`, `Obx_devAnts`,
+`Obx_devAntsGui`, `tools/test-ants.sh`, `test-ants-gui.sh` — на `ActorVGrain`/`ActorVNet`, процессы через `Os`; сценарий
+кластера — `Obx_devAnts.Cluster`. Общее прежнего `ObxAntsNode` для `Actor_devStressNode` — в `Actor_devStressNet`
+(удалить со старым). Остаётся старым: `Obx_devCluster` (ObxCluster на ActorCore).
+
 **Скрипты:** `tools/stress-actors.sh`, `test-cluster.sh`, `test-ants.sh`, `test-ants-gui.sh` (на новое), `stress-vgrain.sh`,
 `stress-v.sh`, `stress-vjournal.sh`, `stress-vants.sh`, `vgrain-crash.sh`, `test-vcluster.sh`, `test-vants-net.sh`,
 `test-life-net.sh`, `stress-dense.sh`, `test32.sh` (списки модулей) — сверить, убрать ссылки на старое.
