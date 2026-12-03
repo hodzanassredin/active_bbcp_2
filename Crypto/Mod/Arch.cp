@@ -8,7 +8,7 @@ MODULE CryptoArch;
 	   собирается из двух частичных произведений 32 x 16 (< 2^48) — их FPU
 	   считает точно. Модули Crypto зовут только эти имена и не знают цели. *)
 
-	IMPORT SYSTEM;
+	IMPORT SYSTEM, MontAsm := CryptoMontAsm;
 
 	TYPE
 		(* Младшая половина — индекс 0 (x86, little-endian). *)
@@ -48,6 +48,13 @@ MODULE CryptoArch;
 		t[0..2n] := a*b + u*p, где u подобраны так, что t[0..n-1] = 0;
 		результат a*b/R — в t[n..2n] (t[2n] — 0 или 1). n0 = -p^(-1) mod 2^32. *)
 	PROCEDURE MontCore* (n, n0: INTEGER; IN a, b, p: ARRAY OF INTEGER; VAR t: ARRAY OF INTEGER);
+	(** Ядро умножения Монтгомери (разряды по 32 бита, беззнаковые): t[0..2n] := a*b + u*p, t[0..n-1] = 0,
+		результат a*b/R — в t[n..2n]; n0 = -p^(-1) mod 2^32. Машинный код (CryptoMontAsm), образец — MontCorePas. *)
+	BEGIN
+		MontAsm.Core(n, n0, a, b, p, t)
+	END MontCore;
+
+	PROCEDURE MontCorePas* (n, n0: INTEGER; IN a, b, p: ARRAY OF INTEGER; VAR t: ARRAY OF INTEGER);
 		VAR i, j, k, u, carry, s: INTEGER;
 	BEGIN
 		FOR i := 0 TO 2 * n DO t[i] := 0 END;
@@ -73,6 +80,6 @@ MODULE CryptoArch;
 				INC(k)
 			END
 		END
-	END MontCore;
+	END MontCorePas;
 
 END CryptoArch.
