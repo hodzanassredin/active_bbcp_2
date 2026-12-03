@@ -40,15 +40,16 @@ MODULE Crypto_devTlsMem;
 	END Done;
 
 	PROCEDURE Setup*;
-		VAR cert, key, ns: ARRAY 256 OF CHAR; ok: BOOLEAN; res: INTEGER;
+		VAR cert, key, ns, pq: ARRAY 256 OF CHAR; ok: BOOLEAN; res: INTEGER;
 	BEGIN
-		Env("TLS_CERT", cert); Env("TLS_KEY", key); Env("TLS_N", ns);
+		Env("TLS_CERT", cert); Env("TLS_KEY", key); Env("TLS_N", ns); Env("TLS_PQ", pq);
 		Strings.StringToInt(ns, n, res); IF (res # 0) OR (n < 1) THEN n := 200 END;
 		sctx := CryptoTLS.NewContext();
 		ok := sctx.LoadCertificateFile(cert);
 		IF ~sctx.LoadPrivateKeyFile(key) THEN ok := sctx.LoadEcPrivateKeyFile(key) END;
 		cctx := CryptoTLS.NewContext();
 		ok := cctx.AddTrustedFile(cert);
+		IF pq = "0" THEN sctx.SetPqHybrid(FALSE); cctx.SetPqHybrid(FALSE) END;	(* TLS_PQ=0 — без гибрида X25519MLKEM768 *)
 		NEW(srvs, n); NEW(clis, n);
 		Kernel.Collect; Kernel.Collect; Kernel.Collect;
 		Done("setup")

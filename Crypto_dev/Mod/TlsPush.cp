@@ -80,26 +80,57 @@ MODULE Crypto_devTlsPush;
 		RETURN i = big
 	END Send;
 
-	PROCEDURE TestTrimmedSession*;
-		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; ok: BOOLEAN;
-			ss, sg, cs, cg: INTEGER;
+	PROCEDURE Session (serverPq, clientPq: BOOLEAN; OUT s, c: CryptoTLSPush.Session);
+		VAR sctx, cctx: CryptoTLS.Context; ok: BOOLEAN;
 	BEGIN
 		Pems;
-		sctx := CryptoTLS.NewContext();
+		sctx := CryptoTLS.NewContext(); sctx.SetPqHybrid(serverPq);
 		UnitAssert.True(sctx.LoadCertificatePem(cert), "сертификат сервера");
 		IF ~sctx.LoadPrivateKeyPem(key) THEN ok := sctx.LoadEcPrivateKeyPem(key) END;
-		cctx := CryptoTLS.NewContext();
+		cctx := CryptoTLS.NewContext(); cctx.SetPqHybrid(clientPq);
 		UnitAssert.True(cctx.AddTrustedPem(cert), "корень клиента");
 		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
 		Settle(s, c);
-		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено")
+	END Session;
+
+	PROCEDURE Group (serverPq, clientPq: BOOLEAN; want: INTEGER; IN what: ARRAY OF CHAR);
+		VAR s, c: CryptoTLSPush.Session; ss, sg, cs, cg: INTEGER;
+	BEGIN
+		Session(serverPq, clientPq, s, c);
 		s.Negotiated(ss, sg); c.Negotiated(cs, cg);
-		UnitAssert.True((ss # 0) & (ss = cs), "набор шифров согласован и известен обеим сторонам");
-		UnitAssert.True((sg # 0) & (sg = cg), "группа согласована и известна обеим сторонам");
+		UnitAssert.True((ss # 0) & (ss = cs), what + ": набор шифров согласован и известен обеим сторонам");
+		UnitAssert.EqualInt(want, sg, what + ": группа на сервере");
+		UnitAssert.EqualInt(want, cg, what + ": группа на клиенте");
+		UnitAssert.True(Send(c, s, 3), what + ": клиент -> сервер, несколько записей");
+		UnitAssert.True(Send(s, c, 5), what + ": сервер -> клиент, несколько записей")
+	END Group;
+
+	PROCEDURE TestHybridDefault*;
+		(* по умолчанию обе стороны выбирают X25519MLKEM768 (0x11EC = 4588) *)
+	BEGIN
+		Group(TRUE, TRUE, 4588, "гибрид по умолчанию")
+	END TestHybridDefault;
+
+	PROCEDURE TestHybridFallback*;
+		(* одна из сторон гибрида не знает или он выключен: X25519 без повторного ClientHello и без отказа *)
+	BEGIN
+		Group(FALSE, TRUE, 29, "клиент с гибридом, сервер без");
+		Group(TRUE, FALSE, 29, "клиент без гибрида, сервер с ним");
+		Group(FALSE, FALSE, 29, "оба без гибрида")
+	END TestHybridFallback;
+
+	PROCEDURE TestTrimmedSession*;
+		VAR s, c: CryptoTLSPush.Session; ss, sg, cs, cg: INTEGER;
+	BEGIN
+		Session(TRUE, TRUE, s, c);
+		s.Negotiated(ss, sg); c.Negotiated(cs, cg);
+		UnitAssert.True((ss # 0) & (sg # 0), "итоги согласования известны после рукопожатия");
 		UnitAssert.True(Send(c, s, 3), "клиент -> сервер: несколько записей");
 		UnitAssert.True(Send(s, c, 5), "сервер -> клиент: несколько записей");
 		UnitAssert.True(Send(c, s, 9), "клиент -> сервер, вторая серия");
 		s.Negotiated(ss, sg);
 		UnitAssert.True((ss = cs) & (sg = cg), "итоги согласования те же после обмена")
 	END TestTrimmedSession;
+
 END Crypto_devTlsPush.
