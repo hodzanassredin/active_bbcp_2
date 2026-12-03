@@ -620,3 +620,10 @@
 - X25519/FieldElement: сам код умножения уже без ветвлений по секрету (прямолинейная арифметика, CSwap по маске); ветвление было в `AgreementChecked` (проверка нулевого общего секрета по байтам) — заменено накоплением ИЛИ. `tools/ct-scan.py` (в `test-kernel-variants.sh`) ищет в FieldElement и X25519 ветвления и индексы массивов не от переменных FOR; тест `TestTimingIndependence` (ключи с одним и многими единичными битами, допуск 25 %), `TestAgreementChecked` (точка малого порядка отвергается). Рукопожатие до/после: 7,4 / 7,4 мс.
 - Память TLS-соединения: 3,1 -> 1,8 КБ на соединение (5000 открытых, RSS; запрос p50 28 -> 23 мкс). `TrimHandshake` отпускает параметры безопасности, ожидающие состояния записи, группу ECDHE, а при TLS 1.3 — текущие состояния записи TLS 1.2, хеши транскрипта и сессию с таймером; `CryptoGcm.GcmMode.SetKey`/`Nonce` — ключ один раз на AEAD, на AES-NI шифр отпускается (блок счётчика для неполного хвоста — гаммой AES-NI), заодно из каждой записи ушёл пересчёт H. `Session.Negotiated` в `CryptoTLSPush`. Тесты `Crypto_devTlsPush`, `Crypto_devGcm.TestSetKeyNonce`; инструмент `Crypto_devHeapHist.Show` (гистограмма кучи по типам).
 - Цель ~1 КБ не достигнута (запись `Connection` 608 Б, два AEAD около 1,1 КБ, потоки и транспорт около 0,4 КБ): нужна смена устройства, см. docs/web-bench.md.
+
+## Постквантовый блок, пункт 1: ML-KEM и гибрид X25519MLKEM768 (03.12.2026, ветка web, ADR 0080)
+
+- `CryptoMLKEM` (Crypto/Mod/MLKEM.cp): ML-KEM-512/768/1024 в постоянном времени, векторы NIST ACVP (KeyGen, Encaps, Decaps с неявным отказом, проверки ключей) — `Crypto_devMLKEM`, данные `Crypto_devMLKEMData` (Crypto_dev/Vectors/make-mlkem.py). `tools/ct-scan.py` просматривает и MLKEM.
+- Гибрид X25519MLKEM768 (0x11EC) в key_share TLS 1.3, клиент и сервер, по умолчанию; `Context.SetPqHybrid(FALSE)` — без него. Клиент шлёт две доли (гибрид и X25519). Проверено с OpenSSL 3.5.4 (s_client, s_server) в обе стороны. Рукопожатие +2,6 мс (три операции ML-KEM-768 по 0,65–0,75 мс).
+- Дальше: пункт 2 (инвентарь алгоритмов и пометки «не CNSA»), 3 (режим CNSA), 4 (ML-DSA), 5 (SLH-DSA, LMS/XMSS).
+

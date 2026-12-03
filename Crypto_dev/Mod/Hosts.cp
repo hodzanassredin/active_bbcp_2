@@ -50,6 +50,7 @@ MODULE Crypto_devHosts;
 			CryptoTLS.GroupX25519 : name := "x25519"
 		|       CryptoTLS.GroupSecp256r1 : name := "secp256r1"
 		|       CryptoTLS.GroupSecp384r1 : name := "secp384r1"
+		|       CryptoTLS.GroupX25519MLKEM768 : name := "X25519MLKEM768"
 		ELSE
 			name := "none"
 		END
