@@ -32,6 +32,7 @@ MODULE Obx_devTrafficGui;
 		IF (t0 # 0) & (now - t0 >= windowMs) & (ObxTrafficView.Steps() >= needSteps) THEN
 			fps := (ObxTrafficView.frames - frames0) * 10000 DIV SHORT(now - t0);
 			Say("steps", ObxTrafficView.Steps()); Say("frames", ObxTrafficView.frames);
+			Say("threads", ObxTrafficView.Threads());
 			Say("fps_x10", fps);
 			Dialog.Call("ObxTrafficView.Stop", "", res);
 			IF fps < minFpsX10 THEN Console.WriteStr("ObxTrafficGui: ok=0 slow")

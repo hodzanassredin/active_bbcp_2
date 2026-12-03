@@ -101,6 +101,7 @@ MODULE ObxTraffic;
 		cPlan: Ints;	(* шаг на нитях с параллельным планом: итог плана машины в DriveA — 0 не нужен, 1 новый маршрут, 2 пути нет (конец маршрута), 3 доехала *)
 		parPlans: BOOLEAN;	(* план маршрутов — в параллельной половине шага, по стоимостям на начало шага (SetParPlans) *)
 		rctx: POINTER TO ARRAY OF Map.RouteCtx;	(* рабочие массивы A* по нитям *)
+		settlePend: BOOLEAN;	(* заказан шаг на нитях, SettleStep ещё не звали *)
 		parSteps: BOOLEAN;	(* шаг на нитях: машины считают только свою половину, остальное — SettleStep по возрастанию номера *)
 		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
 		eMeso-, mesoN-, mesoCap, lastOut, nextExit, eFlip: Ints;	(** участок: 1 — мезо; машин в очереди; вместимость; запланированный выход; наименьший такт следующего выхода *)
@@ -1112,7 +1113,8 @@ MODULE ObxTraffic;
 				v.what := cPend[i]; cPend[i] := 0;
 				ok := ActorV.With(carRef[i], v); ASSERT(ok, 105)
 			END
-		END
+		END;
+		settlePend := FALSE
 	END SettleStep;
 
 	PROCEDURE StartThreads* (n: INTEGER): BOOLEAN;
@@ -1146,6 +1148,7 @@ MODULE ObxTraffic;
 		VAR t: Tick; ok: BOOLEAN;
 	BEGIN
 		ASSERT(parSteps, 20);
+		settlePend := TRUE;
 		t.n := tick + 1; ok := ActorV.Tell(clock, t); ASSERT(ok, 100)
 	END LaunchPar;
 
@@ -1159,9 +1162,11 @@ MODULE ObxTraffic;
 	END StepPar;
 
 	PROCEDURE Launch*;
-	(** Заказать один шаг мира (асинхронно; считают акторы в исполнителе ActorV). *)
+	(** Заказать один шаг мира (асинхронно; считают акторы в исполнителе ActorV). На нитях (StartThreads) — LaunchPar:
+		закончен, когда Idle() = TRUE (он же делает SettleStep). *)
 		VAR t: Tick; ok: BOOLEAN;
 	BEGIN
+		IF parSteps THEN LaunchPar; RETURN END;
 		t.n := tick + 1; ok := ActorV.Tell(clock, t); ASSERT(ok, 100)
 	END Launch;
 
@@ -1175,8 +1180,14 @@ MODULE ObxTraffic;
 	END Order;
 
 	PROCEDURE Idle* (): BOOLEAN;
-	(** Мир затих: ни одного письма в пути. *)
+	(** Мир затих: ни одного письма в пути. На нитях: тишина (ActorV.Quiesce) и доделанная вторая половина шага
+		(SettleStep) — зовётся с главной нити, например из действия окна (ActorV.Poll). *)
 	BEGIN
+		IF parSteps THEN
+			IF ~ActorV.Quiesce(0) THEN RETURN FALSE END;
+			IF settlePend THEN SettleStep END;
+			RETURN TRUE
+		END;
 		RETURN ActorV.Ready() = 0
 	END Idle;
 
@@ -1184,6 +1195,7 @@ MODULE ObxTraffic;
 	(** Один шаг блокирующе (тесты и замеры; не из обработчика ActorV). *)
 		VAR n: INTEGER;
 	BEGIN
+		IF parSteps THEN StepPar; RETURN END;
 		Launch; n := ActorV.Run(-1)
 	END Step;
 

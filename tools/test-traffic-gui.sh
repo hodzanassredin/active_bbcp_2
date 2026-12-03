@@ -1,7 +1,7 @@
 #!/bin/sh
 # Окно «Машины на дорогах» ObxTrafficView в живом BlackBox без экрана пользователя.
 #
-#   tools/test-traffic-gui.sh
+#   tools/test-traffic-gui.sh                  # THREADS=4 [PLANS=1] — мир на рабочих нитях ActorV (ADR 0079)
 #
 # BlackBox идёт на gtk4-broadwayd; команда Obx_devTrafficGui.Run (хук
 # --BB_RUN) запускает ObxTrafficView.Start и ждёт, пока окно нарисует кадры
@@ -37,7 +37,7 @@ if [ "${1:-}" = --inner ]; then
 	(
 		cd "$INSTALL" &&
 		env -u DISPLAY XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Obx_devTrafficGui.Run" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-3000}"
+			LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Obx_devTrafficGui.Run" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-3000}" --THREADS="${THREADS:-0}" --PLANS="${PLANS:-0}"
 	) >"$work/out" 2>&1
 	rc=$?
 	kill "$dpid" 2>/dev/null

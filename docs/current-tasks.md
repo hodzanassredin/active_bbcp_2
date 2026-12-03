@@ -601,6 +601,7 @@
 - HTTPS abb-1 (один прогон): plaintext-256 495 тыс., plaintext-1024 429 тыс., json-64 69 тыс., json-256 56 тыс. req/s; рукопожатие 56 -> 22 мс; простаивающее TLS 2,4 КБ.
 - Хвосты (пятое вливание): ModAdd/ModSub во вставку, X25519/FieldElement без AosCompat-64, ModExp RSA на фиксированных массивах в постоянном времени, сжатие Connection к ~1 КБ, замеры HTTPS медианой трёх.
 
+- 03.12: окно трафика на нитях (ветка `mtexec`, ADR 0079, раздел «Трафик на нитях», окно): `ObxTrafficView --THREADS n [--PLANS 1]` — мир на рабочих нитях, окно опрашивает главный цикл (`ActorV.Poll`/`PollEnd`, `Services.DoLater` и `Loop.quantum` = 1, ADR 0069); `ObxTraffic.Idle` на нитях = `Quiesce(0)` + `SettleStep`, `Launch` = `LaunchPar`, `Step` = `StepPar`; `Stop` возвращает последовательный режим. `SetParPlans` по умолчанию выключен (вопрос владельцу: включать ли по умолчанию, хеш мира тогда не золотой). `THREADS=4 [PLANS=1] tools/test-traffic-gui.sh` ok=1 (threads=4, 53-57 кадров/с); 3D-окно `Gl3dTrafficGui` остаётся последовательным. Прогоны: test.sh active 129/129 (Comm_devFixes раз упал «cannot listen» — порт, одиночный прогон зелёный), std 45/45, test32 active 110/110, std 39/39, variants 0.
 ## Пятое вливание в main-obx (03.12.2026, ветка web)
 
 - Починены списки tests.txt Crypto_dev* (1bff358f): полное замыкание импортов; X509/TLS13/PRF/X509Modern — ещё и хеши, которые модуль грузит по имени (CryptoSHA1/256/384/512, CryptoMD5).
