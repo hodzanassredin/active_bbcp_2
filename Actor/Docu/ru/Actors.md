@@ -3252,3 +3252,46 @@ END Handle;
   отсекает повтор по `(key, end)`.
 
 Проверки: `Actor_devVWindow` (тесты, порчи `VWIN_MUT`), `Actor_devVWindow.Bench` (measurements §31.5).
+
+## 20. Отладчик акторов (опытное)
+
+Модули `ActorVDebug` (данные) и `ActorVDebugView` (окна и команды) — **ОПЫТНЫЕ, интерфейс ждёт одобрения владельца**
+(ADR 0081). Работают с ядром `active`. Отладчик ничего не стоит, пока выключен: в `ActorV` одна процедурная
+переменная, на каждой точке — сравнение с `NIL`.
+
+### 20.1. Включение и команды
+
+```
+ActorVDebugView.TraceOn            включить трассу писем (кольцо 65 536 событий, 64 байта каждое, один mmap)
+ActorVDebugView.TraceOff           выключить (кольцо остаётся читаемым; освободить — ActorVDebug.Free)
+ActorVDebugView.Actors             живые акторы: вид, ключ, состояние, длина ящика, нить; самые нагруженные
+ActorVDebugView.LettersTop         последние письма самого загруженного актора
+ActorVDebugView.Letters('вид:ячейка:поколение')   письма указанного актора (ссылки из отчёта «Акторы»)
+ActorVDebugView.Dead               мёртвая почта (кому, от кого, тип, причина)
+ActorVDebugView.Traps              трапы под надзором: актор, номер, стек со ссылками в исходник
+ActorVDebugView.Graph              граф «кто кому пишет» за окно кольца: рёбра по видам, число писем
+ActorVDebugView.Stuck              зависшие: первый вызов снимает срез, второй (через секунды) сверяет
+ActorVDebugView.ActorsLog … StuckLog   те же отчёты в консоль (LettersTopLog тоже)
+```
+
+Команды открывают отчёт в окне (`Views.OpenAux`); ссылки в нём — на письма актора и на исходник процедуры кадра
+(`DevReferences`). Из программы: `ActorVDebug.Enable(capacity)` -> `Letters`, `DeadList`, `GetTrap`, `Scan`, `Graph`,
+`Sample`/`Stuck`; тексты — `ActorVDebugView.WriteActors/WriteLetters/WriteDead/WriteTraps/WriteGraph/WriteStuck`
+над `TextMappers.Formatter` (их же зовут тесты).
+
+Состояния в отчёте «Акторы» — флаги `ActorV.Info`: идёт, готов, останавливается, ждёт детей, пауза после отказа,
+письмо на пути, в очереди нити.
+
+### 20.2. Что отладчик не делает
+
+- Трап на **рабочей нити** (ADR 0079): стек у общих `Kernel.pc/fp`, глубина кадров ограничена; трап и актор
+  записаны, стек — сколько удалось снять. Полный стек — под gdb (`docs/debugging-gdb.md`).
+- **Длина ящика** в режиме нитей не считает письма, которые ещё не приняты ящиком (флаг «письмо на пути»).
+- «Переход к стеку» — след кадров со ссылками; окно `DevDebug` с переменными открывает сам `DevDebug` в обработчике
+  трапа.
+- Трасса стирает старое: «граф» и «письма» — за окно кольца; число потерянных события печатается.
+
+### 20.3. Проверки
+
+`Actor_devVDebug` (17 тестов; порчи `VDBG_MUT=0..10`: `tools/vdebug-mut.sh`), GUI-сценарий
+`tools/test-gui.sh Actor_devVDebugGui`. Под gdb — `tools/gdb/bb.py` и `docs/debugging-gdb.md`.
