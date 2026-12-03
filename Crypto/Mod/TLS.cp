@@ -3,7 +3,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	05.2014 -- Timothée Martiel -- Implemented TLS client connection.
 *)
 
-	IMPORT SYSTEM, IP := CryptoAosIP, TCP := CryptoAosTCP, Streams := CryptoAosStreams, Files := CryptoAosFileStreams, StdLog, Kernel, BIT:= CryptoAosBIT, Dates:= CryptoAosDates, Strings := CryptoAosStrings, Ciphers := CryptoCiphers, HMAC := CryptoHMAC, Rng := CryptoFortunaRng, CryptoHashes, CryptoMD5, CryptoSHA1, CryptoRSA, AosBigNumbers := CryptoAosBigNumbers, PKCS1 := CryptoPKCS1, X509 := CryptoX509, AO := CryptoAosCompat, Pipes := CryptoAosPipes, Services, X25519 := CryptoX25519, Gcm := CryptoGcm, U := CryptoUtils, SysFiles := Files,
+	IMPORT SYSTEM, Cnsa := CryptoCnsa, IP := CryptoAosIP, TCP := CryptoAosTCP, Streams := CryptoAosStreams, Files := CryptoAosFileStreams, StdLog, Kernel, BIT:= CryptoAosBIT, Dates:= CryptoAosDates, Strings := CryptoAosStrings, Ciphers := CryptoCiphers, HMAC := CryptoHMAC, Rng := CryptoFortunaRng, CryptoHashes, CryptoMD5, CryptoSHA1, CryptoRSA, AosBigNumbers := CryptoAosBigNumbers, PKCS1 := CryptoPKCS1, X509 := CryptoX509, AO := CryptoAosCompat, Pipes := CryptoAosPipes, Services, X25519 := CryptoX25519, Gcm := CryptoGcm, U := CryptoUtils, SysFiles := Files,
 		EC := CryptoEC, ECDSA := CryptoECDSA, PSS := CryptoPSS, Ed25519 := CryptoEd25519, ChaCha20 := CryptoChaCha20,
 		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM;
 
@@ -389,7 +389,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			(* TLS 1.3 (RFC 8446): ключевое расписание HKDF, эпохи
 			   ключей записи и выбор второй стороны. *)
 			tls13, clientOffered13, hrrSeen, clientRandomSet : BOOLEAN;
-			doneSuite, doneGroup : AO.SIGNED32;	(* набор и группа, согласованные рукопожатием (после TrimHandshake объекты отпущены) *)
+			doneSuite, doneGroup, doneScheme : AO.SIGNED32;	(* набор и группа, согласованные рукопожатием (после TrimHandshake объекты отпущены) *)
 			hash13 : ARRAY 32 OF SHORTCHAR;
 			readAEAD, writeAEAD, appReadAEAD, appWriteAEAD : RecordAEAD13;
 			readSeq, writeSeq : DoubleLong;
@@ -2819,8 +2819,65 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) NegotiatedScheme* (): AO.SIGNED32, NEW;
 	BEGIN
-		RETURN SELF.hs.negotiatedSigScheme
+		IF SELF.hs # NIL THEN RETURN SELF.hs.negotiatedSigScheme END;
+		RETURN SELF.doneScheme
 	END NegotiatedScheme;
+
+	PROCEDURE (SELF: Connection) CnsaReasons* (): SET, NEW;
+	(** Что в согласованном соединении не из списка CNSA: биты CryptoCnsa.ReasonVersion/Suite/Group/Scheme/Cert.
+		Пусто — соединение CNSA. Пока рукопожатие идёт, оценка предварительная. *)
+		VAR r: SET; v: AO.SIGNED32; cert: X509.Certificate;
+	BEGIN
+		r := {};
+		IF SELF.tls13 THEN v := Cnsa.Tls13 ELSE v := SELF.NegotiatedVersion() END;
+		IF ~Cnsa.VersionOk(v) THEN INCL(r, Cnsa.ReasonVersion) END;
+		IF ~Cnsa.SuiteOk(SELF.NegotiatedSuite()) THEN INCL(r, Cnsa.ReasonSuite) END;
+		IF ~Cnsa.GroupOk(SELF.NegotiatedGroup()) THEN INCL(r, Cnsa.ReasonGroup) END;
+		IF ~Cnsa.SchemeOk(SELF.NegotiatedScheme()) THEN INCL(r, Cnsa.ReasonScheme) END;
+		IF SELF.client THEN cert := SELF.serverCert
+		ELSIF SELF.context # NIL THEN cert := SELF.context.certChain
+		ELSE cert := NIL
+		END;
+		IF cert # NIL THEN
+			IF cert.keyType = X509.KeyRsa THEN
+				IF (cert.publicKey = NIL) OR ~Cnsa.RsaBitsOk(SHORT(cert.publicKey.modulus.BitSize())) THEN
+					INCL(r, Cnsa.ReasonCert)
+				END
+			ELSIF cert.keyType = X509.KeyEc THEN
+				IF (cert.ecCurve = NIL) OR ~Cnsa.CurveBitsOk(cert.ecCurve.nbits) THEN INCL(r, Cnsa.ReasonCert) END
+			ELSE
+				INCL(r, Cnsa.ReasonCert)
+			END
+		END;
+		RETURN r
+	END CnsaReasons;
+
+	PROCEDURE (SELF: Connection) NegotiatedCnsa* (): BOOLEAN, NEW;
+	(** TRUE, если версия, набор шифров, группа, схема подписи и ключ сертификата — все из списка CNSA. *)
+	BEGIN
+		RETURN SELF.CnsaReasons() = {}
+	END NegotiatedCnsa;
+
+	PROCEDURE (SELF: Connection) NonCnsaReasons* (OUT s: ARRAY OF SHORTCHAR), NEW;
+	(** Причины «не CNSA» словами; пусто для соединения CNSA. *)
+	BEGIN
+		Cnsa.ReasonText(SELF.CnsaReasons(), s)
+	END NonCnsaReasons;
+
+	PROCEDURE (SELF: Connection) NoteCnsa* , NEW;
+	(** Предупреждения CryptoCnsa о согласованном не-CNSA: по одной строке на значение за процесс. *)
+		VAR r: SET;
+	BEGIN
+		r := SELF.CnsaReasons();
+		IF r = {} THEN RETURN END;
+		IF Cnsa.ReasonVersion IN r THEN
+			IF SELF.tls13 THEN Cnsa.NoteNum("TLS version", 772) ELSE Cnsa.NoteNum("TLS version", SELF.NegotiatedVersion()) END
+		END;
+		IF Cnsa.ReasonSuite IN r THEN Cnsa.NoteNum("TLS cipher suite", SELF.NegotiatedSuite()) END;
+		IF Cnsa.ReasonGroup IN r THEN Cnsa.NoteNum("TLS key exchange group", SELF.NegotiatedGroup()) END;
+		IF Cnsa.ReasonScheme IN r THEN Cnsa.NoteNum("TLS signature scheme", SELF.NegotiatedScheme()) END;
+		IF Cnsa.ReasonCert IN r THEN Cnsa.Note("TLS certificate key") END
+	END NoteCnsa;
 
 
 	PROCEDURE (SELF: Connection) SetConnection* (c : TCP.Connection), NEW;
@@ -6230,6 +6287,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(** После рукопожатия: отпустить то, что нужно только ему (запись транскрипта — килобайты на соединение). *)
 	BEGIN
 		SELF.transcript := NIL; SELF.transcriptLen := 0; SELF.transcriptCap := 0;
+		SELF.NoteCnsa();
+		IF SELF.hs # NIL THEN SELF.doneScheme := SELF.hs.negotiatedSigScheme END;
 		SELF.hs := NIL;
 		(* Итоги согласования для NegotiatedSuite/NegotiatedGroup — до того, как объекты отпущены. *)
 		IF SELF.pendingSecurityParameters # NIL THEN SELF.doneSuite := SELF.pendingSecurityParameters.cipherSuite END;
