@@ -631,3 +631,8 @@
 
 - 6684d30b (пункт 1) влит в main-obx и web. Инвентарь — Crypto/Docu/Algorithms.md; `CryptoCnsa` (Note, Count, Distinct, WarnHook, SetStrict, проверки списка CNSA); хуки в NewHash, NewCipher, AES.InitKey, EC.P256, X25519, Ed25519.Verify, DiffieHellman.Init, RSA Sign/Verify; `Connection.CnsaReasons/NegotiatedCnsa/NonCnsaReasons`, `Session.Cnsa/NonCnsaReasons`; предупреждения по окончании рукопожатия. Старое не отключено. Тесты `Crypto_devCnsa`, `Crypto_devTlsPush.TestCnsaFlag`; замыкания в tools/tests.txt обновлены (все модули, тянущие Hashes/Ciphers/EC/X25519/Ed25519/DiffieHellman/RSA).
 - Дальше: пункт 3 (режим CNSA, ADR 0082).
+
+## Постквантовый блок, пункт 3: режим CNSA (03.12.2026, ветка web, ADR 0082)
+
+- `Context.SetCnsa(TRUE)`: TLS 1.3, `TLS_AES_256_GCM_SHA384`, группы SecP384r1MLKEM1024 (0x11ED) и MLKEM1024 (0x0202), подписи ECDSA P-384 и RSA-PSS SHA-384 от 3072 бит; чужое отвергается с обеих сторон. Новая группа `KemGroup` в CryptoTLS; порядок «P-384 первой» сверен с openssl 3.5.4. Попутно `Connection.Init` не порождает ключ X25519 на каждое соединение. Тесты `Crypto_devTlsPush.TestCnsa*`, `tools/test-crypto-cnsa.sh` (openssl 3.5, иначе SKIP). Крупные доли: ClientHello 1665+ байт.
+- Дальше: пункт 4 (ML-DSA).

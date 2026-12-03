@@ -180,7 +180,7 @@ MODULE CryptoAES;
 	PROCEDURE (SELF: Cipher) InitKey* (IN src : ARRAY OF SHORTCHAR; keybits : AO.SIZE);
 
 	BEGIN
-		IF keybits # 256 THEN Cnsa.NoteNum("AES key bits", SHORT(keybits)) END;
+		IF (keybits = 128) OR (keybits = 192) THEN Cnsa.NoteNum("AES key bits", SHORT(keybits)) END;
 		SELF.InitKey^(src, keybits);
 		IF keybits = 128 THEN
 			SELF.rounds := SELF.Init128(src)

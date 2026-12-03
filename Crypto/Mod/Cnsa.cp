@@ -15,7 +15,6 @@ MODULE CryptoCnsa;
 		ReasonVersion* = 0; ReasonSuite* = 1; ReasonGroup* = 2; ReasonScheme* = 3; ReasonCert* = 4;
 		Tls13* = 304H;
 		SuiteAes256* = 1302H;
-		GroupP384* = 24;
 		GroupP384MlKem1024* = 4589;	(* 0x11ED SecP384r1MLKEM1024 *)
 		GroupMlKem1024* = 514;	(* 0x0202 MLKEM1024 *)
 		SigEcdsaP384* = 503H;
@@ -114,7 +113,7 @@ MODULE CryptoCnsa;
 	BEGIN RETURN id = SuiteAes256 END SuiteOk;
 
 	PROCEDURE GroupOk* (id: INTEGER): BOOLEAN;
-	BEGIN RETURN (id = GroupP384) OR (id = GroupP384MlKem1024) OR (id = GroupMlKem1024) END GroupOk;
+	BEGIN RETURN (id = GroupP384MlKem1024) OR (id = GroupMlKem1024) END GroupOk;
 
 	PROCEDURE SchemeOk* (id: INTEGER): BOOLEAN;
 	BEGIN RETURN (id = SigEcdsaP384) OR (id = SigRsaPkcs1Sha384) OR (id = SigRsaPssSha384) END SchemeOk;
