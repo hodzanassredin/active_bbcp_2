@@ -607,7 +607,7 @@ StdLog, AO := CryptoAosCompat, SYSTEM, OsRandom := CryptoOsRandom;
 				AO.UINC32(r[0])
 			END;
 			IF overflow OR ge(r, b) THEN
-				borrow := AO.ULeq32(r[0], b[0]);
+				borrow := AO.ULss32(r[0], b[0]);
 				r[0] := AO.USub32(r[0], b[0]);
 				r[1] := AO.USub32(r[1], b[1]);
 				IF borrow THEN
@@ -813,47 +813,35 @@ StdLog, AO := CryptoAosCompat, SYSTEM, OsRandom := CryptoOsRandom;
 
 
 	PROCEDURE mul (a, b : digits; VAR c : digits; al, bl : AO.SIZE; VAR cl : AO.SIZE);
+		(* Произведение по строкам: a[j]*b[i] + p[i+j] + перенос не превышает 2^64-1, поэтому перенос в следующий разряд —
+		   старшая половина этой суммы. Прежний вариант вёл перенос сложения отдельно в 32 битах (при 0xFFFFFFFF в
+		   mulc прибавление единицы обнуляло его); на наших векторах это не проявилось, но вариант проще и без такого
+		   предела. *)
 		VAR
-			prod, sum, tmp, mulc: BNdigit;
-			addc: BOOLEAN;
-			i, j, pl: AO.SIZE;
+			mulc: BNdigit;
+			i, j: AO.SIZE;
 			p: digits;
 			tmp64: AO.UNSIGNED64;
 	BEGIN
-		pl := 0;
 		NEW(p, al + bl + 2);
 		FOR i := 0 TO al + bl + 1 DO
 			p[i] := AO.TOUNSIGNED32(0)
 		END;
 		FOR i := 0 TO bl - 1 DO
 			mulc := AO.TOUNSIGNED32(0);
-			addc := FALSE;
-			pl := i;
 			FOR j := 0 TO al - 1 DO
-				tmp := p[pl];
-				tmp64 := AO.UAdd64(AO.UMul64(AO.LONG32(a[j]), AO.LONG32(b[i])), AO.LONG32(mulc));
-				prod := AO.SHORT64(AO.UMod64(tmp64, AO.TOUNSIGNED64(100000000L)));
-				mulc := AO.SHORT64(AO.UDiv64(tmp64, AO.TOUNSIGNED64(100000000L)));
-				sum := (AO.UAdd32(prod, tmp));
-				IF addc THEN
-					AO.UINC32(sum);
-					addc := AO.ULeq32(Invert(prod), tmp)
-				ELSE
-					addc := AO.ULss32(sum, tmp)
-				END;
-				p[pl] := sum;
-				INC(pl)
+				tmp64 := AO.UAdd64(AO.UAdd64(AO.UMul64(AO.LONG32(a[j]), AO.LONG32(b[i])), AO.LONG32(p[i + j])), AO.LONG32(mulc));
+				p[i + j] := AO.SHORT64(AO.UMod64(tmp64, AO.TOUNSIGNED64(100000000L)));
+				mulc := AO.SHORT64(AO.UDiv64(tmp64, AO.TOUNSIGNED64(100000000L)))
 			END;
-			IF addc OR (AO.UNeq32(mulc, AO.TOUNSIGNED32(0))) THEN
-				IF addc THEN
-					AO.UINC32(mulc)
-				END;
-				p[pl] := mulc;
-				INC(pl)
-			END
+			p[i + al] := mulc
 		END;
 		c := p;
-		cl := pl;
+		IF (al = 0) OR (bl = 0) THEN
+			cl := 0
+		ELSE
+			cl := al + bl
+		END;
 		fixlen(c, cl)
 	END mul;
 
@@ -959,9 +947,16 @@ StdLog, AO := CryptoAosCompat, SYSTEM, OsRandom := CryptoOsRandom;
 	END Convert;
 
 	PROCEDURE (SELF: Montgomery) Reduce (VAR val : BigNumber), NEW;
-
+		VAR i: AO.SIZE;
 	BEGIN
 		Copy(val, SELF.t1);
+		(* t1.d — массив от прошлого умножения: за val.len там остаются старшие разряды прежнего произведения, а Mask
+		   берёт разряды до bits/32 включительно. Без обнуления Reduce зависел от предыдущего вызова (ModExp ошибался
+		   на коротких показателях, например 33-битный модуль, степень 2). *)
+		SELF.t1.adjust(SELF.bits DIV 32 + 1);
+		FOR i := SELF.t1.len TO SELF.bits DIV 32 DO
+			SELF.t1.d[i] := AO.TOUNSIGNED32(0)
+		END;
 		SELF.t1.Mask(SELF.bits - 1);
 		mul(SELF.t1.d, SELF.r.d, SELF.t2.d, SELF.t1.len, SELF.r.len, SELF.t2.len);
 		SELF.t2.Mask(SELF.bits - 1);
@@ -1019,10 +1014,12 @@ StdLog, AO := CryptoAosCompat, SYSTEM, OsRandom := CryptoOsRandom;
 			b.d[i] := AO.TOUNSIGNED32(0)
 		END;
 		nbytes := (bits + 7) DIV 8;
-		IF nbytes > LEN(bytes) THEN
-			nbytes := LEN(bytes)
-		END;
+		(* Больше 16384 бит прежний код молча оставлял старшие разряды нулевыми; теперь это ошибка вызова. *)
+		ASSERT(nbytes <= LEN(bytes), 100);
 		ok := RandomBytesOk(bytes, 0, nbytes);
+		(* NewRand даёт простые числа и закрытые показатели: без энтропии ОС прежний аварийный ГСЧ (LCG от времени)
+		   дал бы предсказуемый ключ, поэтому останов, а не тихая подстановка. *)
+		IF ~ok THEN HALT(104) END;
 		(* Байты читаются как большое-endian число: последний байт —
 		   младший разряд d[0]. *)
 		FOR i := 0 TO nbytes - 1 DO
