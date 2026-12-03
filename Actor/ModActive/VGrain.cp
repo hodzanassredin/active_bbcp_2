@@ -1455,6 +1455,51 @@ MODULE ActorVGrain;
 		RETURN res0
 	END Active;
 
+	PROCEDURE ActiveRefX (IN id: Id; OUT r: ActorV.Ref): BOOLEAN;
+		VAR k: Kind; p: INTEGER;
+	BEGIN
+		ActorV.Clear(r);
+		k := KindOf(id);
+		IF (k = NIL) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
+		EntryRef(k, p, r);
+		RETURN ActorV.Alive(r)
+	END ActiveRefX;
+
+	PROCEDURE ActiveRef* (IN id: Id; OUT r: ActorV.Ref): BOOLEAN;
+	(** Адрес ActorV поднятого актора id (для отладчика ActorVDebug, ADR 0081). Пост: FALSE — не поднят.
+		Под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := ActiveRefX(id, r); ActorV.Unlock;
+		RETURN res0
+	END ActiveRef;
+
+	PROCEDURE IdOfRef* (IN r: ActorV.Ref; OUT id: Id): BOOLEAN;
+	(** Id виртуального актора по адресу ActorV (для отладчика, ADR 0081). Пост: FALSE — ячейка не виртуального
+		актора или актор выгружен. Без замков: в режиме нитей ответ годится как снимок. *)
+		VAR i: INTEGER; k: Kind; sd: Side;
+	BEGIN
+		id.kind := 0; id.pad := 0; id.key := 0;
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF (k.vk # NIL) & (k.vk.id = r.kind) THEN
+				IF r.i DIV chunkCells >= k.nside THEN RETURN FALSE END;
+				sd := SideOf(k, r.i);
+				IF sd.gen # r.gen THEN RETURN FALSE END;
+				id.kind := k.id; id.key := sd.key;
+				RETURN TRUE
+			END
+		END;
+		RETURN FALSE
+	END IdOfRef;
+
+	PROCEDURE ActorKind* (k: Kind): INTEGER;
+	(** Номер вида ActorV (Ref.kind) акторов вида k. Пред: k # NIL — 20. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		RETURN k.vk.id
+	END ActorKind;
+
 	PROCEDURE WithX (IN id: Id; VAR v: ActorV.Visitor): BOOLEAN;
 	(** v.Do получает состояние поднятого актора id без подъёма.
 		Пост: TRUE — Do вызван. *)

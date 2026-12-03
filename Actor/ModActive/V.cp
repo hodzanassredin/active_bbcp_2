@@ -109,6 +109,17 @@ MODULE ActorV;
 		spinN = 400;	(* пустых оборотов нити до сна *)
 		wBytes = 4096;
 
+		(** события отладочного крючка (SetDebugHook, ADR 0081) *)
+		evSend* = 1;	(** письмо положено в ящик: to — адресат, from — отправитель, mtype — тип *)
+		evRecv* = 2;	(** письмо разбирается: to — актор, from — отправитель, mtype — тип *)
+		evDead* = 3;	(** мёртвое письмо: x — причина (deadActor, mailboxFull, lateReply, remoteLost) *)
+		evTrap* = 4;	(** трап в Receive под надзором: to — актор, x — номер трапа *)
+
+		(** биты Info.flags *)
+		iReady* = 0; iRunning* = 1; iStopping* = 2; iWaitKids* = 3; iBackoff* = 4;
+		iPending* = 5;	(** многонитевой: в ящик положено, нить ещё не приняла *)
+		iSched* = 6;	(** многонитевой: актор в очереди готовых или у нити *)
+
 		quantum* = 32;	(** писем одному актору подряд, потом очередь следующего *)
 		sliceMs = 5;	(* порция исполнителя Services за один вход, мс; потом управление главному циклу (GTK, перерисовка) *)
 		sliceBatch = 64;	(* писем между проверками часов внутри порции *)
@@ -158,6 +169,20 @@ MODULE ActorV;
 		State* = ABSTRACT RECORD END;
 
 		Visitor* = ABSTRACT RECORD END;
+
+		(** Крючок наблюдения (SetDebugHook): зовётся на горячем пути, из любой нити исполнителя, без выделений. *)
+		DebugHook* = PROCEDURE (ev: INTEGER; IN to, from: Ref; mtype, x: INTEGER);
+
+		(** Снимок ячейки для отладчика (Peek): читается без замков, в многонитевом режиме поля могут не
+			сходиться между собой. *)
+		Info* = RECORD
+			ref*: Ref;
+			flags*: SET;	(** биты iReady .. iSched *)
+			mailbox*, failures*: INTEGER;	(** писем в ящике (в многонитевом режиме — без непринятых); отказов за жизнь *)
+			head*: INTEGER;	(** номер блока головы ящика: не меняется — актор не берёт писем; -1 — ящик пуст или не принят *)
+			worker*: INTEGER;	(** нить, на которой идёт Receive: 0 .. Workers()-1; -1 — не идёт; -2 — на вызвавшем Run *)
+			parent*: Ref
+		END;
 
 		Addrs = POINTER TO ARRAY OF S.ADDRESS;
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -291,6 +316,8 @@ MODULE ActorV;
 		mu, cv: S.ADDRESS;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
+
+		dbg: DebugHook;	(* отладочный крючок или NIL: на горячем пути одна проверка *)
 
 		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
 		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
@@ -1411,6 +1438,7 @@ MODULE ActorV;
 
 	PROCEDURE Report (mtype, reason: INTEGER; IN to, from: Ref);
 	BEGIN
+		IF dbg # NIL THEN dbg(evDead, to, from, mtype, reason) END;
 		IF par THEN
 			IF dlWatcher.kind # 0 THEN SlowLock; Report0(mtype, reason, to, from); SlowUnlock END
 		ELSE Report0(mtype, reason, to, from)
@@ -1515,6 +1543,7 @@ MODULE ActorV;
 						IF w.bufN = 0 THEN w.bufC := c; w.bufKid := to.kind; w.bufI := to.i; w.bufHead := 0; w.bufTail := n END;
 						SetNext(BlockAdr(n), w.bufHead); w.bufHead := n; INC(w.bufN);
 						INC(w.sent); IF w.sent = cnt30 THEN w.sent := 0 END;
+						IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 						RETURN TRUE
 					END;
 					w.lastC := c
@@ -1523,6 +1552,7 @@ MODULE ActorV;
 				IF capped THEN x := Xadd(S.ADR(c.count), 1) END;
 				WakePar(to.kind, to.i, c);
 				x := Xadd(S.ADR(c.inflight), -1);
+				IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 				RETURN TRUE
 			END;
 			x := Xadd(S.ADR(c.inflight), -1)
@@ -1548,6 +1578,7 @@ MODULE ActorV;
 		n := MakeBlock(no, S.ADR(m), UsedLen(m, types[no]), from, rid);
 		IF n = 0 THEN lastRes := noMemory; INC(refused); RETURN FALSE END;
 		AppendMail(c, n); MakeReady(k, to.i, c);
+		IF dbg # NIL THEN dbg(evSend, to, from, no, 0) END;
 		RETURN TRUE
 	END Send;
 
@@ -2425,6 +2456,7 @@ MODULE ActorV;
 					obj := k.objs[i DIV chunkCells][i MOD chunkCells];
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef, obj) END
 				END;
+				IF dbg # NIL THEN dbg(evRecv, curRef, b.from, b.mtype, 0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
 				INC(k.delivered); INC(runN); INC(q);
@@ -2458,10 +2490,11 @@ MODULE ActorV;
 
 	PROCEDURE Recover;
 	(* После трапа в Receive: письмо потеряно, актор отказал. *)
-		VAR k: Kind; i: INTEGER; c: Cell; stopping: BOOLEAN;
+		VAR k: Kind; i: INTEGER; c: Cell; stopping: BOOLEAN; none: Ref;
 	BEGIN
 		k := curK; i := curI;
 		IF k = NIL THEN RETURN END;
+		IF dbg # NIL THEN Clear(none); dbg(evTrap, curRef, none, 0, Kernel.err) END;	(* первым делом: стек трапа ещё цел *)
 		c := CellOf(k, i);
 		IF curOuter # 0 THEN Free(curBlk); curBlk := curOuter; curOuter := 0 END;	(* трап в Replay *)
 		stopping := (curBlk # 0) & (MTypeAt(BlockAdr(curBlk)) = tStopping);
@@ -2659,6 +2692,7 @@ MODULE ActorV;
 					obj := k.objs[i DIV chunkCells][i MOD chunkCells];
 					IF obj # NIL THEN InitState(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef, obj) END
 				END;
+				IF dbg # NIL THEN dbg(evRecv, w.curRef, b.from, b.mtype, 0) END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
 				w.lastC := NIL;
@@ -2716,9 +2750,10 @@ MODULE ActorV;
 
 	PROCEDURE RecoverPar (w: W);
 	(* Трап в Receive на нити w (siglongjmp из OnWorkerTrap): письмо потеряно, актор отказал — решает надзор, как в Run. *)
-		VAR k: Kind; i, gen: INTEGER; c: Cell; stopping: BOOLEAN;
+		VAR k: Kind; i, gen: INTEGER; c: Cell; stopping: BOOLEAN; none: Ref;
 	BEGIN
 		IF w.curKid = 0 THEN RETURN END;
+		IF dbg # NIL THEN Clear(none); dbg(evTrap, w.curRef, none, 0, Kernel.err) END;
 		IF w.bufN > 0 THEN FlushBuf(w) END;
 		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
 		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
@@ -3144,6 +3179,94 @@ MODULE ActorV;
 	BEGIN
 		SlowLock; UnregisterX(name); SlowUnlock
 	END Unregister;
+
+	(* --- наблюдение для отладчика (ActorVDebug, ADR 0081) --------------------------------------------------- *)
+
+	PROCEDURE SetDebugHook* (h: DebugHook);
+	(** Ставит крючок наблюдения (NIL — снимает). Крючок зовётся при каждом Tell, разборе письма, мёртвом письме и
+		трапе в Receive, из любой нити исполнителя; он не выделяет память и не зовёт Tell/Spawn. Выключен — на
+		горячем пути одна проверка указателя. *)
+	BEGIN
+		dbg := h
+	END SetDebugHook;
+
+	PROCEDURE KindCount* (): INTEGER;
+	(** Пост: видов зарегистрировано; номера видов — 1 .. KindCount(). *)
+	BEGIN
+		RETURN nKinds - 1
+	END KindCount;
+
+	PROCEDURE KindAt* (no: INTEGER): Kind;
+	(** Пост: вид с номером no (Ref.kind) или NIL. *)
+	BEGIN
+		RETURN Find(no)
+	END KindAt;
+
+	PROCEDURE KindName* (k: Kind; OUT name: ARRAY OF CHAR);
+	(** Имя типа состояния вида: «Модуль.Тип». Пред: k # NIL — 20. *)
+		VAR mn, tn: Kernel.Name; i, j: INTEGER;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		Kernel.GetModName(k.typ.mod, mn); Kernel.GetTypeName(k.typ, tn);
+		j := 0; i := 0;
+		WHILE (mn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := mn[i]; INC(i); INC(j) END;
+		IF j < LEN(name) - 1 THEN name[j] := "."; INC(j) END;
+		i := 0; WHILE (tn[i] # 0X) & (j < LEN(name) - 1) DO name[j] := tn[i]; INC(i); INC(j) END;
+		name[j] := 0X
+	END KindName;
+
+	PROCEDURE Peek* (k: Kind; i: INTEGER; VAR inf: Info): BOOLEAN;
+	(** Снимок ячейки i вида k. Пост: TRUE — ячейка занята (жив или останавливается), inf заполнен. Без замков. *)
+		VAR c: Cell; e: Ext; j: INTEGER; fl: SET;
+	BEGIN
+		IF (k = NIL) OR (i < 0) OR (i >= k.hi) THEN RETURN FALSE END;
+		c := CellOf(k, i);
+		IF ~ODD(c.gen) THEN RETURN FALSE END;
+		inf.ref.node := 0; inf.ref.kind := k.id; inf.ref.i := i; inf.ref.gen := c.gen;
+		fl := BITS(c.flags); inf.flags := {};
+		IF fReady IN fl THEN INCL(inf.flags, iReady) END;
+		IF fRunning IN fl THEN INCL(inf.flags, iRunning) END;
+		IF fStopping IN fl THEN INCL(inf.flags, iStopping) END;
+		IF fWaitKids IN fl THEN INCL(inf.flags, iWaitKids) END;
+		IF fBackoff IN fl THEN INCL(inf.flags, iBackoff) END;
+		IF (c.inbox # 0) OR (c.sinbox # 0) THEN INCL(inf.flags, iPending) END;
+		IF c.sched # 0 THEN INCL(inf.flags, iSched) END;
+		inf.mailbox := c.count;
+		IF c.mh # 0 THEN inf.head := c.mh ELSIF c.sh # 0 THEN inf.head := c.sh ELSE inf.head := -1 END;
+		inf.failures := 0; Clear(inf.parent);
+		IF c.ext # 0 THEN
+			e := S.VAL(Ext, BlockAdr(c.ext));
+			inf.failures := e.fails;
+			IF e.pk # 0 THEN inf.parent.kind := e.pk; inf.parent.i := e.pi; inf.parent.gen := e.pg END
+		END;
+		inf.worker := -1;
+		IF fRunning IN fl THEN
+			IF par THEN
+				FOR j := 0 TO nw - 1 DO
+					IF (wrk[j].curKid = k.id) & (wrk[j].curI = i) THEN inf.worker := j END
+				END
+			ELSIF (curK = k) & (curI = i) THEN inf.worker := -2
+			END
+		END;
+		RETURN TRUE
+	END Peek;
+
+	PROCEDURE MakeRef* (kind, i, gen: INTEGER; OUT r: Ref);
+	(** Адрес по числам (трасса отладчика хранит их по отдельности). Ничего не проверяет: живость — Alive. *)
+	BEGIN
+		r.node := 0; r.kind := kind; r.i := i; r.gen := gen
+	END MakeRef;
+
+	PROCEDURE WorkerInfo* (idx: INTEGER; OUT cur: Ref; OUT queued: INTEGER; OUT sent, done: LONGINT): BOOLEAN;
+	(** Рабочая нить idx: актор в разборе (пустой Ref — нить свободна), готовых в очереди нити, писем отправлено в ящики
+		и разобрано за время работы (по модулю 2^30). Пост: FALSE — нет такой нити. Без замков. *)
+	BEGIN
+		Clear(cur); queued := 0; sent := 0; done := 0;
+		IF ~par OR (idx < 0) OR (idx >= nw) THEN RETURN FALSE END;
+		IF wrk[idx].curKid # 0 THEN cur := wrk[idx].curRef END;
+		queued := wrk[idx].qCount; sent := wrk[idx].sent; done := wrk[idx].done;
+		RETURN TRUE
+	END WorkerInfo;
 
 	PROCEDURE Init;
 		VAR st: Started; sp: Stopping; tm: Terminated; to: Timeout; dl: DeadLetter; res: INTEGER;

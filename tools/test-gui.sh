@@ -1,7 +1,7 @@
 #!/bin/sh
 # GUI-прогон этапа 3/1 без участия человека и без экрана пользователя.
 #
-#   tools/test-gui.sh
+#   tools/test-gui.sh [Модуль]   # по умолчанию Demo_devGui; Actor_devVDebugGui — окна отладчика акторов
 #
 # Поднимает gtk4-broadwayd в своём XDG_RUNTIME_DIR (Broadway-дисплей),
 # запускает blackbox с --BB_RUN=Demo_devGui.Run: команда заводит задачи
@@ -19,7 +19,7 @@ BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
 need_active
 
-MOD=Demo_devGui
+MOD=${1:-Demo_devGui}
 TMO=60
 
 skip() {
@@ -37,6 +37,7 @@ fi
 
 # Хук --BB_RUN живёт в LinInit; исходники компилируем в установку.
 mods="LinInit $MOD"
+case "$MOD" in Actor_devVDebugGui) mods="LinInit ActorV ActorVGrain ActorVDebug ActorVDebugView $MOD";; esac
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
@@ -83,12 +84,12 @@ fi
 (
 	cd "$INSTALL" &&
 	env -u DISPLAY XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Demo_devGui.Run"
+		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="$MOD.Run"
 ) >"$work/out" 2>&1
 rc=$?
 
-grep -E '^(Demo_devGui:|LinGui:)' "$work/out" || true
-if [ $rc -ne 0 ] || ! grep -q 'Demo_devGui: ok=1' "$work/out"; then
+grep -E "^($MOD:|LinGui:)" "$work/out" || true
+if [ $rc -ne 0 ] || ! grep -q "$MOD: ok=1" "$work/out"; then
 	echo "test-gui: $MOD — провал (код $rc)" >&2
 	tail -30 "$work/out" >&2; exit 1
 fi
