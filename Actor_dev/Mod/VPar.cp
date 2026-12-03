@@ -12,8 +12,10 @@ MODULE Actor_devVPar;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны (в том числе запас главной нити после StopWorkers);
 	- спящая нить просыпается от письма главной нити (один непринятый сигнал за раз не теряет пробуждений);
-	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..29): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен;
+	- пачка главной нити (BeginBatch/EndBatch, ADR 0093): до публикации письма лежат в ящиках, но не разбираются; после —
+	  разобраны все; ожидание главной нити (Quiesce) публикует пачку само; полная пачка публикуется сама.
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..31): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
 
@@ -640,6 +642,72 @@ MODULE Actor_devVPar;
 		UnitAssert.True(ActorV.Quiesce(2000), "тишина после остановки");
 		ActorV.StopWorkers; i := ActorV.Run(-1)
 	END TestProcSleepWake;
+
+	(* Пачка главной нити (ADR 0093). *)
+
+	PROCEDURE BatchTell (VAR refs: ARRAY OF ActorV.Ref; n, each: INTEGER);
+		VAR i, j: INTEGER; inc: Inc;
+	BEGIN
+		inc.a := 1;
+		FOR j := 1 TO each DO
+			FOR i := 0 TO n - 1 DO UnitAssert.True(ActorV.Tell(refs[i], inc), "письмо в пачке") END
+		END
+	END BatchTell;
+
+	PROCEDURE TestProcExtBatch*;
+	(* Письма в пачке не разбираются до EndBatch (акторы не в очередях), после — все; вложенная пара не публикует. *)
+		VAR refs: ARRAY 64 OF ActorV.Ref; none: ActorV.Ref; i, sum: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none);
+		FOR i := 0 TO 63 DO UnitAssert.True(ActorV.Spawn(crashies, none, refs[i]), "актор") END;
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
+		ActorV.BeginBatch; ActorV.BeginBatch;
+		BatchTell(refs, 64, 10);
+		ActorV.EndBatch;
+		UnitAssert.EqualInt(64, ActorV.Batched(), "в пачке по одному на актора");
+		UnitAssert.True(ActorV.InFlight() = 640, "письма в пути");
+		Os.hook.SleepUs(20000);
+		sum := 0; FOR i := 0 TO 63 DO INC(sum, CrashN(refs[i])) END;
+		UnitAssert.EqualInt(0, sum, "до публикации не разобрано ни одно");
+		ActorV.EndBatch;
+		UnitAssert.EqualInt(0, ActorV.Batched(), "пачка опубликована");
+		UnitAssert.True(ActorV.Quiesce(10000), "тишина после публикации");
+		FOR i := 0 TO 63 DO UnitAssert.EqualInt(10, CrashN(refs[i]), "все письма разобраны") END;
+		FOR i := 0 TO 63 DO ok := ActorV.Stop(refs[i]) END;
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина после остановки");
+		ActorV.StopWorkers; i := ActorV.Run(-1)
+	END TestProcExtBatch;
+
+	PROCEDURE TestProcExtBatchWaits*;
+	(* Quiesce главной нити при открытой пачке публикует её; Flush публикует, не закрывая; больше 4096 акторов — пачка
+	   публикуется сама; StopWorkers с открытой пачкой не теряет писем. *)
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; none: ActorV.Ref; i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none); NEW(refs, 5000);
+		FOR i := 0 TO 4999 DO UnitAssert.True(ActorV.Spawn(crashies, none, refs[i]), "актор") END;
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
+		ActorV.BeginBatch;
+		BatchTell(refs^, 100, 3);
+		UnitAssert.True(ActorV.Quiesce(5000), "Quiesce в пачке дождался своих писем");
+		FOR i := 0 TO 99 DO UnitAssert.EqualInt(3, CrashN(refs[i]), "письма до Quiesce разобраны") END;
+		BatchTell(refs^, 100, 1);
+		ActorV.Flush;
+		UnitAssert.EqualInt(0, ActorV.Batched(), "Flush опубликовал");
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина после Flush");
+		BatchTell(refs^, 5000, 1);
+		UnitAssert.EqualInt(5000 - 4096, ActorV.Batched(), "полная пачка опубликована сама");
+		BatchTell(refs^, 50, 1);
+		ActorV.StopWorkers;
+		i := ActorV.Run(-1);
+		FOR i := 0 TO 49 DO UnitAssert.EqualInt(6, CrashN(refs[i]), "письма пачки дошли после StopWorkers") END;
+		FOR i := 50 TO 99 DO UnitAssert.EqualInt(5, CrashN(refs[i]), "письма дошли") END;
+		FOR i := 100 TO 4999 DO UnitAssert.EqualInt(1, CrashN(refs[i]), "письма дошли") END;
+		ActorV.EndBatch;
+		FOR i := 0 TO 4999 DO ok := ActorV.Stop(refs[i]) END;
+		i := ActorV.Run(-1)
+	END TestProcExtBatchWaits;
 
 	(* Счётчики без замка. *)
 

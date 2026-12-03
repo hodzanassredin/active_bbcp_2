@@ -201,6 +201,32 @@ MODULE Actor_devVGrainPar;
 		ActorV.StopWorkers
 	END TestProcPassivateChurn;
 
+	PROCEDURE TestProcBatchPassivate*;
+	(* Пачка главной нити (ActorV.BeginBatch, ADR 0093): письма с подъёмом и выгрузки с главной нити внутри одной
+	   пачки без явных публикаций. Выгрузка актора, ждущего в пачке, публикует её (Claim занятого) и не виснет;
+	   Settle (Drain) публикует сам; состояние переживает выгрузки. *)
+		VAR k, r: INTEGER; a: Add; i: Info; pas0: LONGINT;
+	BEGIN
+		base := 800;
+		Start(4);
+		pas0 := acc.passivations;
+		ActorV.BeginBatch;
+		FOR r := 1 TO 10 DO
+			FOR k := 1 TO keys DO a.x := 2; UnitAssert.True(TellK(k, a), "письмо") END;
+			UnitAssert.True(ActorV.Batched() > 0, "акторы ждут в пачке");
+			FOR k := 1 TO keys DO IF PassK(k) THEN END END;	(* без Settle: актор с письмом в пачке занят *)
+			Settle
+		END;
+		ActorV.EndBatch;
+		FOR k := 1 TO keys DO
+			Look(k, i);
+			UnitAssert.EqualInt(10, i.n, "письма дошли через выгрузки");
+			UnitAssert.EqualInt(20, i.sum, "сумма сходится")
+		END;
+		UnitAssert.True(acc.passivations - pas0 > 0, "выгрузки были");
+		ActorV.StopWorkers
+	END TestProcBatchPassivate;
+
 	PROCEDURE TestProcPassivateUnderTraffic*;
 	(* Выгрузка с главной нити при идущих письмах (без тишины между ними): занятый актор не выгружается, письма не
 		теряются — сумма разобранных равна сумме отправленных, состояние переживает выгрузки (ADR 0079: Claim, StopQuiet). *)
@@ -367,28 +393,36 @@ MODULE Actor_devVGrainPar;
 		Strings.IntToString(SHORT(ns DIV 1000000), s); Console.WriteStr(s); Console.WriteLn
 	END Say;
 
-	PROCEDURE BenchTell (workers, nkeys, each: INTEGER);
+	PROCEDURE BenchTell (workers, nkeys, each: INTEGER; batch: BOOLEAN);
+	(* batch — письма главной нити пачкой (ActorV.BeginBatch/EndBatch, ADR 0093). *)
 		VAR k, j: INTEGER; a: Add; t0: LONGINT; n: INTEGER;
 	BEGIN
 		base := 5000;
 		IF workers > 0 THEN Start(workers) END;
 		t0 := Stress.Now();
+		IF batch THEN ActorV.BeginBatch END;
 		FOR j := 1 TO each DO
 			FOR k := 1 TO nkeys DO a.x := 1; IF TellK(k, a) THEN END END
 		END;
+		IF batch THEN ActorV.EndBatch END;
 		n := ActorV.Drain();
 		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") END;
-		Say("зёрна-письма", workers, nkeys * each, Stress.Now() - t0);
+		IF batch THEN Say("зёрна-письма-пачка", workers, nkeys * each, Stress.Now() - t0)
+		ELSE Say("зёрна-письма", workers, nkeys * each, Stress.Now() - t0)
+		END;
 		IF workers > 0 THEN ActorV.StopWorkers END
 	END BenchTell;
 
-	PROCEDURE BenchCycle (workers, nkeys, rounds: INTEGER);
-	(* Серия «письмо — выгрузка — подъём»: каждая операция выгрузки — снимок и остановка под замком. *)
+	PROCEDURE BenchCycle (workers, nkeys, rounds: INTEGER; batch: BOOLEAN);
+	(* Серия «письмо — выгрузка — подъём»: каждая операция выгрузки — снимок и остановка под замком. batch — письма и
+	   выгрузки главной нити пачкой (ADR 0093): Drain публикует её сам. *)
 		VAR k, r: INTEGER; a: Add; t0: LONGINT; n: INTEGER;
 	BEGIN
 		base := 1000 + workers * 3000;
+		IF batch THEN INC(base, 200000) END;
 		IF workers > 0 THEN Start(workers) END;
 		t0 := Stress.Now();
+		IF batch THEN ActorV.BeginBatch END;
 		FOR r := 1 TO rounds DO
 			FOR k := 1 TO nkeys DO a.x := 1; IF TellK(k, a) THEN END END;
 			n := ActorV.Drain();
@@ -397,7 +431,10 @@ MODULE Actor_devVGrainPar;
 			n := ActorV.Drain();
 			IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") END
 		END;
-		Say("зёрна-выгрузка+подъём", workers, nkeys * rounds, Stress.Now() - t0);
+		IF batch THEN ActorV.EndBatch;
+			Say("зёрна-выгрузка+подъём-пачка", workers, nkeys * rounds, Stress.Now() - t0)
+		ELSE Say("зёрна-выгрузка+подъём", workers, nkeys * rounds, Stress.Now() - t0)
+		END;
 		IF workers > 0 THEN ActorV.StopWorkers END
 	END BenchCycle;
 
@@ -443,12 +480,14 @@ MODULE Actor_devVGrainPar;
 	BEGIN
 		BenchRing(0, 256, 256, 400);
 		n := 1; WHILE n <= 8 DO BenchRing(n, 256, 256, 400); n := n * 2 END;
-		BenchTell(0, 256, 400);
-		n := 1; WHILE n <= 8 DO BenchTell(n, 256, 400); n := n * 2 END;
+		BenchTell(0, 256, 400, FALSE);
+		n := 1; WHILE n <= 8 DO BenchTell(n, 256, 400, FALSE); n := n * 2 END;
+		n := 1; WHILE n <= 8 DO BenchTell(n, 256, 400, TRUE); n := n * 2 END;
 		BenchRingPass(0, 256, 256, 400);
 		n := 1; WHILE n <= 8 DO BenchRingPass(n, 256, 256, 400); n := n * 2 END;
-		BenchCycle(0, 2000, 20);
-		n := 1; WHILE n <= 8 DO BenchCycle(n, 2000, 20); n := n * 2 END
+		BenchCycle(0, 2000, 20, FALSE);
+		n := 1; WHILE n <= 8 DO BenchCycle(n, 2000, 20, FALSE); n := n * 2 END;
+		n := 1; WHILE n <= 8 DO BenchCycle(n, 2000, 20, TRUE); n := n * 2 END
 	END TestProcBench;
 
 END Actor_devVGrainPar.
