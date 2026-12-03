@@ -221,7 +221,7 @@ MODULE Tasks;
 		dirs: StackDir;		(* поставщики, у которых есть стеки *)
 		(* Проход Step: его стек и начало, итог RunLoop. oneTry — один Kernel.Try
 		   на проход (TryTasks); FALSE — платформа его не даёт, Try на задачу. *)
-		stepStack: Kernel.Stack;
+		stepStack, stepCache: Kernel.Stack;
 		stepT0: LONGINT;
 		loopDone, oneTry: BOOLEAN;
 		closeT: Task; closeT0: LONGINT;	(* для CLOSE *)
@@ -1799,7 +1799,16 @@ MODULE Tasks;
 		inStep := TRUE;
 		(* Запись своего стека ищем один раз на шаг; задачи свои записи знают.
 		   Переключение обходится без поиска в реестре стеков. *)
-		stepStack := Kernel.StackOf(S.ADR(here));	(* не адрес глобала: запись стека ищется по адресу на нём *)
+		(* Запись стека ищется по адресу на нём (не адрес глобала). StackOf обходит весь реестр —
+		   O(числа стеков) на каждый шаг, а шаг идёт на каждое пробуждение: при 100 000 задачах это
+		   270 мкс на запрос (замер ADR 0077). Прошлая запись годится, пока адрес в её границах и
+		   она в реестре: Step зовётся не из задачи, а на таком стеке нет вложенных записей. *)
+		IF (stepCache # NIL) & (stepCache.lo <= S.ADR(here)) & (S.ADR(here) < stepCache.hi)
+				& Kernel.StackRegistered(stepCache) THEN
+			stepStack := stepCache
+		ELSE
+			stepStack := Kernel.StackOf(S.ADR(here)); stepCache := stepStack
+		END;
 		stepT0 := Kernel.Time();
 		REPEAT
 			loopDone := FALSE;

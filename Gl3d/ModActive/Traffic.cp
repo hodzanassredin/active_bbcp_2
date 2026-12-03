@@ -10,6 +10,7 @@ MODULE Gl3dTraffic;
 	средней скорости потока к пределу скорости (зелёный — свободно, красный — пробка). Машина красится по своей скорости к
 	пределу участка. Чтобы машины были видны с высоты, коробка растёт с расстоянием до камеры (в 1 + d / 200 раз, не больше
 	8 раз); ближе 200 м размеры настоящие (4,5 x 1,8 x 1,5 м). Машины дальше 3 км от камеры не рисуются.
+	Автобусы (ObxTraffic, ADR 0078) — длинные коробки цвета маршрута, остановки — столбы с синей табличкой, пешеходы (ObxTrafficPed) — фигуры у камеры.
 	Мировые координаты: X — восток, Y — вверх, Z — на юг (север — минус Z); метры от юго-западного угла карты.
 
 	Камера свободного полёта: WASD — по взгляду и вбок, Space и LShift — вверх и вниз, Q — в четыре раза быстрее,
@@ -24,7 +25,7 @@ MODULE Gl3dTraffic;
 **)
 
 	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, Aud := Gl3dAudio, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Sky := Gl3dSky, Lc := ObxTrafficLc, T := ObxTraffic;
+		Sdl := Gl3dSdl, Aud := Gl3dAudio, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Sky := Gl3dSky, Lc := ObxTrafficLc, T := ObxTraffic, Bus := ObxTrafficBus, Ped := ObxTrafficPed;
 
 	CONST
 		latDeg = 54.513; lonDeg = 36.261;	(* Калуга *)
@@ -32,7 +33,8 @@ MODULE Gl3dTraffic;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
 		StepSec = 0.25; MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
-		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts;
+		MaxBuses = 1500; MaxPeds = 3000; MaxPosts = 900; BusDist = 3000.0; PedDist = 350.0; PostDist = 700.0;
+		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts + MaxBuses * 90 + MaxPeds * 30 + MaxPosts * 60;
 		DrawDist = 3000.0;
 		Pi = 3.14159265358979;
 		MouseK = 0.0025;
@@ -130,6 +132,7 @@ MODULE Gl3dTraffic;
 		debt: REAL;	(* модельных секунд, которые осталось отсчитать (набегает dt * множитель, шаг модели 0,25 с) *)
 		frame: INTEGER;
 		nCarsDrawn-: INTEGER;
+		nBusDrawn-, nPedDrawn-, nPostDrawn-: INTEGER;	(* автобусов, пешеходов, столбов остановок нарисовано на последнем кадре *)
 		aCars: ARRAY 12 OF Aud.Car; aIdx: ARRAY 12 OF INTEGER; aN: INTEGER;	(* звук: ближайшие машины (Gl3dAudio) *)
 		sx, sz: ARRAY 262 OF REAL;	(* ломаная ребра в мировых координатах *)
 
@@ -629,7 +632,7 @@ MODULE Gl3dTraffic;
 	PROCEDURE Hud;
 	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
 		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое). *)
-		VAR l1, l2, l3, l4, l5, l6, l7, l8, l9, la: ARRAY 40 OF CHAR; ly, bottom, ne, ee: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
+		VAR l1, l2, l3, l4, l5, l6, l7, l8, l9, la, lb1, lb2, lb3, lb4: ARRAY 40 OF CHAR; ly, bottom, ne, ee: INTEGER; transit: BOOLEAN; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
 		u := Win.height DIV 540; IF u < 1 THEN u := 1 END;
@@ -652,7 +655,15 @@ MODULE Gl3dTraffic;
 		l8 := "ТОЧНО 000000 МЕЗО 000000";
 		Num(l8, 6, 6, carEx); Num(l8, 18, 6, carMeso);
 		IF speedLevel = 0 THEN l9 := "ХОД  ПАУЗА" ELSE l9 := "ХОД X0000 ФАКТ X000"; Num(l9, 5, 4, SHORT(ENTIER(Mult()))); Num(l9, 17, 3, realX) END;
+		transit := (T.nb > 0) OR (Ped.active > 0);
+		IF transit THEN
+			lb1 := "В АВТОБУСАХ 000000"; Num(lb1, 12, 6, T.onboard);
+			lb2 := "ПЕШКОМ 000000"; Num(lb2, 7, 6, Ped.active);
+			lb3 := "В МАШИНАХ 000000"; Num(lb3, 10, 6, carEx + carMeso);
+			lb4 := "АВТОБУСОВ 0000 ЖДУТ 000000"; Num(lb4, 10, 4, T.nb); Num(lb4, 20, 6, T.waiting)
+		END;
 		IF T.residents # NIL THEN bottom := 188 ELSE bottom := 152 END;
+		IF transit THEN INC(bottom, 72) END;
 		IF Aud.Active() THEN
 			la := "МАШ 00 БЛИЖ 000М МОТ 000 СОЛ +00";
 			Num(la, 4, 2, aN); ne := SHORT(ENTIER(Aud.Nearest())); IF ne > 999 THEN ne := 999 END; Num(la, 12, 3, ne);
@@ -672,7 +683,12 @@ MODULE Gl3dTraffic;
 			Text(14 * u, ly * u, 2 * u, l5, 1.0, 0.8, 0.6); Text(14 * u, (ly + 18) * u, 2 * u, l6, 1.0, 0.8, 0.6); INC(ly, 36)
 		END;
 		Text(14 * u, ly * u, 2 * u, l7, 0.6, 0.9, 1.0); Text(14 * u, (ly + 18) * u, 2 * u, l8, 0.6, 0.9, 1.0);
-		IF Aud.Active() THEN Text(14 * u, (ly + 36) * u, 2 * u, la, 1.0, 0.8, 0.5) END;
+		INC(ly, 36);
+		IF transit THEN
+			Text(14 * u, ly * u, 2 * u, lb1, 1.0, 0.85, 0.4); Text(14 * u, (ly + 18) * u, 2 * u, lb2, 0.6, 1.0, 0.7);
+			Text(14 * u, (ly + 36) * u, 2 * u, lb3, 0.6, 0.9, 1.0); Text(14 * u, (ly + 54) * u, 2 * u, lb4, 1.0, 0.8, 0.5); INC(ly, 72)
+		END;
+		IF Aud.Active() THEN Text(14 * u, ly * u, 2 * u, la, 1.0, 0.8, 0.5) END;
 		IF helpOn THEN
 			hy := bottom + 10;
 			Rect(8 * u, (hy - 6) * u, (8 + 6 * 2 * 41 + 12) * u, (hy + 18 * 15 + 4) * u, 0.03, 0.04, 0.08);
@@ -705,6 +721,64 @@ MODULE Gl3dTraffic;
 		RETURN ri + 256 * gi + 65536 * bi
 	END ColorWord;
 
+	PROCEDURE DrawTransit;
+	(* Автобусы (длинные коробки цвета маршрута, ближе 3 км; размеры растут с расстоянием, не больше 6 раз), столбы остановок (ближе 700 м) и
+		пешеходы (фигуры 1,7 м, ближе 350 м). Вершины идут в динамический буфер после подсветки и ламп. *)
+		VAR i, k, n, node, ln: INTEGER; px, py, dx, dy, ddx, ddz, d2, d, s, gy, r, g, b: REAL; col: INTEGER;
+	BEGIN
+		nBusDrawn := 0; nPedDrawn := 0; nPostDrawn := 0;
+		IF T.nb > 0 THEN
+			FOR i := T.nPriv TO T.nc - 1 DO
+				T.BusPos(i, px, py, dx, dy);
+				ddx := px - cx; ddz := -py - cz; d2 := ddx * ddx + (cy - 1.5) * (cy - 1.5) + ddz * ddz;
+				IF (d2 < BusDist * BusDist) & (nBusDrawn < MaxBuses) THEN
+					d := Math.Sqrt(d2); s := 1 + d / 300; IF s > 6 THEN s := 6 END;
+					ln := T.bLine[i]; col := Bus.lColor[ln];
+					r := (col MOD 256) / 255.0; g := (col DIV 256 MOD 256) / 255.0; b := (col DIV 65536) / 255.0;
+					gy := Ground(px, -py) * vz + 0.25 * vz;
+					OBox(px - dx * 5.5 * s, gy, -py + dy * 5.5 * s, dx, -dy, 6.0 * s, 1.3 * s, 3.0 * s, r, g, b);
+					OBox(px - dx * 5.5 * s, gy + 1.1 * s, -py + dy * 5.5 * s, dx, -dy, 6.02 * s, 1.32 * s, 1.0 * s, 0.12, 0.17, 0.26);
+					INC(nBusDrawn)
+				END
+			END;
+			n := 0;
+			FOR k := 0 TO Bus.nu - 1 DO
+				node := Bus.uNode[k];
+				ddx := Map.nx[node] - cx; ddz := -Map.ny[node] - cz; d2 := ddx * ddx + ddz * ddz;
+				IF (d2 < PostDist * PostDist) & (n < MaxPosts) THEN
+					d := Math.Sqrt(d2); s := 1 + d / 120; IF s > 6 THEN s := 6 END;
+					gy := Ground(Map.nx[node] + 4, -Map.ny[node]) * vz;
+					OBox(Map.nx[node] + 4, gy, -Map.ny[node], 1, 0, 0.08 * s, 0.08 * s, 3.2 * s, 0.7, 0.7, 0.72);
+					OBox(Map.nx[node] + 4, gy + 3.0 * s, -Map.ny[node], 1, 0, 0.1 * s, 0.6 * s, 0.7 * s, 0.1, 0.35, 0.95);
+					INC(n)
+				END
+			END;
+			nPostDrawn := n
+		END;
+		IF Ped.active > 0 THEN
+			n := 0;
+			FOR i := 0 TO Ped.hiMark - 1 DO
+				IF Ped.Walking(i) & (n < MaxPeds) THEN
+					Ped.Pos(i, px, py, dx, dy);
+					ddx := px - cx; ddz := -py - cz; d2 := ddx * ddx + (cy - 1.0) * (cy - 1.0) + ddz * ddz;
+					IF d2 < PedDist * PedDist THEN
+						d := Math.Sqrt(d2); s := 1 + d / 60; IF s > 6 THEN s := 6 END;
+						gy := Ground(px, -py) * vz;
+						CASE i MOD 4 OF
+						| 0: r := 0.95; g := 0.55; b := 0.15
+						| 1: r := 0.9; g := 0.9; b := 0.3
+						| 2: r := 0.9; g := 0.25; b := 0.3
+						| 3: r := 0.95; g := 0.95; b := 0.95
+						END;
+						OBox(px, gy, -py, dx, -dy, 0.2 * s, 0.25 * s, 1.7 * s, r, g, b);
+						INC(n)
+					END
+				END
+			END;
+			nPedDrawn := n
+		END
+	END DrawTransit;
+
 	PROCEDURE FillDynamic;
 		VAR e, i, n, nn, nLit, k: INTEGER; iv: Mem.Floats; r, g, b, px, py, dx, dy, d2, d, s, ddx, ddz, gy: REAL; q: REAL; lim: REAL; node: INTEGER;
 	BEGIN
@@ -723,7 +797,7 @@ MODULE Gl3dTraffic;
 			END
 		END;
 		iv := Mem.AsFloats(instMem); nBox := 0; nPts := 0; nPtsDrawn := 0;
-		FOR i := 0 TO T.nc - 1 DO
+		FOR i := 0 TO T.nPriv - 1 DO
 			IF T.cEdge[i] >= 0 THEN
 				T.CarPos(i, px, py, dx, dy);
 				ddx := px - cx; ddz := -py - cz;
@@ -773,6 +847,7 @@ MODULE Gl3dTraffic;
 				END
 			END
 		END;
+		DrawTransit;
 		hudFirst := wi DIV Floats;
 		Hud;
 		dyn.nVerts := wi DIV Floats;
@@ -1081,7 +1156,7 @@ MODULE Gl3dTraffic;
 	BEGIN
 		IF frame MOD 4 = 0 THEN
 			aN := 0;
-			FOR i := 0 TO T.nc - 1 DO
+			FOR i := 0 TO T.nPriv - 1 DO
 				IF T.cEdge[i] >= 0 THEN
 					T.CarPos(i, px, py, dx, dy);
 					dx := px - cx; dy := -py - cz; d2 := dx * dx + dy * dy;
@@ -1264,6 +1339,42 @@ MODULE Gl3dTraffic;
 		Log.String(", машин нарисовано "); Log.Int(nCarsDrawn); Log.String(", glGetError "); Log.Int(Gl.GetError()); Log.Ln;
 		Close
 	END Snap;
+
+	PROCEDURE PedPulse (n: INTEGER);
+	BEGIN
+		Ped.Step(n)
+	END PedPulse;
+
+	PROCEDURE SnapTransit*;
+	(* Кадры 1280x720 Gl3d/traffic-transit*.ppm: автобусы, остановки и пешеходы у остановки ближе всего к центру карты (2000 машин, 1500 пешеходов, 8 минут модельного времени). *)
+		VAR res, i, k, a, b, best, node, dx, dy, bd: INTEGER; d: LONGINT; ok: BOOLEAN;
+	BEGIN
+		T.SetBuses(TRUE); T.Init(2000, 1, res); ASSERT(res = 0, 100);
+		IF ~T.busesOn THEN Log.String("Gl3dTraffic: нет файла маршрутов"); Log.Ln; RETURN END;
+		Ped.Open(Ped.defPath, res); T.pulse := PedPulse;
+		best := Bus.uNode[0]; bd := MAX(INTEGER);
+		FOR k := 0 TO Bus.nu - 1 DO
+			dx := Map.nx[Bus.uNode[k]] - Map.mapW DIV 2; dy := Map.ny[Bus.uNode[k]] - Map.mapH DIV 2;
+			d := LONG(dx) * dx + LONG(dy) * dy;
+			IF d < bd THEN bd := SHORT(d); best := Bus.uNode[k] END
+		END;
+		node := best;
+		FOR i := 0 TO 1499 DO	(* пешеходы между перекрёстками в 150..600 м вокруг остановки *)
+			a := Map.Nearest(Map.nx[node] + (i * 37) MOD 500 - 250, Map.ny[node] + (i * 53) MOD 500 - 250);
+			b := Map.Nearest(Map.nx[node] + (i * 91) MOD 700 - 350, Map.ny[node] + (i * 29) MOD 700 - 350);
+			IF a # b THEN ok := Ped.Start(i, i, a, b, 0) END
+		END;
+		FOR i := 1 TO 1900 DO T.Step END;
+		IF ~Open("Gl3dTraffic", FALSE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
+		SetClock(8 * 60 + 30);
+		cx := Map.nx[node] + 30.0; cz := -Map.ny[node] + 110.0; cy := Ground(cx, cz) * vz + 35; yaw := -0.2; pitch := -0.4;
+		Draw; City.SavePPM("traffic-transit"); Win.Swap;
+		cx := Map.nx[node] + 40.0; cz := -Map.ny[node] + 220.0; cy := Ground(cx, cz) * vz + 90; yaw := -0.1; pitch := -0.45;
+		Draw; City.SavePPM("traffic-transit-far"); Win.Swap;
+		Log.String("Gl3dTraffic: автобусов нарисовано "); Log.Int(nBusDrawn); Log.String(", столбов "); Log.Int(nPostDrawn); Log.String(", пешеходов "); Log.Int(nPedDrawn);
+		Log.String(", пешеходов идёт "); Log.Int(Ped.active); Log.String(", glGetError "); Log.Int(Gl.GetError()); Log.Ln;
+		T.pulse := NIL; Close
+	END SnapTransit;
 
 	PROCEDURE BenchView (high: BOOLEAN);
 		CONST Frames = 300;

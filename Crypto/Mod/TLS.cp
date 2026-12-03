@@ -8,6 +8,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		HKDF := CryptoHKDF;
 
 	CONST
+		MaxSniContexts = 16;
 	(* debugging *)
 		Trace = FALSE;
 	(** tlsStates *)
@@ -292,6 +293,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			(* Проверка сертификатов: доверенные корни, своя цепочка,
 			   необязательный клиентский сертификат. *)
 			trustedRoots : X509.Certificate;
+			handshakeMs : LONGINT;	(* общий срок рукопожатия на сервере в Accept, мс; 0 — без срока *)
+			alpn : ARRAY 128 OF SHORTCHAR;	(* протоколы ALPN через запятую, по убыванию предпочтения; пусто — без ALPN *)
+			sniCtx : ARRAY MaxSniContexts OF Context;	(* виртуальные хосты: контекст со своим сертификатом на имя *)
+			sniName : ARRAY MaxSniContexts OF ARRAY 128 OF SHORTCHAR;
+			sniCount : INTEGER;
 			certChain : X509.Certificate;
 			clientCertChain : X509.Certificate;
 			clientPrivateKey : CryptoRSA.Key;
@@ -323,6 +329,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			asyncWriter : AsyncWriter;
 			serverName : ARRAY 256 OF SHORTCHAR;
 			serverNameSet : BOOLEAN;	(* имя задано SetServerName: не брать из адреса *)
+			clientName : ARRAY 256 OF SHORTCHAR;	(* SNI, присланное клиентом (сторона сервера) *)
+			alpnChosen : ARRAY 32 OF SHORTCHAR;	(* согласованный протокол ALPN; пусто — не согласован *)
 			group : Group;
 			sharedSecret : ARRAY MaxSharedSecret OF SHORTCHAR;
 			sharedLen : AO.SIZE;
@@ -370,6 +378,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SessionCacheCleaner = POINTER TO RECORD(Services.Action) ctx:Context END;
 		
 	VAR
+		systemCtx : Context;
 		defaultCipherPolicy: Policy;
 		LastCertError*: AO.SIGNED32;
 		(** Размер буферов расшифрованных данных на соединение: труба
@@ -1624,6 +1633,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	     (*   NEW(SELF.timer); *)
 		SELF.active := TRUE;
 		SELF.trustedRoots := NIL;
+		SELF.handshakeMs := 10000;
 		SELF.certChain := NIL;
 		SELF.clientCertChain := NIL;
 		SELF.clientPrivateKey := NIL;
@@ -2442,6 +2452,147 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.serverName[i] := 0X;
 		SELF.serverNameSet := TRUE
 	END SetServerName;
+
+	PROCEDURE (SELF: Context) SetHandshakeTimeout* (ms : LONGINT), NEW;
+	(** Общий срок серверного рукопожатия в Accept (по умолчанию 10 с; 0 — без срока): молчащий или
+		«капающий по байту» клиент не держит Accept дольше. Срок проверяется между записями; одно
+		чтение ограничено тайм-аутом потока (10 с). *)
+	BEGIN
+		SELF.handshakeMs := ms
+	END SetHandshakeTimeout;
+
+	PROCEDURE (SELF: Context) SetAlpn* (IN list : ARRAY OF SHORTCHAR), NEW;
+	(** Протоколы ALPN через запятую, например "h2,http/1.1". Клиент предлагает их все,
+		сервер выбирает первый из своего списка, который предложил клиент; без общего
+		протокола рукопожатие идёт без ALPN. *)
+		VAR i : AO.SIZE;
+	BEGIN
+		i := 0;
+		WHILE (i < LEN(SELF.alpn) - 1) & (i < LEN(list)) & (list[i] # 0X) DO SELF.alpn[i] := list[i]; INC(i) END;
+		SELF.alpn[i] := 0X
+	END SetAlpn;
+
+	PROCEDURE (SELF: Context) AddServerName* (IN name : ARRAY OF SHORTCHAR; ctx : Context): BOOLEAN, NEW;
+	(** Виртуальный хост: клиент с SNI = name получит сертификат контекста ctx (политика
+		набора шифров — этого же контекста). До 16 имён. *)
+		VAR i : AO.SIZE;
+	BEGIN
+		IF (SELF.sniCount >= MaxSniContexts) OR (ctx = NIL) THEN RETURN FALSE END;
+		i := 0;
+		WHILE (i < 127) & (i < LEN(name)) & (name[i] # 0X) DO SELF.sniName[SELF.sniCount][i] := name[i]; INC(i) END;
+		SELF.sniName[SELF.sniCount][i] := 0X;
+		SELF.sniCtx[SELF.sniCount] := ctx;
+		INC(SELF.sniCount);
+		RETURN TRUE
+	END AddServerName;
+
+	PROCEDURE SameName (IN a, b : ARRAY OF SHORTCHAR): BOOLEAN;
+	(* сравнение имён хостов без учёта регистра ASCII *)
+		VAR i : AO.SIZE; x, y : SHORTCHAR;
+	BEGIN
+		i := 0;
+		LOOP
+			IF (i >= LEN(a)) OR (i >= LEN(b)) THEN RETURN (i >= LEN(a)) OR (a[i] = 0X) & ((i >= LEN(b)) OR (b[i] = 0X)) END;
+			x := a[i]; y := b[i];
+			IF (x >= "A") & (x <= "Z") THEN x := SHORT(CHR(ORD(x) + 32)) END;
+			IF (y >= "A") & (y <= "Z") THEN y := SHORT(CHR(ORD(y) + 32)) END;
+			IF x # y THEN RETURN FALSE END;
+			IF x = 0X THEN RETURN TRUE END;
+			INC(i)
+		END
+	END SameName;
+
+	PROCEDURE (SELF: Connection) NegotiatedAlpn* (OUT proto : ARRAY OF SHORTCHAR), NEW;
+	(** Согласованный протокол ALPN после рукопожатия; пустая строка — не согласован. *)
+		VAR i : AO.SIZE;
+	BEGIN
+		i := 0;
+		WHILE (i < LEN(proto) - 1) & (SELF.alpnChosen[i] # 0X) DO proto[i] := SELF.alpnChosen[i]; INC(i) END;
+		proto[i] := 0X
+	END NegotiatedAlpn;
+
+	PROCEDURE (SELF: Connection) ClientServerName* (OUT name : ARRAY OF SHORTCHAR), NEW;
+	(** На стороне сервера: имя из SNI клиента (пусто, если клиент его не прислал). *)
+		VAR i : AO.SIZE;
+	BEGIN
+		i := 0;
+		WHILE (i < LEN(name) - 1) & (SELF.clientName[i] # 0X) DO name[i] := SELF.clientName[i]; INC(i) END;
+		name[i] := 0X
+	END ClientServerName;
+
+	(* Выбор ALPN на сервере: wire — список ProtocolName (2 байта длины списка, затем 1-байтовые длины). *)
+	PROCEDURE (SELF: Connection) PickAlpn (IN data : ARRAY OF SHORTCHAR; epos, elen : AO.SIZE), NEW;
+		VAR listEnd, ipos, k, n, j, ps, pe : AO.SIZE; ok : BOOLEAN;
+	BEGIN
+		SELF.alpnChosen[0] := 0X;
+		IF (SELF.context.alpn[0] = 0X) OR (elen < 2) THEN RETURN END;
+		listEnd := epos + 2 + 256 * ORD(data[epos]) + ORD(data[epos + 1]);
+		IF listEnd > epos + elen THEN RETURN END;
+		(* по предпочтению сервера: каждый протокол своего списка ищем в предложении клиента *)
+		ps := 0;
+		WHILE SELF.context.alpn[ps] # 0X DO
+			pe := ps;
+			WHILE (SELF.context.alpn[pe] # 0X) & (SELF.context.alpn[pe] # ",") DO INC(pe) END;
+			n := pe - ps;
+			IF (n > 0) & (n < 32) THEN
+				ipos := epos + 2;
+				WHILE ipos < listEnd DO
+					k := ORD(data[ipos]);
+					IF (k = n) & (ipos + 1 + k <= listEnd) THEN
+						ok := TRUE; j := 0;
+						WHILE ok & (j < n) DO
+							IF data[ipos + 1 + j] # SELF.context.alpn[ps + j] THEN ok := FALSE END;
+							INC(j)
+						END;
+						IF ok THEN
+							FOR j := 0 TO n - 1 DO SELF.alpnChosen[j] := SELF.context.alpn[ps + j] END;
+							SELF.alpnChosen[n] := 0X;
+							RETURN
+						END
+					END;
+					INC(ipos, 1 + k)
+				END
+			END;
+			ps := pe;
+			IF SELF.context.alpn[ps] = "," THEN INC(ps) END
+		END
+	END PickAlpn;
+
+	(* Клиент: ALPN из ServerHello/EncryptedExtensions — ровно один протокол из предложенных. *)
+	PROCEDURE (SELF: Connection) TakeAlpn (IN data : ARRAY OF SHORTCHAR; epos, elen : AO.SIZE): BOOLEAN, NEW;
+		VAR k, j : AO.SIZE;
+	BEGIN
+		SELF.alpnChosen[0] := 0X;
+		IF elen < 3 THEN RETURN FALSE END;
+		IF 256 * ORD(data[epos]) + ORD(data[epos + 1]) + 2 # elen THEN RETURN FALSE END;
+		k := ORD(data[epos + 2]);
+		IF (k = 0) OR (k >= 32) OR (3 + k # elen) THEN RETURN FALSE END;
+		FOR j := 0 TO k - 1 DO SELF.alpnChosen[j] := data[epos + 3 + j] END;
+		SELF.alpnChosen[k] := 0X;
+		RETURN TRUE
+	END TakeAlpn;
+
+	(* ext ALPN в ClientHello/ServerHello/EncryptedExtensions: type 16, одно или несколько имён *)
+	PROCEDURE PutAlpn (VAR data : ARRAY OF SHORTCHAR; VAR pos : AO.SIZE; IN list : ARRAY OF SHORTCHAR);
+		VAR i, ps, pe, listLen, lenPos : AO.SIZE;
+	BEGIN
+		data[pos] := 0X; data[pos + 1] := 10X; INC(pos, 2);
+		lenPos := pos; INC(pos, 4);	(* длина расширения и длина списка — после *)
+		listLen := 0; ps := 0;
+		WHILE list[ps] # 0X DO
+			pe := ps;
+			WHILE (list[pe] # 0X) & (list[pe] # ",") DO INC(pe) END;
+			IF (pe > ps) & (pe - ps < 32) THEN
+				data[pos] := SHORT(CHR(pe - ps)); INC(pos);
+				FOR i := ps TO pe - 1 DO data[pos] := list[i]; INC(pos) END;
+				INC(listLen, 1 + pe - ps)
+			END;
+			ps := pe;
+			IF list[ps] = "," THEN INC(ps) END
+		END;
+		data[lenPos] := SHORT(CHR((listLen + 2) DIV 256)); data[lenPos + 1] := SHORT(CHR((listLen + 2) MOD 256));
+		data[lenPos + 2] := SHORT(CHR(listLen DIV 256)); data[lenPos + 3] := SHORT(CHR(listLen MOD 256))
+	END PutAlpn;
 
 	PROCEDURE (SELF: Connection) HandshakeState* (): AO.SIGNED32, NEW;
 	(** Шаг рукопожатия (для диагностики транспорта). *)
@@ -3526,7 +3677,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.SendError(DecodeError);
 					RETURN (-1)
 				END;
-				IF (extType = 13) & (elen >= 2) THEN
+				IF extType = 0 THEN
+					(* server_name: список (2) || тип (1) = 0 || длина (2) || имя. *)
+					IF (elen >= 5) & (data[epos + 6] = 0X) THEN
+						klen := 256 * ORD(data[epos + 7]) + ORD(data[epos + 8]);
+						IF (klen > 0) & (klen < 255) & (klen + 5 <= elen) THEN
+							FOR k := 0 TO klen - 1 DO SELF.clientName[k] := data[epos + 9 + k] END;
+							SELF.clientName[klen] := 0X
+						END
+					END
+				ELSIF extType = 16 THEN
+					SELF.PickAlpn(data, epos + 4, elen)
+				ELSIF (extType = 13) & (elen >= 2) THEN
 					(* signature_algorithms: список по 2 байта. *)
 					listLen := 256 * ORD(data[epos + 4]) + ORD(data[epos + 5]);
 					IF listLen + 2 <= elen THEN
@@ -3594,6 +3756,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					END
 				END;
 				INC(epos, 4 + elen)
+			END
+		END;
+		(* Виртуальный хост: контекст со своим сертификатом по имени из SNI. *)
+		IF SELF.clientName[0] # 0X THEN
+			FOR i := 0 TO SELF.context.sniCount - 1 DO
+				IF (SELF.context.sniCtx[i] # NIL) & SameName(SELF.context.sniName[i], SELF.clientName) THEN
+					SELF.context := SELF.context.sniCtx[i];
+					i := SELF.context.sniCount	(* выход *)
+				END
 			END
 		END;
 		(* TLS 1.3: если клиент прислал supported_versions с 0304 и в
@@ -3760,7 +3931,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) SendServerHello (VAR data : ARRAY OF SHORTCHAR; ofs : AO.SIZE), NEW;
 		VAR
-			i, pos: AO.SIZE;
+			i, pos, lp: AO.SIZE;
 
 
 	BEGIN
@@ -3808,14 +3979,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		INC(pos);
 		(* Расширения: renegotiation_info (RFC 5746) с пустой связкой.
 		   Без него OpenSSL 3 отвергает рукопожатие как небезопасное. *)
-		data[pos] := 0X;
-		data[pos + 1] := 5X;	(* длина списка расширений *)
+		lp := pos;
 		data[pos + 2] := 0FFX;
 		data[pos + 3] := 01X;	(* тип renegotiation_info *)
 		data[pos + 4] := 0X;
 		data[pos + 5] := 1X;	(* длина данных *)
 		data[pos + 6] := 0X;	(* пустая renegotiated_connection *)
 		INC(pos, 7);
+		IF SELF.alpnChosen[0] # 0X THEN PutAlpn(data, pos, SELF.alpnChosen) END;
+		data[lp] := (*WARN CONV CAST*)SHORT(CHR((pos - lp - 2) DIV 256));	(* длина списка расширений *)
+		data[lp + 1] := (*WARN CONV CAST*)SHORT(CHR((pos - lp - 2) MOD 256));
 		SELF.SendHandshake(data, ServerHello, ofs - 4, pos - ofs)
 	END SendServerHello;
 
@@ -3920,10 +4093,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) SendEncryptedExtensions (VAR data : ARRAY OF SHORTCHAR;
 			ofs : AO.SIZE), NEW;
+		VAR pos : AO.SIZE;
 	BEGIN
-		data[ofs] := 0X;
-		data[ofs + 1] := 0X;
-		SELF.SendHandshake(data, EncryptedExtensions, ofs - 4, 2)
+		pos := ofs + 2;
+		IF SELF.alpnChosen[0] # 0X THEN PutAlpn(data, pos, SELF.alpnChosen) END;
+		data[ofs] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) DIV 256));
+		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) MOD 256));
+		SELF.SendHandshake(data, EncryptedExtensions, ofs - 4, pos - ofs)
 	END SendEncryptedExtensions;
 
 	PROCEDURE (SELF: Connection) SendCertificateRequest13 (VAR data : ARRAY OF SHORTCHAR;
@@ -4259,7 +4435,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.SendError(DecodeError);
 					RETURN (-1)
 				END;
-				IF (extType = 43) & (elen = 2) THEN
+				IF extType = 16 THEN
+					IF ~SELF.TakeAlpn(data, epos + 4, elen) THEN
+						SELF.SendError(DecodeError);
+						RETURN (-1)
+					END
+				ELSIF (extType = 43) & (elen = 2) THEN
 					svSeen := TRUE;
 					IF (ORD(data[epos + 4]) = 3) & (ORD(data[epos + 5]) = 4) THEN
 						sv13 := TRUE
@@ -4482,6 +4663,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END;
 			INC(pos, sniLen)
 		END;
+		IF SELF.context.alpn[0] # 0X THEN PutAlpn(data, pos, SELF.context.alpn) END;
 		(* supported_groups: x25519, secp256r1, secp384r1. *)
 		data[pos] := 0X; data[pos + 1] := 0AX; INC(pos, 2);
 		data[pos] := 0X; data[pos + 1] := 8X; INC(pos, 2);
@@ -4798,7 +4980,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ReceiveEncryptedExtensions13 (IN data : ARRAY OF SHORTCHAR;
 			ofs, len : AO.SIZE): AO.SIGNED32, NEW;
-		VAR extLen : AO.SIZE;
+		VAR extLen, epos, et, el : AO.SIZE;
 	BEGIN
 		IF (len < 2) OR (ofs + 2 > LEN(data)) THEN
 			SELF.SendError(DecodeError);
@@ -4808,6 +4990,22 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF 2 + extLen > len THEN
 			SELF.SendError(DecodeError);
 			RETURN (-1)
+		END;
+		epos := ofs + 2;
+		WHILE epos + 4 <= ofs + 2 + extLen DO
+			et := 256 * ORD(data[epos]) + ORD(data[epos + 1]);
+			el := 256 * ORD(data[epos + 2]) + ORD(data[epos + 3]);
+			IF epos + 4 + el > ofs + 2 + extLen THEN
+				SELF.SendError(DecodeError);
+				RETURN (-1)
+			END;
+			IF et = 16 THEN
+				IF ~SELF.TakeAlpn(data, epos + 4, el) THEN
+					SELF.SendError(DecodeError);
+					RETURN (-1)
+				END
+			END;
+			INC(epos, 4 + el)
 		END;
 		RETURN AwaitCertificate13
 	END ReceiveEncryptedExtensions13;
@@ -5854,6 +6052,21 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN ctx
 	END NewContext;
 
+	PROCEDURE SystemContext* (): Context;
+	(** Контекст клиента с корнями системного хранилища (/etc/ssl/certs/ca-certificates.crt,
+		затем пути RHEL и BSD); один на процесс, строится при первом вызове. Корни не найдены —
+		контекст без корней (все сертификаты отвергаются). *)
+		VAR ok : BOOLEAN;
+	BEGIN
+		IF systemCtx = NIL THEN
+			systemCtx := NewContext();
+			ok := systemCtx.AddTrustedFile("/etc/ssl/certs/ca-certificates.crt");
+			IF ~ok THEN ok := systemCtx.AddTrustedFile("/etc/pki/tls/certs/ca-bundle.crt") END;
+			IF ~ok THEN ok := systemCtx.AddTrustedFile("/etc/ssl/cert.pem") END
+		END;
+		RETURN systemCtx
+	END SystemContext;
+
 	PROCEDURE GetServerConnection* (IN certificate, pHex, qHex, eHex : ARRAY OF SHORTCHAR; pLen, qLen, eLen : AO.SIGNED32): Connection;
 		VAR
 			con: Connection;
@@ -5907,7 +6120,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR
 			newTLSConn: Connection;
 			newTCPConn: TCP.Connection;
-
+			deadline : LONGINT; saved : INTEGER;
 
 	BEGIN
 		res := (-1);
@@ -5919,7 +6132,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		NEW(newTCPConn);
 		newTCPConn.Init();
+		(* чтения рукопожатия — не дольше срока рукопожатия, потом прежний предел чтения *)
+		saved := SELF.conn.timeoutSeconds;
+		IF SELF.context.handshakeMs > 0 THEN
+			SELF.conn.timeoutSeconds := SHORT((SELF.context.handshakeMs + 999) DIV 1000)
+		END;
 		SELF.conn.Accept(newTCPConn, res);
+		SELF.conn.timeoutSeconds := saved;
 		IF res # TCP.Ok THEN
 			res := (-1);
 			RETURN
@@ -5928,10 +6147,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		newTLSConn.Init();
 		newTLSConn.SetContext(SELF.context);
 		newTLSConn.SetConnection(newTCPConn);
-		(* Рукопожатие сервера ведём до конца: клиент уже подключён. *)
+		(* Рукопожатие сервера ведём до конца: клиент уже подключён; общий срок — Context.SetHandshakeTimeout. *)
+		deadline := Services.Ticks() + SELF.context.handshakeMs * Services.resolution DIV 1000;
 		REPEAT
 			newTLSConn.ReceiveRecord
-		UNTIL (newTLSConn.State() = TCP.Established) OR (newTLSConn.State() = TCP.Closed);
+		UNTIL (newTLSConn.State() = TCP.Established) OR (newTLSConn.State() = TCP.Closed)
+			OR ((SELF.context.handshakeMs > 0) & (Services.Ticks() > deadline));
+		IF newTLSConn.State() = TCP.Established THEN
+			newTCPConn.SetReadTimeout(saved)
+		ELSIF newTLSConn.State() # TCP.Closed THEN
+			newTLSConn.Close	(* срок вышел *)
+		END;
 		IF newTLSConn.State() # TCP.Established THEN
 			res := (-2);	(* TCP-клиент был, рукопожатие не удалось *)
 			RETURN

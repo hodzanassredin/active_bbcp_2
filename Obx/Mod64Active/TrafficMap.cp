@@ -32,6 +32,7 @@ MODULE ObxTrafficMap;
 		headLen = 32; nodeRec = 6; edgeRec = 14;
 		windows* = 96; windowSec* = 900;	(** окон в сутках и секунд в окне *)
 		profMagic = 31504C50H;	(* байты P L P 1 *)
+		ngCell = 200;	(* сетка Nearest, м *)
 		vmaxCs = 3;	(* эвристика A*: сотых секунды на метр при 110 км/ч = 3,27 — берём 3, чтобы не завысить *)
 
 	TYPE
@@ -50,6 +51,7 @@ MODULE ObxTrafficMap;
 		cost-: Ints;	(** стоимость ребра для A*, сотые секунды (изменяется Route-ом снаружи: SetCost) *)
 		(* рабочие массивы A* *)
 		g, stamp, prevE, heapF, heapN: Ints; heapSize, gen: INTEGER;
+		ngw, ngh: INTEGER; ngStart, ngList: Ints; ngBuilt: BOOLEAN;	(* сетка перекрёстков 200 м для Nearest *)
 
 	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
 		VAR got, k: INTEGER;
@@ -89,7 +91,7 @@ MODULE ObxTrafficMap;
 		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, o, cp, n, m, k: INTEGER; head: ARRAY 32 OF BYTE;
 			body: POINTER TO ARRAY OF BYTE; good: BOOLEAN;
 	BEGIN
-		nn := 0; res := noFile;
+		nn := 0; res := noFile; ngBuilt := FALSE;
 		p := SHORT(path$);
 		fd := Libc.open(p, Libc.O_RDONLY, {});
 		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
@@ -222,6 +224,63 @@ MODULE ObxTrafficMap;
 		END;
 		cp := Libc.close(fd)
 	END LoadProfile;
+
+	(* --- ближайший перекрёсток ----------------------------------------------------------- *)
+
+	PROCEDURE NgCell (x, y: INTEGER): INTEGER;
+		VAR cx, cy: INTEGER;
+	BEGIN
+		cx := x DIV ngCell; cy := y DIV ngCell;
+		IF cx < 0 THEN cx := 0 ELSIF cx >= ngw THEN cx := ngw - 1 END;
+		IF cy < 0 THEN cy := 0 ELSIF cy >= ngh THEN cy := ngh - 1 END;
+		RETURN cy * ngw + cx
+	END NgCell;
+
+	PROCEDURE BuildNg;
+		VAR i, c: INTEGER; fill: Ints;
+	BEGIN
+		ngw := mapW DIV ngCell + 1; ngh := mapH DIV ngCell + 1;
+		NEW(ngStart, ngw * ngh + 1); NEW(ngList, nn); NEW(fill, ngw * ngh);
+		FOR i := 0 TO ngw * ngh DO ngStart[i] := 0 END;
+		FOR i := 0 TO nn - 1 DO INC(ngStart[NgCell(nx[i], ny[i]) + 1]) END;
+		FOR i := 1 TO ngw * ngh DO INC(ngStart[i], ngStart[i - 1]) END;
+		FOR i := 0 TO ngw * ngh - 1 DO fill[i] := ngStart[i] END;
+		FOR i := 0 TO nn - 1 DO c := NgCell(nx[i], ny[i]); ngList[fill[c]] := i; INC(fill[c]) END;
+		ngBuilt := TRUE
+	END BuildNg;
+
+	PROCEDURE Nearest* (x, y: INTEGER): INTEGER;
+	(** Ближайший к точке (x, y), м, перекрёсток графа; на равных расстояниях — с меньшим номером. Сетка 200 м строится при первом вызове
+		после Load; кольца ячеек, пока найденный не ближе края следующего кольца. -1 — графа нет. **)
+		VAR cx, cy, r, i, j, c, k, best: INTEGER; d, bd, lim: LONGINT; dx, dy: INTEGER;
+	BEGIN
+		IF nn = 0 THEN RETURN -1 END;
+		IF ~ngBuilt THEN BuildNg END;
+		cx := x DIV ngCell; cy := y DIV ngCell;
+		IF cx < 0 THEN cx := 0 ELSIF cx >= ngw THEN cx := ngw - 1 END;
+		IF cy < 0 THEN cy := 0 ELSIF cy >= ngh THEN cy := ngh - 1 END;
+		best := -1; bd := 0; r := 0;
+		WHILE r <= ngw + ngh DO
+			FOR j := cy - r TO cy + r DO
+				FOR i := cx - r TO cx + r DO
+					IF (j >= 0) & (j < ngh) & (i >= 0) & (i < ngw) & ((ABS(j - cy) = r) OR (ABS(i - cx) = r)) THEN
+						c := j * ngw + i;
+						FOR k := ngStart[c] TO ngStart[c + 1] - 1 DO
+							dx := nx[ngList[k]] - x; dy := ny[ngList[k]] - y;
+							d := LONG(dx) * dx + LONG(dy) * dy;
+							IF (best < 0) OR (d < bd) OR ((d = bd) & (ngList[k] < best)) THEN best := ngList[k]; bd := d END
+						END
+					END
+				END
+			END;
+			IF best >= 0 THEN
+				lim := LONG(r) * ngCell;
+				IF bd <= lim * lim THEN RETURN best END
+			END;
+			INC(r)
+		END;
+		RETURN best
+	END Nearest;
 
 	(* --- A* -------------------------------------------------------------------------- *)
 

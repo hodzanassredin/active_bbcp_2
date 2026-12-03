@@ -303,7 +303,7 @@ MODULE CommTCP__Lin;
 
 	PROCEDURE NewListener* (localAdr: ARRAY OF CHAR; OUT l: CommStreams.Listener; OUT res: INTEGER);
 		(* localAdr must contain a port number *)
-		CONST SOMAXCONN = 128;	(* очередь accept: 1000 одновременных соединений *)
+		CONST SOMAXCONN = 65535;	(* очередь accept; ядро режет по net.core.somaxconn *)
 		VAR portnr, namelen, optval: INTEGER; ok: BOOLEAN; tcplistener: Listener;
 			adr: Net.sockaddr_in; sock: Net.SOCKET;
 			peername: ARRAY 64 OF CHAR;

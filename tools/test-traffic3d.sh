@@ -2,7 +2,7 @@
 # Замер 60 кадров/с демо «Машины-акторы на дорогах» (Gl3dTrafficGui) в GUI-версии blackbox: главный цикл GTK4 на Broadway, окно SDL/OpenGL — на
 # X-дисплее пользователя ($DISPLAY, по умолчанию :0), всё на одной (главной) нити процесса.
 #
-#   tools/test-traffic3d.sh [Fast60]
+#   tools/test-traffic3d.sh [Fast60|FastPace|FastResidents|FastTransit]
 #
 # Команда --BB_RUN исполняется на главной нити внутри окна BlackBox и заводит действие-кадр (Services.DoLater); итог — строка
 # «Gl3dTrafficGui: … кадр/с …» в выводе. Подробности — docs/traffic.md, ADR 0071. SKIP без gtk4-broadwayd.
@@ -30,7 +30,7 @@ fi
 [ -x "$INSTALL/blackbox" ] || { echo "test-gui: нет $INSTALL/blackbox — соберите tools/build64.sh" >&2; exit 2; }
 
 # Хук --BB_RUN живёт в LinInit; модули Gl3d компилируем в установку вместе с ним.
-mods="ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTraffic ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui"
+mods="ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui"
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
@@ -109,6 +109,22 @@ if [ "$CMD" = FastResidents ]; then
 	set -- $h
 	if [ -z "$h" ] || [ "$1" -lt 8 ] || [ "$2" -lt 1 ]; then
 		echo "test-gui: $MOD — жители: часов и поездок ${h:-нет строки Residents}, ждали часов не меньше 8 (7 до границы + граница 8:00) и поездок не меньше 1" >&2; exit 1
+	fi
+	if grep -q "TRAP" "$work/out"; then echo "test-gui: $MOD — ловушка в выводе" >&2; exit 1; fi
+fi
+# Жители, автобусы и пешеходы в окне (FastTransit; CARS=1500 HALF=400): к тем же условиям, что у FastResidents, добавлены автобусы по маршрутам OpenStreetMap
+# (парк стоит на первых остановках, выезжает с первым шагом дня: после 06:00 уже на дорогах) и пешеходы жителей; без ловушек, автобусы останавливались.
+if [ "$CMD" = FastTransit ]; then
+	grep -E "^Gl3dTrafficGui: (Residents|Transit)" "$work/out" || true
+	t=$(sed -n 's/^Gl3dTrafficGui: Transit, автобусов \([0-9]*\), остановок \([0-9]*\),.*/\1 \2/p' "$work/out" | head -1)
+	set -- $t
+	if [ -z "$t" ] || [ "$1" -lt 100 ] || [ "$2" -lt 1 ]; then
+		echo "test-gui: $MOD — автобусы: число и остановки ${t:-нет строки Transit}, ждали автобусов не меньше 100 и остановок не меньше 1" >&2; exit 1
+	fi
+	h=$(sed -n 's/^Gl3dTrafficGui: Residents, часов \([0-9]*\), поездок заказано \([0-9]*\).*/\1 \2/p' "$work/out" | head -1)
+	set -- $h
+	if [ -z "$h" ] || [ "$1" -lt 8 ] || [ "$2" -lt 1 ]; then
+		echo "test-gui: $MOD — жители: часов и поездок ${h:-нет строки Residents}" >&2; exit 1
 	fi
 	if grep -q "TRAP" "$work/out"; then echo "test-gui: $MOD — ловушка в выводе" >&2; exit 1; fi
 fi
