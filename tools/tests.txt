@@ -157,14 +157,14 @@ Async_devBench|proc slow|900|AsyncSelect AsyncChan System_devCRaw System_devCloc
 Demo_devExamples|proc|900|DemoSupport DemoAnts DemoBarber DemoBoring DemoBuffer DemoGroup DemoModuleMonitor DemoPhilo DemoPipeline DemoPingPong DemoReaderWriter DemoSelectTimeout DemoSieve DemoWorkerPool||active
 # Криптография Crypto: хеши, HMAC, шифры, GCM, большие числа, DH, RSA, X25519.
 # Машинная часть: широкое умножение (amd64 и i386 — свои Arch.cp).
-Crypto_devArch||180|CryptoArch
+Crypto_devArch||180|CryptoMontAsm CryptoArch
 Crypto_devHashes||180|CryptoHashes CryptoMD5 CryptoSHA1 CryptoSHA256 CryptoSHA512 CryptoSHA384 CryptoSHA3 CryptoKeccakF1600 CryptoKeccakSponge CryptoUtils CryptoAosCompat
 Crypto_devSHA512||180|CryptoHashes CryptoSHA512 CryptoSHA384 CryptoUtils CryptoAosCompat
 Crypto_devHMAC||180|CryptoHMAC CryptoHashes CryptoMD5 CryptoSHA1 CryptoSHA256 CryptoSHA512 CryptoSHA384 CryptoUtils CryptoAosCompat
 # HKDF (RFC 5869) на SHA-256/384/512.
 Crypto_devHKDF||180|CryptoHashes CryptoSHA256 CryptoSHA512 CryptoSHA384 CryptoHMAC CryptoHKDF CryptoAosCompat
 Crypto_devCiphers||180|CryptoCiphers CryptoAES CryptoDES CryptoDES3 CryptoARC4 CryptoCAST CryptoIDEA CryptoUtils CryptoAosCompat
-Crypto_devGcm||180|CryptoGcm CryptoCiphers CryptoAES CryptoUtils CryptoAosCompat CryptoAosBIT
+Crypto_devGcm||180|CryptoAosCompat CryptoAosBIT CryptoUtils CryptoCiphers CryptoAES CryptoAesNi CryptoGcm
 Crypto_devBigNumbers||180|CryptoAosBigNumbers CryptoAosStreams CryptoAosRandom CryptoAosRealConversions CryptoAosCompat
 Crypto_devDH|slow|300|CryptoDiffieHellman CryptoAosBigNumbers CryptoAosCompat
 Crypto_devRSA|slow|900|CryptoRSA CryptoPrimes CryptoAosBigNumbers CryptoMD5 CryptoBase64 CryptoAosStreams CryptoAosClock CryptoAosCompat
@@ -177,7 +177,7 @@ Crypto_devPKCS1|slow|900|CryptoPKCS1 CryptoRSA CryptoPrimes CryptoAosBigNumbers 
 # Finished, ключи записи; SHA-384 отдельно.
 Crypto_devTLS13||180|Crypto_devTLS13Data CryptoAosTCP CryptoTLS CryptoHKDF CryptoHashes CryptoSHA256 CryptoSHA384 CryptoSHA512 CryptoHMAC CryptoUtils CryptoAosCompat
 # PRF TLS 1.2 (RFC 5246) по независимому вектору, постоянное время, энтропия ОС.
-Crypto_devPRF||180|CryptoTLS CryptoOsRandom CryptoUtils CryptoFortuna CryptoFortunaRng CryptoAosBigNumbers CryptoAosStreams CryptoAosRandom CryptoAosRealConversions CryptoAosCompat CryptoHashes CryptoSHA256 CryptoCiphers CryptoMD5 CryptoSHA1 CryptoSHA3 CryptoKeccakF1600 CryptoKeccakSponge CryptoHMAC CryptoRSA CryptoPKCS1 CryptoX509 CryptoASN1 CryptoBase64 CryptoX25519 CryptoFieldElement CryptoGcm CryptoAosTCP CryptoAosPipes CryptoAosDates CryptoAosStrings CryptoAosFileStreams CryptoAosIP CryptoAosCommStreams CryptoAosClock CryptoAosBIT
+Crypto_devPRF||180|CryptoTLS CryptoOsRandom CryptoUtils CryptoFortuna CryptoFortunaRng CryptoAosBigNumbers CryptoAosStreams CryptoAosRandom CryptoAosRealConversions CryptoAosCompat CryptoHashes CryptoSHA256 CryptoCiphers CryptoMD5 CryptoSHA1 CryptoSHA3 CryptoKeccakF1600 CryptoKeccakSponge CryptoHMAC CryptoRSA CryptoPKCS1 CryptoX509 CryptoASN1 CryptoBase64 CryptoX25519 CryptoFieldElement CryptoAES CryptoAesNi CryptoGcm CryptoAosTCP CryptoAosPipes CryptoAosDates CryptoAosStrings CryptoAosFileStreams CryptoAosIP CryptoAosCommStreams CryptoAosClock CryptoAosBIT
 # P-256/P-384: скалярное умножение, ECDH, отказ от чужих точек.
 Crypto_devEC||300|CryptoEC CryptoUtils CryptoAosCompat
 # ECDSA P-256/P-384: RFC 6979, проверка подписи, отказы при подделке.
