@@ -12,6 +12,8 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:18082", "")
+	cert := flag.String("cert", "", "сертификат PEM: включает HTTPS")
+	key := flag.String("key", "", "ключ PEM")
 	flag.Parse()
 	h := func(ctx *fasthttp.RequestCtx) {
 		switch string(ctx.Path()) {
@@ -30,7 +32,13 @@ func main() {
 	}
 	s := &fasthttp.Server{Handler: h, Name: "fasthttp"}
 	fmt.Fprintln(os.Stderr, "ready")
-	if err := s.ListenAndServe(*addr); err != nil {
+	var err error
+	if *cert != "" {
+		err = s.ListenAndServeTLS(*addr, *cert, *key)
+	} else {
+		err = s.ListenAndServe(*addr)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
