@@ -29,6 +29,7 @@ MODULE Actor_devVGrainPar;
 		Pass = RECORD (ActorV.Msg) END;
 		Peek = RECORD (ActorV.Msg) END;
 		Arm = RECORD (ActorV.Msg) x: INTEGER END;
+		Hop = RECORD (ActorV.Msg) left, pad: INTEGER END;
 		Info = RECORD (ActorV.Msg) n, sum, started, passes: INTEGER END;
 
 		Get = RECORD (ActorV.Visitor) a: Acc END;
@@ -43,12 +44,20 @@ MODULE Actor_devVGrainPar;
 	VAR
 		acc: VG.Kind; st: VG.MemStore; sample: Acc; tmp: Tmp;
 		rpKind: ActorV.Kind; rpSample: Rp;
+		ringBase, ringN: INTEGER;	(* кольцо зёрен: первый ключ, число зёрен *)
 		base: INTEGER;	(* ключи теста: тесты идут в одном процессе, хранилище общее *)
 
 	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
-		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER;
+		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER; h: Hop; nid: VG.Id;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
+		| m: Hop DO
+			INC(s.n);
+			IF m.left > 0 THEN
+				h.left := m.left - 1; h.pad := 0;
+				VG.IdOf(acc, ringBase + (SHORT(self.key) - ringBase + 1) MOD ringN, nid);
+				ok := VG.Tell(nid, h)
+			END
 		| m: Add DO INC(s.n); INC(s.sum, m.x); INC(s.total, m.x); INC(t(Tmp).hits)
 		| m: Pass DO INC(s.passes); ok := VG.Passivate(self)
 		| m: Peek DO
@@ -183,6 +192,43 @@ MODULE Actor_devVGrainPar;
 		ActorV.StopWorkers
 	END TestProcPassivateChurn;
 
+	PROCEDURE TestProcPassivateUnderTraffic*;
+	(* Выгрузка с главной нити при идущих письмах (без тишины между ними): занятый актор не выгружается, письма не
+		теряются — сумма разобранных равна сумме отправленных, состояние переживает выгрузки (ADR 0079: Claim, StopQuiet). *)
+		VAR k, r, j, tot: INTEGER; a: Add; i: Info; ok: BOOLEAN; pas0: LONGINT;
+	BEGIN
+		base := 600; pas0 := acc.passivations;
+		Start(4);
+		FOR r := 1 TO 400 DO
+			FOR k := 1 TO 24 DO a.x := 1; UnitAssert.True(TellK(k, a), "письмо") END;
+			FOR j := 1 TO 6 DO ok := PassK(1 + (r * 7 + j * 5) MOD 24) END
+		END;
+		Settle;
+		tot := 0;
+		FOR k := 1 TO 24 DO Look(k, i); INC(tot, i.n); UnitAssert.EqualInt(400, i.n, "ни одно письмо не потеряно при выгрузке") END;
+		UnitAssert.EqualInt(24 * 400, tot, "сумма разобранных = сумме отправленных");
+		UnitAssert.True(acc.passivations - pas0 > 50, "выгрузки при письмах состоялись");
+		ActorV.StopWorkers
+	END TestProcPassivateUnderTraffic;
+
+	PROCEDURE TestProcPassivateUnderRing*;
+	(* То же, когда письма идут от зёрен к зёрнам (Tell без общего замка), а главная нить выгружает зёрна. *)
+		VAR k, j, r, tot, rounds: INTEGER; h: Hop; i: Info; ok: BOOLEAN; id: VG.Id; pas0: LONGINT;
+	BEGIN
+		pas0 := acc.passivations; base := 0; ringBase := 700; ringN := 24; rounds := 3000;
+		Start(4);
+		FOR j := 0 TO 5 DO VG.IdOf(acc, ringBase + j * 4, id); h.left := rounds; h.pad := 0; UnitAssert.True(VG.Tell(id, h), "жетон") END;
+		FOR r := 1 TO 3000 DO
+			FOR k := 1 TO 3 DO ok := PassK(ringBase + (r * 5 + k * 11) MOD 24) END
+		END;
+		Settle;
+		tot := 0;
+		FOR k := 0 TO 23 DO Look(ringBase + k, i); INC(tot, i.n) END;
+		UnitAssert.EqualInt(6 * (rounds + 1), tot, "жетоны прошли все шаги: письма не потеряны при выгрузке");
+		UnitAssert.True(acc.passivations - pas0 > 20, "выгрузки при письмах состоялись");
+		ActorV.StopWorkers
+	END TestProcPassivateUnderRing;
+
 	PROCEDURE TestProcAfterOnWorkers*;
 		VAR k, j, stable: INTEGER; m: Arm; i: Info; t0: LONGINT; ok: BOOLEAN; r: INTEGER;
 	BEGIN
@@ -308,9 +354,31 @@ MODULE Actor_devVGrainPar;
 		IF workers > 0 THEN ActorV.StopWorkers END
 	END BenchCycle;
 
+	PROCEDURE BenchRing (workers, n, tokens, hops: INTEGER);
+	(* Кольцо зёрен: жетон идёт от зерна к зерну письмом из обработчика (Tell без общего замка), обработчики на нитях. *)
+		VAR k, j: INTEGER; h: Hop; t0: LONGINT; r: INTEGER; id: VG.Id;
+	BEGIN
+		ringBase := 20000 + workers * 1000; ringN := n;
+		IF workers > 0 THEN Start(workers) END;
+		FOR k := 0 TO n - 1 DO VG.IdOf(acc, ringBase + k, id); h.left := 0; h.pad := 0; IF VG.Tell(id, h) THEN END END;
+		r := ActorV.Drain();
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") END;
+		t0 := Stress.Now();
+		FOR j := 0 TO tokens - 1 DO
+			VG.IdOf(acc, ringBase + j * n DIV tokens, id); h.left := hops; h.pad := 0;
+			UnitAssert.True(VG.Tell(id, h), "жетон")
+		END;
+		r := ActorV.Drain();
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(300000), "тишина") END;
+		Say("зёрна-кольцо", workers, tokens * (hops + 1), Stress.Now() - t0);
+		IF workers > 0 THEN ActorV.StopWorkers END
+	END BenchRing;
+
 	PROCEDURE TestProcBench*;
 		VAR n: INTEGER;
 	BEGIN
+		BenchRing(0, 256, 256, 400);
+		n := 1; WHILE n <= 8 DO BenchRing(n, 256, 256, 400); n := n * 2 END;
 		BenchTell(0, 256, 400);
 		n := 1; WHILE n <= 8 DO BenchTell(n, 256, 400); n := n * 2 END;
 		BenchCycle(0, 2000, 20);

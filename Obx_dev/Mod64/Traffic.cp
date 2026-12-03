@@ -32,7 +32,7 @@ MODULE Obx_devTraffic;
 		VAR ok: BOOLEAN;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN ok := T.StartThreads(0) END;
-		T.SetParPlans(FALSE);
+		T.SetParPlans(TRUE);
 		T.mutations := {}
 	END Teardown;
 
@@ -273,6 +273,7 @@ MODULE Obx_devTraffic;
 	(* Шаги на нитях (ADR 0079): параллельное движение, переходы по номерам — хеш тот же золотой при 1, 2, 4 и 8 нитях. *)
 		VAR n, i: INTEGER; ok: BOOLEAN;
 	BEGIN
+		T.SetParPlans(FALSE);	(* точный режим: планы в последовательной половине *)
 		n := 1;
 		WHILE n <= 8 DO
 			Make(cars, 5);
@@ -281,7 +282,8 @@ MODULE Obx_devTraffic;
 			UnitAssert.EqualInt(305117747, SHORT(T.Hash()), "хеш при n нитях совпадает с последовательным");
 			ok := T.StartThreads(0);
 			n := n * 2
-		END
+		END;
+		T.SetParPlans(TRUE)
 	END TestParHashAnyThreads;
 
 	PROCEDURE Say (IN what: ARRAY OF CHAR; a, b: INTEGER; rate: LONGINT);
@@ -322,7 +324,7 @@ MODULE Obx_devTraffic;
 		END;
 		IF t1 <= t0 THEN t1 := t0 + 1 END;
 		IF pp THEN Say("трафик-планы-на-нитях", nCars, n, LONG(k) * 10000 DIV (t1 - t0)) ELSE Say("трафик", nCars, n, LONG(k) * 10000 DIV (t1 - t0)) END;
-		IF n > 0 THEN ok := T.StartThreads(0) END; T.SetParPlans(FALSE)
+		IF n > 0 THEN ok := T.StartThreads(0) END; T.SetParPlans(TRUE)
 	END BenchPar;
 
 	PROCEDURE TestBenchPar*;
@@ -336,21 +338,21 @@ MODULE Obx_devTraffic;
 	END TestBenchPar;
 
 	PROCEDURE TestParPlansSameForAnyThreads*;
-	(* Маршруты в параллельной половине шага (SetParPlans): хеш не зависит от числа нитей (и отличается от золотого). *)
+	(* Маршруты в параллельной половине шага (SetParPlans, по умолчанию): хеш не зависит от числа нитей; на этом мире он и золотой (в общем случае может отличаться). *)
 		VAR n, i: INTEGER; h1, h: LONGINT; ok: BOOLEAN;
 	BEGIN
-		T.SetParPlans(TRUE);
+		T.SetParPlans(TRUE);	(* по умолчанию *)
 		n := 1; h1 := 0;
 		WHILE n <= 8 DO
 			Make(cars, 5);
 			UnitAssert.True(T.StartThreads(n), "нити запущены");
 			FOR i := 1 TO steps DO T.StepPar END;
 			h := T.Hash();
-			IF n = 1 THEN h1 := h ELSE UnitAssert.EqualInt(SHORT(h1), SHORT(h), "хеш при n нитях тот же, что при одной") END;
+			IF n = 1 THEN h1 := h; UnitAssert.EqualInt(305117747, SHORT(h), "на этом мире планы на нитях дают золотой хеш (стоимости участков в шаге не расходятся)") ELSE UnitAssert.EqualInt(SHORT(h1), SHORT(h), "хеш при n нитях тот же, что при одной") END;
 			ok := T.StartThreads(0);
 			n := n * 2
 		END;
-		T.SetParPlans(FALSE)
+		T.SetParPlans(TRUE)
 	END TestParPlansSameForAnyThreads;
 
 	PROCEDURE TestCarsConserved*;

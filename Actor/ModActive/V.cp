@@ -1655,11 +1655,10 @@ MODULE ActorV;
 	PROCEDURE ^ NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
 	PROCEDURE ^ Cancel* (id: INTEGER): BOOLEAN;
 
-	PROCEDURE StopX (IN r: Ref): BOOLEAN;
-		VAR k: Kind; c: Cell; e: Ext; n, nx, id: INTEGER; ln: Link;
+	PROCEDURE DoStop (IN r: Ref; k: Kind; c: Cell);
+	(* Остановка актора, у которого флаг fStopping уже стоит: дети, ожидание детей, Stopping. *)
+		VAR e: Ext; n, nx, id: INTEGER; ln: Link;
 	BEGIN
-		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
-		c.flags := ORD(BITS(c.flags) + {fStopping});
 		e := ExtOf(c, FALSE);
 		IF (e # NIL) & (e.ch # 0) & ~(mutStopNoWait IN mutations) THEN
 			c.flags := ORD(BITS(c.flags) + {fWaitKids});
@@ -1673,7 +1672,15 @@ MODULE ActorV;
 			IF (k.stopWaitMs > 0) & ~(mutNoStopLimit IN mutations) & NewTimer(sStopWait, 0, r, k.stopWaitMs, id) THEN e.wt := id END
 		ELSE
 			Sys(k, r.i, c, tStopping, 0, 0)
-		END;
+		END
+	END DoStop;
+
+	PROCEDURE StopX (IN r: Ref): BOOLEAN;
+		VAR k: Kind; c: Cell;
+	BEGIN
+		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
+		c.flags := ORD(BITS(c.flags) + {fStopping});
+		DoStop(r, k, c);
 		RETURN TRUE
 	END StopX;
 
@@ -3001,6 +3008,81 @@ MODULE ActorV;
 		Release(k, r.i);
 		RETURN TRUE
 	END With;
+
+	PROCEDURE SelfRef* (OUT r: Ref);
+	(** Пост: адрес актора, чьё письмо разбирается на этой нити, или пустой (в режиме нитей — по нити). *)
+	BEGIN
+		Self(r)
+	END SelfRef;
+
+	PROCEDURE SpinLock* (VAR w: INTEGER);
+	(** Короткий спин-замок на слове w (0 — свободен), не рекурсивный; держатель не зовёт ничего, что берёт Lock. *)
+	BEGIN
+		LockAt(S.ADR(w))
+	END SpinLock;
+
+	PROCEDURE SpinUnlock* (VAR w: INTEGER);
+	BEGIN
+		UnlockAt(S.ADR(w))
+	END SpinUnlock;
+
+	PROCEDURE Yield*;
+	(** Уступает процессор другой нити (для ожидания занятого актора, Claim = 1). *)
+		VAR r: INTEGER;
+	BEGIN
+		r := Thr.sched_yield()
+	END Yield;
+
+	PROCEDURE Claim* (IN r: Ref): INTEGER;
+	(** Занимает ячейку актора r, пока он не разбирает письмо: до Unclaim обработчики на нитях её не берут, состояние
+		можно читать и менять (With, Stop) без гонки с его обработчиком (ADR 0079: зёрна без общего замка). Вне режима
+		нитей занимать нечего: 0, если актор есть.
+		Пост: 0 — занята, парный Unclaim обязателен; 1 — актор занят (в очереди или разбирает письмо): не ждёт, звать
+		позже и не под замком, которого ждёт чья-то нить; 2 — r не адресует актор. Вызов не из обработчика r. *)
+		VAR k: Kind; c: Cell; x: INTEGER;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN 2 END;
+		IF ~par THEN RETURN 0 END;
+		IF (c.sched # 0) OR (Xchg(S.ADR(c.sched), 1) # 0) THEN RETURN 1 END;
+		IF (c.gen # r.gen) OR (fStopping IN BITS(c.flags)) THEN
+			x := Xchg(S.ADR(c.sched), 0); RETURN 2
+		END;
+		RETURN 0
+	END Claim;
+
+	PROCEDURE StopQuiet* (IN r: Ref): BOOLEAN;
+	(** Остановка без потери писем (выгрузка зерна): ставит флаг остановки (новые письма получают отказ), ждёт отправителей
+		в пути и, если в ящике успело оказаться письмо, флаг снимает и отказывает. Зовётся для ячейки, занятой Claim,
+		или из обработчика самого актора. Вне режима нитей — Stop.
+		Пост: TRUE — актор останавливается; FALSE — в ящике есть письма или актор уже останавливается: звать позже. *)
+		VAR k: Kind; c: Cell; res0: BOOLEAN; n: INTEGER;
+	BEGIN
+		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
+		SlowLock;
+		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN SlowUnlock; RETURN FALSE END;
+		c.flags := ORD(BITS(c.flags) + {fStopping});
+		n := 0;
+		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END END;
+		IF Pending(c) THEN
+			c.flags := ORD(BITS(c.flags) - {fStopping}); res0 := FALSE
+		ELSE
+			DoStop(r, k, c); res0 := TRUE
+		END;
+		SlowUnlock;
+		RETURN res0
+	END StopQuiet;
+
+	PROCEDURE Unclaim* (IN r: Ref; stop: BOOLEAN): BOOLEAN;
+	(** Отпускает ячейку, занятую Claim; stop = TRUE — перед этим StopQuiet. Письма, пришедшие за время занятия, не
+		ставили ячейку в очередь: перепроверка, как в Requeue. Пост: stop = TRUE и TRUE — актор останавливается. *)
+		VAR k: Kind; c: Cell; x: INTEGER; stopped: BOOLEAN;
+	BEGIN
+		stopped := ~stop OR StopQuiet(r);
+		IF ~par OR ~Occupied(r, k, c) THEN RETURN stopped END;
+		x := Xchg(S.ADR(c.sched), 0);
+		IF (c.gen = r.gen) & Pending(c) & (Xchg(S.ADR(c.sched), 1) = 0) THEN Schedule(k.id, r.i) END;
+		RETURN stopped
+	END Unclaim;
 
 	PROCEDURE NameHash (IN s: ARRAY OF CHAR): INTEGER;
 		VAR h, i: INTEGER;
