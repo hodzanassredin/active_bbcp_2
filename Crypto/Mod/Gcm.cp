@@ -12,10 +12,13 @@ MODULE CryptoGcm;
 		GcmMode* = POINTER TO RECORD
 			cipher: Ciphers.Cipher;
 			H(*authKey*), J0(*iv*) : FieldElement;
+			tbl: ARRAY 16 OF FieldElement;	(* i·H для 4-битных i (метод Шоупа); строится при смене H *)
+			tblH: FieldElement; haveTbl: BOOLEAN
 		END;
 
 	VAR
 		R: FieldElement;
+		last4: ARRAY 16 OF SET; i: INTEGER;	(* поправка при сдвиге на 4 бита: старшие 16 бит первого слова *)
 
 	CONST
 		DECRYPTION_FAIL = 1;
@@ -133,28 +136,67 @@ MODULE CryptoGcm;
 	END Mul;
 
 
-	(** calculate the GMAC of ciphertext and AAD using an authentication subkey H *)
-	PROCEDURE GHASH (IN h: FieldElement; IN X: ARRAY OF SHORTCHAR; xLen: INTEGER; OUT res: ARRAY OF SHORTCHAR);
-		VAR i: INTEGER; x, y: FieldElement;
+	PROCEDURE (g: GcmMode) BuildTable, NEW;
+		(* tbl[i] = i·H: индекс 8 — x^0 (H), 4 — x^1, 2 — x^2, 1 — x^3; остальные — суммы *)
+		VAR i, j: INTEGER;
 	BEGIN
-		(*StdLog.String('GHASH'); StdLog.Ln; *)
-		ASSERT(xLen MOD 16 = 0);
-
-		Zero(y);
-		(*StdLog.String('Y_0=');
-		PrintFEHex(y); StdLog.Ln;*)
-		FOR i := 0 TO(xLen DIV 16) - 1 DO
-			(*StdLog.String('X_i=');
-			U.PrintHex(X, i * 16, 16); StdLog.Ln;*)
-			FromBytes(X, i * 16, x);
-			Add(y, x, y);
-			(*StdLog.String('sum=');
-			PrintFEHex(y); StdLog.Ln;*)
-			Mul(y, h, y);
-			(*StdLog.String('Y_i=');
-			PrintFEHex(y); StdLog.Ln;*)
+		Zero(g.tbl[0]);
+		Copy(g.H, g.tbl[8]);
+		MulP(g.tbl[8], g.tbl[4]); MulP(g.tbl[4], g.tbl[2]); MulP(g.tbl[2], g.tbl[1]);
+		i := 2;
+		WHILE i < 16 DO
+			FOR j := 1 TO i - 1 DO Add(g.tbl[i], g.tbl[j], g.tbl[i + j]) END;
+			i := i * 2
 		END;
-		ToBytes(y, res, 0);
+		Copy(g.H, g.tblH); g.haveTbl := TRUE
+	END BuildTable;
+
+	PROCEDURE (g: GcmMode) MulH (VAR y: FieldElement), NEW;
+		(* y := y·H по 4 бита за шаг, с последнего полубайта к первому *)
+		VAR n, nib, rem: INTEGER; z0, z1, z2, z3: SET;
+	BEGIN
+		nib := ORD(y[3]) MOD 16;
+		z0 := g.tbl[nib][0]; z1 := g.tbl[nib][1]; z2 := g.tbl[nib][2]; z3 := g.tbl[nib][3];
+		FOR n := 30 TO 0 BY -1 DO
+			rem := ORD(z3) MOD 16;
+			z3 := SYSTEM.LSH(z3, -4) + SYSTEM.LSH(z2, 28);
+			z2 := SYSTEM.LSH(z2, -4) + SYSTEM.LSH(z1, 28);
+			z1 := SYSTEM.LSH(z1, -4) + SYSTEM.LSH(z0, 28);
+			z0 := SYSTEM.LSH(z0, -4) / last4[rem];
+			nib := ORD(SYSTEM.LSH(y[n DIV 8], -(7 - n MOD 8) * 4)) MOD 16;
+			z0 := z0 / g.tbl[nib][0]; z1 := z1 / g.tbl[nib][1]; z2 := z2 / g.tbl[nib][2]; z3 := z3 / g.tbl[nib][3]
+		END;
+		y[0] := z0; y[1] := z1; y[2] := z2; y[3] := z3
+	END MulH;
+
+	PROCEDURE (g: GcmMode) GhashPart (VAR y: FieldElement; IN d: ARRAY OF SHORTCHAR; ofs, len: INTEGER), NEW;
+		(* y := (y ^ блок)·H по блокам d[ofs, ofs+len); последний неполный блок дополняется нулями *)
+		VAR i, k: INTEGER; x: FieldElement; pad: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		i := 0;
+		WHILE i + 16 <= len DO
+			FromBytes(d, ofs + i, x);
+			y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
+			g.MulH(y);
+			INC(i, 16)
+		END;
+		IF i < len THEN
+			FOR k := 0 TO 15 DO pad[k] := 0X END;
+			FOR k := 0 TO len - i - 1 DO pad[k] := d[ofs + i + k] END;
+			FromBytes(pad, 0, x);
+			y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
+			g.MulH(y)
+		END
+	END GhashPart;
+
+	(** calculate the GMAC of ciphertext and AAD using an authentication subkey H *)
+	PROCEDURE (g: GcmMode) GHASH (IN X: ARRAY OF SHORTCHAR; xLen: INTEGER; OUT res: ARRAY OF SHORTCHAR), NEW;
+		VAR y: FieldElement;
+	BEGIN
+		ASSERT(xLen MOD 16 = 0);
+		Zero(y);
+		g.GhashPart(y, X, 0, xLen);
+		ToBytes(y, res, 0)
 	END GHASH;
 
 	PROCEDURE INC_32 (a: FieldElement; VAR res: FieldElement);
@@ -177,7 +219,7 @@ MODULE CryptoGcm;
 
 	PROCEDURE (g: GcmMode) GCTR (
 	CB: FieldElement;
-	X: ARRAY OF SHORTCHAR; xOfs, xLen: INTEGER;
+	IN X: ARRAY OF SHORTCHAR; xOfs, xLen: INTEGER;
 	VAR Y: ARRAY OF SHORTCHAR; yOfs:INTEGER), NEW;
 		VAR n, i, len, lastOfset: INTEGER;
 			tmp: ARRAY 16 OF SHORTCHAR;
@@ -241,6 +283,9 @@ MODULE CryptoGcm;
 		(*StdLog.String('H=');
 		U.PrintHex(zero, 0, 16); StdLog.Ln;*)
 		FromBytes(zero, 0, g.H);
+		IF ~g.haveTbl OR (g.H[0] # g.tblH[0]) OR (g.H[1] # g.tblH[1]) OR (g.H[2] # g.tblH[2]) OR (g.H[3] # g.tblH[3]) THEN
+			g.BuildTable
+		END;
 
 		len_IV_bits := nonceLen * 8;
 		IF len_IV_bits = 96 THEN
@@ -271,7 +316,7 @@ MODULE CryptoGcm;
 			U.IntToBufferBE(len_IV_bits, tmp, pos);
 			INC(pos, 4);
 
-			GHASH(g.H, tmp, pos, J_0);
+			g.GHASH(tmp, pos, J_0);
 		END;
 		FromBytes(J_0, 0, g.J0);
 		(*StdLog.String('J0=');
@@ -283,58 +328,20 @@ MODULE CryptoGcm;
 	PROCEDURE (g: GcmMode) GetTag (
 	IN A, C: ARRAY OF SHORTCHAR;
 	len_A, ofs_C, len_C, t: INTEGER; OUT T: ARRAY OF SHORTCHAR), NEW;
-		VAR tmp: POINTER TO ARRAY OF SHORTCHAR;
-			len_C_bits, len_A_bits, u, v, pos, i, len_T: INTEGER;
+		VAR lens: ARRAY 16 OF SHORTCHAR; y: FieldElement;
+			len_C_bits, len_A_bits, i, len_T: INTEGER;
 			S: ARRAY 16 OF SHORTCHAR;
 	BEGIN
-		(*StdLog.String("GetTag"); StdLog.Ln;*)
 		len_C_bits := len_C * 8;
 		len_A_bits := len_A * 8;
-
-		u := 128 * Ceil(len_C_bits, 128) - len_C_bits;
-		v := 128 * Ceil(len_A_bits, 128) - len_A_bits;
-		NEW(tmp, len_A + len_C + (v DIV 8) + (u DIV 8) + 8 + 8);
-
-		pos := 0;
-		FOR i := 0 TO len_A - 1 DO
-			tmp[pos] := A[i];
-			INC(pos);
-		END;
-		FOR i := 0 TO(v DIV 8) - 1 DO
-			tmp[pos] := 0X;
-			INC(pos);
-		END;
-		FOR i := 0 TO len_C - 1 DO
-			tmp[pos] := C[ofs_C + i];
-			INC(pos);
-		END;
-		FOR i := 0 TO(u DIV 8) - 1 DO
-			tmp[pos] := 0X;
-			INC(pos);
-		END;
-
-
-		FOR i := 0 TO 3 DO
-			tmp[pos] := 0X;
-			INC(pos);
-		END;
-		U.IntToBufferBE(len_A_bits, tmp, pos);
-		INC(pos, 4);
-
-		FOR i := 0 TO 3 DO
-			tmp[pos] := 0X;
-			INC(pos);
-		END;
-		U.IntToBufferBE(len_C_bits, tmp, pos);
-		INC(pos, 4);
-
-		(*StdLog.String('inp: ');
-		U.PrintHex(tmp, 0, pos); StdLog.Ln;*)
-
-		GHASH(g.H, tmp, pos, S);
-		(*StdLog.String('S: ');
-		U.PrintHex(S, 0, 16); StdLog.Ln;*)
-
+		Zero(y);
+		g.GhashPart(y, A, 0, len_A);
+		g.GhashPart(y, C, ofs_C, len_C);
+		FOR i := 0 TO 15 DO lens[i] := 0X END;
+		U.IntToBufferBE(len_A_bits, lens, 4);
+		U.IntToBufferBE(len_C_bits, lens, 12);
+		g.GhashPart(y, lens, 0, 16);
+		ToBytes(y, S, 0);
 		g.GCTR(g.J0, S, 0, 16, T, 0);
 		len_T := t DIV 8;
 		(*StdLog.String('T: ');
@@ -428,6 +435,24 @@ MODULE CryptoGcm;
 			ASSERT(x[i] = y[i])
 		END
 	END AssertEqBytes;
+
+	PROCEDURE TestTableMul* (): BOOLEAN;
+		(* умножение на H по таблице против побитового Mul: 300 случайных пар *)
+		VAR g: GcmMode; h, y, a, b: FieldElement; n, k: INTEGER; seed: INTEGER;
+	BEGIN
+		NEW(g); seed := 12345;
+		FOR n := 0 TO 299 DO
+			FOR k := 0 TO 3 DO
+				seed := seed * 1103515245 + 12345; h[k] := BITS(seed);
+				seed := seed * 1103515245 + 12345; y[k] := BITS(seed)
+			END;
+			g.H := h; g.BuildTable;
+			Mul(y, h, a);
+			Copy(y, b); g.MulH(b);
+			FOR k := 0 TO 3 DO IF a[k] # b[k] THEN RETURN FALSE END END
+		END;
+		RETURN TRUE
+	END TestTableMul;
 
 	PROCEDURE Test*;
 		VAR hex, expected_tag, iv, key, plaintext, plaintextDecrypted, associated_data, expected_ciphertext, ciphertext, auth_tag: ARRAY 257 OF SHORTCHAR;
@@ -608,6 +633,12 @@ BEGIN
 	R[1] := {};
 	R[2] := {};
 	R[3] := {};
+	FOR i := 0 TO 15 DO last4[i] := {} END;
+	last4[1] := SYSTEM.LSH(BITS(01C20H), 16); last4[2] := SYSTEM.LSH(BITS(03840H), 16); last4[3] := SYSTEM.LSH(BITS(02460H), 16);
+	last4[4] := SYSTEM.LSH(BITS(07080H), 16); last4[5] := SYSTEM.LSH(BITS(06CA0H), 16); last4[6] := SYSTEM.LSH(BITS(048C0H), 16);
+	last4[7] := SYSTEM.LSH(BITS(054E0H), 16); last4[8] := SYSTEM.LSH(BITS(0E100H), 16); last4[9] := SYSTEM.LSH(BITS(0FD20H), 16);
+	last4[10] := SYSTEM.LSH(BITS(0D940H), 16); last4[11] := SYSTEM.LSH(BITS(0C560H), 16); last4[12] := SYSTEM.LSH(BITS(09180H), 16);
+	last4[13] := SYSTEM.LSH(BITS(08DA0H), 16); last4[14] := SYSTEM.LSH(BITS(0A9C0H), 16); last4[15] := SYSTEM.LSH(BITS(0B5E0H), 16);
 	(*StdLog.String("R="); PrintFEHex(R); StdLog.Ln;*)
 END CryptoGcm.
 (*

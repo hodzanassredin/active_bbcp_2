@@ -1,9 +1,9 @@
 MODULE Web_devWsEcho;
 (** Эхо-сервер WebSocket для внешних проверок (Autobahn|Testsuite, websocat, замер простаивающих
-	соединений). Порт — WEB_PORT (по умолчанию 19001), предел сообщения — WS_MAX (по умолчанию 64 МиБ).
+	соединений). С WEB_TLS_CERT и WEB_TLS_KEY — wss:// (WebTls). Порт — WEB_PORT (по умолчанию 19001), предел сообщения — WS_MAX (по умолчанию 64 МиБ).
 	Запуск: tools/web-bench/ws-autobahn.sh. *)
 
-	IMPORT S := SYSTEM, WebServer, WebWsServer, Libc := LinLibc, Console, Strings;
+	IMPORT S := SYSTEM, WebServer, WebWsServer, WebTls, CryptoTLS, Libc := LinLibc, Console, Strings;
 
 	TYPE
 		Echo = POINTER TO RECORD (WebWsServer.Listener) END;
@@ -38,15 +38,32 @@ MODULE Web_devWsEcho;
 		RETURN r
 	END Env;
 
-	PROCEDURE Serve*;
-		VAR addr: ARRAY 16 OF CHAR; e: Echo;
+	PROCEDURE EnvS (IN n: ARRAY OF SHORTCHAR; OUT v: ARRAY OF CHAR);
+		VAR nm: ARRAY 32 OF SHORTCHAR; e: Libc.PtrSTR; i: INTEGER;
 	BEGIN
+		nm := n$; v[0] := 0X;
+		e := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(nm)));
+		IF e # NIL THEN
+			i := 0; WHILE (i < LEN(v) - 1) & (e[i] # 0X) DO v[i] := e[i]; INC(i) END; v[i] := 0X
+		END
+	END EnvS;
+
+	PROCEDURE Serve*;
+		VAR addr: ARRAY 16 OF CHAR; e: Echo; cert, key: ARRAY 256 OF CHAR; ctx: CryptoTLS.Context; ok: BOOLEAN;
+	BEGIN
+		EnvS("WEB_TLS_CERT", cert); EnvS("WEB_TLS_KEY", key);
 		srv := WebServer.NewServer();
 		NEW(e); ep := WebWsServer.NewEndpoint(e);
 		ep.maxMsg := Env("WS_MAX", 67108864);
 		ep.pingMs := Env("WS_PING", 30000);
 		srv.Handle("/", WebServer.allMethods, FALSE, ep);
 		srv.SetLimits(1100000, 8192, 16384, 1048576);
+		IF cert[0] # 0X THEN
+			ctx := CryptoTLS.NewContext();
+			ok := ctx.LoadCertificateFile(cert);
+			IF ~ctx.LoadPrivateKeyFile(key) THEN ok := ctx.LoadEcPrivateKeyFile(key) END;
+			srv.SetWrap(WebTls.NewWrapper(ctx))
+		END;
 		srv.SetTimeouts(Env("WS_IDLE", 60000), Env("WS_IO", 120000));	(* медленный читатель Autobahn на 16 МиБ *)
 		Strings.IntToString(Env("WEB_PORT", 19001), addr);
 		IF srv.Listen(addr) THEN Console.WriteStr("Web_devWsEcho: ready"); Console.WriteLn
