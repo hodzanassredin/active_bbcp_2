@@ -165,14 +165,15 @@ MODULE CryptoX25519;
 		   (точка малого порядка, RFC 7748, раздел 6.1). *)
 		PROCEDURE AgreementChecked*(myPrivateKey, otherPublicKey: ARRAY OF SHORTCHAR;
 				OUT res:ARRAY OF SHORTCHAR): BOOLEAN;
-			VAR i: INTEGER; nonzero: BOOLEAN;
+			VAR i, acc: INTEGER;
 		BEGIN
 			ScalarMult(myPrivateKey, otherPublicKey, res);
-			nonzero := FALSE;
+			(* Без ветвления по байтам общего секрета: ИЛИ всех байтов, одна проверка в конце. *)
+			acc := 0;
 			FOR i := 0 TO 31 DO
-				IF res[i] # 0X THEN nonzero := TRUE END
+				acc := ORD(BITS(acc) + BITS(ORD(res[i])))
 			END;
-			RETURN nonzero
+			RETURN acc # 0
 		END AgreementChecked;
 
 BEGIN

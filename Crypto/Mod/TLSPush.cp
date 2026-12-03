@@ -188,6 +188,13 @@ MODULE CryptoTLSPush;
 		IF s.outBeg >= s.outEnd THEN s.outq := NIL; s.outBeg := 0; s.outEnd := 0 END
 	END Consumed;
 
+	PROCEDURE (s: Session) Negotiated* (OUT suite, group: INTEGER), NEW;
+	(** Набор шифров (код RFC) и группа обмена ключами, согласованные рукопожатием; помнятся и после того, как автомат
+		отпустил его состояние. *)
+	BEGIN
+		suite := SHORT(s.tls.NegotiatedSuite()); group := SHORT(s.tls.NegotiatedGroup())
+	END Negotiated;
+
 	PROCEDURE (s: Session) Alpn* (OUT proto: ARRAY OF SHORTCHAR), NEW;
 	BEGIN
 		s.tls.NegotiatedAlpn(proto)
