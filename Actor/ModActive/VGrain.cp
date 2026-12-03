@@ -113,6 +113,7 @@ MODULE ActorVGrain;
 		sideBytes = 40;
 		page = 4096;
 		arenaBytes = 100000H;
+		memShards = 16;	(* долей MemStore *)
 
 		fUp = 0;	(* ячейка получила Started: следующий Started — перезапуск *)
 		fDue = 1;	(* ячейка в списке дел Flush *)
@@ -165,12 +166,19 @@ MODULE ActorVGrain;
 			segs: Addrs; segCnt, segDep: Ints; nseg: INTEGER	(* куски: адрес, занято, глубина деления *)
 		END;
 
+		(** Доля MemStore: своя таблица, свои участки, свой замок (ADR 0079, шаг 4). *)
+		MemShard = RECORD
+			lk: INTEGER;	(* спин-замок доли; лист, но Compact держит одну долю, пока переносит записи *)
+			t: Chunks;	(* таблица «(вид, ключ) -> запись» кусками *)
+			arena: S.ADDRESS; used: INTEGER; garbage: LONGINT;
+			arenas: Addrs; nAr: INTEGER	(* все участки доли: Compact возвращает их системе *)
+		END;
+
 		MemStore* = POINTER TO LIMITED RECORD (Store)
 			count-: INTEGER;	(** записей *)
 			bytes-, garbage-: LONGINT;	(** байт в записях; байт, брошенных при росте и удалении записей (до Compact) *)
-			t: Chunks;	(* таблица «(вид, ключ) -> запись» кусками *)
-			arena: S.ADDRESS; used: INTEGER;
-			arenas: Addrs; nAr: INTEGER;	(* все участки: Compact возвращает их системе *)
+			cl: INTEGER;	(* короткий спин-замок счётчиков выше *)
+			sh: ARRAY memShards OF MemShard;	(* записи делятся по хешу (вид, ключ): вызовы Put, Get, Delete разных долей не мешают друг другу *)
 			names: POINTER TO ARRAY OF POINTER TO ARRAY OF CHAR; nNames: INTEGER
 		END;
 
@@ -203,6 +211,7 @@ MODULE ActorVGrain;
 			snapEvery-: INTEGER;	(** журнальный вид: снимок актора после стольких писем; 0 — только при выгрузке *)
 			journaled-: LONGINT;	(** писем записано в пачки *)
 			store-: Store;	(** NIL — вид без журнала *)
+			conc: BOOLEAN;	(* хранилище многонитевое (Store.Concurrent): вызовы без замка stl *)
 			name: POINTER TO ARRAY OF CHAR;
 			vk: ActorV.Kind;
 			typ, ttyp: Kernel.Type;
@@ -318,6 +327,13 @@ MODULE ActorVGrain;
 	(** Пост: TRUE — запись есть, len — её длина, в b — первые MIN(len, LEN(b)) байт. *)
 
 	PROCEDURE (s: Store) Delete* (kind: INTEGER; key: LONGINT), NEW, ABSTRACT;
+
+	PROCEDURE (s: Store) Concurrent* (): BOOLEAN, NEW, EXTENSIBLE;
+	(** Пост: TRUE — Put, Get, Delete, Next, Compact и Sync можно звать с нескольких нитей сразу (хранилище само берёт свои замки).
+		По умолчанию FALSE: надстройка зовёт хранилище под одним замком (режим нитей ActorV, ADR 0079). *)
+	BEGIN
+		RETURN FALSE
+	END Concurrent;
 
 	PROCEDURE (s: Store) Sync* (): BOOLEAN, NEW, EXTENSIBLE;
 	(** Пост: TRUE — всё записанное на носителе. По умолчанию TRUE (память). *)
@@ -705,47 +721,66 @@ MODULE ActorVGrain;
 
 	(* --- хранилище в памяти ------------------------------------------------------------ *)
 
-	PROCEDURE StAt (st: MemStore; p: INTEGER): SE;
+	PROCEDURE ShOf (kind: INTEGER; key: LONGINT): INTEGER;
+	(* Доля записи (вид, ключ): средние биты хеша — младшие берёт место в куске, старшие каталог таблицы доли. *)
+		VAR h: INTEGER;
 	BEGIN
-		RETURN S.VAL(SE, st.t.At(p))
+		h := Hash(key, kind);
+		RETURN ASH(h, -12) MOD memShards
+	END ShOf;
+
+	PROCEDURE StAt (VAR sh: MemShard; p: INTEGER): SE;
+	BEGIN
+		RETURN S.VAL(SE, sh.t.At(p))
 	END StAt;
 
-	PROCEDURE StSpace (st: MemStore; n: INTEGER): S.ADDRESS;
+	PROCEDURE StSpace (VAR sh: MemShard; n: INTEGER): S.ADDRESS;
 	(* Пост: место под n байт (n кратно 8) или 0. Запись больше четверти
 	   участка — своё отображение (Unmap при замене и удалении). *)
 		VAR a: S.ADDRESS; na: Addrs; j: INTEGER;
 	BEGIN
 		IF n > arenaBytes DIV 4 THEN RETURN Map(Pages(n, 1)) END;
-		IF (st.arena = 0) OR (st.used + n > arenaBytes) THEN
+		IF (sh.arena = 0) OR (sh.used + n > arenaBytes) THEN
 			a := Map(arenaBytes); IF a = 0 THEN RETURN 0 END;
-			IF st.nAr = LEN(st.arenas) THEN
-				NEW(na, 2 * st.nAr); FOR j := 0 TO st.nAr - 1 DO na[j] := st.arenas[j] END; st.arenas := na
+			IF sh.nAr = LEN(sh.arenas) THEN
+				NEW(na, 2 * sh.nAr); FOR j := 0 TO sh.nAr - 1 DO na[j] := sh.arenas[j] END; sh.arenas := na
 			END;
-			st.arenas[st.nAr] := a; INC(st.nAr);
-			st.arena := a; st.used := 0
+			sh.arenas[sh.nAr] := a; INC(sh.nAr);
+			sh.arena := a; sh.used := 0
 		END;
-		a := st.arena + st.used; INC(st.used, n);
+		a := sh.arena + sh.used; INC(sh.used, n);
 		RETURN a
 	END StSpace;
 
-	PROCEDURE StDrop (st: MemStore; e: SE);
-	(* место записи e брошено: своё отображение — системе, участок — в garbage *)
+	PROCEDURE StDrop (VAR sh: MemShard; e: SE): INTEGER;
+	(* место записи e брошено: своё отображение — системе, участок — в garbage доли. Пост: сколько байт добавилось в garbage. *)
 		VAR c: INTEGER; a: S.ADDRESS;
 	BEGIN
 		c := e.cap; a := e.adr;
-		IF c > arenaBytes DIV 4 THEN Unmap(a, Pages(c, 1)) ELSE INC(st.garbage, c) END
+		IF c > arenaBytes DIV 4 THEN Unmap(a, Pages(c, 1)); RETURN 0 END;
+		INC(sh.garbage, c);
+		RETURN c
 	END StDrop;
 
-	PROCEDURE (st: MemStore) Compact* (): BOOLEAN;
-	(** Записи из участков переносятся в новые участки подряд, старые
-		участки возвращаются системе; garbage = 0. Пост: FALSE — нет памяти
-		(ничего не изменилось). *)
+	PROCEDURE Bump (st: MemStore; dc: INTEGER; db, dg: LONGINT);
+	(* Счётчики хранилища: общие на доли — под коротким замком cl. *)
+	BEGIN
+		ActorV.SpinLock(st.cl); INC(st.count, dc); INC(st.bytes, db); INC(st.garbage, dg); ActorV.SpinUnlock(st.cl)
+	END Bump;
+
+	PROCEDURE (st: MemStore) Concurrent* (): BOOLEAN;
+	BEGIN
+		RETURN TRUE
+	END Concurrent;
+
+	PROCEDURE CompactShard (VAR sh: MemShard): BOOLEAN;
+	(* Записи доли из участков переносятся в новые участки подряд, старые возвращаются системе; garbage доли = 0. Под замком
+	   доли. FALSE — нет памяти (ничего не изменилось). *)
 		VAR na: Addrs; need, used, p, c, j: INTEGER; e: SE;
 	BEGIN
-		IF st.garbage = 0 THEN RETURN TRUE END;
 		need := 0; used := arenaBytes;	(* сколько участков нужно при той же укладке *)
-		FOR p := 0 TO st.t.Limit() - 1 DO
-			e := StAt(st, p); c := e.cap;
+		FOR p := 0 TO sh.t.Limit() - 1 DO
+			e := StAt(sh, p); c := e.cap;
 			IF (e.type # 0) & (c <= arenaBytes DIV 4) THEN
 				IF used + c > arenaBytes THEN INC(need); used := 0 END;
 				INC(used, c)
@@ -760,8 +795,8 @@ MODULE ActorVGrain;
 			END
 		END;
 		j := -1; used := arenaBytes;
-		FOR p := 0 TO st.t.Limit() - 1 DO
-			e := StAt(st, p); c := e.cap;
+		FOR p := 0 TO sh.t.Limit() - 1 DO
+			e := StAt(sh, p); c := e.cap;
 			IF (e.type # 0) & (c <= arenaBytes DIV 4) THEN
 				IF used + c > arenaBytes THEN INC(j); used := 0 END;
 				IF e.len > 0 THEN S.MOVE(e.adr, na[j] + used, e.len) END;
@@ -769,11 +804,29 @@ MODULE ActorVGrain;
 				INC(used, c)
 			END
 		END;
-		FOR p := 0 TO st.nAr - 1 DO Unmap(st.arenas[p], arenaBytes) END;
-		st.arenas := na; st.nAr := need;
-		IF need > 0 THEN st.arena := na[need - 1]; st.used := used ELSE st.arena := 0; st.used := 0 END;
-		st.garbage := 0;
+		FOR p := 0 TO sh.nAr - 1 DO Unmap(sh.arenas[p], arenaBytes) END;
+		sh.arenas := na; sh.nAr := need;
+		IF need > 0 THEN sh.arena := na[need - 1]; sh.used := used ELSE sh.arena := 0; sh.used := 0 END;
 		RETURN TRUE
+	END CompactShard;
+
+	PROCEDURE (st: MemStore) Compact* (): BOOLEAN;
+	(** Записи из участков переносятся в новые участки подряд, старые
+		участки возвращаются системе; garbage = 0. Доли — по одной, каждая под своим замком.
+		Пост: FALSE — нет памяти (доля, на которой не хватило, не изменилась). *)
+		VAR i: INTEGER; g: LONGINT; res: BOOLEAN;
+	BEGIN
+		res := TRUE;
+		FOR i := 0 TO memShards - 1 DO
+			ActorV.SpinLock(st.sh[i].lk);
+			IF st.sh[i].garbage > 0 THEN
+				IF CompactShard(st.sh[i]) THEN g := st.sh[i].garbage; st.sh[i].garbage := 0; Bump(st, 0, 0, -g)
+				ELSE res := FALSE
+				END
+			END;
+			ActorV.SpinUnlock(st.sh[i].lk)
+		END;
+		RETURN res
 	END Compact;
 
 	PROCEDURE (st: MemStore) TypeNo* (IN name: ARRAY OF CHAR): INTEGER;
@@ -787,66 +840,104 @@ MODULE ActorVGrain;
 		RETURN st.nNames
 	END TypeNo;
 
-	PROCEDURE (st: MemStore) Put* (kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
-		VAR p, cap: INTEGER; e: SE; a: S.ADDRESS;
+	PROCEDURE ShPut (st: MemStore; VAR sh: MemShard; kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	(* Под замком доли. *)
+		VAR p, cap, dc: INTEGER; e: SE; a: S.ADDRESS; dg, db: LONGINT;
 	BEGIN
-		ASSERT(kind > 0, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21);
-		IF ~st.t.Reserve(kind, key) THEN RETURN FALSE END;
-		IF st.t.Find(kind, key, p) THEN
-			e := StAt(st, p);
+		IF ~sh.t.Reserve(kind, key) THEN RETURN FALSE END;
+		dc := 0; dg := 0;
+		IF sh.t.Find(kind, key, p) THEN
+			e := StAt(sh, p);
 			IF len <= e.cap THEN
 				IF len > 0 THEN S.MOVE(S.ADR(b[0]), e.adr, len) END;
-				INC(st.bytes, len - e.len); e.len := len; RETURN TRUE
+				db := len - e.len; e.len := len; Bump(st, 0, db, 0); RETURN TRUE
 			END;
-			StDrop(st, e)
+			dg := StDrop(sh, e)
 		END;
 		cap := (len + 7) DIV 8 * 8; IF cap = 0 THEN cap := 8 END;
-		a := StSpace(st, cap); IF a = 0 THEN RETURN FALSE END;
+		a := StSpace(sh, cap);
+		IF a = 0 THEN IF dg # 0 THEN Bump(st, 0, 0, dg) END; RETURN FALSE END;
 		IF len > 0 THEN S.MOVE(S.ADR(b[0]), a, len) END;
-		e := StAt(st, p);
-		IF e.type = 0 THEN INC(st.count); e.len := 0; st.t.Added(p) END;
-		INC(st.bytes, len - e.len);
+		e := StAt(sh, p);
+		IF e.type = 0 THEN dc := 1; e.len := 0; sh.t.Added(p) END;
+		db := len - e.len;
 		e.type := kind; e.key := key; e.len := len; e.cap := cap; e.adr := a;
+		Bump(st, dc, db, dg);
 		RETURN TRUE
+	END ShPut;
+
+	PROCEDURE (st: MemStore) Put* (kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+		VAR i: INTEGER; res: BOOLEAN;
+	BEGIN
+		ASSERT(kind > 0, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21);
+		i := ShOf(kind, key);
+		ActorV.SpinLock(st.sh[i].lk); res := ShPut(st, st.sh[i], kind, key, b, len); ActorV.SpinUnlock(st.sh[i].lk);
+		RETURN res
 	END Put;
 
 	PROCEDURE (st: MemStore) Get* (kind: INTEGER; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
-		VAR p, n: INTEGER; e: SE;
+		VAR p, n, i: INTEGER; e: SE; res: BOOLEAN;
 	BEGIN
-		len := 0;
-		IF ~st.t.Find(kind, key, p) THEN RETURN FALSE END;
-		e := StAt(st, p); len := e.len;
-		n := MIN(len, LEN(b));
-		IF n > 0 THEN S.MOVE(e.adr, S.ADR(b[0]), n) END;
-		RETURN TRUE
+		len := 0; res := FALSE;
+		i := ShOf(kind, key);
+		ActorV.SpinLock(st.sh[i].lk);
+		IF st.sh[i].t.Find(kind, key, p) THEN
+			e := StAt(st.sh[i], p); len := e.len;
+			n := MIN(len, LEN(b));
+			IF n > 0 THEN S.MOVE(e.adr, S.ADR(b[0]), n) END;
+			res := TRUE
+		END;
+		ActorV.SpinUnlock(st.sh[i].lk);
+		RETURN res
 	END Get;
 
 	PROCEDURE (st: MemStore) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
-		VAR e: SE;
+	(* Позиция — q * memShards + доля: обход идёт по местам всех долей вперемешку, пока не кончилась самая длинная. *)
+		VAR e: SE; i, q, lim, j: INTEGER; res: BOOLEAN;
 	BEGIN
 		key := 0;
-		WHILE pos < st.t.Limit() DO
-			e := StAt(st, pos); INC(pos);
-			IF e.type = kind THEN key := e.key; RETURN TRUE END
-		END;
-		RETURN FALSE
+		LOOP
+			lim := 0;
+			FOR j := 0 TO memShards - 1 DO lim := MAX(lim, st.sh[j].t.Limit()) END;
+			q := pos DIV memShards;
+			IF q >= lim THEN RETURN FALSE END;
+			i := pos MOD memShards; INC(pos);
+			res := FALSE;
+			ActorV.SpinLock(st.sh[i].lk);
+			IF q < st.sh[i].t.Limit() THEN
+				e := StAt(st.sh[i], q);
+				IF e.type = kind THEN key := e.key; res := TRUE END
+			END;
+			ActorV.SpinUnlock(st.sh[i].lk);
+			IF res THEN RETURN TRUE END
+		END
 	END Next;
 
 	PROCEDURE (st: MemStore) Delete* (kind: INTEGER; key: LONGINT);
-		VAR p: INTEGER; e: SE;
+		VAR p, i: INTEGER; e: SE; dg: LONGINT;
 	BEGIN
-		IF ~st.t.Find(kind, key, p) THEN RETURN END;
-		e := StAt(st, p); DEC(st.bytes, e.len); StDrop(st, e); DEC(st.count);
-		st.t.Remove(p)
+		i := ShOf(kind, key);
+		ActorV.SpinLock(st.sh[i].lk);
+		IF st.sh[i].t.Find(kind, key, p) THEN
+			e := StAt(st.sh[i], p); dg := StDrop(st.sh[i], e);
+			Bump(st, -1, -e.len, dg);
+			st.sh[i].t.Remove(p)
+		END;
+		ActorV.SpinUnlock(st.sh[i].lk)
 	END Delete;
 
 	PROCEDURE NewMemStore* (): MemStore;
 	(** Хранилище снимков в памяти процесса (вне кучи): живёт, пока жив
-		процесс. Запись растёт — новое место, старое брошено (garbage). *)
-		VAR st: MemStore; sr: StRec;
+		процесс. Запись растёт — новое место, старое брошено (garbage). Многонитевое (Concurrent): доли по хешу записи, у
+		каждой свой замок. *)
+		VAR st: MemStore; sr: StRec; i: INTEGER;
 	BEGIN
-		NEW(st); NEW(st.names, 8); NEW(st.arenas, 4);
-		st.t.Init(SIZE(StRec), SHORT(S.ADR(sr.type) - S.ADR(sr)), SHORT(S.ADR(sr.type) - S.ADR(sr)));
+		NEW(st); NEW(st.names, 8);
+		FOR i := 0 TO memShards - 1 DO
+			NEW(st.sh[i].arenas, 4);
+			st.sh[i].t.Init(SIZE(StRec), SHORT(S.ADR(sr.type) - S.ADR(sr)), SHORT(S.ADR(sr.type) - S.ADR(sr)));
+			IF ~st.sh[i].t.Reserve(1, 0) THEN END	(* таблица доли создаётся сразу: первая запись в долю потом не выделяла бы кучу (шаг без выделений) *)
+		END;
 		RETURN st
 	END NewMemStore;
 
@@ -969,6 +1060,17 @@ MODULE ActorVGrain;
 		FOR sh := 0 TO nShards - 1 DO sl[sh].Drop END;
 		gl.Drop; ext.Drop; stl.Drop; scrl.Drop
 	END DropLocks;
+
+	PROCEDURE StLock (k: Kind);
+	(* Вызов хранилища вида: многонитевое (MemStore) — без замка; прочие — под листовым замком stl. *)
+	BEGIN
+		IF ~k.conc THEN stl.Lock END
+	END StLock;
+
+	PROCEDURE StUnlock (k: Kind);
+	BEGIN
+		IF ~k.conc THEN stl.Unlock END
+	END StUnlock;
 
 	PROCEDURE StoreLock*;
 	(** Замок хранилищ видов: надстройки (ActorVRemind), которые зовут Store тех же видов, берут его на каждый вызов. Лист: под ним
@@ -1208,7 +1310,7 @@ MODULE ActorVGrain;
 		IF Journaled(k) & ~(mutSnapBeforeLog IN mutations) & ~FlushLog() THEN okw := Release(r, claimed, FALSE); RETURN FALSE END;
 		sv.k := k;
 		IF ~ActorV.With(r, sv) THEN okw := Release(r, claimed, FALSE); RETURN FALSE END;
-		stl.Lock; okw := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + k.size); stl.Unlock;
+		StLock(k); okw := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + k.size); StUnlock(k);
 		IF ~okw THEN lastRes := storeFailed; okw := Release(r, claimed, FALSE); RETURN FALSE END;
 		sd := SideOf(k, r.i); S.GET(S.ADR(bufs[BI()][16]), sd.snap); sd.cnt := 0;
 		CntL(k.saves);
@@ -1261,7 +1363,7 @@ MODULE ActorVGrain;
 	BEGIN
 		got := FALSE; len := 0;
 		IF k.store # NIL THEN
-			stl.Lock; got := k.store.Get(k.kindNo, key, bufs[BI()]^, len); stl.Unlock;
+			StLock(k); got := k.store.Get(k.kindNo, key, bufs[BI()]^, len); StUnlock(k);
 			IF got & (len > LEN(bufs[BI()])) THEN len := LEN(bufs[BI()]) + 1 END	(* длиннее любого нашего — чужой *)
 		END
 	END Read;
@@ -1395,7 +1497,7 @@ MODULE ActorVGrain;
 		IF res # ActorV.ok THEN k := NIL; res := refused; RETURN END;
 		k.typ := t; k.ttyp := tt; k.size := t.size; k.tsize := tt.size;
 		k.stride := sideBytes + (tt.size + 7) DIV 8 * 8;
-		k.store := store; k.bstamp := -1;
+		k.store := store; k.bstamp := -1; k.conc := (store # NIL) & store.Concurrent();
 		FOR i := 0 TO nShards - 1 DO k.tab[i].Init(SIZE(TabRec), -1, SHORT(S.ADR(tr.gen) - S.ADR(tr))) END;
 		IF store # NIL THEN
 			Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
@@ -2117,7 +2219,7 @@ MODULE ActorVGrain;
 			IF Journaled(k) & (k.store # NIL) THEN
 				want := 0; p := 0; WHILE TWalk(k, p) DO e := TAt(k, p); IF e.gen # 0 THEN INC(want) END; INC(p) END;
 				n := SaveAll(k);
-				stl.Lock; okc := (n >= want) & k.store.Sync() & k.store.Compact(); stl.Unlock;
+				StLock(k); okc := (n >= want) & k.store.Sync() & k.store.Compact(); StUnlock(k);
 				IF ~okc THEN RETURN FALSE END
 			END
 		END;
@@ -2252,7 +2354,7 @@ MODULE ActorVGrain;
 		ASSERT(k # NIL, 20);
 		key := 0;
 		IF k.store = NIL THEN RETURN FALSE END;
-		stl.Lock; res0 := k.store.Next(k.kindNo, pos, key); stl.Unlock;
+		StLock(k); res0 := k.store.Next(k.kindNo, pos, key); StUnlock(k);
 		RETURN res0
 	END NextStoredX;
 
@@ -2285,7 +2387,7 @@ MODULE ActorVGrain;
 		IF size > LEN(b) THEN lastRes := noMemory; RETURN FALSE END;
 		IF size > 0 THEN S.MOVE(S.ADR(bufs[BI()][snapHead]), S.ADR(b[0]), size) END;
 		len := size;
-		IF ~(mutKeepMoved IN mutations) THEN stl.Lock; k.store.Delete(k.kindNo, key); stl.Unlock END;
+		IF ~(mutKeepMoved IN mutations) THEN StLock(k); k.store.Delete(k.kindNo, key); StUnlock(k) END;
 		RETURN TRUE
 	END TakeOutX;
 
@@ -2314,7 +2416,7 @@ MODULE ActorVGrain;
 		IF snapHead + len > LEN(bufs[BI()]) THEN lastRes := alien; RETURN FALSE END;
 		HeadPut(k.typeNo, version, len, lastSeq);
 		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(bufs[BI()][snapHead]), len) END;
-		stl.Lock; okp := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + len); stl.Unlock;
+		StLock(k); okp := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + len); StUnlock(k);
 		IF ~okp THEN lastRes := storeFailed; RETURN FALSE END;
 		RETURN TRUE
 	END PutInX;

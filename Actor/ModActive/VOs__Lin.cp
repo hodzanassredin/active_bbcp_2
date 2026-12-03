@@ -1,13 +1,18 @@
 MODULE ActorVOs__Lin;
 (** Linux-делегат ActorVOs (ADR 0085): mmap, pthread, sigsetjmp. Те же вызовы, что стояли в ActorV. *)
 
-	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Thr := LinThreads, LinKernel, ActorVOs;
+	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Net := LinNet, Thr := LinThreads, LinKernel, ActorVOs;
+
+	CONST
+		dontWait = {6}; noSignal = {14};	(* MSG_DONTWAIT, MSG_NOSIGNAL *)
+		maxPoll = 256;
 
 	TYPE
 		Impl = POINTER TO RECORD (ActorVOs.Hook) END;
 		Start = POINTER TO RECORD body: ActorVOs.Body; arg: S.ADDRESS END;
 
 	VAR
+		pfds: ARRAY maxPoll OF Net.pollfd;
 		jb: ARRAY ActorVOs.maxSlots OF Libc.sigjmp_buf;
 		starts: ARRAY ActorVOs.maxSlots OF Start;	(* записи запуска нитей живы, пока нить их не прочла *)
 		nextStart: INTEGER;
@@ -262,6 +267,96 @@ MODULE ActorVOs__Lin;
 	BEGIN
 		IF Utf8(path, u) THEN r := Libc.remove(u) END
 	END FRemove;
+
+	(* --- TCP --- *)
+
+	PROCEDURE Addr (ip, port: INTEGER; VAR a: Net.sockaddr_in);
+	BEGIN
+		a.sin_family := Net.PF_INET; a.sin_port := Net.htons(SHORT(port));
+		a.sin_addr.S_un.S_addr := ip
+	END Addr;
+
+	PROCEDURE NoDelay (fd: INTEGER);
+		VAR one, res: INTEGER;
+	BEGIN
+		one := 1; res := Net.setsockopt(fd, Net.IPPROTO_TCP, {0}, S.ADR(one), 4)	(* TCP_NODELAY *)
+	END NoDelay;
+
+	PROCEDURE (h: Impl) NetListen (ip, port, backlog: INTEGER): INTEGER;
+		VAR a: Net.sockaddr_in; one, r, ls: INTEGER;
+	BEGIN
+		ls := Net.socket(Net.PF_INET, Net.SOCK_STREAM, Net.IPPROTO_TCP);
+		IF ls < 0 THEN RETURN -2 END;
+		Addr(ip, port, a);
+		one := 1; r := Net.setsockopt(ls, Net.SOL_SOCKET, Net.SO_REUSEADDR, S.ADR(one), 4);
+		IF (Net.bind(ls, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0) OR (Net.listen(ls, backlog) # 0) THEN
+			r := Libc.close(ls); RETURN -3
+		END;
+		RETURN ls
+	END NetListen;
+
+	PROCEDURE (h: Impl) NetConnect (ip, port: INTEGER): INTEGER;
+		VAR a: Net.sockaddr_in; fd, r: INTEGER;
+	BEGIN
+		fd := Net.socket(Net.PF_INET, Net.SOCK_STREAM, Net.IPPROTO_TCP);
+		IF fd < 0 THEN RETURN -1 END;
+		Addr(ip, port, a);
+		IF Net.connect(fd, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0 THEN r := Libc.close(fd); RETURN -1 END;
+		NoDelay(fd);
+		RETURN fd
+	END NetConnect;
+
+	PROCEDURE (h: Impl) NetAccept (ls: INTEGER): INTEGER;
+		VAR a: Net.sockaddr_in; al: Net.socklen_t; fd: INTEGER;
+	BEGIN
+		al := SIZE(Net.sockaddr_in);
+		fd := Net.accept(ls, S.VAL(Net.sockaddr, a), al);
+		IF fd >= 0 THEN NoDelay(fd) END;
+		RETURN fd
+	END NetAccept;
+
+	PROCEDURE Errno (): INTEGER;
+		VAR e: INTEGER;
+	BEGIN
+		S.GET(Libc.__errno_location(), e); RETURN e
+	END Errno;
+
+	PROCEDURE (h: Impl) NetSend (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER;
+		VAR k: S.ADDRESS;
+	BEGIN
+		k := Net.send(fd, a, n, dontWait + noSignal);
+		IF k > 0 THEN RETURN S.VAL(INTEGER, k) END;
+		IF (k < 0) & (Errno() # Libc.EAGAIN) THEN RETURN -1 END;
+		RETURN 0
+	END NetSend;
+
+	PROCEDURE (h: Impl) NetRecv (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER;
+		VAR k: S.ADDRESS;
+	BEGIN
+		k := Net.recv(fd, a, n, dontWait);
+		IF k > 0 THEN RETURN S.VAL(INTEGER, k) END;
+		IF k = 0 THEN RETURN 0 END;
+		IF Errno() = Libc.EAGAIN THEN RETURN -1 END;
+		RETURN -2
+	END NetRecv;
+
+	PROCEDURE (h: Impl) NetClose (fd: INTEGER);
+		VAR r: INTEGER;
+	BEGIN
+		IF fd >= 0 THEN r := Libc.close(fd) END
+	END NetClose;
+
+	PROCEDURE (h: Impl) NetPoll (VAR items: ARRAY OF ActorVOs.PollItem; n, ms: INTEGER): INTEGER;
+		VAR i, r, c: INTEGER;
+	BEGIN
+		ASSERT((n >= 0) & (n <= LEN(items)) & (n <= maxPoll), 20);
+		FOR i := 0 TO n - 1 DO pfds[i].fd := items[i].fd; pfds[i].events := items[i].events; pfds[i].revents := 0 END;
+		r := Net.poll(pfds, n, ms);
+		IF r <= 0 THEN RETURN 0 END;
+		c := 0;
+		FOR i := 0 TO n - 1 DO items[i].revents := pfds[i].revents; IF pfds[i].revents # 0 THEN INC(c) END END;
+		RETURN c
+	END NetPoll;
 
 	PROCEDURE Init;
 		VAR h: Impl;

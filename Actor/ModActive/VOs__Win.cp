@@ -3,9 +3,10 @@ MODULE ActorVOs__Win;
 	откат после трапа нити — RtlCaptureContext в Guard и подмена контекста в векторном обработчике исключений
 	(тот же приём, что WinKernel.WkRun/Catch; прыжка из самого обработчика нет). *)
 
-	IMPORT S := SYSTEM, W := WinNative, N := WinNtdll, ActorVOs;
+	IMPORT S := SYSTEM, W := WinNative, N := WinNtdll, K := WinSock, ActorVOs;
 
 	CONST
+		maxPoll = 256;
 		ctxBytes = 1264;	(* CONTEXT x64 — 1232 байта, выравнивание 16 — запас *)
 
 	TYPE
@@ -14,6 +15,8 @@ MODULE ActorVOs__Win;
 		Ctx = RECORD [align8] b: ARRAY ctxBytes OF BYTE END;
 
 	VAR
+		wsa: BOOLEAN;
+		pfds: ARRAY maxPoll OF K.PollFd;
 		ctx: ARRAY ActorVOs.maxSlots OF Ctx;
 		tid: ARRAY ActorVOs.maxSlots OF INTEGER;	(* нить, чей Guard взведён; 0 — слот свободен *)
 		armed, resumed, unwound: ARRAY ActorVOs.maxSlots OF INTEGER;
@@ -269,6 +272,118 @@ MODULE ActorVOs__Win;
 	BEGIN
 		r := W.DeleteFileW(S.ADR(path))
 	END FRemove;
+
+	(* --- TCP (WinSock 2) --- *)
+
+	PROCEDURE Startup (): BOOLEAN;
+		VAR d: K.WSAData;
+	BEGIN
+		IF ~wsa THEN wsa := K.WSAStartup(K.version, d) = 0 END;
+		RETURN wsa
+	END Startup;
+
+	PROCEDURE Addr (ip, port: INTEGER; VAR a: K.SockAddrIn);
+	BEGIN
+		a.family := K.afInet; a.port := SHORT((port MOD 256) * 256 + (port DIV 256) MOD 256);	(* порядок сети *)
+		a.addr := ip; a.zero0 := 0; a.zero1 := 0
+	END Addr;
+
+	PROCEDURE NonBlocking (s: S.ADDRESS);
+		VAR on, r: INTEGER;
+	BEGIN
+		on := 1; r := K.ioctlsocket(s, K.FIONBIO, on)
+	END NonBlocking;
+
+	PROCEDURE NoDelay (s: S.ADDRESS);
+		VAR one, r: INTEGER;
+	BEGIN
+		one := 1; r := K.setsockopt(s, K.IPPROTO_TCP, K.TCP_NODELAY, S.ADR(one), 4)
+	END NoDelay;
+
+	PROCEDURE ToFd (s: S.ADDRESS): INTEGER;
+	BEGIN
+		IF s = K.invalidSocket THEN RETURN -1 END;
+		RETURN S.VAL(INTEGER, s)	(* дескрипторы ядра Windows — 32-битные значения *)
+	END ToFd;
+
+	PROCEDURE (h: Impl) NetListen (ip, port, backlog: INTEGER): INTEGER;
+		VAR a: K.SockAddrIn; one, r: INTEGER; s: S.ADDRESS;
+	BEGIN
+		IF ~Startup() THEN RETURN -2 END;
+		s := K.socket(K.afInet, K.sockStream, K.IPPROTO_TCP);
+		IF s = K.invalidSocket THEN RETURN -2 END;
+		Addr(ip, port, a);
+		one := 1; r := K.setsockopt(s, K.SOL_SOCKET, K.SO_REUSEADDR, S.ADR(one), 4);
+		IF (K.bind(s, S.ADR(a), 16) # 0) OR (K.listen(s, backlog) # 0) THEN r := K.closesocket(s); RETURN -3 END;
+		NonBlocking(s);
+		RETURN ToFd(s)
+	END NetListen;
+
+	PROCEDURE (h: Impl) NetConnect (ip, port: INTEGER): INTEGER;
+		VAR a: K.SockAddrIn; r: INTEGER; s: S.ADDRESS;
+	BEGIN
+		IF ~Startup() THEN RETURN -1 END;
+		s := K.socket(K.afInet, K.sockStream, K.IPPROTO_TCP);
+		IF s = K.invalidSocket THEN RETURN -1 END;
+		Addr(ip, port, a);
+		IF K.connect(s, S.ADR(a), 16) # 0 THEN r := K.closesocket(s); RETURN -1 END;
+		NoDelay(s); NonBlocking(s);
+		RETURN ToFd(s)
+	END NetConnect;
+
+	PROCEDURE (h: Impl) NetAccept (ls: INTEGER): INTEGER;
+		VAR s: S.ADDRESS;
+	BEGIN
+		s := K.accept(ls, 0, 0);
+		IF s = K.invalidSocket THEN RETURN -1 END;
+		NoDelay(s); NonBlocking(s);
+		RETURN ToFd(s)
+	END NetAccept;
+
+	PROCEDURE (h: Impl) NetSend (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER;
+		VAR k: INTEGER;
+	BEGIN
+		k := K.send(fd, a, n, 0);
+		IF k > 0 THEN RETURN k END;
+		IF (k < 0) & (K.WSAGetLastError() # K.WSAEWOULDBLOCK) THEN RETURN -1 END;
+		RETURN 0
+	END NetSend;
+
+	PROCEDURE (h: Impl) NetRecv (fd: INTEGER; a: S.ADDRESS; n: INTEGER): INTEGER;
+		VAR k: INTEGER;
+	BEGIN
+		k := K.recv(fd, a, n, 0);
+		IF k > 0 THEN RETURN k END;
+		IF k = 0 THEN RETURN 0 END;
+		IF K.WSAGetLastError() = K.WSAEWOULDBLOCK THEN RETURN -1 END;
+		RETURN -2
+	END NetRecv;
+
+	PROCEDURE (h: Impl) NetClose (fd: INTEGER);
+		VAR r: INTEGER;
+	BEGIN
+		IF fd >= 0 THEN r := K.closesocket(fd) END
+	END NetClose;
+
+	PROCEDURE (h: Impl) NetPoll (VAR items: ARRAY OF ActorVOs.PollItem; n, ms: INTEGER): INTEGER;
+		VAR i, r, c: INTEGER;
+	BEGIN
+		ASSERT((n >= 0) & (n <= LEN(items)) & (n <= maxPoll), 20);
+		FOR i := 0 TO n - 1 DO
+			pfds[i].fd := items[i].fd; pfds[i].revents := 0;
+			pfds[i].events := 0;
+			IF ODD(items[i].events) THEN pfds[i].events := SHORT(pfds[i].events + K.POLLIN) END;
+			IF ODD(items[i].events DIV 4) THEN pfds[i].events := SHORT(pfds[i].events + K.POLLOUT) END
+		END;
+		r := K.WSAPoll(S.ADR(pfds[0]), n, ms);
+		IF r <= 0 THEN RETURN 0 END;
+		c := 0;
+		FOR i := 0 TO n - 1 DO
+			items[i].revents := pfds[i].revents;
+			IF pfds[i].revents # 0 THEN INC(c) END
+		END;
+		RETURN c
+	END NetPoll;
 
 	PROCEDURE Init;
 		VAR h: Impl;

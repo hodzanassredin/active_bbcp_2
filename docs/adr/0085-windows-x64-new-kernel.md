@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, Crypto — готовы и проверены под wine 9.0; сеть, Web, Gl3d, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto — готовы и проверены под wine 9.0; Web, Kv, Obx, Gl3d, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -49,7 +49,20 @@
 - `tools/test-kernel-variants.sh` читает только первые 20 сообщений компилятора о символьном файле; «Time is no longer» должно попасть в них. Новые экспорты `Kernel` с именем меньше `Time` по алфавиту
   вытеснили бы его (проверка зеленела бы вхолостую): новое имя — после `Time` (`WinThreads`). Лимит 20 — свойство `Compiler`, не гейта.
 - `ThreadReg` теперь процедура с проверкой `winThreads`, а не встроенная вставка: на горячем пути `NEW` в многонитевом режиме добавляется вызов и сравнение (замер — в «Не установлено»).
-- GUI Windows (окно, GL, звук) и `Pace` на Windows не сделаны; сеть `ActorVNetTcp`, `Web`, `Kv`, `Obx` под Windows не собирались.
+- GUI Windows (окно, GL, звук) и `Pace` на Windows не сделаны; `Web`, `Kv`, `Obx` под Windows не собирались.
+
+## Сеть (03.12.2026)
+
+`ActorVOs` получил TCP без ожидания: `NetListen`, `NetConnect`, `NetAccept`, `NetSend`, `NetRecv`, `NetClose`, `NetPoll` (IPv4, адрес — четыре байта в порядке сети в `INTEGER`, `PollItem` с `evIn`/`evOut`). Linux: `LinNet` и `poll`; Windows: `WinSock` (`WS2_32.dll`, `WSAPoll`, сокеты неблокирующие через `ioctlsocket`). `ActorVNetTcp` не знает ОС, адрес разбирает сам. Проверки: `Actor_devVOs` (9: память, нити, замок, условная переменная, трап, часы, файлы, TCP) и `Actor_devVNetTcp` (кадр между двумя проводами в одном процессе, обрыв) — зелёные на Linux и под wine.
+
+## Web на Windows: решение владельца 03.12.2026 и разбор
+
+Windows-сервер под нагрузкой не нужен, делаем проще: порт завершения (IOCP) не делаем. `Poller` на Windows — хук на `WSAPoll`, только сокеты; файлы `WebStatic` читаются синхронно. Что для этого нужно (не сделано, порядок работ):
+1. Хук `Poller` для Windows: активный `Win/Mod64Active/Console.cp` (поверх `Win/Mod64/Console.cp`, как `Lin/ModActive/Console.cp`) ставит его через `Poller.SetHook`; реестр записей фиксированного размера, `Wait` — `WSAPoll` (без сокетов — `Sleep`), одноразовая регистрация, как у Linux-хука.
+2. `CommTCP__Win`: `Stream.Handle` и `Listener.Handle` на Windows не реализованы (их читает `WebServer` как дескриптор для `Poller`); проверить `CommTCP__Win` на x64 под wine (`Comm_devFixes` в `tests-win.txt` нет).
+3. Фасад `WebOs` с делегатами `__Lin`/`__Win` для того, что `Server` и `Static` берут из Libc: `time`, `TCP_NODELAY`, `stat` (размер, время, каталог), `open`, `lseek`, `read`, `close`.
+4. Тесты `Web_dev*` берут `LinLibc` напрямую: перевести на `WebOs`/`ActorVOs`, затем добавить в `tests-win.txt`.
+5. `WebClient` и `WebTls` — после п. 1–4 (`AsyncIO`, `Tasks`).
 
 ## Замер ThreadReg (03.12.2026, Linux, ядро active)
 
@@ -63,4 +76,4 @@
 ## Источники
 
 - ADR 0008, 0047, 0065, 0070, 0079; `Win/Mod64Active/Kernel.cp` (`WkRun`, `Catch`); `System/Mod64Active/Kernel.cp` (`StopThread`, `WinThreads`).
-- Прогоны 03.12.2026: `tools/test-win64.sh --kernel active --rebuild` — 15 из 15 под wine 9.0.
+- Прогоны 03.12.2026: `tools/test-win64.sh --kernel active --rebuild` — 15 из 15 под wine 9.0; после сети (`ActorVOs` Net, `WinSock`, `Actor_devVOs`, `Actor_devVNetTcp`) — 17 из 17.
