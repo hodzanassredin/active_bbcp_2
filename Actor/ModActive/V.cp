@@ -2531,6 +2531,21 @@ MODULE ActorV;
 		scheduled := FALSE; Wake
 	END Attach;
 
+	PROCEDURE Poll* (a: Services.Action; ms: INTEGER);
+	(** Заказывает действие a главному циклу через ms мс (0 — как можно скорее); для режима нитей, где Attach нельзя
+		(письма разбирают нити, а окно рисует главная). Заказ один: следующий делает само a. Пока опрос идёт, цикл
+		просыпается точно по сроку (Hurry, ADR 0069). Конец опроса — PollEnd. *)
+	BEGIN
+		IF ms <= 0 THEN Services.DoLater(a, Services.now) ELSE Services.DoLater(a, Services.Ticks() + ms) END;
+		Hurry(ms < nearMs)
+	END Poll;
+
+	PROCEDURE PollEnd*;
+	(** Опрос окончен: главный цикл возвращает прежний предел Loop.quantum. *)
+	BEGIN
+		Hurry(FALSE)
+	END PollEnd;
+
 	PROCEDURE Detach*;
 	(** Снимает действие Services. *)
 	BEGIN

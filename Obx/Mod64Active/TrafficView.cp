@@ -12,7 +12,10 @@ MODULE ObxTrafficView;
 	Команды:
 		ObxTrafficView.Start	5000 машин, зерно 1;
 		ObxTrafficView.Stop	остановить счёт (окно остаётся).
-	Параметры командной строки BlackBox: --CARS машин (до 20000), --SEED зерно — для команды Start. *)
+	Параметры командной строки BlackBox: --CARS машин (до 20000), --SEED зерно — для команды Start;
+	--THREADS n — шаги мира считают n рабочих нитей ActorV (ADR 0079), окно опрашивает главный цикл (ActorV.Poll):
+	шаг — параллельная половина на нитях и переходы по номерам в Idle; --PLANS 1 — ещё и планы маршрутов на нитях
+	(быстрее, но хеш мира не золотой; по умолчанию выключено). *)
 
 	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ActorV, Map := ObxTrafficMap, T := ObxTraffic;
 
@@ -23,10 +26,12 @@ MODULE ObxTrafficView;
 		View = POINTER TO RECORD (Views.View) END;
 		Beat = RECORD (ActorV.Msg) chain, pad: INTEGER END;
 		Painter = RECORD (ActorV.State) pad: INTEGER END;
+		Poller = POINTER TO RECORD (Services.Action) chain: INTEGER END;	(* опрос главного цикла: мир на нитях (ADR 0079) *)
 
 	VAR
 		view: View; kind: ActorV.Kind; painter: ActorV.Ref; chain: INTEGER;
-		running: BOOLEAN; cars, seed: INTEGER;
+		running: BOOLEAN; cars, seed, threads: INTEGER;
+		poller: Poller;
 		frames-: INTEGER;	(** кадров нарисовано *)
 		rate: INTEGER; rateAt: LONGINT; rateStep: INTEGER;
 		draw: POINTER TO ARRAY OF BOOLEAN;	(* рисовать участок: одна линия на двусторонней дороге *)
@@ -119,21 +124,35 @@ MODULE ObxTrafficView;
 		END
 	END HandlePropMsg;
 
-	PROCEDURE Tick (IN self: ActorV.Ref);
-		VAR now: LONGINT; id: INTEGER; fresh, ok: BOOLEAN; b: Beat;
+	PROCEDURE Pulse (): BOOLEAN;
+	(* Один опрос окна (главная нить): шаг мира заказан, когда мир затих, и окно перерисовано. Пост: окно живо. *)
+		VAR now: LONGINT; ok: BOOLEAN;
 	BEGIN
-		fresh := FALSE;
+		IF (view = NIL) OR (view.context = NIL) THEN running := FALSE; RETURN FALSE END;
 		IF running & T.Idle() THEN
 			now := Services.Ticks();
 			IF now - rateAt >= 1000 THEN rate := SHORT((T.tick - rateStep) * 1000 DIV (now - rateAt)); rateAt := now; rateStep := T.tick END;
-			T.Launch; fresh := TRUE
+			IF threads > 0 THEN Views.Update(view, Views.keepFrames); T.Launch	(* на нитях сначала рисуем: пока нити молчат, мир не пишется *)
+			ELSE T.Launch; Views.Update(view, Views.keepFrames)
+			END
+		ELSIF ~running & (threads > 0) & T.Idle() THEN
+			ok := T.StartThreads(0); threads := 0	(* счёт остановлен, мир затих: нити больше не нужны *)
 		END;
-		IF (view # NIL) & (view.context # NIL) THEN
-			IF fresh THEN Views.Update(view, Views.keepFrames) END;
-			b.chain := chain; b.pad := 0; ok := ActorV.After(self, frameMs, b, id)
-		ELSE running := FALSE
-		END
+		RETURN TRUE
+	END Pulse;
+
+	PROCEDURE Tick (IN self: ActorV.Ref);
+		VAR id: INTEGER; ok: BOOLEAN; b: Beat;
+	BEGIN
+		IF Pulse() THEN b.chain := chain; b.pad := 0; ok := ActorV.After(self, frameMs, b, id) END
 	END Tick;
+
+	PROCEDURE (p: Poller) Do;
+	BEGIN
+		IF p.chain = chain THEN
+			IF Pulse() THEN ActorV.Poll(p, frameMs) ELSE ActorV.PollEnd END
+		END
+	END Do;
 
 	PROCEDURE (VAR s: Painter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
@@ -151,6 +170,9 @@ MODULE ObxTrafficView;
 		END;
 		IF ~ActorV.Alive(painter) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, painter); ASSERT(ok, 102) END;
 		INC(chain); b.chain := chain; b.pad := 0;
+		IF threads > 0 THEN	(* акторы на нитях, окно опрашивает главный цикл *)
+			NEW(poller); poller.chain := chain; ActorV.Poll(poller, frameMs); RETURN
+		END;
 		ActorV.Attach;
 		ok := ActorV.After(painter, frameMs, b, id)
 	END StartChain;
@@ -164,11 +186,17 @@ MODULE ObxTrafficView;
 	END GetInt;
 
 	PROCEDURE Start*;
-		VAR res: INTEGER;
+		VAR res: INTEGER; ok: BOOLEAN;
 	BEGIN
 		cars := GetInt("CARS", 5000); seed := GetInt("SEED", 1);
 		IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
+		IF ActorV.Workers() > 0 THEN ok := T.StartThreads(0) END;	(* Init идёт в Run: нити с прошлого запуска — стоп *)
 		T.Init(cars, seed, res); ASSERT(res = 0, 100);
+		threads := GetInt("THREADS", 0);
+		IF threads > 0 THEN
+			T.SetParPlans(GetInt("PLANS", 0) # 0);	(* планы маршрутов на нитях — по умолчанию выключены: хеш мира не золотой *)
+			IF ~T.StartThreads(threads) THEN threads := 0 END
+		END;
 		Marks;
 		rate := 0; rateAt := Services.Ticks(); rateStep := 0; running := TRUE;
 		IF (view = NIL) OR (view.context = NIL) THEN NEW(view); Views.OpenAux(view, "ObxTraffic") END;
@@ -179,6 +207,12 @@ MODULE ObxTrafficView;
 	BEGIN
 		running := FALSE
 	END Stop;
+
+	PROCEDURE Threads* (): INTEGER;
+	(** Рабочих нитей, на которых идёт счёт (0 — последовательно). *)
+	BEGIN
+		RETURN threads
+	END Threads;
 
 	PROCEDURE Steps* (): INTEGER;
 	(** Шагов мира сделано (для проверки окна). *)
