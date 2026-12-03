@@ -27,11 +27,11 @@ MODULE ActorVJournal;
 	большинством; Append с ожиданием — только из задачи). Trim — снимок
 	потока с пустыми байтами: Read начинает после его номера.
 
-	Ввод-вывод — прямо через libc (open, lseek64, read, write, fsync):
+	Ввод-вывод — через ActorVOs (Linux: open, lseek64, read, write, fsync; Windows: CreateFileW, WriteFile, FlushFileBuffers):
 	вызовы синхронные, на время записи останавливают все задачи.
 	Только Linux. *)
 
-	IMPORT S := SYSTEM, Utf, Libc := LinLibc, ActorJournal, VG := ActorVGrain;
+	IMPORT S := SYSTEM, Os := ActorVOs, ActorJournal, VG := ActorVGrain;
 
 	CONST
 		ok* = 0;
@@ -89,90 +89,56 @@ MODULE ActorVJournal;
 
 	(* --- файлы ------------------------------------------------------------------- *)
 
-	PROCEDURE Utf8 (IN s: ARRAY OF CHAR; OUT u: ARRAY OF SHORTCHAR): BOOLEAN;
-		VAR r: INTEGER;
-	BEGIN
-		Utf.StringToUtf8(s, u, r); RETURN r = 0
-	END Utf8;
-
 	PROCEDURE OpenFile (IN path: ARRAY OF CHAR; trunc: BOOLEAN): INTEGER;
-		VAR u: ARRAY 1024 OF SHORTCHAR; fl: SET;
 	BEGIN
-		IF ~Utf8(path, u) THEN RETURN -1 END;
-		fl := Libc.O_RDWR + Libc.O_CREAT + Libc.O_CLOEXEC; IF trunc THEN fl := fl + Libc.O_TRUNC END;
-		RETURN Libc.open(u, fl, {7, 8})
+		RETURN Os.hook.FOpen(path, trunc)
 	END OpenFile;
 
 	PROCEDURE Close (VAR fd: INTEGER);
-		VAR r: INTEGER;
 	BEGIN
-		IF fd >= 0 THEN r := Libc.close(fd); fd := -1 END
+		IF fd >= 0 THEN Os.hook.FClose(fd); fd := -1 END
 	END Close;
 
 	PROCEDURE WriteAt (fd: INTEGER; off: LONGINT; a: S.ADDRESS; n: INTEGER): BOOLEAN;
-		VAR put, w: INTEGER;
 	BEGIN
-		IF Libc.lseek64(fd, off, Libc.SEEK_SET) # off THEN RETURN FALSE END;
-		put := 0; w := 1;
-		WHILE (put < n) & (w > 0) DO
-			w := S.VAL(INTEGER, Libc.write(fd, a + put, n - put)); IF w > 0 THEN INC(put, w) END
-		END;
-		RETURN put = n
+		RETURN Os.hook.FWriteAt(fd, off, a, n)
 	END WriteAt;
 
 	PROCEDURE ReadAt (fd: INTEGER; off: LONGINT; a: S.ADDRESS; n: INTEGER): INTEGER;
-		VAR got, w: INTEGER;
 	BEGIN
-		IF Libc.lseek64(fd, off, Libc.SEEK_SET) # off THEN RETURN 0 END;
-		got := 0; w := 1;
-		WHILE (got < n) & (w > 0) DO
-			w := S.VAL(INTEGER, Libc.read(fd, a + got, n - got)); IF w > 0 THEN INC(got, w) END
-		END;
-		RETURN got
+		RETURN Os.hook.FReadAt(fd, off, a, n)
 	END ReadAt;
 
 	PROCEDURE Length (fd: INTEGER): LONGINT;
 	BEGIN
-		RETURN Libc.lseek64(fd, 0, Libc.SEEK_END)
+		RETURN Os.hook.FLength(fd)
 	END Length;
 
 	PROCEDURE SyncDir (IN path: ARRAY OF CHAR);
 	(* fsync каталога файла path: rename стоек *)
-		VAR d: ARRAY 1024 OF CHAR; u: ARRAY 1024 OF SHORTCHAR; i, slash, fd, r: INTEGER;
 	BEGIN
-		slash := -1; i := 0; WHILE path[i] # 0X DO IF path[i] = "/" THEN slash := i END; d[i] := path[i]; INC(i) END;
-		IF slash < 0 THEN d := "." ELSIF slash = 0 THEN d := "/" ELSE d[slash] := 0X END;
-		IF Utf8(d, u) THEN
-			fd := Libc.open(u, Libc.O_RDONLY + Libc.O_CLOEXEC, {});
-			IF fd >= 0 THEN r := Libc.fsync(fd); r := Libc.close(fd) END
-		END
+		Os.hook.FSyncDir(path)
 	END SyncDir;
 
 	PROCEDURE Rename (IN from, to: ARRAY OF CHAR): BOOLEAN;
-		VAR a, b: ARRAY 1024 OF SHORTCHAR;
 	BEGIN
-		RETURN Utf8(from, a) & Utf8(to, b) & (Libc.rename(a, b) = 0)
+		RETURN Os.hook.FRename(from, to)
 	END Rename;
 
 	PROCEDURE Remove* (IN path: ARRAY OF CHAR);
 	(** Удалить файл path (хранилища или журнала); нет файла — не ошибка. *)
-		VAR u: ARRAY 1024 OF SHORTCHAR; r: INTEGER;
 	BEGIN
-		IF Utf8(path, u) THEN r := Libc.remove(u) END
+		Os.hook.FRemove(path)
 	END Remove;
 
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
-		VAR a: S.ADDRESS;
 	BEGIN
-		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		IF a = Libc.MAP_FAILED THEN a := 0 END;
-		RETURN a
+		RETURN Os.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
-		VAR r: INTEGER;
 	BEGIN
-		IF a # 0 THEN r := Libc.munmap(a, bytes) END
+		Os.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Off (i, unit: INTEGER): S.ADDRESS;
@@ -337,7 +303,7 @@ MODULE ActorVJournal;
 
 	PROCEDURE (st: FileStore) Sync* (): BOOLEAN;
 	BEGIN
-		RETURN (st.fd >= 0) & (Libc.fsync(st.fd) = 0)
+		RETURN (st.fd >= 0) & Os.hook.FSync(st.fd)
 	END Sync;
 
 	PROCEDURE Load (st: FileStore): BOOLEAN;
@@ -402,14 +368,15 @@ MODULE ActorVJournal;
 			END;
 			INC(p)
 		END;
-		okc := okc & (Libc.fsync(fd) = 0);
+		okc := okc & Os.hook.FSync(fd);
 		Close(fd);
+		Close(st.fd);	(* Windows не заменяет открытый файл: на время rename старый закрыт *)
 		IF okc & Rename(tmp, st.path) THEN
 			SyncDir(st.path);
-			Close(st.fd); st.fd := OpenFile(st.path, FALSE);
+			st.fd := OpenFile(st.path, FALSE);
 			FOR p := 0 TO st.t.Limit() - 1 DO e := FAt(st, p); IF e.kind # 0 THEN S.GET(offs + Off(p, 8), x); e.off := x END END;
 			st.size := off; st.garbage := 0
-		ELSE okc := FALSE; Remove(tmp)
+		ELSE okc := FALSE; Remove(tmp); st.fd := OpenFile(st.path, FALSE)
 		END;
 		Unmap(offs, Pages(MAX(st.t.Limit(), 1), 8));
 		RETURN okc & (st.fd >= 0)
@@ -513,15 +480,16 @@ MODULE ActorVJournal;
 		IF mutNoTrimBase IN mutations THEN base := 0 END;
 		okw := PutBase(fd, base) & ScanLog(l, NIL, base, fd, whole);
 		last := l.last;
-		okw := okw & (Libc.fsync(fd) = 0);
+		okw := okw & Os.hook.FSync(fd);
 		Close(fd);
+		Close(l.fd);	(* Windows не заменяет открытый файл: на время rename старый закрыт *)
 		IF okw & Rename(tmp, l.path) THEN
-			SyncDir(l.path); Close(l.fd); l.fd := OpenFile(l.path, FALSE);
+			SyncDir(l.path); l.fd := OpenFile(l.path, FALSE);
 			IF l.fd < 0 THEN RETURN FALSE END;
 			l.base := base; IF last < base THEN last := base END; l.last := last; l.size := Length(l.fd);
 			RETURN TRUE
 		END;
-		Remove(tmp);
+		Remove(tmp); l.fd := OpenFile(l.path, FALSE);
 		RETURN FALSE
 	END Rewrite;
 
@@ -529,7 +497,7 @@ MODULE ActorVJournal;
 	BEGIN
 		ASSERT((len > 0) & (len <= LEN(b)), 20); ASSERT(l.fd >= 0, 21);
 		seq := l.last + 1;
-		IF ~PutBatch(l.fd, l.size, seq, S.ADR(b[0]), len) OR (Libc.fdatasync(l.fd) # 0) THEN RETURN FALSE END;
+		IF ~PutBatch(l.fd, l.size, seq, S.ADR(b[0]), len) OR ~Os.hook.FSyncData(l.fd) THEN RETURN FALSE END;
 		l.last := seq; INC(l.size, head + Pad(len));
 		RETURN TRUE
 	END Append;
@@ -565,7 +533,7 @@ MODULE ActorVJournal;
 		NEW(l); NEW(l.wb, 4096); NEW(l.path, LEN(path$) + 1); l.path^ := path$;
 		l.fd := OpenFile(path, FALSE); IF l.fd < 0 THEN RETURN NIL END;
 		IF Length(l.fd) < head THEN
-			IF ~PutBase(l.fd, 0) OR (Libc.fsync(l.fd) # 0) THEN Close(l.fd); RETURN NIL END;
+			IF ~PutBase(l.fd, 0) OR ~Os.hook.FSync(l.fd) THEN Close(l.fd); RETURN NIL END;
 			SyncDir(path); l.base := 0; l.last := 0; l.size := head
 		ELSIF ~ScanLog(l, NIL, MAX(LONGINT), -1, whole) THEN Close(l.fd); RETURN NIL
 		ELSIF ~whole & ~Rewrite(l, l.base) THEN Close(l.fd); RETURN NIL

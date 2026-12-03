@@ -13,7 +13,7 @@ MODULE Actor_devVGrainPar;
 	  проигрыша — отказ актора без утечки блоков.
 	Замеры (BENCH): письма зёрнам и серия «выгрузка — подъём» под замком при N = 0 (Run), 1, 2, 4, 8. *)
 
-	IMPORT S := SYSTEM, Console, Strings, Services, Thr := LinThreads, ActorV, VG := ActorVGrain, Stress := Actor_devStress, UnitAssert;
+	IMPORT S := SYSTEM, Console, Strings, Services, Os := ActorVOs, ActorV, VG := ActorVGrain, Stress := Actor_devStress, UnitAssert;
 
 	CONST
 		keys = 64;
@@ -242,7 +242,7 @@ MODULE Actor_devVGrainPar;
 		REPEAT
 			ok := ActorV.Quiesce(5);
 			IF (ActorV.Timers() = 0) & ActorV.Quiesce(50) THEN INC(stable) ELSE stable := 0 END;
-			IF stable < 3 THEN r := Thr.usleep(3000) END
+			IF stable < 3 THEN Os.hook.SleepUs(3000) END
 		UNTIL (stable >= 3) OR (Services.Ticks() - t0 > 20000);
 		Settle;
 		FOR k := 1 TO 16 DO

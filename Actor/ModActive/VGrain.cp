@@ -53,9 +53,9 @@ MODULE ActorVGrain;
 	вида — до Flush): снимок включает это письмо.
 
 	Небезопасный код (SYSTEM) — в этом модуле и в ActorV; модуль
-	пользователя SYSTEM не импортирует. Только Linux (LinLibc.mmap). *)
+	пользователя SYSTEM не импортирует. Память вне кучи — ActorVOs (Linux, Windows). *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Libc := LinLibc, ActorV;
+	IMPORT S := SYSTEM, Kernel, Services, Os := ActorVOs, ActorV;
 
 	CONST
 		retryMax = 20000;	(* Passivate, With: уступок процессора в ожидании занятого актора (режим нитей) *)
@@ -362,15 +362,13 @@ MODULE ActorVGrain;
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
 		VAR a: S.ADDRESS;
 	BEGIN
-		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		IF a = Libc.MAP_FAILED THEN a := 0 END;
-		RETURN a
+		RETURN Os.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 		VAR res: INTEGER;
 	BEGIN
-		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
+		Os.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Off (i, unit: INTEGER): S.ADDRESS;

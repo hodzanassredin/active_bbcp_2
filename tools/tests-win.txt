@@ -9,3 +9,11 @@ Dev_devCFloatWin||passed 5|Dev_devCFloatWinUcrt Dev_devCFloatWinCrt|
 System_devWinTasks|proc|passed 5|Taskarch Tasks|active
 Async_devWinWorkers|proc|passed 4|AsyncWinSock AsyncWork WinAsyncWork|active
 Async_devStm|proc|passed 19|AsyncProto AsyncSelect AsyncChan AsyncStm|active
+System_devWinThreadHeap|proc|passed 4||active
+Actor_devV|proc|passed 28|ActorVOs ActorVOs__Win ActorV|active
+Actor_devVSup|proc|passed 14|ActorV|active
+Actor_devVGrain|proc|passed 21|ActorV ActorVGrain|active
+Actor_devVPar|proc|passed 16|ActorV ActorCore ActorRun Actor_devStress|active
+Crypto_devOsRandom||passed 4||active
+Crypto_devPRF||passed 4||active
+Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|active
