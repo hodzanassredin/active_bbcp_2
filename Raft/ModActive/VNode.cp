@@ -86,7 +86,7 @@ MODULE RaftVNode;
 			body*: ARRAY bodyCap OF BYTE
 		END;
 		Reply* = RECORD (ActorV.Msg)
-			res*, tag*, leader*, index*, len*, pad: INTEGER;	(** tag — Propose.seq или Query.tag *)
+			res*, tag*, leader*, index*, len*, client*: INTEGER;	(** tag — Propose.seq или Query.tag; client — Propose.client, у Query 0 *)
 			data*: ARRAY bodyCap OF BYTE
 		END;
 		Beat = RECORD (ActorV.Msg) END;
@@ -234,11 +234,11 @@ MODULE RaftVNode;
 
 	(* --- ответы ----------------------------------------------------------------- *)
 
-	PROCEDURE Answer (IN to: ActorV.Ref; tag, res, leader, index: INTEGER; data: Bytes);
+	PROCEDURE Answer (IN to: ActorV.Ref; client, tag, res, leader, index: INTEGER; data: Bytes);
 		VAR r: Reply; k: INTEGER;
 	BEGIN
 		IF ~ActorV.Same(to, none) THEN
-			r.res := res; r.tag := tag; r.leader := leader; r.index := index; r.len := 0;
+			r.res := res; r.tag := tag; r.client := client; r.leader := leader; r.index := index; r.len := 0;
 			IF data # NIL THEN
 				IF LEN(data^) > bodyCap THEN r.res := tooBig
 				ELSE r.len := LEN(data^); FOR k := 0 TO r.len - 1 DO r.data[k] := data[k] END
@@ -263,8 +263,8 @@ MODULE RaftVNode;
 		WHILE w # NIL DO
 			nx := w.next;
 			IF ~w.read & (w.index = k) THEN
-				IF (cl = w.client) & (sq = w.seq) THEN Answer(w.to, w.tag, ok, a.cfg.id, k, out)
-				ELSE Answer(w.to, w.tag, lost, a.nd.leader, k, NIL)
+				IF (cl = w.client) & (sq = w.seq) THEN Answer(w.to, w.client, w.tag, ok, a.cfg.id, k, out)
+				ELSE Answer(w.to, w.client, w.tag, lost, a.nd.leader, k, NIL)
 				END;
 				IF p = NIL THEN a.waits := nx ELSE p.next := nx END
 			ELSE p := w
@@ -282,11 +282,11 @@ MODULE RaftVNode;
 			IF w.read THEN
 				IF (w.index >= 0) & (a.nd.applied >= w.index) THEN
 					IF w.body = NIL THEN d := a.sm.sm.Query(empty, 0) ELSE d := a.sm.sm.Query(w.body, w.blen) END;
-					Answer(w.to, w.tag, ok, a.cfg.id, w.index, d); done := TRUE
+					Answer(w.to, 0, w.tag, ok, a.cfg.id, w.index, d); done := TRUE
 				ELSIF (w.index < 0) & ((a.nd.role # Core.leader) OR (a.nd.term # w.term)) THEN
-					Answer(w.to, w.tag, notLeader, a.nd.leader, 0, NIL); done := TRUE
+					Answer(w.to, 0, w.tag, notLeader, a.nd.leader, 0, NIL); done := TRUE
 				END
-			ELSIF w.index <= snapIndex THEN Answer(w.to, w.tag, lost, a.nd.leader, w.index, NIL); done := TRUE
+			ELSIF w.index <= snapIndex THEN Answer(w.to, w.client, w.tag, lost, a.nd.leader, w.index, NIL); done := TRUE
 			END;
 			IF done THEN IF p = NIL THEN a.waits := nx ELSE p.next := nx END ELSE p := w END;
 			w := nx
@@ -374,11 +374,11 @@ MODULE RaftVNode;
 	PROCEDURE (VAR a: Node) OnPropose (IN m: Propose; IN from: ActorV.Ref), NEW;
 		VAR w: Waiter; idx: INTEGER;
 	BEGIN
-		IF a.nd.role # Core.leader THEN Answer(from, m.seq, notLeader, a.nd.leader, 0, NIL)
-		ELSIF (m.client <= 0) OR (m.seq <= 0) OR (m.len < 0) OR (m.len > bodyCap) THEN Answer(from, m.seq, lost, a.cfg.id, 0, NIL)
+		IF a.nd.role # Core.leader THEN Answer(from, m.client, m.seq, notLeader, a.nd.leader, 0, NIL)
+		ELSIF (m.client <= 0) OR (m.seq <= 0) OR (m.len < 0) OR (m.len > bodyCap) THEN Answer(from, m.client, m.seq, lost, a.cfg.id, 0, NIL)
 		ELSE
 			idx := Core.Propose(a.nd, RaftSm.Encode(m.client, m.seq, m.body, m.len));
-			IF mutEarlyReply IN mutations THEN Answer(from, m.seq, ok, a.cfg.id, idx, NIL)
+			IF mutEarlyReply IN mutations THEN Answer(from, m.client, m.seq, ok, a.cfg.id, idx, NIL)
 			ELSIF ~ActorV.Same(from, none) THEN
 				NEW(w); w.index := idx; w.client := m.client; w.seq := m.seq; w.tag := m.seq; w.to := from;
 				w.next := a.waits; a.waits := w
@@ -392,8 +392,8 @@ MODULE RaftVNode;
 	BEGIN
 		len := m.len; IF (len < 0) OR (len > bodyCap) THEN len := 0 END;
 		IF (a.nd.role # Core.leader) & (mutLocalQuery IN mutations) THEN
-			d := a.sm.sm.Query(m.body, len); Answer(from, m.tag, ok, a.cfg.id, a.nd.applied, d)
-		ELSIF a.nd.role # Core.leader THEN Answer(from, m.tag, notLeader, a.nd.leader, 0, NIL)
+			d := a.sm.sm.Query(m.body, len); Answer(from, 0, m.tag, ok, a.cfg.id, a.nd.applied, d)
+		ELSIF a.nd.role # Core.leader THEN Answer(from, 0, m.tag, notLeader, a.nd.leader, 0, NIL)
 		ELSE
 			INC(a.ctx);
 			IF Core.ReadIndex(a.nd, a.ctx) THEN
@@ -401,7 +401,7 @@ MODULE RaftVNode;
 				w.body := Copy(m.body, len); w.blen := len; w.to := from;
 				w.next := a.waits; a.waits := w;
 				a.Pump
-			ELSE Answer(from, m.tag, notLeader, a.nd.leader, 0, NIL)
+			ELSE Answer(from, 0, m.tag, notLeader, a.nd.leader, 0, NIL)
 			END
 		END
 	END OnQuery;
