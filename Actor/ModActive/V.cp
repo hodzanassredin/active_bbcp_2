@@ -1381,9 +1381,9 @@ MODULE ActorV;
 		END;
 		Fence;
 		IF (n > 1) & (sleepers > 0) THEN	(* работа во всех очередях: будим всех спящих одним вызовом *)
-			Os.hook.Lock(mu^);
-			IF sleepers > 0 THEN wakePend := 1; Os.hook.Broadcast(cv^) END;
-			Os.hook.Unlock(mu^)
+			VOs.hook.Lock(mu^);
+			IF sleepers > 0 THEN wakePend := 1; VOs.hook.Broadcast(cv^) END;
+			VOs.hook.Unlock(mu^)
 		ELSE WakeSleepers
 		END
 	END PublishBatch;
