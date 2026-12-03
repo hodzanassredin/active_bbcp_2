@@ -10,6 +10,7 @@ MODULE Gl3dTrafficGui;
 	  Автобусы и пешеходы (ADR 0078): в Run и Residents включены, параметр BUSES=0 выключает (автобусы ходят по маршрутам OpenStreetMap; пешеходы и выбор вида
 			поездки — только с жителями); WALK, BUS, CAR — доли видов поездки (веса, 600 300 500), WALKMAX — предел пешей поездки, м (1200);
 	  Gl3dTrafficGui.FastTransit — замер 8 с с жителями, автобусами и пешеходами (CARS, HALF); печатает «Transit, автобусов …»;
+	  параметр HIDPI=1 — поверхность GL в физических пикселях (резко на HiDPI), по умолчанию 0;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
@@ -55,6 +56,8 @@ MODULE Gl3dTrafficGui;
 			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s);
 			s := s + ", наездов "; Num(T.collisions, s);
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
+			s := s + ", окно "; Num(Win.winWidth, s); s := s + "x"; Num(Win.winHeight, s);
+			s := s + ", поверхность "; Num(Win.width, s); s := s + "x"; Num(Win.height, s); s := s + ", масштаб "; Num(Win.scale, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
 		IF measure & (T.nb > 0) THEN
@@ -119,6 +122,7 @@ MODULE Gl3dTrafficGui;
 	PROCEDURE Start (meas, residents, transit: BOOLEAN; level: INTEGER);
 		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
+		Win.HiDpi(GetInt("HIDPI", 0) # 0);	(* поверхность GL в физических пикселях (по умолчанию выкл.) *)
 		measure := meas; frames := 0; slow := 0; worst := 0;
 		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
 		IF residents THEN
