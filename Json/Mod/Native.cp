@@ -26,48 +26,52 @@ CONST
 
 TYPE
     Scanner* = RECORD
-        base*, len*, pos*, depth*, error*: INTEGER
+        base*: SYSTEM.ADDRESS;
+        p: JsonBase.pchar;
+        len*, pos*, depth*, error*: INTEGER
     END;
     UserRec* = JsonBase.UserRec;
 
-PROCEDURE (VAR s: Scanner) Init* (base: INTEGER; len: INTEGER), NEW;
+PROCEDURE (VAR s: Scanner) Init* (base: SYSTEM.ADDRESS; len: INTEGER), NEW;
 BEGIN
-    s.base := base; s.len := len; s.pos := 0; s.depth := 0; s.error := ok
+    s.base := base; s.p := SYSTEM.VAL(JsonBase.pchar, base); s.len := len; s.pos := 0; s.depth := 0; s.error := ok
 END Init;
 
 PROCEDURE GetCh (VAR s: Scanner; OUT ch: SHORTCHAR): BOOLEAN;
 BEGIN
     IF s.pos >= s.len THEN ch := 0X; RETURN FALSE END;
-    SYSTEM.GET(s.base + s.pos, ch); RETURN TRUE
+    ch := s.p[s.pos]; RETURN TRUE
 END GetCh;
 
 PROCEDURE SkipWs (VAR s: Scanner);
-VAR ch: SHORTCHAR;
+VAR ch: SHORTCHAR; pos, len: INTEGER;
 BEGIN
-    LOOP
-        IF s.pos >= s.len THEN EXIT END;
-        SYSTEM.GET(s.base + s.pos, ch);
-        IF (ch # ' ') & (ch # 09X) & (ch # 0AX) & (ch # 0DX) THEN EXIT END;
-        INC(s.pos)
-    END
+    pos := s.pos; len := s.len;
+    WHILE pos < len DO
+        ch := s.p[pos];
+        IF (ch # ' ') & (ch # 09X) & (ch # 0AX) & (ch # 0DX) THEN s.pos := pos; RETURN END;
+        INC(pos)
+    END;
+    s.pos := pos
 END SkipWs;
 
 PROCEDURE^ (VAR s: Scanner) ParseValue (): INTEGER, NEW;
 
 PROCEDURE (VAR s: Scanner) ParseString (): INTEGER, NEW;
-VAR ch: SHORTCHAR;
+VAR ch: SHORTCHAR; pos, len: INTEGER;
 BEGIN
-    IF ~GetCh(s, ch) OR (ch # '"') THEN RETURN parseError END;
-    INC(s.pos);
+    IF (s.pos >= s.len) OR (s.p[s.pos] # '"') THEN RETURN parseError END;
+    pos := s.pos + 1; len := s.len;
     LOOP
-        IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch);
-        INC(s.pos);
-        IF ch = '"' THEN RETURN ok END;
+        (* быстрый путь: обычные байты без вызовов *)
+        WHILE (pos < len) & (s.p[pos] # '"') & (s.p[pos] # '\') & (ORD(s.p[pos]) >= 32) DO INC(pos) END;
+        IF pos >= len THEN s.pos := pos; RETURN incomplete END;
+        ch := s.p[pos]; INC(pos);
+        IF ch = '"' THEN s.pos := pos; RETURN ok END;
         IF ch = '\' THEN
-            IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); INC(s.pos)
-        ELSIF ORD(ch) < 32 THEN RETURN parseError
+            IF pos >= len THEN s.pos := pos; RETURN incomplete END;
+            INC(pos)
+        ELSE s.pos := pos; RETURN parseError
         END
     END
 END ParseString;
@@ -84,38 +88,38 @@ BEGIN
     IF ch = '0' THEN INC(s.pos) ELSE
         LOOP
             IF s.pos >= s.len THEN EXIT END;
-            SYSTEM.GET(s.base + s.pos, ch);
+            ch := s.p[s.pos];
             IF (ch < '0') OR (ch > '9') THEN EXIT END;
             INC(s.pos)
         END
     END;
     IF s.pos < s.len THEN
-        SYSTEM.GET(s.base + s.pos, ch);
+        ch := s.p[s.pos];
         IF ch = '.' THEN
             INC(s.pos);
             IF ~GetCh(s, ch) OR (ch < '0') OR (ch > '9') THEN RETURN parseError END;
             INC(s.pos);
             LOOP
                 IF s.pos >= s.len THEN EXIT END;
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF (ch < '0') OR (ch > '9') THEN EXIT END;
                 INC(s.pos)
             END
         END
     END;
     IF s.pos < s.len THEN
-        SYSTEM.GET(s.base + s.pos, ch);
+        ch := s.p[s.pos];
         IF (ch = 'e') OR (ch = 'E') THEN
             INC(s.pos);
             IF s.pos < s.len THEN
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF (ch = '+') OR (ch = '-') THEN INC(s.pos) END
             END;
             IF ~GetCh(s, ch) OR (ch < '0') OR (ch > '9') THEN RETURN parseError END;
             INC(s.pos);
             LOOP
                 IF s.pos >= s.len THEN EXIT END;
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF (ch < '0') OR (ch > '9') THEN EXIT END;
                 INC(s.pos)
             END
@@ -132,13 +136,13 @@ BEGIN
     IF ~GetCh(s, ch) OR (ch # '[') THEN DEC(s.depth); RETURN parseError END;
     INC(s.pos); SkipWs(s);
     IF s.pos < s.len THEN
-        SYSTEM.GET(s.base + s.pos, ch);
+        ch := s.p[s.pos];
         IF ch # ']' THEN
             LOOP
                 IF s.ParseValue() # ok THEN DEC(s.depth); RETURN parseError END;
                 SkipWs(s);
                 IF s.pos >= s.len THEN DEC(s.depth); RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF ch = ']' THEN INC(s.pos); DEC(s.depth); RETURN ok END;
                 IF ch # ',' THEN DEC(s.depth); RETURN parseError END;
                 INC(s.pos); SkipWs(s)
@@ -156,19 +160,19 @@ BEGIN
     IF ~GetCh(s, ch) OR (ch # '{') THEN DEC(s.depth); RETURN parseError END;
     INC(s.pos); SkipWs(s);
     IF s.pos < s.len THEN
-        SYSTEM.GET(s.base + s.pos, ch);
+        ch := s.p[s.pos];
         IF ch # '}' THEN
             LOOP
                 IF s.ParseString() # ok THEN DEC(s.depth); RETURN parseError END;
                 SkipWs(s);
                 IF s.pos >= s.len THEN DEC(s.depth); RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF ch # ':' THEN DEC(s.depth); RETURN parseError END;
                 INC(s.pos); SkipWs(s);
                 IF s.ParseValue() # ok THEN DEC(s.depth); RETURN parseError END;
                 SkipWs(s);
                 IF s.pos >= s.len THEN DEC(s.depth); RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch);
+                ch := s.p[s.pos];
                 IF ch = '}' THEN INC(s.pos); DEC(s.depth); RETURN ok END;
                 IF ch # ',' THEN DEC(s.depth); RETURN parseError END;
                 INC(s.pos); SkipWs(s)
@@ -188,11 +192,11 @@ BEGIN
     IF ch = '"' THEN RETURN s.ParseString() END;
     IF ch = 't' THEN
         IF s.pos + 4 <= s.len THEN
-            SYSTEM.GET(s.base + s.pos + 1, ch);
+            ch := s.p[s.pos + 1];
             IF ch = 'r' THEN
-                SYSTEM.GET(s.base + s.pos + 2, ch);
+                ch := s.p[s.pos + 2];
                 IF ch = 'u' THEN
-                    SYSTEM.GET(s.base + s.pos + 3, ch);
+                    ch := s.p[s.pos + 3];
                     IF ch = 'e' THEN INC(s.pos, 4); RETURN ok END
                 END
             END
@@ -201,13 +205,13 @@ BEGIN
     END;
     IF ch = 'f' THEN
         IF s.pos + 5 <= s.len THEN
-            SYSTEM.GET(s.base + s.pos + 1, ch);
+            ch := s.p[s.pos + 1];
             IF ch = 'a' THEN
-                SYSTEM.GET(s.base + s.pos + 2, ch);
+                ch := s.p[s.pos + 2];
                 IF ch = 'l' THEN
-                    SYSTEM.GET(s.base + s.pos + 3, ch);
+                    ch := s.p[s.pos + 3];
                     IF ch = 's' THEN
-                        SYSTEM.GET(s.base + s.pos + 4, ch);
+                        ch := s.p[s.pos + 4];
                         IF ch = 'e' THEN INC(s.pos, 5); RETURN ok END
                     END
                 END
@@ -217,11 +221,11 @@ BEGIN
     END;
     IF ch = 'n' THEN
         IF s.pos + 4 <= s.len THEN
-            SYSTEM.GET(s.base + s.pos + 1, ch);
+            ch := s.p[s.pos + 1];
             IF ch = 'u' THEN
-                SYSTEM.GET(s.base + s.pos + 2, ch);
+                ch := s.p[s.pos + 2];
                 IF ch = 'l' THEN
-                    SYSTEM.GET(s.base + s.pos + 3, ch);
+                    ch := s.p[s.pos + 3];
                     IF ch = 'l' THEN INC(s.pos, 4); RETURN ok END
                     END
                 END
@@ -244,7 +248,7 @@ BEGIN
     RETURN s.error
 END Parse;
 
-PROCEDURE ValidateBuffer* (base: INTEGER; len: INTEGER): INTEGER;
+PROCEDURE ValidateBuffer* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 VAR s: Scanner;
 BEGIN
     s.Init(base, len); RETURN s.Parse()
@@ -254,41 +258,20 @@ END ValidateBuffer;
 
 (* Skip a JSON string value. s.pos must be at the opening quote. *)
 PROCEDURE (VAR s: Scanner) SkipString (): INTEGER, NEW;
-VAR ch: SHORTCHAR;
 BEGIN
-    IF s.pos >= s.len THEN RETURN incomplete END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch # '"' THEN RETURN parseError END;
-    INC(s.pos);
-    LOOP
-        IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
-        IF ch = '"' THEN RETURN ok END;
-        IF ch = '\' THEN
-            IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); INC(s.pos)
-        ELSIF ORD(ch) < 32 THEN RETURN parseError
-        END
-    END
+    RETURN s.ParseString()
 END SkipString;
 
 (* Parse a string value and return its content start and length. *)
 PROCEDURE (VAR s: Scanner) ReadString (OUT start, outLen: INTEGER): INTEGER, NEW;
-VAR ch: SHORTCHAR;
+VAR res: INTEGER;
 BEGIN
     start := -1; outLen := 0;
     IF s.pos >= s.len THEN RETURN incomplete END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch # '"' THEN RETURN parseError END;
-    INC(s.pos); start := s.pos;
-    LOOP
-        IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
-        IF ch = '"' THEN outLen := s.pos - 1 - start; RETURN ok END;
-        IF ch = '\' THEN
-            IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); INC(s.pos)
-        ELSIF ORD(ch) < 32 THEN RETURN parseError
-        END
-    END
+    start := s.pos + 1;
+    res := s.ParseString();
+    IF res = ok THEN outLen := s.pos - 1 - start END;
+    RETURN res
 END ReadString;
 
 (* Parse the integer part of a JSON number (with optional sign). *)
@@ -297,46 +280,46 @@ VAR ch: SHORTCHAR; neg: BOOLEAN; v: INTEGER; cont: BOOLEAN;
 BEGIN
     neg := FALSE; v := 0;
     IF s.pos < s.len THEN
-        SYSTEM.GET(s.base + s.pos, ch);
+        ch := s.p[s.pos];
         IF ch = '-' THEN neg := TRUE; INC(s.pos) END
     END;
     IF s.pos >= s.len THEN RETURN incomplete END;
-    SYSTEM.GET(s.base + s.pos, ch);
+    ch := s.p[s.pos];
     IF (ch < '0') OR (ch > '9') THEN RETURN parseError END;
     cont := TRUE;
     WHILE cont DO
         v := v * 10 + (ORD(ch) - ORD('0'));
         INC(s.pos);
         cont := s.pos < s.len;
-        IF cont THEN SYSTEM.GET(s.base + s.pos, ch); cont := (ch >= '0') & (ch <= '9') END
+        IF cont THEN ch := s.p[s.pos]; cont := (ch >= '0') & (ch <= '9') END
     END;
     IF neg THEN v := -v END;
     val := v;
     (* skip fractional part *)
-    IF s.pos < s.len THEN SYSTEM.GET(s.base + s.pos, ch) ELSE RETURN ok END;
+    IF s.pos < s.len THEN ch := s.p[s.pos] ELSE RETURN ok END;
     IF ch = '.' THEN
         INC(s.pos);
         cont := s.pos < s.len;
-        IF cont THEN SYSTEM.GET(s.base + s.pos, ch); cont := (ch >= '0') & (ch <= '9') END;
+        IF cont THEN ch := s.p[s.pos]; cont := (ch >= '0') & (ch <= '9') END;
         WHILE cont DO
             INC(s.pos);
             cont := s.pos < s.len;
-            IF cont THEN SYSTEM.GET(s.base + s.pos, ch); cont := (ch >= '0') & (ch <= '9') END
+            IF cont THEN ch := s.p[s.pos]; cont := (ch >= '0') & (ch <= '9') END
         END
     END;
-    IF s.pos < s.len THEN SYSTEM.GET(s.base + s.pos, ch) ELSE RETURN ok END;
+    IF s.pos < s.len THEN ch := s.p[s.pos] ELSE RETURN ok END;
     IF (ch = 'e') OR (ch = 'E') THEN
         INC(s.pos);
         IF s.pos < s.len THEN
-            SYSTEM.GET(s.base + s.pos, ch);
+            ch := s.p[s.pos];
             IF (ch = '+') OR (ch = '-') THEN INC(s.pos) END
         END;
         cont := s.pos < s.len;
-        IF cont THEN SYSTEM.GET(s.base + s.pos, ch); cont := (ch >= '0') & (ch <= '9') END;
+        IF cont THEN ch := s.p[s.pos]; cont := (ch >= '0') & (ch <= '9') END;
         WHILE cont DO
             INC(s.pos);
             cont := s.pos < s.len;
-            IF cont THEN SYSTEM.GET(s.base + s.pos, ch); cont := (ch >= '0') & (ch <= '9') END
+            IF cont THEN ch := s.p[s.pos]; cont := (ch >= '0') & (ch <= '9') END
         END
     END;
     RETURN ok
@@ -348,20 +331,20 @@ VAR ch: SHORTCHAR; res: INTEGER;
 BEGIN
     SkipWs(s);
     IF s.pos >= s.len THEN RETURN incomplete END;
-    SYSTEM.GET(s.base + s.pos, ch);
+    ch := s.p[s.pos];
     IF ch = '"' THEN RETURN s.SkipString() END;
     IF ch = '{' THEN
         INC(s.pos); SkipWs(s);
-        IF s.pos < s.len THEN SYSTEM.GET(s.base + s.pos, ch) ELSE RETURN incomplete END;
+        IF s.pos < s.len THEN ch := s.p[s.pos] ELSE RETURN incomplete END;
         IF ch = '}' THEN INC(s.pos); RETURN ok END;
         LOOP
             res := s.SkipString(); IF res # ok THEN RETURN res END;
             SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); IF ch # ':' THEN RETURN parseError END;
+            ch := s.p[s.pos]; IF ch # ':' THEN RETURN parseError END;
             INC(s.pos); SkipWs(s);
             res := s.SkipValue(); IF res # ok THEN RETURN res END;
             SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+            ch := s.p[s.pos]; INC(s.pos);
             IF ch = '}' THEN RETURN ok END;
             IF ch # ',' THEN RETURN parseError END;
             SkipWs(s)
@@ -369,12 +352,12 @@ BEGIN
     END;
     IF ch = '[' THEN
         INC(s.pos); SkipWs(s);
-        IF s.pos < s.len THEN SYSTEM.GET(s.base + s.pos, ch) ELSE RETURN incomplete END;
+        IF s.pos < s.len THEN ch := s.p[s.pos] ELSE RETURN incomplete END;
         IF ch = ']' THEN INC(s.pos); RETURN ok END;
         LOOP
             res := s.SkipValue(); IF res # ok THEN RETURN res END;
             SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+            ch := s.p[s.pos]; INC(s.pos);
             IF ch = ']' THEN RETURN ok END;
             IF ch # ',' THEN RETURN parseError END;
             SkipWs(s)
@@ -396,7 +379,7 @@ BEGIN
     RETURN parseError
 END SkipValue;
 
-PROCEDURE EqAt (base, pos: INTEGER; ch: SHORTCHAR): BOOLEAN;
+PROCEDURE EqAt (base: SYSTEM.ADDRESS; pos: INTEGER; ch: SHORTCHAR): BOOLEAN;
 VAR c: SHORTCHAR;
 BEGIN
     SYSTEM.GET(base + pos, c); RETURN c = ch
@@ -407,7 +390,7 @@ END EqAt;
  * recAdr is the address of an array of UserRec.
  * Returns count of records, or negative error code.
  *)
-PROCEDURE ExtractUsers* (base: INTEGER; len: INTEGER; recAdr: INTEGER; maxRec: INTEGER): INTEGER;
+PROCEDURE ExtractUsers* (base: SYSTEM.ADDRESS; len: INTEGER; recAdr: SYSTEM.ADDRESS; maxRec: INTEGER): INTEGER;
 TYPE RecArr = POINTER TO ARRAY [untagged] OF UserRec;
 VAR s: Scanner; ch: SHORTCHAR; res, keyStart, keyLen, nameStart, nameLen, score, n: INTEGER;
     p: RecArr;
@@ -416,16 +399,16 @@ BEGIN
     p := SYSTEM.VAL(RecArr, recAdr);
 
     SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch # '{' THEN RETURN parseError END;
+    ch := s.p[s.pos]; IF ch # '{' THEN RETURN parseError END;
     INC(s.pos); SkipWs(s);
     IF s.pos >= s.len THEN RETURN incomplete END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch = '}' THEN RETURN parseError END;
+    ch := s.p[s.pos]; IF ch = '}' THEN RETURN parseError END;
 
     LOOP
         IF ch # '"' THEN RETURN parseError END;
         res := s.ReadString(keyStart, keyLen); IF res # ok THEN RETURN res END;
         SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch); IF ch # ':' THEN RETURN parseError END;
+        ch := s.p[s.pos]; IF ch # ':' THEN RETURN parseError END;
         INC(s.pos); SkipWs(s);
 
         IF (keyLen = 5) &
@@ -433,16 +416,16 @@ BEGIN
            EqAt(s.base, keyStart + 2, 'e') & EqAt(s.base, keyStart + 3, 'r') &
            EqAt(s.base, keyStart + 4, 's') THEN
             IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); IF ch # '[' THEN RETURN parseError END;
+            ch := s.p[s.pos]; IF ch # '[' THEN RETURN parseError END;
             INC(s.pos); SkipWs(s);
             IF s.pos >= s.len THEN RETURN incomplete END;
-            SYSTEM.GET(s.base + s.pos, ch); IF ch = ']' THEN RETURN 0 END;
+            ch := s.p[s.pos]; IF ch = ']' THEN RETURN 0 END;
 
             LOOP
                 IF ch # '{' THEN RETURN parseError END;
                 INC(s.pos); SkipWs(s);
                 IF s.pos >= s.len THEN RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch); IF ch = '}' THEN
+                ch := s.p[s.pos]; IF ch = '}' THEN
                     INC(s.pos)
                 ELSE
                     nameStart := -1; nameLen := 0; score := 0;
@@ -450,7 +433,7 @@ BEGIN
                         IF ch # '"' THEN RETURN parseError END;
                         res := s.ReadString(keyStart, keyLen); IF res # ok THEN RETURN res END;
                         SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-                        SYSTEM.GET(s.base + s.pos, ch); IF ch # ':' THEN RETURN parseError END;
+                        ch := s.p[s.pos]; IF ch # ':' THEN RETURN parseError END;
                         INC(s.pos); SkipWs(s);
 
                         IF (keyLen = 4) &
@@ -466,7 +449,7 @@ BEGIN
                             res := s.SkipValue(); IF res # ok THEN RETURN res END
                         END;
                         SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-                        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+                        ch := s.p[s.pos]; INC(s.pos);
                         IF ch = '}' THEN INC(n);
                             IF n <= maxRec THEN
                                 p[n-1].name := SYSTEM.VAL(JsonBase.pchar, s.base + nameStart);
@@ -477,46 +460,46 @@ BEGIN
                         ELSIF ch # ',' THEN RETURN parseError
                         ELSE
                             SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-                            SYSTEM.GET(s.base + s.pos, ch)
+                            ch := s.p[s.pos]
                         END
                     END
                 END;
 
                 SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+                ch := s.p[s.pos]; INC(s.pos);
                 IF ch = ']' THEN RETURN n END;
                 IF ch # ',' THEN RETURN parseError END;
                 SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-                SYSTEM.GET(s.base + s.pos, ch)
+                ch := s.p[s.pos]
             END
         ELSE
             res := s.SkipValue(); IF res # ok THEN RETURN res END
         END;
 
         SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+        ch := s.p[s.pos]; INC(s.pos);
         IF ch = '}' THEN RETURN parseError END;
         IF ch # ',' THEN RETURN parseError END;
         SkipWs(s); IF s.pos >= s.len THEN RETURN incomplete END;
-        SYSTEM.GET(s.base + s.pos, ch)
+        ch := s.p[s.pos]
     END
 END ExtractUsers;
 
-PROCEDURE SumScores* (base: INTEGER; len: INTEGER): INTEGER;
+PROCEDURE SumScores* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 VAR s: Scanner; ch: SHORTCHAR; res, keyStart, keyLen, score, sum, n: INTEGER;
 BEGIN
     s.Init(base, len); sum := 0; n := 0;
     SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch # '{' THEN RETURN parseError END;
+    ch := s.p[s.pos]; IF ch # '{' THEN RETURN parseError END;
     INC(s.pos); SkipWs(s);
     IF s.pos >= s.len THEN RETURN parseError END;
-    SYSTEM.GET(s.base + s.pos, ch); IF ch = '}' THEN RETURN parseError END;
+    ch := s.p[s.pos]; IF ch = '}' THEN RETURN parseError END;
 
     LOOP
         IF ch # '"' THEN RETURN parseError END;
         res := s.ReadString(keyStart, keyLen); IF res # ok THEN RETURN res END;
         SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-        SYSTEM.GET(s.base + s.pos, ch); IF ch # ':' THEN RETURN parseError END;
+        ch := s.p[s.pos]; IF ch # ':' THEN RETURN parseError END;
         INC(s.pos); SkipWs(s);
 
         IF (keyLen = 5) &
@@ -524,16 +507,16 @@ BEGIN
            EqAt(s.base, keyStart + 2, 'e') & EqAt(s.base, keyStart + 3, 'r') &
            EqAt(s.base, keyStart + 4, 's') THEN
             IF s.pos >= s.len THEN RETURN parseError END;
-            SYSTEM.GET(s.base + s.pos, ch); IF ch # '[' THEN RETURN parseError END;
+            ch := s.p[s.pos]; IF ch # '[' THEN RETURN parseError END;
             INC(s.pos); SkipWs(s);
             IF s.pos >= s.len THEN RETURN parseError END;
-            SYSTEM.GET(s.base + s.pos, ch); IF ch = ']' THEN RETURN 0 END;
+            ch := s.p[s.pos]; IF ch = ']' THEN RETURN 0 END;
 
             LOOP
                 IF ch # '{' THEN RETURN parseError END;
                 INC(s.pos); SkipWs(s);
                 IF s.pos >= s.len THEN RETURN parseError END;
-                SYSTEM.GET(s.base + s.pos, ch); IF ch = '}' THEN
+                ch := s.p[s.pos]; IF ch = '}' THEN
                     INC(s.pos)
                 ELSE
                     score := 0;
@@ -541,7 +524,7 @@ BEGIN
                         IF ch # '"' THEN RETURN parseError END;
                         res := s.ReadString(keyStart, keyLen); IF res # ok THEN RETURN res END;
                         SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-                        SYSTEM.GET(s.base + s.pos, ch); IF ch # ':' THEN RETURN parseError END;
+                        ch := s.p[s.pos]; IF ch # ':' THEN RETURN parseError END;
                         INC(s.pos); SkipWs(s);
 
                         IF (keyLen = 5) &
@@ -553,33 +536,33 @@ BEGIN
                             res := s.SkipValue(); IF res # ok THEN RETURN res END
                         END;
                         SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-                        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+                        ch := s.p[s.pos]; INC(s.pos);
                         IF ch = '}' THEN INC(sum, score); INC(n); EXIT
                         ELSIF ch # ',' THEN RETURN parseError
                         ELSE
                             SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-                            SYSTEM.GET(s.base + s.pos, ch)
+                            ch := s.p[s.pos]
                         END
                     END
                 END;
 
                 SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-                SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+                ch := s.p[s.pos]; INC(s.pos);
                 IF ch = ']' THEN RETURN sum END;
                 IF ch # ',' THEN RETURN parseError END;
                 SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-                SYSTEM.GET(s.base + s.pos, ch)
+                ch := s.p[s.pos]
             END
         ELSE
             res := s.SkipValue(); IF res # ok THEN RETURN res END
         END;
 
         SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-        SYSTEM.GET(s.base + s.pos, ch); INC(s.pos);
+        ch := s.p[s.pos]; INC(s.pos);
         IF ch = '}' THEN RETURN parseError END;
         IF ch # ',' THEN RETURN parseError END;
         SkipWs(s); IF s.pos >= s.len THEN RETURN parseError END;
-        SYSTEM.GET(s.base + s.pos, ch)
+        ch := s.p[s.pos]
     END
 END SumScores;
 

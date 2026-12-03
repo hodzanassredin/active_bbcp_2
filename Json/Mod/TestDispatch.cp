@@ -21,7 +21,7 @@ VAR jsonBuf: ARRAY 200000 OF SHORTCHAR;
 
 PROCEDURE Run*;
 VAR loc: Files.Locator; f: Files.File; r: Files.Reader;
-    bytes: ARRAY 200000 OF BYTE; i, res, base: INTEGER; name: ARRAY 16 OF CHAR;
+    bytes: ARRAY 200000 OF BYTE; i, res: INTEGER; base: SYSTEM.ADDRESS; name: ARRAY 16 OF CHAR;
 BEGIN
     loc := Files.dir.This("");
     f := Files.dir.Old(loc, "large.json", FALSE);

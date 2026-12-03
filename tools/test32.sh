@@ -8,8 +8,6 @@
 # Не гоняются на i386 (причина):
 #   Check_devMain — проверки самого amd64 (ELF64, PE64, CheckMath64, формат
 #     REAL x64);
-#   Web_devJson, Web_devJsonPkg — пакет Json в 64 бита (Json/Mod64: писатель без
-#     выделений, Long) для i386 не собирается: там остаётся Json/Mod из поставки;
 #   AsyncMpi — нужна C-библиотека MPI (libmpi и mpirun; 32-битной сборки
 #     библиотеки на стенде нет, tools/test-mpi.sh — только amd64).
 # Замеры Cas_devBench, Kv_devBench, Actor_devBench, Async_devBench идут как
@@ -76,7 +74,7 @@ Async_devEvents
 Actor_devMain Actor_devRouter Actor_devEvent Actor_devPersist Actor_devNet Actor_devGrain
 Obx_devSun Actor_devReliable Actor_devBounded Actor_devTls Raft_devSim Raft_devNode Raft_devMembership Raft_devGrain
 Raft_devGrainJournal Raft_devJournal Raft_devPersist
-Web_devHttp Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor
+Web_devHttp Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor Web_devJson Web_devJsonPkg
 Cas_devBench Kv_devBench Actor_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.

@@ -11,7 +11,7 @@ MODULE JsonBench;
 
 **)
 
-IMPORT StdLog, Services, Files, JsonApi, JsonBase, JsonLib, SYSTEM;
+IMPORT StdLog, Services, Files, JsonApi, JsonBase, SYSTEM;
 
 CONST iterations = 10000;
       maxRecords = 2000;
@@ -37,7 +37,7 @@ BEGIN
 END LoadJSON;
 
 PROCEDURE BenchApiValidate*;
-VAR i: INTEGER; start: LONGINT; res: INTEGER; base: INTEGER;
+VAR i: INTEGER; start: LONGINT; res: INTEGER; base: SYSTEM.ADDRESS;
 BEGIN
     base := SYSTEM.ADR(jsonBuf[0]);
     start := Services.Ticks();
@@ -49,7 +49,7 @@ BEGIN
 END BenchApiValidate;
 
 PROCEDURE BenchApiExtract*;
-VAR i, n, recAdr, j: INTEGER; start: LONGINT; sum: INTEGER; base: INTEGER;
+VAR i, n, j: INTEGER; start: LONGINT; sum: INTEGER; base, recAdr: SYSTEM.ADDRESS;
 BEGIN
     base := SYSTEM.ADR(jsonBuf[0]);
     recAdr := SYSTEM.ADR(records[0]);
@@ -65,28 +65,6 @@ BEGIN
     StdLog.String(" ticks  n="); StdLog.Int(n); StdLog.String(" sum="); StdLog.Int(sum); StdLog.Ln
 END BenchApiExtract;
 
-PROCEDURE BenchLibValidate*;
-VAR i: INTEGER; start: LONGINT; res: INTEGER;
-BEGIN
-    start := Services.Ticks();
-    FOR i := 1 TO iterations DO
-        res := JsonLib.Validate(jsonBuf, jsonLen)
-    END;
-    StdLog.String("Lib validate:    "); StdLog.Int(Services.Ticks() - start);
-    StdLog.String(" ticks  res="); StdLog.Int(res); StdLog.Ln
-END BenchLibValidate;
-
-PROCEDURE BenchLibSum*;
-VAR i: INTEGER; start: LONGINT; sum: INTEGER;
-BEGIN
-    start := Services.Ticks();
-    FOR i := 1 TO iterations DO
-        sum := JsonLib.SumScores(jsonBuf, jsonLen)
-    END;
-    StdLog.String("Lib sum:         "); StdLog.Int(Services.Ticks() - start);
-    StdLog.String(" ticks  sum="); StdLog.Int(sum); StdLog.Ln
-END BenchLibSum;
-
 PROCEDURE Run*;
 VAR name: ARRAY 16 OF CHAR;
 BEGIN
@@ -96,9 +74,7 @@ BEGIN
     StdLog.String("Iterations: "); StdLog.Int(iterations); StdLog.Ln;
     StdLog.String("Impl: "); StdLog.String(name); StdLog.Ln;
     BenchApiValidate;
-    BenchApiExtract;
-    BenchLibValidate;
-    BenchLibSum
+    BenchApiExtract
 END Run;
 
 BEGIN
