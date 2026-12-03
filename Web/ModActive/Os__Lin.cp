@@ -1,6 +1,8 @@
 MODULE WebOs__Lin;
-(** Linux-делегат WebOs (ADR 0085): time, setsockopt, stat, open, lseek64, read, close — те же вызовы, что стояли в
-	WebServer и WebStatic. *)
+(** Linux-делегат WebOs для i386 (ADR 0085): time, setsockopt, __xstat64, open, lseek64, read, close.
+	Вариант amd64 — Web/Mod64Active/Os__Lin.cp: там time_t и off_t — LONGINT и есть stat; здесь time_t — INTEGER,
+	а stat в LinLibc нет — размер файла и время берутся из stat64_t через __xstat64 (версия _STAT_VER_LINUX),
+	как в LinFiles64. Остальные вызовы те же. *)
 
 	IMPORT S := SYSTEM, Libc := LinLibc, Net := LinNet, WebOs;
 
@@ -8,7 +10,7 @@ MODULE WebOs__Lin;
 		Impl = POINTER TO RECORD (WebOs.Hook) END;
 
 	PROCEDURE (h: Impl) Time (): LONGINT;
-		VAR t: LONGINT;
+		VAR t: Libc.time_t;
 	BEGIN
 		t := 0;
 		RETURN Libc.time(t)
@@ -22,10 +24,10 @@ MODULE WebOs__Lin;
 	END NoDelay;
 
 	PROCEDURE (h: Impl) Stat (IN path: ARRAY OF SHORTCHAR; OUT kind: INTEGER; OUT size, mtime: LONGINT);
-		VAR st: Libc.stat_t; mode: INTEGER;
+		VAR st: Libc.stat64_t; mode: INTEGER;
 	BEGIN
 		kind := WebOs.kindNone; size := 0; mtime := 0;
-		IF Libc.stat(S.VAL(Libc.PtrSTR, S.ADR(path)), st) # 0 THEN RETURN END;
+		IF Libc.__xstat64(Libc._STAT_VER_LINUX, S.VAL(Libc.PtrSTR, S.ADR(path)), st) # 0 THEN RETURN END;
 		mode := S.VAL(INTEGER, st.st_mode) MOD 65536;
 		IF mode DIV 4096 MOD 16 = 4 THEN kind := WebOs.kindDir
 		ELSIF mode DIV 4096 MOD 16 = 8 THEN kind := WebOs.kindFile END;
