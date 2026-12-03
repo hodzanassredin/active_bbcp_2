@@ -134,6 +134,10 @@ MODULE ActorV;
 		sFree = 0; sTimer = 1; sRequest = 2; sStopWait = 3; sRestart = 4;
 
 	TYPE
+		RLock* = RECORD	(** Рекурсивный спин-замок надстроек (ADR 0079): свой на вид, шард, напоминания. Нулевое значение — свободен. *)
+			w, depth: INTEGER; owner: S.ADDRESS
+		END;
+		TrapHook* = PROCEDURE;
 		(** Адрес актора: узел (0 — этот процесс), вид, ячейка, поколение.
 			Запись из нулей не адресует никого. *)
 		Ref* = RECORD
@@ -240,6 +244,7 @@ MODULE ActorV;
 		W = POINTER [untagged] TO WorkerRec;
 
 	VAR
+		hooks: ARRAY 8 OF TrapHook; nHooks: INTEGER;
 		(** счётчики *)
 		lastRes-: INTEGER;	(** причина последнего отказа Tell/Request/After/Spawn *)
 		hint-: ARRAY 160 OF CHAR;	(** подсказка к последнему отказу notPortable: поле и сколько заполнителя вставить *)
@@ -1592,7 +1597,7 @@ MODULE ActorV;
 
 	PROCEDURE ^ Stop* (IN r: Ref): BOOLEAN;
 
-	PROCEDURE SpawnXX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; OUT r: Ref): BOOLEAN;
+	PROCEDURE SpawnXX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; claim: BOOLEAN; OUT r: Ref): BOOLEAN;
 		VAR i, ano, an, res: INTEGER; c, pc: Cell; e, pe: Ext; pk: Kind; ln: Link; none: Ref;
 	BEGIN
 		Clear(r); Clear(none); an := 0;
@@ -1616,6 +1621,7 @@ MODULE ActorV;
 			e.pk := parent.kind; e.pi := parent.i; e.pg := parent.gen;
 			ln := S.VAL(Link, BlockAdr(an)); ln.r := r; ln.next := pe.ch; pe.ch := an
 		END;
+		IF claim & par THEN c.sched := 1 END;	(* ячейка занята до Unclaim: Started разбирают, когда надстройка всё подготовила *)
 		Sys(k, i, c, tStarted, 0, 0);
 		IF argTyp # NIL THEN
 			e := ExtOf(c, FALSE);
@@ -1625,10 +1631,10 @@ MODULE ActorV;
 		RETURN TRUE
 	END SpawnXX;
 
-	PROCEDURE SpawnX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; OUT r: Ref): BOOLEAN;
+	PROCEDURE SpawnX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; claim: BOOLEAN; OUT r: Ref): BOOLEAN;
 		VAR res0: BOOLEAN;
 	BEGIN
-		SlowLock; res0 := SpawnXX(k, parent, argSrc, argTyp, obj, r); SlowUnlock;
+		SlowLock; res0 := SpawnXX(k, parent, argSrc, argTyp, obj, claim, r); SlowUnlock;
 		RETURN res0
 	END SpawnX;
 
@@ -1639,8 +1645,17 @@ MODULE ActorV;
 		Пост: TRUE — r адресует новый актор; FALSE — нет памяти (lastRes). *)
 	BEGIN
 		ASSERT(k # NIL, 20);
-		RETURN SpawnX(k, parent, 0, NIL, NIL, r)
+		RETURN SpawnX(k, parent, 0, NIL, NIL, FALSE, r)
 	END Spawn;
+
+	PROCEDURE SpawnClaimed* (k: Kind; IN parent: Ref; OUT r: Ref): BOOLEAN;
+	(** Как Spawn, но ячейка новая занята (Claim) до Unclaim(r, FALSE): Started не разбирается, пока надстройка не подготовила
+		состояние и записи о нём (ADR 0079: подъём зерна без общего замка). Вне режима нитей — как Spawn. Пред: k # NIL — 20.
+		Пост: TRUE — занята, парный Unclaim обязателен. *)
+	BEGIN
+		ASSERT(k # NIL, 20);
+		RETURN SpawnX(k, parent, 0, NIL, NIL, TRUE, r)
+	END SpawnClaimed;
 
 	PROCEDURE SpawnWith* (k: Kind; IN parent: Ref; IN arg: Msg; obj: ANYPTR; OUT r: Ref): BOOLEAN;
 	(** То же с параметрами создания: arg — запись без указателей, приходит
@@ -1649,7 +1664,7 @@ MODULE ActorV;
 		Пред: k # NIL — 20; obj = NIL или k.heap — 21. *)
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT((obj = NIL) OR k.heap, 21);
-		RETURN SpawnX(k, parent, S.ADR(arg), Kernel.TypeOf(arg), obj, r)
+		RETURN SpawnX(k, parent, S.ADR(arg), Kernel.TypeOf(arg), obj, FALSE, r)
 	END SpawnWith;
 
 	PROCEDURE ^ NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
@@ -1752,7 +1767,7 @@ MODULE ActorV;
 		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
 		IF par THEN
 			(* Поколение — первым: отправители после этого отказывают; ждём тех, кто уже внутри Send, и забираем ящики. *)
-			INC(c.gen);
+			r := Xchg(S.ADR(c.gen), c.gen + 1);	(* с барьером: поколение видно отправителям до чтения inflight *)
 			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO r := Thr.sched_yield() END;
 			Take(c, FALSE); Take(c, TRUE);
 			(* письма, не дошедшие до разбора, пропадают: для счёта «в пути» они разобраны *)
@@ -2716,12 +2731,13 @@ MODULE ActorV;
 
 	PROCEDURE RecoverPar (w: W);
 	(* Трап в Receive на нити w (siglongjmp из OnWorkerTrap): письмо потеряно, актор отказал — решает надзор, как в Run. *)
-		VAR k: Kind; i, gen: INTEGER; c: Cell; stopping: BOOLEAN;
+		VAR k: Kind; i, gen, h: INTEGER; c: Cell; stopping: BOOLEAN;
 	BEGIN
 		IF w.curKid = 0 THEN RETURN END;
 		IF w.bufN > 0 THEN FlushBuf(w) END;
 		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
 		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
+		FOR h := 0 TO nHooks - 1 DO hooks[h]() END;
 		IF w.curOuter # 0 THEN Free(w.curBlk); w.curBlk := w.curOuter; w.curOuter := 0 END;	(* трап в Replay *)
 		stopping := (w.curBlk # 0) & (MTypeAt(BlockAdr(w.curBlk)) = tStopping);
 		IF ~(mutParTrapNoDone IN mutations) THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END;
@@ -3026,6 +3042,53 @@ MODULE ActorV;
 		UnlockAt(S.ADR(w))
 	END SpinUnlock;
 
+	PROCEDURE OnTrap* (h: TrapHook);
+	(** Надстройка просит звать h после трапа в Receive рабочей нити (RecoverPar): снять свои замки, которые держала нить. *)
+	BEGIN
+		IF nHooks < LEN(hooks) THEN hooks[nHooks] := h; INC(nHooks) END
+	END OnTrap;
+
+	PROCEDURE (VAR l: RLock) Lock*, NEW;
+	(** Берёт замок; тот же владелец (нить) берёт его повторно. Вне режима нитей ничего не делает. *)
+		VAR me: S.ADDRESS;
+	BEGIN
+		IF par THEN
+			me := Kernel.ThisThread();
+			IF l.owner = me THEN INC(l.depth)
+			ELSE LockAt(S.ADR(l.w)); l.owner := me; l.depth := 1
+			END
+		END
+	END Lock;
+
+	PROCEDURE (VAR l: RLock) Unlock*, NEW;
+	BEGIN
+		IF par THEN
+			DEC(l.depth);
+			IF l.depth = 0 THEN l.owner := 0; UnlockAt(S.ADR(l.w)) END
+		END
+	END Unlock;
+
+	PROCEDURE (VAR l: RLock) Drop*, NEW;
+	(** Трап под замком (RecoverPar): если замок держит эта нить — снять целиком. *)
+	BEGIN
+		IF par & (l.owner = Kernel.ThisThread()) THEN l.depth := 0; l.owner := 0; UnlockAt(S.ADR(l.w)) END
+	END Drop;
+
+	PROCEDURE (VAR l: RLock) Suspend* (): INTEGER, NEW;
+	(** Отдаёт замок целиком на время ожидания (Drain), если его держит эта нить. Пост: глубина для Resume; 0 — не держала. *)
+		VAR d: INTEGER;
+	BEGIN
+		d := 0;
+		IF par & (l.owner = Kernel.ThisThread()) THEN d := l.depth; l.depth := 0; l.owner := 0; UnlockAt(S.ADR(l.w)) END;
+		RETURN d
+	END Suspend;
+
+	PROCEDURE (VAR l: RLock) Resume* (d: INTEGER), NEW;
+	(** Берёт обратно замок, отданный Suspend (d — его результат; 0 — ничего). *)
+	BEGIN
+		IF par & (d > 0) THEN LockAt(S.ADR(l.w)); l.owner := Kernel.ThisThread(); l.depth := d END
+	END Resume;
+
 	PROCEDURE Yield*;
 	(** Уступает процессор другой нити (для ожидания занятого актора, Claim = 1). *)
 		VAR r: INTEGER;
@@ -3060,7 +3123,7 @@ MODULE ActorV;
 		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
 		SlowLock;
 		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN SlowUnlock; RETURN FALSE END;
-		c.flags := ORD(BITS(c.flags) + {fStopping});
+		n := Xchg(S.ADR(c.flags), ORD(BITS(c.flags) + {fStopping}));	(* с барьером: флаг виден отправителям до чтения inflight (Деккер) *)
 		n := 0;
 		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END END;
 		IF Pending(c) THEN
