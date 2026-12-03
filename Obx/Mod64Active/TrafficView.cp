@@ -14,8 +14,8 @@ MODULE ObxTrafficView;
 		ObxTrafficView.Stop	остановить счёт (окно остаётся).
 	Параметры командной строки BlackBox: --CARS машин (до 20000), --SEED зерно — для команды Start;
 	--THREADS n — шаги мира считают n рабочих нитей ActorV (ADR 0079), окно опрашивает главный цикл (ActorV.Poll):
-	шаг — параллельная половина на нитях и переходы по номерам в Idle; --PLANS 1 — ещё и планы маршрутов на нитях
-	(быстрее, но хеш мира не золотой; по умолчанию выключено). *)
+	шаг — параллельная половина на нитях и переходы по номерам в Idle; планы маршрутов считаются на нитях
+	(по умолчанию; хеш мира не золотой, но не зависит от числа нитей), --PLANS 0 — планы в последовательной половине. *)
 
 	IMPORT Services, Dialog, Strings, Views, Ports, Properties, Fonts, ActorV, Map := ObxTrafficMap, T := ObxTraffic;
 
@@ -194,7 +194,7 @@ MODULE ObxTrafficView;
 		T.Init(cars, seed, res); ASSERT(res = 0, 100);
 		threads := GetInt("THREADS", 0);
 		IF threads > 0 THEN
-			T.SetParPlans(GetInt("PLANS", 0) # 0);	(* планы маршрутов на нитях — по умолчанию выключены: хеш мира не золотой *)
+			T.SetParPlans(GetInt("PLANS", 1) # 0);	(* планы маршрутов на нитях — по умолчанию включены (ADR 0079); --PLANS 0 — точный хеш *)
 			IF ~T.StartThreads(threads) THEN threads := 0 END
 		END;
 		Marks;

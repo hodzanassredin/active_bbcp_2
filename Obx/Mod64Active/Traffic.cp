@@ -99,6 +99,7 @@ MODULE ObxTraffic;
 		cMode-: Ints;	(** машины: 0 — точная модель (IDM), 1 — мезо (очередь на участке) **)
 		cPend: Ints;	(* шаг на нитях: 1 — машине нужен переход DriveB, 2 — весь прежний ход (мезо, выезд) в последовательной половине *)
 		cPlan: Ints;	(* шаг на нитях с параллельным планом: итог плана машины в DriveA — 0 не нужен, 1 новый маршрут, 2 пути нет (конец маршрута), 3 доехала *)
+		plansWanted: BOOLEAN;	(* SetParPlans: планы на нитях при StartThreads (по умолчанию TRUE) *)
 		parPlans: BOOLEAN;	(* план маршрутов — в параллельной половине шага, по стоимостям на начало шага (SetParPlans) *)
 		rctx: POINTER TO ARRAY OF Map.RouteCtx;	(* рабочие массивы A* по нитям *)
 		settlePend: BOOLEAN;	(* заказан шаг на нитях, SettleStep ещё не звали *)
@@ -1124,11 +1125,11 @@ MODULE ObxTraffic;
 	BEGIN
 		IF n = 0 THEN
 			IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
-			parSteps := FALSE; RETURN TRUE
+			parSteps := FALSE; parPlans := FALSE; RETURN TRUE
 		END;
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
 		IF ~ActorV.StartWorkers(n) THEN RETURN FALSE END;
-		parSteps := TRUE;
+		parSteps := TRUE; parPlans := plansWanted;
 		NEW(rctx, n);
 		FOR i := 0 TO n - 1 DO rctx[i] := Map.NewCtx() END;
 		RETURN TRUE
@@ -1137,10 +1138,13 @@ MODULE ObxTraffic;
 	PROCEDURE SetParPlans* (on: BOOLEAN);
 	(** Маршруты считаются в параллельной половине шага (нити), по стоимостям участков на начало шага; в последовательной
 		половине стоимость уже не влияет на план этого шага. Результат не зависит от числа нитей, но отличается от
-		последовательного шага (там план видит стоимости, обновлённые машинами с меньшим номером в том же шаге): золотой
-		хеш другой. Выключено (по умолчанию) — шаг на нитях даёт тот же хеш, что последовательный. **)
+		последовательного шага (там план видит стоимости, обновлённые машинами с меньшим номером в том же шаге): хеш мира
+		на нитях другой, чем золотой последовательный. Включено по умолчанию (решение владельца 03.12): действует с
+		StartThreads(n > 0), последовательный мир (Run, Step без нитей) не затронут и даёт золотой хеш. FALSE — шаг на нитях
+		даёт тот же хеш, что последовательный, но планы идут в последовательной половине и выигрыша почти нет.
+		Звать до StartThreads. **)
 	BEGIN
-		parPlans := on
+		plansWanted := on; IF ~parSteps THEN parPlans := FALSE END
 	END SetParPlans;
 
 	PROCEDURE LaunchPar*;
@@ -1266,5 +1270,5 @@ MODULE ObxTraffic;
 	END BusPos;
 
 BEGIN
-	mutations := {}; wantBuses := FALSE; busesOn := FALSE; nPriv := 0; nb := 0; pulse := NIL; startTod := defTod; external := FALSE; driver := NIL; boundary := NIL; residents := NIL
+	plansWanted := TRUE; mutations := {}; wantBuses := FALSE; busesOn := FALSE; nPriv := 0; nb := 0; pulse := NIL; startTod := defTod; external := FALSE; driver := NIL; boundary := NIL; residents := NIL
 END ObxTraffic.
