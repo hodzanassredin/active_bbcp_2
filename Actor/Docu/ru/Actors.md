@@ -2927,6 +2927,12 @@ END Main;
 - `Ask(to, q, ms, VAR a): INTEGER` — `ok`, `timeout`, `wrongType`, `refused`, `stopped`. Письма, пришедшие за ожидание, ждут в `Wait`. К зерну `ActorVGrain` — через `Locate` и `Ask(Ref)`.
 - `Tell` (отправитель — ящик задачи), `After(ms, m, id)` самой себе, `ActorVTask.Stop(r)`; `Stopped`, `Dropped`.
 - Письмо — до `slotMax` (256) байт, в кольце `mailCap` писем; лишнее отбрасывается и считается в `Dropped`.
+- Длинные сообщения WebSocket (решение владельца 04.12.2026). Мост `WebWsActor.NewTask(to, maxLen)` для задачи до `chunkData` (240) байт шлёт письмом `Letter`,
+  длиннее (до `maxLen`) — подряд письмами `Chunk` (`id`, `len`, `seq` с нуля, `last`, `binary`, данные до 240 байт; запись ровно в `slotMax`); больше `maxLen` — закрытие 1009.
+  Сборка у задачи без кучи: `WebWsActor.Clear(a)`, затем на каждый `Get(ck)` — `Assemble(a, ck, buf)` с буфером вызывающего, по одному `Asm` на соединение:
+  `done` (сообщение в `buf[0..a.len-1]`, `a.binary`), `more`, `badOrder` (кусок потерян, переставлен или повторён — начатое брошено, ждём `seq 0`; `a.broken` считает прерванные), `tooBig`.
+  Кусок сверх кольца `mailCap` отбрасывается и идёт в `Dropped`, разрыв ловит `Assemble`; письмо, которое не принял ящик `ActorV`, — в `lost` моста (длинное сообщение — один раз). Обычный `ActorV` — как раньше, одним `Letter` до `maxData`.
+  Тесты: `Web_devWsActor` (11, ядро active); подробности — заголовок `WebWsActor`.
 - Режим нитей: письмо принимает рабочая нить, кольцо под спин-замком, а будит задачу опрос действием Services на главной нити (`ActorV.Poll`, 1 мс).
 - Надзор: трап в `Main` или остановка останавливает ящик (наблюдатели получают `Terminated`); перезапуска по стратегии нет — родитель делает новый `Start`.
 - Для задачи в `ActorV` добавлены `ReplyTo(to, rid, answer)` (ответ не из `Receive`) и `TellFrom(to, m, from)`.
