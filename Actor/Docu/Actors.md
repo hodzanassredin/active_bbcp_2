@@ -2919,6 +2919,13 @@ only burns the processor if it is restarted at once.
 The backoff and the wait for children are `ActorV` timers, a dead letter is a pool block: these
 paths allocate nothing (`Actor_devVSup.TestProcSupervisionNoAllocations`). Tests — `Actor_devVSup`.
 
+### 17.4. Actor task `ActorVTask` (experimental)
+
+Sequential style on the new core (ADR 0091): a `Tasks` task with its own stack and a mailbox cell of `ActorV`. `Wait(ms)` and `Ask(to, q, ms, VAR a)` park the task
+(`Tasks.ParkExternal`), so the main loop, the executor and other tasks keep running. `Start(t, parent, mailCap)`, `Self`, `Get(VAR m)`, `Sender`, `RequestId`, `Reply`, `Tell`,
+`After`, `Stop`. With worker threads the letters arrive through a ring under a spin lock and a Services action on the main thread wakes the task. A trap in `Main` stops the
+mailbox (watchers get `Terminated`); there is no restart by strategy. Tests: `Actor_devVTask`. Details: `Docu/ru/Actors.md` section 17.4.
+
 ### 17.3. Actor profile and sampling on the worker threads (experimental)
 
 `ActorV.ProfileOn(TRUE)` turns on per-kind counters; when off, the profile costs one flag test per message (ADR 0086).

@@ -1718,6 +1718,13 @@ MODULE ActorV;
 		RETURN Send(to, m, 0, me)
 	END Tell;
 
+	PROCEDURE TellFrom* (IN to: Ref; IN m: Msg; IN from: Ref): BOOLEAN;
+	(** Как Tell, но отправитель задан: для надстроек, что шлют от имени актора вне его Receive (ящик задачи ActorVTask).
+		Ответ на запрос (Reply) уйдёт на from. Пост: как у Tell. *)
+	BEGIN
+		RETURN Send(to, m, 0, from)
+	END TellFrom;
+
 	PROCEDURE Sys (k: Kind; i: INTEGER; c: Cell; mtype: INTEGER; src: S.ADDRESS; size: INTEGER);
 	(* Служебное письмо в служебную цепочку; без памяти — теряется (refused). *)
 		VAR n: INTEGER; none: Ref;
@@ -2362,6 +2369,28 @@ MODULE ActorV;
 		SlowLock; res0 := ReplyX(answer); SlowUnlock;
 		RETURN res0
 	END Reply;
+
+	PROCEDURE ReplyToX (IN to: Ref; rid: INTEGER; IN answer: Msg): BOOLEAN;
+		VAR s: INTEGER; me: Ref;
+	BEGIN
+		Self(me);
+		IF rid # 0 THEN
+			s := SlotOf(rid);
+			IF s < 0 THEN INC(late); Report(TypeNo(Kernel.TypeOf(answer)), lateReply, to, me); RETURN FALSE END;
+			DropSlot(s)
+		END;
+		RETURN Send(to, answer, rid, me)
+	END ReplyToX;
+
+	PROCEDURE ReplyTo* (IN to: Ref; rid: INTEGER; IN answer: Msg): BOOLEAN;
+	(** Ответ на запрос не из Receive: актор запомнил отправителя (Sender) и номер (RequestId) письма и отвечает позже,
+		например задача ActorVTask. Как Reply, но адресат и номер заданы; вызов с любой нити.
+		Пост: TRUE — ответ в ящике; FALSE — адресата нет, он не жив, или ответ опоздал (late). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		SlowLock; res0 := ReplyToX(to, rid, answer); SlowUnlock;
+		RETURN res0
+	END ReplyTo;
 
 	PROCEDURE ^ Restart (k: Kind; i: INTEGER; c: Cell);
 

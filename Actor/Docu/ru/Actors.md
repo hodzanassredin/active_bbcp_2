@@ -2906,6 +2906,32 @@ END Receive;
 Где процессорное время — выборочный профилировщик `DevProfiler__Lin` (раздел «Профилировщик Linux» в `Dev/Docu/ru/Profiler__Lin.md`): сигнал SIGPROF прерывает любую нить исполнителя,
 стек выборки идёт до `ActorV.WorkerMain`, выгрузка — свёрнутые стеки для flamegraph (`tools/profile.sh`).
 
+### 17.4. Актор-задача `ActorVTask` (опытное)
+
+Последовательный стиль нового ядра (ADR 0091): код актора ждёт письма и ответы посреди обработки, читается сверху вниз. Актор-задача — задача `Tasks`
+со своим стеком и ящиком, обычной ячейкой `ActorV`; ждёт она в `Tasks.ParkExternal`, поэтому главный цикл, исполнитель и остальные задачи идут.
+
+```
+TYPE Probe = POINTER TO RECORD (ActorVTask.Task) END;
+PROCEDURE (t: Probe) Main-;   VAR q: Num; a: Ans; r: INTEGER;
+BEGIN
+	r := t.Ask(server, q, 1000, a);                 (* ждёт ответа: другие задачи работают *)
+	IF t.Wait(500) = ActorVTask.ok THEN IF t.Get(num) THEN ... END END
+END Main;
+... ok := ActorVTask.Start(NEW(Probe), parent, 64);  t.Self(addr)   (* addr — для Tell *)
+```
+
+- `Start(t, parent, mailCap): BOOLEAN` — ящик (ребёнок `parent`), посредник для `Ask` и `Tasks.Start`; `Self(OUT r)` — адрес.
+- `Wait(ms): INTEGER` — `ok`, `timeout` (0 — проверка, `< 0` — без срока), `stopped`, `refused`; принятое письмо: `Get(VAR m)` (TRUE, если тип `m` совпал; запись заранее нужного типа),
+  `Sender`, `RequestId`, `Reply(answer)` на запрос `ActorV.Request`. Выборочного приёма пока нет (по просьбе).
+- `Ask(to, q, ms, VAR a): INTEGER` — `ok`, `timeout`, `wrongType`, `refused`, `stopped`. Письма, пришедшие за ожидание, ждут в `Wait`. К зерну `ActorVGrain` — через `Locate` и `Ask(Ref)`.
+- `Tell` (отправитель — ящик задачи), `After(ms, m, id)` самой себе, `ActorVTask.Stop(r)`; `Stopped`, `Dropped`.
+- Письмо — до `slotMax` (256) байт, в кольце `mailCap` писем; лишнее отбрасывается и считается в `Dropped`.
+- Режим нитей: письмо принимает рабочая нить, кольцо под спин-замком, а будит задачу опрос действием Services на главной нити (`ActorV.Poll`, 1 мс).
+- Надзор: трап в `Main` или остановка останавливает ящик (наблюдатели получают `Terminated`); перезапуска по стратегии нет — родитель делает новый `Start`.
+- Для задачи в `ActorV` добавлены `ReplyTo(to, rid, answer)` (ответ не из `Receive`) и `TellFrom(to, m, from)`.
+Тесты: `Actor_devVTask` (11, ядро active).
+
 ## 18. Виртуальные акторы без выделений
 
 Интерфейс `ActorVGrain` одобрен владельцем 03.12.2026 (план —

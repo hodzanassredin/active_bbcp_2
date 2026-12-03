@@ -14,7 +14,7 @@
 1. Единственное ядро акторов — новое. Старое **не помечается устаревшим, а удаляется** — после того, как всё нужное
    переписано (этапы ниже). До удаления старое не правится, кроме поломок сборки.
 2. Последовательный стиль (код актора ждёт посреди обработки) остаётся через «актор-задачу» нового ядра
-   (`ActorVTask`: задача `Tasks` со своим стеком и ящиком-ячейкой `ActorV`; `Wait`, `Ask`, `Tell`).
+   (интерфейс согласован владельцем 03.12.2026; `ActorVTask`: задача `Tasks` со своим стеком и ящиком-ячейкой `ActorV`; `Wait`, `Ask`, `Tell`).
 3. Развязки, без которых удаление ломает новое (находки инвентаризации):
    - `ActorVNet` импортирует `ActorCore` (тип `Name`), `ActorGrain` (`Follow`, состав кластера) и `ActorHash`
      (`Weight`, рандеву-хеш). `ActorHash` переносится в независимый модуль (без `ActorCore`; `nameLen` — константа),
@@ -25,9 +25,10 @@
    - Мост `WebWsActor` (+ `Web_devWsActor`) переписывается на `ActorV` (письмо без указателей).
 4. Что переписывается на новое ядро: муравьи кластера (`ObxAnts`, `ObxAntsNode`, `ObxAntsView`, `Obx_devAnts`,
    `Obx_devAntsGui`, `tools/test-ants*.sh`) — на `ActorVGrain`/`ActorVNet`, как `Actor_devVAnts` (муравей — зерно);
-   Raft-акторы (`RaftNode`, `RaftMembership`, `RaftJournal`, `RaftGrainMembership`, `Raft_dev*`) — решение
-   отдельное: либо переписать, либо удалить вместе со старым (чистые `RaftCore`, `RaftSm`, `RaftStorage`,
-   `RaftKvStorage`, `Raft_devSim`, `Raft_devBench` остаются).
+   Raft-акторы (`RaftNode`, `RaftMembership`, `RaftJournal`, `RaftGrainMembership`, `Raft_dev*`) — решение владельца
+   03.12.2026: переписать акторную обвязку на новое ядро (узел Raft — актор `ActorV`, состав кластера для `ActorVNet`
+   даёт Raft; это же разрывает зависимость `ActorVNet` от `ActorGrain`/`ActorCore`/`ActorHash`). Чистое ядро Raft
+   (`RaftCore`, `RaftSm`, `RaftStorage`, `RaftKvStorage`, `Raft_devSim`, `Raft_devBench`) не трогается.
 5. Что удаляется целиком: см. список в `docs/current-tasks.md` («Инвентаризация старого поколения акторов, 03.12.2026»):
    модули `Actor/ModActive` (Core, Sup, Run, Grain, Net, NetMem, Sim, NetTcp, NetTls, Event, Reliable, Router, Persist,
    Codec, Hash-прежняя), их тесты `Actor_dev`, примеры `Obx` Actor0–11, строки `tools/tests*.txt`, скрипты
@@ -36,9 +37,12 @@
 
 ## Порядок
 
-1. `ActorVTask` (интерфейс согласует владелец) — реализация, тесты, 64/32 бита, wine.
-2. Развязки п. 3, муравьи на новом ядре (процессы узлов — `ActorVOs`, раздел процессов).
-3. Удаление: отдельное вливание, полный прогон (`build64`, `test.sh`, `test32`, `test-kernel-variants`, `test-win64`).
+1. `ActorVTask` — реализация, тесты, 64/32 бита, wine.
+2. Развязка нового ядра от старого: помощники `Actor_devStress`, тип имени и `Weight` из `ActorCore`/`ActorHash`,
+   `WebWsActor` на `ActorV`.
+3. Raft на новом ядре (узел-актор, состав для `ActorVNet`).
+4. Муравьи на `ActorVGrain`/`ActorVNet` (процессы узлов — `ActorVOs`, раздел процессов).
+5. Удаление: отдельное вливание, полный прогон (`build64`, `test.sh`, `test32`, `test-kernel-variants`, `test-win64`).
 
 ## Последствия
 
