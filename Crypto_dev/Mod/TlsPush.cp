@@ -7,7 +7,7 @@ MODULE Crypto_devTlsPush;
 
 	CONST big = 40000;	(* несколько записей TLS (предел записи 16 КиБ) *)
 
-	VAR cert, key: ARRAY 2048 OF SHORTCHAR;
+	VAR cert, key, cert384, key384: ARRAY 2048 OF SHORTCHAR;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -37,6 +37,29 @@ MODULE Crypto_devTlsPush;
 		Add(key, "9zjK+Ox5X0Xp1cPQ9UVexyT02YNNtuJK0MSzqTJFKkgB1iHN0Q0mC78X");
 		Add(key, "-----END PRIVATE KEY-----");
 	END Pems;
+
+	PROCEDURE Pems384;
+	BEGIN
+		cert384[0] := 0X; key384[0] := 0X;
+		Add(cert384, "-----BEGIN CERTIFICATE-----");
+		Add(cert384, "MIIBsDCCATegAwIBAgIUTHnVH+JHL2LzqldcF4JOgNm+D3MwCgYIKoZIzj0EAwMw");
+		Add(cert384, "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzEwMjg1OFoYDzIxMjYxMTA5");
+		Add(cert384, "MTAyODU4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwdjAQBgcqhkjOPQIBBgUrgQQA");
+		Add(cert384, "IgNiAASjZ9WMS7p/ZyNFhpE6IDA9r+ad2Hto416cOoaWndRz1zkra9kSdrSLdLol");
+		Add(cert384, "R+/7yvqbEpv7cDsUiWgIhIPGZUwYrQN8XJn2geWG8qD3B5jUtL9TbisljJDw4TXq");
+		Add(cert384, "UxjUyQ2jSDBGMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAPBgNVHRMBAf8EBTADAQH/");
+		Add(cert384, "MB0GA1UdDgQWBBTZCj2hjKbb6hCrQVm79BCwQLm9BzAKBggqhkjOPQQDAwNnADBk");
+		Add(cert384, "AjBE+wldDR+ePWDdcY4JAtF23mqJAIyN1G3Dtk3eoAcviBFetFJFLqXDVh7aHUcs");
+		Add(cert384, "pAsCMBdHSLe/jPlvGYyCgQKEigFDpNuJ5h7rxpl9X4gE/Aqvl/jhcnySK8+qjEjz");
+		Add(cert384, "XzCrUg==");
+		Add(cert384, "-----END CERTIFICATE-----");
+		Add(key384, "-----BEGIN PRIVATE KEY-----");
+		Add(key384, "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDADFO2/JLqkSpLx4TpA");
+		Add(key384, "McKdzRL/ZiIWMwbWIZq3HBZuptaLXNKrBdeQl7iw9hu0arqhZANiAASjZ9WMS7p/");
+		Add(key384, "ZyNFhpE6IDA9r+ad2Hto416cOoaWndRz1zkra9kSdrSLdLolR+/7yvqbEpv7cDsU");
+		Add(key384, "iWgIhIPGZUwYrQN8XJn2geWG8qD3B5jUtL9TbisljJDw4TXqUxjUyQ0=");
+		Add(key384, "-----END PRIVATE KEY-----");
+	END Pems384;
 
 	PROCEDURE Pump (a, b: CryptoTLSPush.Session): BOOLEAN;
 		(* вывод a — ввод b; TRUE, если что-то перетекло *)
@@ -145,5 +168,68 @@ MODULE Crypto_devTlsPush;
 		UnitAssert.True(CryptoCnsa.Distinct() > 0, "предупреждения записаны");
 		UnitAssert.True(Send(c, s, 3), "флаг не мешает обмену")
 	END TestCnsaFlag;
+
+	PROCEDURE Cnsa (serverCnsa, clientCnsa, p384: BOOLEAN; OUT s, c: CryptoTLSPush.Session);
+		(* сервер и клиент с сертификатом P-384 (или P-256); режим CNSA — по флагам *)
+		VAR sctx, cctx: CryptoTLS.Context; ok: BOOLEAN;
+	BEGIN
+		Pems; Pems384;
+		sctx := CryptoTLS.NewContext(); cctx := CryptoTLS.NewContext();
+		IF serverCnsa THEN sctx.SetCnsa(TRUE) END;
+		IF clientCnsa THEN cctx.SetCnsa(TRUE) END;
+		IF p384 THEN
+			UnitAssert.True(sctx.LoadCertificatePem(cert384), "сертификат сервера P-384");
+			IF ~sctx.LoadPrivateKeyPem(key384) THEN ok := sctx.LoadEcPrivateKeyPem(key384) END;
+			UnitAssert.True(cctx.AddTrustedPem(cert384), "корень клиента P-384")
+		ELSE
+			UnitAssert.True(sctx.LoadCertificatePem(cert), "сертификат сервера P-256");
+			IF ~sctx.LoadPrivateKeyPem(key) THEN ok := sctx.LoadEcPrivateKeyPem(key) END;
+			UnitAssert.True(cctx.AddTrustedPem(cert), "корень клиента P-256")
+		END;
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		Settle(s, c)
+	END Cnsa;
+
+	PROCEDURE TestCnsaBoth*;
+		(* обе стороны в режиме CNSA: TLS_AES_256_GCM_SHA384, SecP384r1MLKEM1024, ECDSA P-384; соединение CNSA *)
+		VAR s, c: CryptoTLSPush.Session; ss, sg, cs, cg: INTEGER; r: ARRAY 400 OF SHORTCHAR;
+	BEGIN
+		Cnsa(TRUE, TRUE, TRUE, s, c);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие CNSA завершено");
+		s.Negotiated(ss, sg); c.Negotiated(cs, cg);
+		UnitAssert.EqualInt(4866, ss, "набор на сервере"); UnitAssert.EqualInt(4866, cs, "набор на клиенте");
+		UnitAssert.EqualInt(4589, sg, "группа на сервере"); UnitAssert.EqualInt(4589, cg, "группа на клиенте");
+		s.NonCnsaReasons(r);
+		UnitAssert.True(s.Cnsa() & c.Cnsa(), "соединение CNSA: " + r$);
+		UnitAssert.True(Send(c, s, 3), "клиент -> сервер, несколько записей");
+		UnitAssert.True(Send(s, c, 5), "сервер -> клиент, несколько записей")
+	END TestCnsaBoth;
+
+	PROCEDURE TestCnsaClientOnly*;
+		(* клиент в режиме CNSA, сервер по умолчанию: сервер выбирает группу ML-KEM-1024 и набор AES-256 *)
+		VAR s, c: CryptoTLSPush.Session; ss, sg, cs, cg: INTEGER;
+	BEGIN
+		Cnsa(FALSE, TRUE, TRUE, s, c);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		s.Negotiated(ss, sg); c.Negotiated(cs, cg);
+		UnitAssert.True((sg = 4589) & (cs = 4866) & (cg = 4589), "согласованы наборы CNSA");
+		UnitAssert.True(c.Cnsa(), "клиент видит соединение CNSA")
+	END TestCnsaClientOnly;
+
+	PROCEDURE TestCnsaServerRejects*;
+		(* сервер в режиме CNSA отвергает клиента по умолчанию (гибрид 768, x25519, набор по умолчанию) *)
+		VAR s, c: CryptoTLSPush.Session;
+	BEGIN
+		Cnsa(TRUE, FALSE, TRUE, s, c);
+		UnitAssert.True(~(s.Established() & c.Established()), "клиент без CNSA отвергнут")
+	END TestCnsaServerRejects;
+
+	PROCEDURE TestCnsaClientRejects*;
+		(* клиент в режиме CNSA не принимает сервер с ключом P-256: сервер не найдёт подпись CNSA *)
+		VAR s, c: CryptoTLSPush.Session;
+	BEGIN
+		Cnsa(TRUE, TRUE, FALSE, s, c);
+		UnitAssert.True(~(s.Established() & c.Established()), "сертификат P-256 в режиме CNSA отвергнут")
+	END TestCnsaClientRejects;
 
 END Crypto_devTlsPush.
