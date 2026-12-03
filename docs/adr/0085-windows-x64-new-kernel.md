@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) и Kv, данные и часы Obx (Traffic, City) — готовы и проверены под wine 9.0; Ants, Gl3d, звук, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) и Kv, данные и часы Obx (Traffic, City) — готовы и проверены под wine 9.0; расчёт звука Gl3d — готовы и проверены под wine 9.0; Ants, окно и устройство звука Gl3d, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -74,11 +74,34 @@ Windows-сервер под нагрузкой не нужен, делаем п�
 
 Новый `ObxFile` (`Obx/Mod64Active/File.cp`): чтение подряд и запись файла данных через `ActorVOs`, плюс поиск файла от каталога процесса и от корня репозитория на два каталога выше. Модули `ObxTrafficMap/Bld/Dem/Lc/Bus/Ped` и `ObxCityMap` читают данные (карты, графы, здания) и пишут таблицу загрузки через него, а не через `LinLibc`; `ObxAntsNode` берёт время (`NowMs`) и чтение файла из `ActorVOs`/`ObxFile`. В `ActorVOs` добавлены `FOpenRead` (без создания файла), `TempDir` (Linux — `TMPDIR` или `/tmp`, Windows — `GetTempPathW`) и `EnvStr`; тесты `Obx_dev*` берут переменные окружения, часы, `FRemove` и `RssKb` оттуда же (на Windows `RssKb` возвращает 0). Тесты Kv и `Web_devServer` пишут во временный каталог ОС, а не в `/tmp`. Под wine 9.0 зелёные `Obx_devCity` 12, `Obx_devCityMap` 12, `Obx_devTraffic` 27, `Obx_devTrafficCity` 7.
 
-Не перенесено: `ObxAntsView` запускает и убивает процессы (`kill`, `readlink`, `mkdir` через `LinLibc`/`LinNative`) — остаётся только на Linux (решение владельца 03.12). `Obx_devAnts` и кластер Ants (Raft, `ActorNet*`, `AsyncIO`) под Windows не собирался — не проверено. `Obx_devLifeSnap`, `Obx_devLifeNet` ещё берут `LinLibc` напрямую — не проверено.
+Не перенесено: старое поколение акторов (`ActorCore`, `ActorGrain`, `ActorNet*`) и всё, что на нём стоит (`ObxAnts`, `ObxAntsNode`, `ObxAntsView`, кластер, Raft), на Windows не переносится и будет удалено (решение владельца 03.12; удаляет другой агент). Демо муравьёв перепишут на новое ядро (`ActorVGrain`, `ActorVNet`). Раздел процессов `ActorVOs` (`ProcLaunch`, `ProcAlive`, `ProcKill`, `SelfExe`, `MakeDir`) сделан для узлов-процессов нового демо на обеих ОС; см. раздел «Процессы». `Obx_devLifeSnap`, `Obx_devLifeNet` ещё берут `LinLibc` напрямую — не проверено.
+
+## Процессы в ActorVOs (04.12.2026)
+
+`ActorVOs.hook.ProcLaunch(exe, args, cmd, log, pid)` запускает программу отдельным процессом: `args` — по строке на аргумент (0AX), `cmd` — текст, который процесс читает со stdin (после него конец файла), `log` — файл дописывания stdout и stderr. `ProcAlive(pid)`, `ProcKill(pid)` (SIGKILL, `TerminateProcess`), `SelfExe` (`/proc/self/exe`, `GetModuleFileNameW`), `MakeDir`. Linux — `fork`, `pipe`, `execv` (код перенесён из `AsyncComputon.Launch`, он теперь зовёт `ActorVOs`; `ForkExec` остаётся для `SpawnPipe`). Windows — `CreateProcessW` со своим каналом на stdin (`CreatePipe` 64 КБ, запись и закрытие после старта) и дескрипторами stdout/stderr на `log` (`FILE_APPEND_DATA`); командная строка собирается по правилам `CommandLineToArgvW` (кавычки, обратные косые), а `Dialog.GetPar` на Windows читает `--KEY=VAL` из неё же. Тест — `Actor_devVOs` (запуск, параметры, конец файла на stdin, `ProcKill`).
+
+## 3D, звук, Pace (04.12.2026)
+
+- **Звук: расчёт — проверен.** `Gl3dAudioSynth` (чистый `Math`, без устройства) собирается и проходит `Gl3d_devAudio` (16 тестов) под wine 9.0, тест в `tests-win.txt`.
+- **Не сделано, не проверено:** окно и звук Gl3d. `Gl3dSdl` — привязка к `libSDL2-2.0.so.0` с вызовами `[ccall]` (SysV), только Linux; для Windows нужна привязка к `SDL2.dll` с `[ms64]` либо отдельная привязка к OpenGL Windows (`Win/Mod64/GL.cp` есть). `Gl3dAudio` и `Gl3dWin` стоят на `Gl3dSdl`. Под wine без экрана окно и устройство звука проверить нельзя.
+- **Pace — не сделан.** `LinPace.Iterate` ждёт событие GTK до срока `Services.NextDeadline` (ADR 0069). Главный цикл Windows (`Win/Mod64/Init.cp`) — `GetMessageW` и `SetTimer(idlePeriod)`: тот же приём одноразового таймера на оставшиеся мс (или `MsgWaitForMultipleObjects` со сроком) даст ту же точность. Нужен GUI Windows для проверки.
 
 ## Последний шаг переноса: оценка дублирования платформенных прослоек (решение владельца 03.12.2026)
 
-`WebOs` — отдельная прослойка (решение владельца 03.12.2026), как `ActorVOs`. После переноса Web, Kv, Obx и 3D (Gl3d, звук, Pace) — посчитать, сколько процедур и строк повторяется между `ActorVOs`, `WebOs`, `Kv`-прослойкой и прочими платформенными делегатами (файлы: открыть/читать/писать/seek/close, время, сокеты, `Sleep`, окружение). Если повторов много — предложить общую прослойку ОС в нижнем слое с размерами (процедур, строк, модулей, кого она заменяет). Предложение идёт в отчёт, решение за владельцем; до решения прослойки не сливаем.
+`WebOs` — отдельная прослойка (решение владельца), как `ActorVOs`. Замер (строки процедур-методов делегатов, 04.12.2026):
+
+| Прослойка | Делегат Linux | Делегат Windows |
+|---|---|---|
+| `ActorVOs` всего | 46 методов, 359 строк | 46 методов, 365 строк |
+| из них файлы, `TempDir`, `MakeDir` | 13 методов, 90 строк | 13 методов, 83 строки |
+| из них сеть (`Net*`) | 7 методов, 63 строки | 7 методов, 72 строки |
+| из них время, окружение, `RssKb` | 5 методов, 55 строк | 5 методов, 38 строк |
+| из них процессы (`Proc*`, `SelfExe`) | 4 метода, 60 строк | 4 метода, 77 строк |
+| `WebOs` | 10 методов, 56 строк | 10 методов, 67 строк |
+
+- **Дублирование `WebOs` с `ActorVOs`:** 8 из 10 методов на платформу (`Time`, `NoDelay`, `Open`, `Seek`, `Read`, `Close`, `Create`, `Write`) — то же, что `ActorVOs.NowMs`, `Net*` (`TCP_NODELAY`), `FOpenRead`, `FReadAt`, `FClose`, `FOpen`, `FWriteAt`; 41 строка Linux и 51 строка Windows, всего 92 из 123. Свой у `WebOs` только `Stat` и `MakeDir` (31 строка) и перевод пути UTF-8 в UTF-16.
+- **`KvLin` и `ObxFile`** платформенного кода не содержат (84 и 81 строка поверх `ActorVOs`), дублирования нет. Но `Kv`, `Obx` и `Web` зависят от подсистемы `Actor` только ради файлов и времени.
+- **Предложение (решение за владельцем):** общая прослойка ОС ниже `Actor`, `Kv`, `Web`, `Obx` — `Os` (`System/ModActive/Os.cp`, `Os__Lin.cp`, `Os__Win.cp`) с файлами, `TempDir`, временем, окружением, сетью и `Stat`/`MakeDir`: переносятся 29 методов на платформу (268 строк Linux и 270 Windows, новых нет), добавляется `Stat`. `ActorVOs` остаётся с памятью, нитями, замком, условной переменной, `Guard`/`Unwind` (17 методов, около 90 строк на платформу) и зовёт `Os` для остального; `WebOs` исчезает (остаются 2 новых метода `Os`), `KvLin`, `ObxFile`, `Web*`, тесты импортируют `Os`. Процессы: свой остаток дублирования — `AsyncComputon.ForkExec` (около 20 строк `fork`/`dup2`/`execv` для `SpawnPipe`) повторяет ветку `ProcLaunch` Linux; убирается, когда `SpawnPipe` перейдёт на `Os`. Выигрыш: минус 92 дублирующих строки и обратная зависимость `Kv`/`Web`/`Obx` от `Actor` уходит; цена: переименование импортов в десятке модулей и тестах и один проход тестов под wine. Фасад `Dialog.platform` и `Kernel.LoadMod` остаются теми же. До решения владельца прослойки не сливаются.
 
 ## Замер ThreadReg (03.12.2026, Linux, ядро active)
 

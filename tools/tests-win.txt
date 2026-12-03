@@ -10,7 +10,7 @@ System_devWinTasks|proc|passed 5|Taskarch Tasks|active
 Async_devWinWorkers|proc|passed 4|AsyncWinSock AsyncWork WinAsyncWork|active
 Async_devStm|proc|passed 19|AsyncProto AsyncSelect AsyncChan AsyncStm|active
 System_devWinThreadHeap|proc|passed 4||active
-Actor_devVOs|proc|passed 9|ActorVOs ActorVOs__Win|active
+Actor_devVOs|proc|passed 12|ActorVOs ActorVOs__Win|active
 Actor_devVNetTcp|proc|passed 2|ActorV ActorVGrain ActorVRemind ActorJournal ActorCodec ActorCore ActorHash ActorPersist ActorNet ActorGrain ActorVNet ActorVNetTcp|active
 Actor_devV|proc|passed 28|ActorVOs ActorVOs__Win ActorV|active
 Actor_devVSup|proc|passed 14|ActorV|active
@@ -23,6 +23,9 @@ Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|a
 Web_devHttp||passed 11|WebHttp|active
 Web_devServer|proc|passed 17|ActorVOs ActorVOs__Win WebHttp WebOs WebOs__Win WebServer WebStatic|active
 Web_devSse|proc|passed 4|WebHttp WebOs WebOs__Win WebServer WebSse|active
+Web_devReply|proc|passed 17|WebHttp WebOs WebOs__Win WebServer WebReply|active
+Web_devChain|proc|passed 23|WebHttp WebOs WebOs__Win WebServer WebReply WebChain|active
+Obx_devWebApp|proc|passed 1|WebHttp WebOs WebOs__Win WebServer WebReply WebChain ObxWebApp|active
 Comm_devFixes|proc|passed 1||
 Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebOs WebOs__Win WebServer WebClient|active
 Web_devWs||passed 9|WebWs|active
@@ -38,3 +41,4 @@ Obx_devCity|proc|passed 12|ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain Act
 Obx_devCityMap|proc|passed 12|ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCity|active
 Obx_devTraffic|proc|passed 27|ActorVOs ActorVOs__Win ObxFile ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic|active
 Obx_devTrafficCity|proc|passed 7|ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity|active
+Gl3d_devAudio||passed 16|Gl3dAudioSynth|

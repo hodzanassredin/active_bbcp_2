@@ -3,7 +3,7 @@ MODULE Actor_devVOs;
 	Память вне кучи, нити, мьютекс и условная переменная, откат после трапа нити (Guard/Unwind/SetTrap), часы,
 	файлы журнала, TCP без ожидания. Нити ничего не выделяют в куче: они не зарегистрированы в ядре. *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs, UnitAssert;
+	IMPORT S := SYSTEM, Console, Dialog, Os := ActorVOs, UnitAssert;
 
 	CONST
 		maxT = 4;
@@ -193,6 +193,100 @@ MODULE Actor_devVOs;
 		END;
 		RETURN FALSE
 	END Wait1;
+
+	(* ---------- процессы ---------- *)
+
+	PROCEDURE ChildEcho*;
+	(** Дочерний процесс теста: печатает параметры командной строки. *)
+		VAR v: ARRAY 64 OF CHAR; res: INTEGER;
+	BEGIN
+		Dialog.GetPar("KEY", v, res); Console.WriteStr("KEY=["); Console.WriteStr(v); Console.WriteStr("]"); Console.WriteLn;
+		Dialog.GetPar("Q", v, res); Console.WriteStr("Q=["); Console.WriteStr(v); Console.WriteStr("]"); Console.WriteLn;
+		Console.WriteStr("DONE"); Console.WriteLn
+	END ChildEcho;
+
+	PROCEDURE ChildSleep*;
+	(** Дочерний процесс теста: живёт, пока его не убьют (до минуты). *)
+		VAR i: INTEGER;
+	BEGIN
+		Console.WriteStr("SLEEPING"); Console.WriteLn;
+		FOR i := 1 TO 600 DO Os.hook.SleepUs(100000) END
+	END ChildSleep;
+
+	PROCEDURE LogHas (IN path: ARRAY OF CHAR; IN word: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR fd, n, i, j, m: INTEGER; b: ARRAY 4096 OF SHORTCHAR;
+	BEGIN
+		fd := Os.hook.FOpenRead(path);
+		IF fd < 0 THEN RETURN FALSE END;
+		n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), LEN(b) - 1); Os.hook.FClose(fd);
+		IF n <= 0 THEN RETURN FALSE END;
+		b[n] := 0X; m := LEN(word$);
+		FOR i := 0 TO n - m DO
+			j := 0; WHILE (j < m) & (b[i + j] = word[j]) DO INC(j) END;
+			IF j = m THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END LogHas;
+
+	PROCEDURE WaitLog (IN path: ARRAY OF CHAR; IN word: ARRAY OF SHORTCHAR; seconds: INTEGER): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO seconds * 10 DO
+			IF LogHas(path, word) THEN RETURN TRUE END;
+			Os.hook.SleepUs(100000)
+		END;
+		RETURN LogHas(path, word)
+	END WaitLog;
+
+	PROCEDURE WaitDead (pid, seconds: INTEGER): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO seconds * 10 DO
+			IF ~Os.hook.ProcAlive(pid) THEN RETURN TRUE END;
+			Os.hook.SleepUs(100000)
+		END;
+		RETURN ~Os.hook.ProcAlive(pid)
+	END WaitDead;
+
+	PROCEDURE TestProcSelfExe*;
+		VAR p: ARRAY 1024 OF CHAR;
+	BEGIN
+		Os.hook.SelfExe(p);
+		UnitAssert.True(p # "", "self exe path");
+		UnitAssert.True(Os.hook.FOpenRead(p) >= 0, "self exe is a file")
+	END TestProcSelfExe;
+
+	PROCEDURE TestProcLaunchEchoAndExit*;
+		VAR exe, dir, log, args, cmd: ARRAY 1024 OF CHAR; pid: INTEGER;
+	BEGIN
+		Os.hook.SelfExe(exe); Os.hook.TempDir(dir); log := dir + "/vos-proc-echo.log"; Os.hook.FRemove(log);
+		args := "--KEY=hello world" + 0AX + '--Q=a"b';
+		cmd := "Actor_devVOs.ChildEcho" + 0AX + "quit" + 0AX;
+		Os.hook.ProcLaunch(exe, args, cmd, log, pid);
+		UnitAssert.True(pid > 0, "child started");
+		UnitAssert.True(WaitLog(log, "KEY=[hello world]", 60), "parameter with a space reaches the child");
+		UnitAssert.True(WaitLog(log, 'Q=[a"b]', 5), "parameter with a quote reaches the child");
+		UnitAssert.True(WaitLog(log, "DONE", 5), "command from stdin ran");
+		UnitAssert.True(WaitDead(pid, 30), "child exited at end of input");
+		Os.hook.FRemove(log)
+	END TestProcLaunchEchoAndExit;
+
+	PROCEDURE TestProcKill*;
+		VAR exe, dir, log, cmd: ARRAY 1024 OF CHAR; pid: INTEGER;
+	BEGIN
+		Os.hook.SelfExe(exe); Os.hook.TempDir(dir); log := dir + "/vos-proc-sleep.log"; Os.hook.FRemove(log);
+		cmd := "Actor_devVOs.ChildSleep" + 0AX;
+		Os.hook.ProcLaunch(exe, "", cmd, log, pid);
+		UnitAssert.True(pid > 0, "child started");
+		UnitAssert.True(WaitLog(log, "SLEEPING", 60), "child is running");
+		UnitAssert.True(Os.hook.ProcAlive(pid), "child is alive");
+		Os.hook.ProcKill(pid);
+		UnitAssert.True(WaitDead(pid, 30), "child is dead after ProcKill");
+		Os.hook.ProcKill(pid);	(* второй раз — не ошибка *)
+		UnitAssert.True(~Os.hook.ProcAlive(0), "pid 0 is not alive");
+		Os.hook.FRemove(log)
+	END TestProcKill;
+
 
 	PROCEDURE TestProcTcpLoopback*;
 		VAR ls, c, s, port, n, i: INTEGER; it: ARRAY 2 OF Os.PollItem; a, b: ARRAY 64 OF BYTE; ok: BOOLEAN;
