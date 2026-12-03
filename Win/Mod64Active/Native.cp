@@ -10,7 +10,7 @@ MODULE WinNative ["KERNEL32.dll"];
 	CONST
 		THREAD_SUSPEND_RESUME* = 2; THREAD_GET_CONTEXT* = 8; THREAD_QUERY_INFORMATION* = 40H;
 		CONTEXT_AMD64* = 100000H; CONTEXT_CONTROL* = 1; CONTEXT_INTEGER* = 2;
-		contextSize* = 1232; contextFlagsOfs* = 48; contextSp* = 152; contextPc* = 248;
+		contextSize* = 1232; contextFlagsOfs* = 48; contextSp* = 152; contextFp* = 160; contextPc* = 248;
 		MEM_COMMIT* = 1000H; MEM_RESERVE* = 2000H; MEM_RELEASE* = 8000H;
 		PAGE_READWRITE* = 4;
 		INFINITE* = -1;

@@ -58,6 +58,7 @@ MODULE Actor_devVPar;
 
 	VAR
 		nodes, spawners, children, sinks, senders, crashies, bosses: ActorV.Kind;
+		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp: S.ADDRESS;	(* место трапа, снятое крючком *)
 		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss;
 		viol, childWrong: INTEGER;
 
@@ -506,6 +507,36 @@ MODULE Actor_devVPar;
 	PROCEDURE TestProcSupRestart4*;
 	BEGIN SupRestartRun(4, 64, 40)
 	END TestProcSupRestart4;
+
+	PROCEDURE OnPlace (slot: INTEGER; pc, sp, fp: S.ADDRESS);
+	BEGIN
+		INC(placeN); placeSlot := slot; placePc := pc; placeSp := sp; placeFp := fp
+	END OnPlace;
+
+	PROCEDURE TestProcTrapPlaceIsPerThread*;
+	(* Трап в Receive на рабочей нити: крючок SetPlaceHook получает место трапа этой нити (pc, sp, fp), по нему читается
+	   её стек: fp не ниже sp и ведёт к следующему кадру выше. *)
+		VAR r: ActorV.Ref; none: ActorV.Ref; ok: BOOLEAN; bm: Boom; nx: S.ADDRESS; d, e: LONGINT;
+	BEGIN
+		ActorV.Clear(none);
+		ActorV.SetRootStrategy(ActorV.restart, 1000000);
+		UnitAssert.True(ActorV.Spawn(crashies, none, r), "актор создан");
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены");
+		placeN := 0; ActorV.SetPlaceHook(OnPlace);
+		bm.a := 1; ok := ActorV.Tell(r, bm);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после трапа");
+		ActorV.SetPlaceHook(NIL);
+		UnitAssert.EqualInt(1, placeN, "крючок места трапа позван один раз");
+		UnitAssert.True((placeSlot >= 0) & (placeSlot < 2), "номер рабочей нити");
+		UnitAssert.True(placePc # 0, "pc трапа");
+		d := placeFp; e := placeSp;	(* i386: адреса выше 2^31 отрицательны — сравниваем в LONGINT *)
+		UnitAssert.True(d >= e, "fp не ниже sp");
+		S.GET(placeFp, nx); e := nx;
+		UnitAssert.True(e > d, "цепочка кадров ведёт вверх");
+		ok := ActorV.Stop(r);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers
+	END TestProcTrapPlaceIsPerThread;
 
 	PROCEDURE TestProcSupStopAfterMax*;
 		VAR refs: ARRAY 16 OF ActorV.Ref; i, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN; inc: Inc; bm: Boom;
