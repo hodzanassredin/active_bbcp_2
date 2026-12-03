@@ -37,7 +37,7 @@ MODULE Actor_devStress;
 	Задержки копятся в гистограмме с четырьмя корзинами на удвоение:
 	p50 и p99 — верхние границы корзин, max — точное значение. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Tasks, Console, Strings, Dialog, Libc := LinLibc,
+	IMPORT S := SYSTEM, Kernel, Services, Tasks, Console, Strings, Dialog, Os := ActorVOs,
 		ActorCore, ActorRun;
 
 	CONST
@@ -115,30 +115,17 @@ MODULE Actor_devStress;
 
 	PROCEDURE Now* (): LONGINT;
 	(** Пост: монотонные часы машины в наносекундах; одни для всех процессов. *)
-		VAR ts: Libc.timespec_t; sec: LONGINT;
+		VAR t: LONGINT;
 	BEGIN
-		IF Libc.clock_gettime(Libc.CLOCK_MONOTONIC, ts) # 0 THEN RETURN Kernel.Time() * 1000000 END;
-		sec := ts.tv_sec;	(* i386: time_t — INTEGER, tv_sec * 10^9 переполнял INTEGER *)
-		RETURN sec * 1000000000 + ts.tv_nsec
+		t := Os.hook.NowNs();
+		IF t = 0 THEN RETURN Kernel.Time() * 1000000 END;
+		RETURN t
 	END Now;
 
 	PROCEDURE RssKb* (): LONGINT;
-	(** Пост: резидентная память процесса в КБ (второе поле /proc/self/statm,
-	   страницы по 4 КБ); 0 — файл не читается. *)
-		VAR nm: ARRAY 24 OF SHORTCHAR; buf: ARRAY 128 OF BYTE; fd, len, i: INTEGER; x: LONGINT;
+	(** Пост: резидентная память процесса в КБ; 0 — платформа не отвечает. *)
 	BEGIN
-		nm := "/proc/self/statm";
-		fd := Libc.open(nm, Libc.O_RDONLY + Libc.O_CLOEXEC, {});
-		IF fd < 0 THEN RETURN 0 END;
-		len := SHORT(Libc.read(fd, S.ADR(buf), LEN(buf) - 1));
-		IF Libc.close(fd) # 0 THEN END;
-		i := 0;
-		WHILE (i < len) & (buf[i] # ORD(" ")) DO INC(i) END;
-		INC(i); x := 0;
-		WHILE (i < len) & (buf[i] >= ORD("0")) & (buf[i] <= ORD("9")) DO
-			x := x * 10 + (buf[i] - ORD("0")); INC(i)
-		END;
-		RETURN x * 4
+		RETURN Os.hook.RssKb()
 	END RssKb;
 
 	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;

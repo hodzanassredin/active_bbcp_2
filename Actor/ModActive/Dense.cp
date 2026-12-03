@@ -56,9 +56,9 @@ MODULE ActorDense;
 	Пауза сборки от числа плотных акторов не зависит
 	(Actor_devDense.TestProcCollectorDoesNotSeeActors).
 
-	Только Linux (LinLibc.mmap); на i386 участок не больше 2 ГБ. *)
+	Память вне кучи — ActorVOs; на i386 участок не больше 2 ГБ. *)
 
-	IMPORT S := SYSTEM, Kernel, Libc := LinLibc;
+	IMPORT S := SYSTEM, Kernel, Os := ActorVOs;
 
 	CONST
 		(** результат Register, Save, Load **)
@@ -169,15 +169,13 @@ MODULE ActorDense;
 	(* Пред: bytes > 0. Пост: адрес участка из нулей или 0 — памяти нет. *)
 		VAR a: S.ADDRESS;
 	BEGIN
-		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		IF a = Libc.MAP_FAILED THEN a := 0 END;
-		RETURN a
+		RETURN Os.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 		VAR res: INTEGER;
 	BEGIN
-		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
+		Os.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Bytes (n, unit: INTEGER): S.ADDRESS;

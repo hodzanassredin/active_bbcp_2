@@ -13,7 +13,7 @@ MODULE Actor_devVPar;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
 	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc, Thr := LinThreads, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
+	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
 	CONST
 		maxSenders = 64;
@@ -62,15 +62,11 @@ MODULE Actor_devVPar;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Mix (h, x: INTEGER): INTEGER;
@@ -371,7 +367,7 @@ MODULE Actor_devVPar;
 	(* Таймеры на рабочих нитях. *)
 
 	PROCEDURE TestProcTimers*;
-		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable, k: INTEGER;
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable: INTEGER;
 	BEGIN
 		NEW(refs, 50);
 		NewNodes(50, refs^);
@@ -384,7 +380,7 @@ MODULE Actor_devVPar;
 		REPEAT
 			stable := 0;
 			FOR i := 0 TO 49 DO g2.n.timers := -1; ok := ActorV.With(refs[i], g2); IF g2.n.timers = 20 THEN INC(stable) END END;
-			IF stable < 50 THEN k := Thr.usleep(3000) END
+			IF stable < 50 THEN Os.hook.SleepUs(3000) END
 		UNTIL (stable = 50) OR (Services.Ticks() - t0 > 20000);
 		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
 		FOR i := 0 TO 49 DO
