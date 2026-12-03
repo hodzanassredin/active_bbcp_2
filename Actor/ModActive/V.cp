@@ -42,8 +42,8 @@ MODULE ActorV;
 	  не принимаются (Alive = FALSE); освобождает её только исполнитель,
 	  после письма Stopping;
 	- hold ячейки — число её выдач наружу (Receive, With); освобождённая
-	  ячейка с hold > 0 в список свободных не входит, её кладёт туда Release
-	  (тот же приём, что в ActorDense 2bdb3e60);
+	  ячейка с держателями в список свободных не входит: метка freedBit в hold ставится Finish одним Xadd со счётом, и ровно
+	  тот, кто видит (метка, 0), кладёт её (Finish, Release, Requeue); тот же приём, что в ActorDense 2bdb3e60;
 	- в очереди готовых ячейка не больше одного раза (флаг fReady); ячейка
 	  с письмами либо в очереди готовых, либо её разбирает исполнитель;
 	- count = числу блоков в цепочке писем mh .. mt; служебная цепочка
@@ -58,6 +58,7 @@ MODULE ActorV;
 	IMPORT S := SYSTEM, Kernel, LinKernel, Services, Loop, Libc := LinLibc, Thr := LinThreads;
 
 	CONST
+		freedBit = 10000000H;	(* в hold: ячейка освобождена (Finish); младшие биты — держатели *)
 		(** результаты: res у RegisterMsg, RegisterKind, lastRes после отказа *)
 		ok* = 0;
 		hasPointers* = 1;	(** в типе письма указатель *)
@@ -97,6 +98,9 @@ MODULE ActorV;
 		mutParTrapDrop* = 17;	(** многонитевой: после трапа на нити надзор не зовётся (актор остаётся с прежним состоянием) *)
 		mutParTrapNoDone* = 18;	(** многонитевой: письмо с трапом не засчитано разобранным — InFlight не доходит до нуля *)
 		mutParBatchDrop* = 19;	(** многонитевой: пачка писем отправителя уходит в ящик одним письмом — остальные теряются *)
+		mutParFreePlain* = 20;	(** многонитевой: свободная ячейка кладётся в стек простой записью вместо Cas — ячейки теряются (hi растёт) *)
+		mutParPopPlain* = 21;	(** многонитевой: ячейку выдают без замка fl и без Cas — две нити получают одну ячейку *)
+		mutParFreeGen* = 22;	(** многонитевой: Requeue кладёт освобождённую ячейку по поколению, прочитанному после выхода из hold — две нити кладут одну ячейку дважды *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -184,7 +188,8 @@ MODULE ActorV;
 			hsts: Anys;	(* вид с указателями: массивы состояний *)
 			objs: ObjTab;	(* вид с указателями: объекты владельца *)
 			nch: INTEGER;
-			free: INTEGER	(* первая свободная ячейка, -1 — нет *)
+			free: INTEGER;	(* голова стека свободных ячеек, -1 — нет: кладут Cas без замка (PushFree), берут под замком fl (NewCell) *)
+			fl: INTEGER	(* замок выдачи ячеек: единственный потребитель стека (нет ABA) и рост hi *)
 		END;
 
 		MsgType = POINTER TO RECORD
@@ -289,7 +294,7 @@ MODULE ActorV;
 		par: BOOLEAN;	(* StartWorkers выполнен *)
 		jb: ARRAY maxW OF Libc.sigjmp_buf;
 		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER;
-		poolLock, slowLock, slowDepth, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
+		poolLock, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
 		slowOwner: S.ADDRESS;
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
 		threads: ARRAY maxW OF Thr.Thread;
@@ -419,23 +424,26 @@ MODULE ActorV;
 
 	PROCEDURE SlowLock;
 	(* Замок редких операций (Spawn, Stop, таймеры, каталог и др.), вложенный. Вне многонитевого режима — ничего. *)
-		VAR me: S.ADDRESS; w: W;
+		VAR me: S.ADDRESS; w: W; x: INTEGER;
 	BEGIN
 		IF par THEN
 			w := MyW();
 			IF (w # NIL) & (w.bufN > 0) THEN FlushBuf(w) END;	(* держатель замка может ждать наши письма в Send (Finish) *)
 			me := Kernel.ThisThread();
 			IF slowOwner = me THEN INC(slowDepth)
-			ELSE LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := 1
+			ELSE
+				x := Xadd(S.ADR(slowUsers), 1);	(* с барьером, до чтения чего-либо под замком: Finish без замка (Деккер) видит, что замок занят или ждут *)
+				LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := 1
 			END
 		END
 	END SlowLock;
 
 	PROCEDURE SlowUnlock;
+		VAR x: INTEGER;
 	BEGIN
 		IF par THEN
 			DEC(slowDepth);
-			IF slowDepth = 0 THEN slowOwner := 0; UnlockAt(S.ADR(slowLock)) END
+			IF slowDepth = 0 THEN slowOwner := 0; UnlockAt(S.ADR(slowLock)); x := Xadd(S.ADR(slowUsers), -1) END
 		END
 	END SlowUnlock;
 
@@ -1578,20 +1586,58 @@ MODULE ActorV;
 		IF n = 0 THEN INC(refused) ELSE AppendSys(c, n); MakeReady(k, i, c) END
 	END Sys;
 
-	PROCEDURE NewCell (k: Kind; OUT i: INTEGER): BOOLEAN;
-		VAR c: Cell;
+	PROCEDURE PushFree (k: Kind; i: INTEGER);
+	(* Ячейка i — в стек свободных вида k без замка: голова меняется Cas. Кладущих много, берёт под замком fl один, поэтому
+	   между чтением головы и её заменой никто не успеет взять и положить ту же ячейку снова (ABA) — метка не нужна. Класть
+	   ячейку должен ровно один: тот, кто увидел (freedBit, 0) в hold (Finish, Release, Requeue). *)
+		VAR a: S.ADDRESS; old: INTEGER; c: Cell;
 	BEGIN
-		IF k.free >= 0 THEN
-			i := k.free; c := CellOf(k, i); k.free := c.next
-		ELSE
-			IF (k.hi = k.nch * chunkCells) & ~AddChunk(k) THEN RETURN FALSE END;
-			i := k.hi; INC(k.hi); c := CellOf(k, i)
+		c := CellOf(k, i); a := S.ADR(k.free);
+		IF mutParFreePlain IN mutations THEN c.next := k.free; k.free := i; RETURN END;
+		LOOP
+			old := NextAtP(a);
+			c.next := old;
+			IF Cas(a, old, i) = old THEN EXIT END
+		END
+	END PushFree;
+
+	PROCEDURE FreeCells* (k: Kind): INTEGER;
+	(** Ячеек в стеке свободных вида k (для тестов; пока никто не рождает и не останавливает). Занятых и свободных вместе — hi. *)
+		VAR n, i: INTEGER;
+	BEGIN
+		n := 0; i := k.free;
+		WHILE (i >= 0) & (n <= k.hi) DO INC(n); i := CellOf(k, i).next END;
+		RETURN n
+	END FreeCells;
+
+	PROCEDURE NewCell (k: Kind; OUT i: INTEGER): BOOLEAN;
+	(* Ячейку выдаёт один за раз на вид (fl): снять голову стека свободных (Cas против кладущих) или, если стек пуст, взять
+	   новую (рост hi и кусков). Поле ячейки пишет потом тот, кому она выдана. *)
+		VAR c: Cell; a: S.ADDRESS; h, nx, x: INTEGER;
+	BEGIN
+		a := S.ADR(k.free);
+		IF ~(mutParPopPlain IN mutations) THEN LockAt(S.ADR(k.fl)) END;
+		LOOP
+			h := NextAtP(a);
+			IF h < 0 THEN
+				IF (k.hi = k.nch * chunkCells) & ~AddChunk(k) THEN
+					IF ~(mutParPopPlain IN mutations) THEN UnlockAt(S.ADR(k.fl)) END;
+					RETURN FALSE
+				END;
+				i := k.hi; S.PUT(S.ADR(k.hi), i + 1);	(* hi — после куска: читатели без замка (Occupied) видят готовую ячейку *)
+				EXIT
+			END;
+			c := CellOf(k, h); nx := c.next;
+			IF mutParPopPlain IN mutations THEN k.free := nx; i := h; EXIT END;
+			IF Cas(a, h, nx) = h THEN i := h; EXIT END
 		END;
+		IF ~(mutParPopPlain IN mutations) THEN UnlockAt(S.ADR(k.fl)) END;
+		c := CellOf(k, i);
 		c.next := 0; c.flags := 0; c.mh := 0; c.mt := 0; c.sh := 0; c.st := 0; c.count := 0; c.ext := 0; c.hold := 0;
 		c.inbox := 0; c.sinbox := 0; c.sched := 0;	(* inflight не трогаем: запоздавшие отправители прежнего жильца ещё могут его менять *)
 		Zero(StateAdr(k, i), k.size);
 		IF k.heap THEN k.objs[i DIV chunkCells][i MOD chunkCells] := NIL END;
-		INC(c.gen); INC(k.live);
+		INC(c.gen); x := Xadd(S.ADR(k.live), 1);
 		RETURN TRUE
 	END NewCell;
 
@@ -1634,7 +1680,11 @@ MODULE ActorV;
 	PROCEDURE SpawnX (k: Kind; IN parent: Ref; argSrc: S.ADDRESS; argTyp: Kernel.Type; obj: ANYPTR; claim: BOOLEAN; OUT r: Ref): BOOLEAN;
 		VAR res0: BOOLEAN;
 	BEGIN
-		SlowLock; res0 := SpawnXX(k, parent, argSrc, argTyp, obj, claim, r); SlowUnlock;
+		IF par & (argTyp = NIL) & (parent.kind = 0) THEN
+			res0 := SpawnXX(k, parent, argSrc, argTyp, obj, claim, r)	(* без родителя и аргумента — ни словаря типов, ни списка детей: замка не нужно *)
+		ELSE
+			SlowLock; res0 := SpawnXX(k, parent, argSrc, argTyp, obj, claim, r); SlowUnlock
+		END;
 		RETURN res0
 	END SpawnX;
 
@@ -1690,11 +1740,22 @@ MODULE ActorV;
 		END
 	END DoStop;
 
+	PROCEDURE SetStopping (c: Cell): BOOLEAN;
+	(* Ставит флаг остановки атомарно (Cas, он же барьер: флаг виден отправителям до чтения inflight — Деккер). Пост: TRUE —
+	   флаг поставил этот вызов; FALSE — уже стоял (останавливает другой). *)
+		VAR f: INTEGER;
+	BEGIN
+		LOOP
+			f := c.flags;
+			IF fStopping IN BITS(f) THEN RETURN FALSE END;
+			IF Cas(S.ADR(c.flags), f, ORD(BITS(f) + {fStopping})) = f THEN RETURN TRUE END
+		END
+	END SetStopping;
+
 	PROCEDURE StopX (IN r: Ref): BOOLEAN;
 		VAR k: Kind; c: Cell;
 	BEGIN
-		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN FALSE END;
-		c.flags := ORD(BITS(c.flags) + {fStopping});
+		IF ~Occupied(r, k, c) OR ~SetStopping(c) THEN RETURN FALSE END;
 		DoStop(r, k, c);
 		RETURN TRUE
 	END StopX;
@@ -1760,14 +1821,20 @@ MODULE ActorV;
 
 	PROCEDURE Finish (k: Kind; i: INTEGER);
 	(* Освобождает ячейку остановленного актора. *)
-		VAR c, wc: Cell; e, pe: Ext; me, pr: Ref; n, nx, r: INTEGER; ln: Link; wk, pk: Kind; term: Terminated;
+		VAR c, wc: Cell; e, pe: Ext; me, pr: Ref; n, nx, r: INTEGER; ln: Link; wk, pk: Kind; term: Terminated; locked: BOOLEAN;
 	BEGIN
-		SlowLock;
 		c := CellOf(k, i);
 		me.node := 0; me.kind := k.id; me.i := i; me.gen := c.gen;
+		locked := FALSE;
 		IF par THEN
 			(* Поколение — первым: отправители после этого отказывают; ждём тех, кто уже внутри Send, и забираем ящики. *)
 			r := Xchg(S.ADR(c.gen), c.gen + 1);	(* с барьером: поколение видно отправителям до чтения inflight *)
+			(* Ячейка без расширения (ни детей, ни наблюдателей, ни таймеров, ни родителя) освобождается без общего замка. Деккер:
+			   всякий, кто создаёт расширение чужой ячейки (Spawn с родителем, Watch, SetCapacity), делает это под замком редких
+			   операций, и первое, что он делает, — Xadd(slowUsers) с барьером, а потом читает поколение; мы пишем поколение
+			   (барьер), а потом читаем slowUsers и ext: либо видим его (берём замок и ждём), либо он видит наше поколение и
+			   расширения не создаёт. *)
+			IF (NextAtP(S.ADR(slowUsers)) # 0) OR (NextAtP(S.ADR(c.ext)) # 0) THEN SlowLock; locked := TRUE END;
 			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO r := Thr.sched_yield() END;
 			Take(c, FALSE); Take(c, TRUE);
 			(* письма, не дошедшие до разбора, пропадают: для счёта «в пути» они разобраны *)
@@ -1807,26 +1874,24 @@ MODULE ActorV;
 		END;
 		IF k.heap THEN k.objs[i DIV chunkCells][i MOD chunkCells] := NIL END;
 		IF ~par THEN INC(c.gen) END;
-		c.flags := 0; DEC(k.live);
-		IF c.hold = 0 THEN c.next := k.free; k.free := i END;
-		SlowUnlock
+		c.flags := 0; n := Xadd(S.ADR(k.live), -1);
+		IF Xadd(S.ADR(c.hold), freedBit) = 0 THEN PushFree(k, i) END;	(* метка «освобождена» — одним Xadd со счётом держателей: ровно тот, кто видит (метка, 0), кладёт ячейку; в режиме нитей держатель есть (Finish зовёт ProcessPar), кладёт его Requeue *)
+		IF locked THEN SlowUnlock END
 	END Finish;
 
 	PROCEDURE Hold (k: Kind; i: INTEGER);
-		VAR c: Cell;
+		VAR c: Cell; x: INTEGER;
 	BEGIN
-		c := CellOf(k, i); INC(c.hold)
+		c := CellOf(k, i); x := Xadd(S.ADR(c.hold), 1)
 	END Hold;
 
 	PROCEDURE Release (k: Kind; i: INTEGER);
 	(* Пред: Hold(k, i) был. Пост: ячейка, освобождённая во время выдачи, — в
 	   списке свободных. *)
-		VAR c: Cell;
+		VAR c: Cell; x: INTEGER;
 	BEGIN
-		SlowLock;
-		c := CellOf(k, i); DEC(c.hold);
-		IF (c.hold = 0) & ~ODD(c.gen) THEN c.next := k.free; k.free := i END;
-		SlowUnlock
+		c := CellOf(k, i); x := Xadd(S.ADR(c.hold), -1);
+		IF x = freedBit + 1 THEN PushFree(k, i) END	(* последний держатель отпустил освобождённую ячейку: ровно один видит (метка, 1) *)
 	END Release;
 
 	PROCEDURE SetCapacityX (IN r: Ref; n: INTEGER): BOOLEAN;
@@ -2579,11 +2644,13 @@ MODULE ActorV;
 
 	PROCEDURE TrySlow (): BOOLEAN;
 	(* Замок редких операций без ожидания. *)
-		VAR me: S.ADDRESS;
+		VAR me: S.ADDRESS; x: INTEGER;
 	BEGIN
 		me := Kernel.ThisThread();
 		IF slowOwner = me THEN INC(slowDepth); RETURN TRUE END;
+		x := Xadd(S.ADR(slowUsers), 1);
 		IF TryLockAt(S.ADR(slowLock)) THEN slowOwner := me; slowDepth := 1; RETURN TRUE END;
+		x := Xadd(S.ADR(slowUsers), -1);
 		RETURN FALSE
 	END TrySlow;
 
@@ -2628,9 +2695,10 @@ MODULE ActorV;
 			END
 		END;
 		w.curKid := 0; w.curBlk := 0;
-		DEC(c.hold);
-		IF (c.hold = 0) & ~ODD(c.gen) THEN
-			SlowLock; c.next := k.free; k.free := i; SlowUnlock
+		x := Xadd(S.ADR(c.hold), -1);
+		IF mutParFreeGen IN mutations THEN
+			IF (x MOD freedBit = 1) & ~ODD(c.gen) THEN PushFree(k, i) END
+		ELSIF x = freedBit + 1 THEN PushFree(k, i)
 		END
 	END Requeue;
 
@@ -2643,7 +2711,7 @@ MODULE ActorV;
 		IF ~ODD(gen) THEN RETURN END;
 		w.curKid := k.id; w.curI := i;
 		w.curRef.node := 0; w.curRef.kind := k.id; w.curRef.i := i; w.curRef.gen := gen;
-		INC(c.hold);
+		x := Xadd(S.ADR(c.hold), 1);
 		q := 0;
 		WHILE (q < quantum) & (c.gen = gen) DO
 			IF c.restartReq # 0 THEN
@@ -3055,12 +3123,21 @@ MODULE ActorV;
 
 	PROCEDURE (VAR l: RLock) Lock*, NEW;
 	(** Берёт замок; тот же владелец (нить) берёт его повторно. Вне режима нитей ничего не делает. *)
-		VAR me: S.ADDRESS;
+		VAR me: S.ADDRESS; w: W; n: INTEGER;
 	BEGIN
 		IF par THEN
 			me := Kernel.ThisThread();
 			IF l.owner = me THEN INC(l.depth)
-			ELSE LockAt(S.ADR(l.w)); l.owner := me; l.depth := 1
+			ELSE
+				IF NextAtP(S.ADR(l.w)) # 0 THEN	(* занят: пачка этой нити не должна ждать у держателя, которому нужны эти письма в ящике (StopQuiet ждёт inflight) *)
+					w := MyW();
+					IF (w # NIL) & (w.bufN > 0) THEN FlushBuf(w) END
+				END;
+				n := 0;
+				WHILE (NextAtP(S.ADR(l.w)) # 0) OR (Xchg(S.ADR(l.w), 1) # 0) DO
+					INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END
+				END;
+				l.owner := me; l.depth := 1
 			END
 		END
 	END Lock;
@@ -3113,7 +3190,10 @@ MODULE ActorV;
 		IF ~par THEN RETURN 0 END;
 		IF (c.sched # 0) OR (Xchg(S.ADR(c.sched), 1) # 0) THEN RETURN 1 END;
 		IF (c.gen # r.gen) OR (fStopping IN BITS(c.flags)) THEN
-			x := Xchg(S.ADR(c.sched), 0); RETURN 2
+			x := Xchg(S.ADR(c.sched), 0);
+			(* на время занятия письмо (Stopping, Started нового жильца) не ставило ячейку в очередь: перепроверка, как в Unclaim *)
+			IF ODD(c.gen) & Pending(c) & (Xchg(S.ADR(c.sched), 1) = 0) THEN Schedule(k.id, r.i) END;
+			RETURN 2
 		END;
 		RETURN 0
 	END Claim;
@@ -3126,17 +3206,16 @@ MODULE ActorV;
 		VAR k: Kind; c: Cell; res0: BOOLEAN; n: INTEGER;
 	BEGIN
 		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
-		SlowLock;
-		IF ~Occupied(r, k, c) OR (fStopping IN BITS(c.flags)) THEN SlowUnlock; RETURN FALSE END;
-		n := Xchg(S.ADR(c.flags), ORD(BITS(c.flags) + {fStopping}));	(* с барьером: флаг виден отправителям до чтения inflight (Деккер) *)
+		IF ~Occupied(r, k, c) OR ~SetStopping(c) THEN RETURN FALSE END;	(* флаг — Cas с барьером (Деккер с отправителем) *)
 		n := 0;
 		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE n := Thr.sched_yield(); n := 0 END END;
 		IF Pending(c) THEN
-			c.flags := ORD(BITS(c.flags) - {fStopping}); res0 := FALSE
+			n := Xchg(S.ADR(c.flags), ORD(BITS(c.flags) - {fStopping})); res0 := FALSE
+		ELSIF c.ext = 0 THEN
+			DoStop(r, k, c); res0 := TRUE	(* без детей и таймеров: один Stopping в служебный ящик, замка не нужно *)
 		ELSE
-			DoStop(r, k, c); res0 := TRUE
+			SlowLock; DoStop(r, k, c); SlowUnlock; res0 := TRUE
 		END;
-		SlowUnlock;
 		RETURN res0
 	END StopQuiet;
 
