@@ -600,3 +600,9 @@
 - HTTPS abb-1 (один прогон): plaintext-256 495 тыс., plaintext-1024 429 тыс., json-64 69 тыс., json-256 56 тыс. req/s; рукопожатие 56 -> 22 мс; простаивающее TLS 2,4 КБ.
 - Хвосты (пятое вливание): ModAdd/ModSub во вставку, X25519/FieldElement без AosCompat-64, ModExp RSA на фиксированных массивах в постоянном времени, сжатие Connection к ~1 КБ, замеры HTTPS медианой трёх.
 
+## Пятое вливание в main-obx (03.12.2026, ветка web)
+
+- Починены списки tests.txt Crypto_dev* (1bff358f): полное замыкание импортов; X509/TLS13/PRF/X509Modern — ещё и хеши, которые модуль грузит по имени (CryptoSHA1/256/384/512, CryptoMD5).
+- SHA-512/384 на SSE2 (tools/crypto-ni/sha.S, ts.py), ModAdd/ModSub (mod.S, tmod.py), Монтгомери до 64 разрядов (mont.S, tm.py), `CryptoModExp` для RSA. Рукопожатие 7,4 мс, подпись RSA-2048 в 134 раза быстрее.
+- Не сделано: X25519/FieldElement в постоянном времени, сжатие Connection до 1 КБ (3,2 КБ), публичный `ModExp` и DH на `BigNumber` (эталон расходится с Python на части входов).
+

@@ -5,7 +5,7 @@ MODULE Crypto_devArch;
 	i386 (Crypto/Mod/Arch.cp). Эталон для случайных пар — умножение
 	по разрядам в 16 бит, без LONGINT-умножения с переполнением. *)
 
-	IMPORT SYSTEM, CryptoArch, UnitAssert;
+	IMPORT SYSTEM, CryptoArch, MontAsm := CryptoMontAsm, UnitAssert;
 
 	TYPE Words = ARRAY 2 OF INTEGER;
 
@@ -84,6 +84,37 @@ MODULE Crypto_devArch;
 			UnitAssert.EqualInt(ref, Make(hi, lo), "MulAdd случайная пара")
 		END
 	END TestRandom;
+
+	(* Сложение и вычитание по модулю p (P-256): тождества и крайние значения; сверка с Python — tools/crypto-ni/tmod.py. *)
+	PROCEDURE TestModAddSub*;
+		VAR p, a, b, s, d, z, one, t: ARRAY 8 OF INTEGER; i, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		p[0] := -1; p[1] := -1; p[2] := -1; p[3] := 0; p[4] := 0; p[5] := 0; p[6] := 1; p[7] := -1;
+		FOR i := 0 TO 7 DO z[i] := 0; one[i] := 0 END;
+		one[0] := 1;
+		seed := 12345;
+		ok := TRUE;
+		FOR k := 1 TO 200 DO
+			FOR i := 0 TO 7 DO a[i] := Next(); b[i] := Next() END;
+			a[7] := ORD(BITS(a[7]) * BITS(07FFFFFFFH)); b[7] := ORD(BITS(b[7]) * BITS(07FFFFFFFH));
+			MontAsm.ModAdd(8, p, a, b, s);
+			MontAsm.ModSub(8, p, s, b, d);
+			FOR i := 0 TO 7 DO IF d[i] # a[i] THEN ok := FALSE END END;
+			MontAsm.ModAdd(8, p, b, a, t);
+			FOR i := 0 TO 7 DO IF t[i] # s[i] THEN ok := FALSE END END;
+			MontAsm.ModSub(8, p, z, a, t);
+			MontAsm.ModAdd(8, p, a, t, d);
+			FOR i := 0 TO 7 DO IF d[i] # 0 THEN ok := FALSE END END
+		END;
+		UnitAssert.True(ok, "ModAdd/ModSub identities hold");
+		(* (p-1) + 1 = 0; 0 - 1 = p - 1 *)
+		MontAsm.ModSub(8, p, z, one, a);
+		MontAsm.ModAdd(8, p, a, one, d);
+		ok := TRUE;
+		FOR i := 0 TO 7 DO IF d[i] # 0 THEN ok := FALSE END END;
+		UnitAssert.True(ok, "(p-1)+1 = 0");
+		UnitAssert.True((a[0] = -2) & (a[7] = -1) & (a[6] = 1), "0-1 = p-1")
+	END TestModAddSub;
 
 	PROCEDURE TestMontCoreAsm*;
 		(* машинное ядро Монтгомери и образец на Паскале дают одно и то же, n = 1..12, случайные и краевые входы *)

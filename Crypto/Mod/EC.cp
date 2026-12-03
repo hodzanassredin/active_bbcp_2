@@ -9,7 +9,7 @@ MODULE CryptoEC;
 	   противоположных точек, поэтому в умножении на скаляр нет особых
 	   случаев и ветвлений по секрету. *)
 
-	IMPORT SYSTEM, U := CryptoUtils, AO := CryptoAosCompat, Arch := CryptoArch;
+	IMPORT SYSTEM, U := CryptoUtils, AO := CryptoAosCompat, Arch := CryptoArch, MontAsm := CryptoMontAsm;
 
 	CONST
 		MaxLimbs = 12;
@@ -134,68 +134,18 @@ MODULE CryptoEC;
 	(* ------------------------- поле по модулю ------------------------- *)
 
 	PROCEDURE ModAdd (IN m : Modulus; IN a, b : BigInt; VAR r : BigInt);
-		VAR
-			s, d : BigInt;
-			w : Words;
-			i, carry, borrow, bm, hm, nm, mask : INTEGER;
-			acc : LONGINT;
+		VAR i : INTEGER;
 	BEGIN
-		carry := 0;
-		FOR i := 0 TO m.n - 1 DO
-			w[0] := a[i]; w[1] := 0; acc := SYSTEM.VAL(LONGINT, w);
-			w[0] := b[i]; w[1] := 0; acc := acc + SYSTEM.VAL(LONGINT, w) + LONG(carry);
-			w := SYSTEM.VAL(Words, acc);
-			s[i] := w[0];
-			carry := w[1]
-		END;
-		(* s - p; borrow после последнего разряда *)
-		borrow := 0;
-		FOR i := 0 TO m.n - 1 DO
-			w[0] := s[i]; w[1] := 0; acc := SYSTEM.VAL(LONGINT, w);
-			w[0] := m.p[i]; w[1] := 0; acc := acc - SYSTEM.VAL(LONGINT, w) - LONG(borrow);
-			w := SYSTEM.VAL(Words, acc);
-			d[i] := w[0];
-			bm := ASH(w[1], -31);
-			borrow := -bm
-		END;
-		hm := -carry;
-		nm := -borrow;  (* -1, если занимали *)
-		(* вычитаем, если был перенос или s >= p (заёма не было) *)
-		mask := ORD(BITS(hm) + BITS(-1 - nm));
-		FOR i := 0 TO m.n - 1 DO
-			r[i] := Sel(s[i], d[i], mask)
-		END;
+		MontAsm.ModAdd(m.n, m.p, a, b, r);
 		FOR i := m.n TO MaxLimbs - 1 DO
 			r[i] := 0
 		END
 	END ModAdd;
 
 	PROCEDURE ModSub (IN m : Modulus; IN a, b : BigInt; VAR r : BigInt);
-		VAR
-			d : BigInt;
-			w : Words;
-			i, borrow, bm, mask, carry : INTEGER;
-			acc : LONGINT;
+		VAR i : INTEGER;
 	BEGIN
-		borrow := 0;
-		FOR i := 0 TO m.n - 1 DO
-			w[0] := a[i]; w[1] := 0; acc := SYSTEM.VAL(LONGINT, w);
-			w[0] := b[i]; w[1] := 0; acc := acc - SYSTEM.VAL(LONGINT, w) - LONG(borrow);
-			w := SYSTEM.VAL(Words, acc);
-			d[i] := w[0];
-			bm := ASH(w[1], -31);
-			borrow := -bm
-		END;
-		mask := -borrow;
-		carry := 0;
-		FOR i := 0 TO m.n - 1 DO
-			w[0] := d[i]; w[1] := 0; acc := SYSTEM.VAL(LONGINT, w);
-			w[0] := ORD(BITS(m.p[i]) * BITS(mask)); w[1] := 0;
-			acc := acc + SYSTEM.VAL(LONGINT, w) + LONG(carry);
-			w := SYSTEM.VAL(Words, acc);
-			r[i] := w[0];
-			carry := w[1]
-		END;
+		MontAsm.ModSub(m.n, m.p, a, b, r);
 		FOR i := m.n TO MaxLimbs - 1 DO
 			r[i] := 0
 		END
