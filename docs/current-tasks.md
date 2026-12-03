@@ -759,12 +759,16 @@ Reliable, Router, Persist (+ Hash после переноса `Weight`). Про�
 только `ActorVOs`, новое), Seq/Rx/Flow (на `ActorV`, новое). Общие, остаются: Journal, FileJournal, KvJournal (нужны
 `ActorVJournal`).
 
-**Новое, но зависит от старого (развязать ДО удаления):**
-- `ActorVNet` -> ActorCore (Name), ActorGrain (Follow, состав), ActorHash (Weight); тем самым `ActorVNetTcp`, `Actor_devVNet`,
-  `VNetTcp`, `VNode`, `VRemind`, `VStream`, `VAntsNet`, `Obx_devLifeNet` (по цепочке).
-- `Actor_devStress` (Now/Rand/RssKb/SetSeed) -> `Actor_devVPar`, `VStress`, `VGrainPar`, `VGrainLog`, `VGrainStress`,
-  `VAntsStress`. Помощники вынести, режимы Stress удалить.
-- Мост `WebWsActor`, `Web_devWsActor` (строки `tests.txt` 227, `tests-win.txt` 31): переписать на `ActorV`.
+**Новое, но зависело от старого — развязано 03.12.2026 (ветка vtask, этап 3 ADR 0091):**
+- `ActorVNet` больше не импортирует ActorCore, ActorGrain, ActorHash: рандеву-хеш — новый `ActorVHash` (без ядра,
+  `nameLen` = 128; `ActorHash.Weight` отдаёт его вес — раскладка ключей старого и нового совпадает), `Follow(ActorGrain.Cluster)`
+  убран (вызовов не было; состав — `SetAlive`). Тест `Actor_devVNet.TestWeightGolden` (золотые веса).
+  Списки модулей `test-vcluster.sh`, `test-vants-net.sh`, `test-life-net.sh`, `tests*.txt` — на `ActorVHash`.
+- Помощники нагрузки — `Actor_devVStressUtil` (Now, RssKb, SetSeed, Rand; свои тесты); на него переведены `VPar`, `VStress`,
+  `VGrainPar`, `VGrainLog`, `VGrainStress`, `VAntsStress`, `DenseStress` и скрипты `stress-*.sh`, `vgrain-crash.sh`.
+  `Actor_devStress` остаётся до удаления (его режимы и `StressNode`).
+- `WebWsActor` на `ActorV`: письма-записи без указателей, `Letter` по использованной длине (короткое проходит в ящик
+  `ActorVTask`), непринятое — в счёте `lost`; `Web_devWsActor` — актор, задача, переносимость писем, счёт lost.
 
 **Тесты `Actor_dev` (удалить):** Main, Router, Event, Persist, Net, Grain, Reliable, Bounded, Tls (+TlsData), Bench, Cluster,
 Stress, StressNode, ZeroProbe, DenseStress (проверить: Dense новый), Cluster. **`Raft_dev`:** Node, Membership, Grain,

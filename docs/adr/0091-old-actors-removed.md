@@ -39,7 +39,7 @@
 
 1. `ActorVTask` — реализация, тесты, 64/32 бита, wine.
 2. Развязка нового ядра от старого: помощники `Actor_devStress`, тип имени и `Weight` из `ActorCore`/`ActorHash`,
-   `WebWsActor` на `ActorV`.
+   `WebWsActor` на `ActorV`. Сделано 03.12.2026 (`ActorVHash`, `Actor_devVStressUtil`; `Follow` убран, Raft-состав — этап 3).
 3. Raft на новом ядре (узел-актор, состав для `ActorVNet`).
 4. Муравьи на `ActorVGrain`/`ActorVNet` (процессы узлов — `ActorVOs`, раздел процессов).
 5. Удаление: отдельное вливание, полный прогон (`build64`, `test.sh`, `test32`, `test-kernel-variants`, `test-win64`).
