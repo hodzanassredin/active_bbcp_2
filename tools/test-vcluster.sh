@@ -47,11 +47,11 @@ ip link set lo up 2>/dev/null || true
 [ "$RKEYS" -gt "$KEYS" ] && RKEYS=$KEYS
 
 I32="${BB32INSTALL:-$BB32DIR}"
-MODS="ActorV ActorVGrain ActorVRemind ActorHash ActorGrain ActorVNet ActorVNetTcp Actor_devVNode"
+MODS="ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp Actor_devVNode"
 "$BB/tools/go64.sh" $MODS > /tmp/vcluster-compile.log 2>&1 || { tail -20 /tmp/vcluster-compile.log; exit 1; }
 if [ "$MIXED" = 1 ]; then
 	[ -x "$I32/blackbox-console" ] || { echo "test-vcluster: нет $I32 — tools/build32.sh" >&2; exit 2; }
-	"$BB/tools/compile32.sh" ActorV ActorVGrain ActorVRemind ActorVNet ActorVNetTcp Actor_devVNode > /tmp/vcluster-compile32.log 2>&1 \
+	"$BB/tools/compile32.sh" ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp Actor_devVNode > /tmp/vcluster-compile32.log 2>&1 \
 		|| { tail -20 /tmp/vcluster-compile32.log; exit 1; }
 fi
 

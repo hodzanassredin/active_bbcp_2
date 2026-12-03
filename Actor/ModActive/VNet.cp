@@ -6,10 +6,10 @@ MODULE ActorVNet;
 
 	Маршрут. Ключ попадает в корзину (диапазон хеша ключа, buckets
 	корзин); корзина принадлежит живому члену с наибольшим весом
-	ActorHash.Weight(член, "vgrain", номер корзины) — тот же
+	ActorVHash.Weight(член, "vgrain", номер корзины) — тот же
 	рандеву-хеш, что у ActorGrain. Таблица «корзина → член» считается при
-	смене состава (SetMembers, SetAlive, Follow — состав кластера
-	ActorGrain); на письмо — хеш ключа и чтение таблицы. Модуль ставит
+	смене состава (SetAlive; службу состава ведёт тот, кто
+	знает о жизни узлов); на письмо — хеш ключа и чтение таблицы. Модуль ставит
 	себя маршрутизатором ActorVGrain (Join): Tell чужому ключу — сюда.
 
 	Кадр = байты писем. Письмо чужому ключу копируется (ActorV.Pack:
@@ -44,7 +44,7 @@ MODULE ActorVNet;
 	Провод — абстрактный Wire (ActorVNetTcp — TCP); доставка «не более
 	одного раза». Request и Ask между узлами не сделаны (ActorVGrain.remote). *)
 
-	IMPORT S := SYSTEM, Kernel, Os := ActorVOs, ActorCore, ActorV, ActorVGrain, ActorVRemind, ActorHash, ActorGrain;
+	IMPORT S := SYSTEM, Kernel, Os := ActorVOs, ActorV, ActorVGrain, ActorVRemind, ActorVHash;
 
 	CONST
 		maxNodes* = 32;
@@ -165,7 +165,7 @@ MODULE ActorVNet;
 			IntStr(b, key); best := -1; bw := 0;
 			FOR i := 0 TO n - 1 DO
 				IF m[i].alive OR (mutIgnoreDead IN mutations) THEN
-					w := ActorHash.Weight(m[i].name, "vgrain", key);
+					w := ActorVHash.Weight(m[i].name, "vgrain", key);
 					IF (best < 0) OR ~(mutMinWeight IN mutations) & ((w > bw) OR (w = bw) & (m[i].name < m[best].name))
 						OR (mutMinWeight IN mutations) & (w < bw) THEN
 						best := i; bw := w
@@ -555,19 +555,6 @@ MODULE ActorVNet;
 		IF ~(mutStaleRoute IN mutations) THEN Recompute END;
 		RETURN TRUE
 	END SetAlive;
-
-	PROCEDURE Follow* (cl: ActorGrain.Cluster): BOOLEAN;
-	(** Состав — по кластеру ActorGrain (служба состава, потеря связи):
-		члены cl и их жизнь. Пост: TRUE — состав изменился (нужен Rebalance). *)
-		VAR i: INTEGER; nm: ActorCore.Name; ch: BOOLEAN;
-	BEGIN
-		ch := FALSE;
-		FOR i := 1 TO ActorGrain.Members(cl) - 1 DO
-			ActorGrain.MemberName(cl, i, nm);
-			IF (nm # "") & SetAlive(nm, ActorGrain.Alive(cl, nm)) THEN ch := TRUE END
-		END;
-		RETURN ch
-	END Follow;
 
 	PROCEDURE AddKey (key: LONGINT; VAR c: INTEGER);
 		VAR nk: Keys; i: INTEGER;

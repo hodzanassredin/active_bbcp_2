@@ -3053,8 +3053,9 @@ END
 ```
 
 - **Route.** A key falls into one of 4096 buckets. A bucket belongs to the live member with the
-  largest rendezvous-hash weight, as in `ActorGrain`. Membership is set with `SetAlive` or
-  `Follow(ActorGrain.Cluster)`. `VG.Tell` to another node's key puts the letter's bytes into that
+  largest rendezvous-hash weight `ActorVHash.Weight` (the same weight as in `ActorGrain`). Membership is
+  set with `SetAlive` (a new member is added); whoever knows node liveness runs the membership service (the module
+  does not depend on the old core, ADR 0091). `VG.Tell` to another node's key puts the letter's bytes into that
   node's batch. `VG.Request` and `VG.Ask` to such a key are refused with `remote`.
 - **Frame.** At the end of a pass, `ActorVNet.Flush` hands one frame per node to the wire. A frame
   carries a dictionary of kinds and letter types with their layout fingerprints. When the receiver's

@@ -42,7 +42,7 @@ MODULE Actor_devVAntsNet;
 	и Go не проверяются. *)
 
 	IMPORT SYSTEM, Kernel, Dialog, Strings, Services, Libc := LinLibc,
-		ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp, VJ := ActorVJournal, ActorHash;
+		ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp, VJ := ActorVJournal, ActorVHash;
 
 	CONST
 		maxN = 8; places = 8; deposit = 32; runMax = 20000; runCap = 4000;
@@ -231,7 +231,7 @@ MODULE Actor_devVAntsNet;
 		VAR i: INTEGER; ws: ARRAY maxN OF LONGINT; key: ARRAY 12 OF CHAR;
 	BEGIN
 		IntStr(b, key);
-		FOR i := 0 TO n - 1 DO ws[i] := ActorHash.Weight(names[i], "vgrain", key) END;
+		FOR i := 0 TO n - 1 DO ws[i] := ActorVHash.Weight(names[i], "vgrain", key) END;
 		first := 0;
 		FOR i := 1 TO n - 1 DO IF (ws[i] > ws[first]) OR (ws[i] = ws[first]) & (names[i] < names[first]) THEN first := i END END;
 		second := -1;

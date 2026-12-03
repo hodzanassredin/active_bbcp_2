@@ -54,7 +54,7 @@ if [ -z "${VA_IN_NS:-}" ]; then
 fi
 ip link set lo up 2>/dev/null || true
 
-MODS="ActorV ActorVGrain ActorVRemind ActorHash ActorGrain ActorVNet ActorVNetTcp ObxLife Obx_devLifeNet"
+MODS="ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp ObxLife Obx_devLifeNet"
 "$BB/tools/go64.sh" $MODS > /tmp/lifenet-compile.log 2>&1 || { tail -20 /tmp/lifenet-compile.log; exit 1; }
 
 top=$(mktemp -d "${TMPDIR:-/tmp}/lifenet.XXXXXX")
