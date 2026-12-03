@@ -68,6 +68,7 @@ MODULE ObxTraffic;
 		END;
 		Light = RECORD (ActorV.State) node, off: INTEGER END;
 		Clock = RECORD (ActorV.State) pad: INTEGER END;
+		Settler = RECORD (ActorV.Visitor) n, what: INTEGER END;	(* переход машины после параллельной половины шага (SettleStep) *)
 
 	VAR
 		mutations*: SET;
@@ -96,6 +97,11 @@ MODULE ObxTraffic;
 		mapReady, busTried, busFound: BOOLEAN;
 		gSeed: INTEGER;
 		cMode-: Ints;	(** машины: 0 — точная модель (IDM), 1 — мезо (очередь на участке) **)
+		cPend: Ints;	(* шаг на нитях: 1 — машине нужен переход DriveB, 2 — весь прежний ход (мезо, выезд) в последовательной половине *)
+		cPlan: Ints;	(* шаг на нитях с параллельным планом: итог плана машины в DriveA — 0 не нужен, 1 новый маршрут, 2 пути нет (конец маршрута), 3 доехала *)
+		parPlans: BOOLEAN;	(* план маршрутов — в параллельной половине шага, по стоимостям на начало шага (SetParPlans) *)
+		rctx: POINTER TO ARRAY OF Map.RouteCtx;	(* рабочие массивы A* по нитям *)
+		parSteps: BOOLEAN;	(* шаг на нитях: машины считают только свою половину, остальное — SettleStep по возрастанию номера *)
 		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
 		eMeso-, mesoN-, mesoCap, lastOut, nextExit, eFlip: Ints;	(** участок: 1 — мезо; машин в очереди; вместимость; запланированный выход; наименьший такт следующего выхода *)
 		boundary*: PROCEDURE;	(** то же, что driver, без Launch: границы минут и часов жителей перед синхронным T.Step **)
@@ -444,7 +450,9 @@ MODULE ObxTraffic;
 			END
 		END;
 		IF s.rlen = 0 THEN
-			IF ~Plan(s, s.tfrom, n) THEN Arrive(s, s.tfrom, n); RETURN END
+			IF parPlans & (cPlan[s.idx] = 5) THEN Arrive(s, s.tfrom, n); RETURN	(* пути нет: посчитано в параллельной половине *)
+			ELSIF ~Plan(s, s.tfrom, n) THEN Arrive(s, s.tfrom, n); RETURN
+			END
 		END;
 		e := route[s.idx * maxRoute];
 		IF eMeso[e] = 1 THEN
@@ -494,9 +502,45 @@ MODULE ObxTraffic;
 		RETURN a
 	END RedAge;
 
-	PROCEDURE Drive (VAR s: Car; n: INTEGER);
-	(* Шаг машины на дороге: IDM по снимку, перемещение, переход на следующий участок. *)
-		VAR a, v0, v2, over, ne, lane, node, p0, lim: INTEGER; lead: BOOLEAN;
+	PROCEDURE PlanA (VAR s: Car; n: INTEGER);
+	(* Параллельная половина: машина дошла до конца участка — маршрут считается здесь (рабочие массивы нити, стоимости на начало
+	   шага: переходы идут позже, в SettleStep). Итог — в cPlan, DriveB его читает. *)
+		VAR node, k, i, w: INTEGER; path: ARRAY maxRoute OF INTEGER; ended: BOOLEAN;
+	BEGIN
+		cPlan[s.idx] := 0;
+		node := Map.eto[s.edge];
+		ended := s.ri + 1 >= s.rlen;
+		IF ended THEN
+			IF node = s.tto THEN cPlan[s.idx] := 3; RETURN END
+		ELSIF n - s.planned < replanTicks THEN RETURN
+		END;
+		w := ActorV.WorkerIndex(); IF w < 0 THEN w := 0 END;
+		k := Map.RouteIn(rctx[w], node, s.tto, path, maxRoute);
+		IF k = 0 THEN
+			IF ended THEN cPlan[s.idx] := 2 END;
+			RETURN
+		END;
+		FOR i := 0 TO k - 1 DO route[s.idx * maxRoute + i] := path[i] END;
+		s.rlen := k; s.ri := 0; s.planned := n; cPlan[s.idx] := 1
+	END PlanA;
+
+	PROCEDURE PlanD (VAR s: Car; n: INTEGER);
+	(* Параллельная половина: первый маршрут машины, которой пора выезжать (Depart) — рабочие массивы нити. cPlan: 4 — маршрут
+	   есть (s.rlen > 0), 5 — пути нет. *)
+		VAR k, i, w: INTEGER; path: ARRAY maxRoute OF INTEGER;
+	BEGIN
+		w := ActorV.WorkerIndex(); IF w < 0 THEN w := 0 END;
+		k := Map.RouteIn(rctx[w], s.tfrom, s.tto, path, maxRoute);
+		IF k = 0 THEN cPlan[s.idx] := 5; RETURN END;
+		FOR i := 0 TO k - 1 DO route[s.idx * maxRoute + i] := path[i] END;
+		s.rlen := k; s.ri := 0; s.planned := n; cPlan[s.idx] := 4
+	END PlanD;
+
+	PROCEDURE DriveA (VAR s: Car): BOOLEAN;
+	(* Первая половина шага машины на дороге: IDM по снимку и перемещение. Читает снимок (lGap, lSpd, lFlag) и таблицы
+	   участков, пишет только в машину s: машины разных номеров можно считать на разных нитях. TRUE — машина дошла до
+	   конца участка, нужен переход (DriveB). *)
+		VAR a, v0, v2, p0, lim: INTEGER; lead: BOOLEAN;
 	BEGIN
 		v0 := SHORT(LONG(Map.espeed[s.edge]) * 277 * s.v0f DIV 1000);
 		lead := lGap[s.idx] < far;
@@ -511,9 +555,24 @@ MODULE ObxTraffic;
 			lim := p0 + lGap[s.idx]; IF lim < p0 THEN lim := p0 END;
 			IF s.pos > lim THEN s.pos := lim; IF s.spd > lSpd[s.idx] THEN s.spd := lSpd[s.idx] END END
 		END;
+		RETURN s.pos >= Lmm(s.edge)
+	END DriveA;
+
+	PROCEDURE DriveB (VAR s: Car; n: INTEGER);
+	(* Вторая половина: переход на следующий участок (общие таблицы мира: места на участках, стоимости, журнал, счётчики).
+		Зовётся только когда DriveA дал TRUE, строго по возрастанию номера машины. *)
+		VAR over, ne, lane, node: INTEGER;
+	BEGIN
 		IF s.pos >= Lmm(s.edge) THEN
 			over := s.pos - Lmm(s.edge); node := Map.eto[s.edge];
-			IF s.ri + 1 >= s.rlen THEN	(* маршрут кончился *)
+			IF parPlans THEN	(* маршрут уже посчитан в параллельной половине (PlanA) *)
+				CASE cPlan[s.idx] OF
+				| 3: Leave(s, n); IF s.idx < nPriv THEN INC(trips) END; DEC(onRoad); Arrive(s, node, n); RETURN
+				| 2: Leave(s, n); DEC(onRoad); Arrive(s, node, n); RETURN
+				| 1: s.ri := -1
+				ELSE
+				END
+			ELSIF s.ri + 1 >= s.rlen THEN	(* маршрут кончился *)
 				IF node = s.tto THEN Leave(s, n); IF s.idx < nPriv THEN INC(trips) END; DEC(onRoad); Arrive(s, node, n); RETURN END;
 				IF ~Plan(s, node, n) THEN Leave(s, n); DEC(onRoad); Arrive(s, node, n); RETURN END;
 				s.ri := -1	(* новый маршрут: первый участок — ri + 1 = 0 *)
@@ -540,6 +599,12 @@ MODULE ObxTraffic;
 			END
 		END;
 		Publish(s)
+	END DriveB;
+
+	PROCEDURE Drive (VAR s: Car; n: INTEGER);
+	(* Шаг машины на дороге: IDM по снимку, перемещение, переход на следующий участок. *)
+	BEGIN
+		IF DriveA(s) THEN DriveB(s, n) ELSE Publish(s) END
 	END Drive;
 
 	PROCEDURE MesoStep (VAR s: Car; n: INTEGER);
@@ -580,7 +645,17 @@ MODULE ObxTraffic;
 	PROCEDURE (VAR s: Car) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Move DO
-			IF s.edge >= 0 THEN
+			IF parSteps THEN	(* нить: только то, что не трогает общие таблицы; остальное — SettleStep, по номерам *)
+				IF s.edge >= 0 THEN
+					IF cMode[s.idx] = 1 THEN cPend[s.idx] := 2
+					ELSIF DriveA(s) THEN cPend[s.idx] := 1; IF parPlans THEN PlanA(s, m.n) END
+					ELSE Publish(s)
+					END
+				ELSIF m.n >= s.depart THEN
+					cPend[s.idx] := 2; cPlan[s.idx] := 0;
+					IF parPlans & (s.idx < nPriv) & (s.rlen = 0) THEN PlanD(s, m.n) END
+				END
+			ELSIF s.edge >= 0 THEN
 				IF cMode[s.idx] = 1 THEN MesoStep(s, m.n) ELSE Drive(s, m.n) END
 			ELSIF m.n >= s.depart THEN Depart(s, m.n)
 			END
@@ -609,15 +684,20 @@ MODULE ObxTraffic;
 
 	(* --- светофор ------------------------------------------------------------------------ *)
 
-	PROCEDURE (VAR s: Light) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	PROCEDURE SetPhase (node, ms: INTEGER);
+	(* Зелёная группа светофора перекрёстка node в модельное время ms. *)
 		VAR t: INTEGER;
 	BEGIN
-		WITH m: Phase DO
-			t := (m.ms + s.off) MOD cycleMs;
-			IF t < greenMs THEN lightG[s.node] := 0
-			ELSIF (t >= cycleMs DIV 2) & (t < cycleMs DIV 2 + greenMs) THEN lightG[s.node] := 1
-			ELSE lightG[s.node] := -1
-			END
+		t := (ms + lightOff[node]) MOD cycleMs;
+		IF t < greenMs THEN lightG[node] := 0
+		ELSIF (t >= cycleMs DIV 2) & (t < cycleMs DIV 2 + greenMs) THEN lightG[node] := 1
+		ELSE lightG[node] := -1
+		END
+	END SetPhase;
+
+	PROCEDURE (VAR s: Light) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+		WITH m: Phase DO SetPhase(s.node, m.ms)
 		| m: Birth DO
 			s.node := m.idx; s.off := m.seed; lightG[s.node] := -1; lightOff[s.node] := m.seed
 		ELSE
@@ -794,12 +874,16 @@ MODULE ObxTraffic;
 	BEGIN
 		WITH m: Tick DO
 			ph.ms := m.n * dtMs;
-			FOR i := 0 TO nl - 1 DO ok := ActorV.Tell(lightRef[i], ph); ASSERT(ok, 100) END;
+			IF ~parSteps THEN FOR i := 0 TO nl - 1 DO ok := ActorV.Tell(lightRef[i], ph); ASSERT(ok, 100) END END;
 			sn.n := m.n; ok := ActorV.Tell(self, sn); ASSERT(ok, 101)
 		| m: Snap DO
 			IF pulse # NIL THEN pulse(m.n) END;
 			IF (m.n MOD retargetEvery = 0) & (mesoOn OR mesoAny) THEN Retarget(m.n) END;
 			Snapshot;
+			(* Светофоры меняют фазу после снимка: в последовательном шаге письма Phase разбираются после Snap часов
+			   (часы разбирают своё письмо Snap подряд за Tick), снимок видит фазу прошлого шага, переходы машин — новую. *)
+			IF parSteps THEN FOR i := 0 TO nl - 1 DO SetPhase(lightNode[i], m.n * dtMs) END END;
+			IF parPlans THEN Map.SetTime(Tod(m.n)) END;
 			mv.n := m.n;
 			FOR i := 0 TO nc - 1 DO
 				IF cWake[i] <= m.n THEN INC(woken); ok := ActorV.Tell(carRef[i], mv); ASSERT(ok, 102) END
@@ -861,7 +945,7 @@ MODULE ObxTraffic;
 			END
 		END;
 		nb := nbus; nc := cars + nbus; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
-		NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
+		NEW(cPend, nc); NEW(cPlan, nc); NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
 		NEW(lGap, nc); NEW(lSpd, nc); NEW(lFlag, nc); NEW(order, nc); NEW(route, nc * maxRoute);
 		NEW(bLine, nc); NEW(bStop, nc); NEW(bPhase, nc); NEW(bBoard, nc); NEW(bRank, nc); NEW(bLoad, nc); NEW(bHead, nc); NEW(bAt, nc);
 		FOR i := 0 TO nc - 1 DO bLine[i] := -1; bHead[i] := -1; bPhase[i] := 0; bBoard[i] := 0; bRank[i] := 0; bLoad[i] := 0; bAt[i] := -1 END;
@@ -1005,6 +1089,74 @@ MODULE ObxTraffic;
 		IF (node < 0) OR (node >= Map.nn) OR (Map.sig[node] # 1) THEN RETURN 0 END;
 		RETURN GreenIn(node, group, n)
 	END PedWait;
+
+	PROCEDURE (VAR v: Settler) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
+	BEGIN
+		WITH s: Car DO
+			IF v.what = 1 THEN DriveB(s, v.n)
+			ELSIF s.edge >= 0 THEN MesoStep(s, v.n)
+			ELSE Depart(s, v.n)
+			END
+		END
+	END Do;
+
+	PROCEDURE SettleStep*;
+	(** Вторая половина шага на нитях: после тишины (ActorV.Quiesce) машины, которым нужен переход, выезд или шаг в мезо,
+		доделываются здесь, по возрастанию номера, — тот же порядок, что у последовательного шага, поэтому хеш мира не
+		зависит от числа нитей. Зовётся с одной нити (не из обработчика), когда рабочие нити молчат. **)
+		VAR i: INTEGER; v: Settler; ok: BOOLEAN;
+	BEGIN
+		v.n := tick;
+		FOR i := 0 TO nc - 1 DO
+			IF cPend[i] # 0 THEN
+				v.what := cPend[i]; cPend[i] := 0;
+				ok := ActorV.With(carRef[i], v); ASSERT(ok, 105)
+			END
+		END
+	END SettleStep;
+
+	PROCEDURE StartThreads* (n: INTEGER): BOOLEAN;
+	(** Шаги мира считают n рабочих нитей ActorV (ADR 0079): StepPar. n = 0 — снова последовательно (Step, Launch и Run).
+		Пред: мир создан (Init), письма в пути нет. **)
+		VAR i: INTEGER;
+	BEGIN
+		IF n = 0 THEN
+			IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
+			parSteps := FALSE; RETURN TRUE
+		END;
+		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
+		IF ~ActorV.StartWorkers(n) THEN RETURN FALSE END;
+		parSteps := TRUE;
+		NEW(rctx, n);
+		FOR i := 0 TO n - 1 DO rctx[i] := Map.NewCtx() END;
+		RETURN TRUE
+	END StartThreads;
+
+	PROCEDURE SetParPlans* (on: BOOLEAN);
+	(** Маршруты считаются в параллельной половине шага (нити), по стоимостям участков на начало шага; в последовательной
+		половине стоимость уже не влияет на план этого шага. Результат не зависит от числа нитей, но отличается от
+		последовательного шага (там план видит стоимости, обновлённые машинами с меньшим номером в том же шаге): золотой
+		хеш другой. Выключено (по умолчанию) — шаг на нитях даёт тот же хеш, что последовательный. **)
+	BEGIN
+		parPlans := on
+	END SetParPlans;
+
+	PROCEDURE LaunchPar*;
+	(** Заказать один шаг на нитях (неблокирующе; письмо Tick часам). Закончен — когда ActorV.InFlight() = 0; тогда SettleStep. **)
+		VAR t: Tick; ok: BOOLEAN;
+	BEGIN
+		ASSERT(parSteps, 20);
+		t.n := tick + 1; ok := ActorV.Tell(clock, t); ASSERT(ok, 100)
+	END LaunchPar;
+
+	PROCEDURE StepPar*;
+	(** Один шаг мира на нитях блокирующе: заказ, тишина, переходы. **)
+		VAR ok: BOOLEAN;
+	BEGIN
+		LaunchPar;
+		ok := ActorV.Quiesce(600000); ASSERT(ok, 21);
+		SettleStep
+	END StepPar;
 
 	PROCEDURE Launch*;
 	(** Заказать один шаг мира (асинхронно; считают акторы в исполнителе ActorV). *)
