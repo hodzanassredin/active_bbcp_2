@@ -1,0 +1,507 @@
+MODULE Actor_devVPar;
+(** Многонитевой исполнитель ActorV (ADR 0079): письма и акторы на N рабочих нитях ОС.
+
+	Инварианты, которые проверяют тесты (каждый тест — свой процесс, имена TestProc):
+	- актор разбирает письма не больше чем на одной нити сразу (busy в состоянии; нарушение — viol);
+	- письма не теряются и не дублируются: сумма разобранных = сумме отправленных, в кольце, звезде, при вызове Tell
+	  с главной нити и из обработчиков;
+	- письма одного отправителя одному получателю приходят в порядке отправки (MPSC);
+	- письмо по старому адресу не доходит до нового жильца той же ячейки (проверка по номеру жильца в письме);
+	- таймеры After срабатывают на рабочих нитях;
+	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
+	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
+	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..16): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+
+	IMPORT S := SYSTEM, Libc := LinLibc, Thr := LinThreads, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
+
+	CONST
+		maxSenders = 64;
+
+	TYPE
+		Hop = RECORD (ActorV.Msg) left, token, from, pad: INTEGER END;
+		Cfg = RECORD (ActorV.Msg) next: ActorV.Ref; id, extra: INTEGER END;	(* Ref первым: выравнивание amd64 *)
+		Go = RECORD (ActorV.Msg) a, b: INTEGER END;
+		Ping = RECORD (ActorV.Msg) target, seq: INTEGER END;
+		Tick = RECORD (ActorV.Msg) n: INTEGER END;
+		Shoot = RECORD (ActorV.Msg) r: ActorV.Ref; id, count: INTEGER END;
+		Flood = RECORD (ActorV.Msg) sink: ActorV.Ref; id, count: INTEGER END;
+
+		Node = RECORD (ActorV.State)
+			next: ActorV.Ref;
+			id, n, busy, hash, timers: INTEGER
+		END;
+
+		Spawner = RECORD (ActorV.State)
+			shooter: ActorV.Ref;
+			stale: ARRAY 8 OF ActorV.Ref;
+			staleId: ARRAY 8 OF INTEGER;
+			nStale, id, spawned: INTEGER
+		END;
+
+		Child = RECORD (ActorV.State) id, got, wrong: INTEGER END;
+
+		Sink = RECORD (ActorV.State)
+			last: ARRAY maxSenders OF INTEGER;
+			n, bad: INTEGER
+		END;
+
+		Sender = RECORD (ActorV.State) sent: INTEGER END;
+
+		Get = RECORD (ActorV.Visitor) n: Node END;
+		GetS = RECORD (ActorV.Visitor) s: Sink END;
+
+	VAR
+		nodes, spawners, children, sinks, senders: ActorV.Kind;
+		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender;
+		viol, childWrong: INTEGER;
+
+	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
+		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+	BEGIN
+		s := name$;
+		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(s)));
+		IF p = NIL THEN RETURN {} END;
+		n := 0; i := 0;
+		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
+		IF i = 0 THEN RETURN {} END;
+		RETURN {n}
+	END EnvMut;
+
+	PROCEDURE Mix (h, x: INTEGER): INTEGER;
+	BEGIN
+		RETURN SHORT((LONG(h) * 31 + x) MOD 1073741824)
+	END Mix;
+
+	(* --- обработчики --------------------------------------------------------------------- *)
+
+	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR h: Hop; ok: BOOLEAN; t: Tick; id: INTEGER;
+	BEGIN
+		WITH m: Cfg DO s.next := m.next; s.id := m.id
+		| m: Hop DO
+			IF s.busy # 0 THEN INC(viol) END;	(* актор на двух нитях сразу *)
+			s.busy := 1;
+			INC(s.n); s.hash := Mix(Mix(s.hash, m.token), m.from);
+			IF m.left > 0 THEN
+				h.left := m.left - 1; h.token := m.token; h.from := s.id;
+				ok := ActorV.Tell(s.next, h); ASSERT(ok, 100)
+			END;
+			IF s.busy # 1 THEN INC(viol) END;
+			s.busy := 0
+		| m: Tick DO
+			INC(s.timers);
+			IF m.n > 1 THEN t.n := m.n - 1; ok := ActorV.After(self, 1, t, id); ASSERT(ok, 101) END
+		| m: Go DO
+			t.n := m.a; ok := ActorV.After(self, 1, t, id); ASSERT(ok, 102)
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR s: Child) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+		WITH m: Cfg DO s.id := m.id
+		| m: Ping DO
+			INC(s.got);
+			IF m.target # s.id THEN INC(s.wrong); INC(childWrong) END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR s: Spawner) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR c: ActorV.Ref; cfg: Cfg; p: Ping; sh: Shoot; ok: BOOLEAN; i, k: INTEGER;
+	BEGIN
+		WITH m: Cfg DO s.id := m.id; s.shooter := m.next
+		| m: Go DO
+			(* круг: создать ребёнка, послать ему письма, остановить, запомнить старый адрес; письма по старым адресам *)
+			FOR k := 1 TO m.a DO
+				cfg.id := s.id * 1000000 + s.spawned; INC(s.spawned);
+				ActorV.Clear(cfg.next);
+				ok := ActorV.SpawnWith(children, self, cfg, NIL, c);
+				IF ok THEN
+					p.target := cfg.id; p.seq := 1; ok := ActorV.Tell(c, p);
+					p.seq := 2; ok := ActorV.Tell(c, p);
+					IF s.shooter.kind # 0 THEN	(* другая нить бьёт по адресу, пока ячейка освобождается *)
+						sh.r := c; sh.id := cfg.id; sh.count := 60; ok := ActorV.Tell(s.shooter, sh)
+					END;
+					ok := ActorV.Stop(c);
+					IF s.nStale = LEN(s.stale) THEN
+						FOR i := 0 TO s.nStale - 2 DO s.stale[i] := s.stale[i + 1]; s.staleId[i] := s.staleId[i + 1] END;
+						DEC(s.nStale)
+					END;
+					s.stale[s.nStale] := c; s.staleId[s.nStale] := cfg.id; INC(s.nStale)
+				END;
+				FOR i := 0 TO s.nStale - 1 DO	(* адреса прежних жильцов: письмо не должно дойти до нового *)
+					p.target := s.staleId[i]; p.seq := 3; ok := ActorV.Tell(s.stale[i], p)
+				END
+			END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR s: Sink) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN
+		WITH m: Ping DO	(* target — номер отправителя, seq — его порядковый номер *)
+			INC(s.n);
+			IF (m.target >= 0) & (m.target < maxSenders) THEN
+				IF m.seq # s.last[m.target] + 1 THEN INC(s.bad) END;
+				s.last[m.target] := m.seq
+			ELSE INC(s.bad)
+			END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR s: Sender) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR p: Ping; i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		WITH m: Shoot DO
+			p.target := m.id; p.seq := 0;
+			FOR i := 1 TO m.count DO ok := ActorV.Tell(m.r, p) END
+		| m: Flood DO
+			FOR i := 1 TO m.count DO
+				p.target := m.id; INC(s.sent); p.seq := s.sent;
+				ok := ActorV.Tell(m.sink, p); ASSERT(ok, 103)
+			END
+		ELSE
+		END
+	END Receive;
+
+	PROCEDURE (VAR v: Get) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
+	BEGIN
+		v.n := s(Node)
+	END Do;
+
+	PROCEDURE (VAR v: GetS) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
+	BEGIN
+		v.s := s(Sink)
+	END Do;
+
+	(* --- настройка ---------------------------------------------------------------------- *)
+
+	PROCEDURE Setup*;
+		VAR res: INTEGER;
+	BEGIN
+		ActorV.mutations := EnvMut("VPAR_MUT");
+		IF nodes = NIL THEN
+			ActorV.RegisterKind(sNode, nodes, res); ASSERT(res = ActorV.ok, 100);
+			ActorV.RegisterKind(sSpawn, spawners, res); ASSERT(res = ActorV.ok, 101);
+			ActorV.RegisterKind(sChild, children, res); ASSERT(res = ActorV.ok, 102);
+			ActorV.RegisterKind(sSink, sinks, res); ASSERT(res = ActorV.ok, 103);
+			ActorV.RegisterKind(sSender, senders, res); ASSERT(res = ActorV.ok, 104)
+		END;
+		viol := 0; childWrong := 0
+	END Setup;
+
+	PROCEDURE Teardown*;
+	BEGIN
+		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
+		ActorV.mutations := {}; ActorV.testDelayUs := 0
+	END Teardown;
+
+	PROCEDURE NewNodes (n: INTEGER; VAR refs: ARRAY OF ActorV.Ref);
+		VAR i: INTEGER; none: ActorV.Ref; ok: BOOLEAN; c: Cfg;
+	BEGIN
+		ActorV.Clear(none);
+		FOR i := 0 TO n - 1 DO ok := ActorV.Spawn(nodes, none, refs[i]); UnitAssert.True(ok, "узел создан") END;
+		FOR i := 0 TO n - 1 DO
+			c.next := refs[(i + 1) MOD n]; c.id := i; c.extra := 0;
+			ok := ActorV.Tell(refs[i], c); UnitAssert.True(ok, "настройка принята")
+		END
+	END NewNodes;
+
+	PROCEDURE SumNodes (IN refs: ARRAY OF ActorV.Ref; n: INTEGER; OUT total, hash: INTEGER);
+		VAR i: INTEGER; g: Get; ok: BOOLEAN;
+	BEGIN
+		total := 0; hash := 0;
+		FOR i := 0 TO n - 1 DO
+			g.n.n := -1; ok := ActorV.With(refs[i], g); UnitAssert.True(ok, "узел жив");
+			INC(total, g.n.n); hash := Mix(hash, g.n.hash)
+		END
+	END SumNodes;
+
+	PROCEDURE StopAll (IN refs: ARRAY OF ActorV.Ref; n: INTEGER);
+		VAR i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		FOR i := 0 TO n - 1 DO ok := ActorV.Stop(refs[i]) END
+	END StopAll;
+
+	PROCEDURE Tokens (IN refs: ARRAY OF ActorV.Ref; n, tokens, hops: INTEGER);
+	(* tokens писем Hop на разные узлы кольца с главной нити (вне исполнителя). *)
+		VAR t: INTEGER; h: Hop; ok: BOOLEAN;
+	BEGIN
+		FOR t := 0 TO tokens - 1 DO
+			h.left := hops; h.token := t; h.from := -1;
+			ok := ActorV.Tell(refs[(t * 7) MOD n], h); UnitAssert.True(ok, "письмо принято")
+		END
+	END Tokens;
+
+	(* --- тесты -------------------------------------------------------------------------- *)
+
+	PROCEDURE RingRun (workers, ringN, tokens, hops: INTEGER);
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; total, hash, b0: INTEGER;
+	BEGIN
+		NEW(refs, ringN);
+		b0 := ActorV.BlocksInUse();
+		NewNodes(ringN, refs^);
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		Tokens(refs^, ringN, tokens, hops);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		SumNodes(refs^, ringN, total, hash);
+		UnitAssert.EqualInt(tokens * (hops + 1), total, "каждое письмо разобрано ровно раз");
+		UnitAssert.EqualInt(0, viol, "актор не на двух нитях сразу");
+		StopAll(refs^, ringN);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END RingRun;
+
+	PROCEDURE TestProcRing1*;
+	BEGIN RingRun(1, 100, 200, 500)
+	END TestProcRing1;
+
+	PROCEDURE TestProcRing2*;
+	BEGIN RingRun(2, 1000, 400, 1000)
+	END TestProcRing2;
+
+	PROCEDURE TestProcRing4*;
+	BEGIN RingRun(4, 1000, 800, 1000)
+	END TestProcRing4;
+
+	PROCEDURE TestProcRing8*;
+	BEGIN RingRun(8, 4000, 2000, 500)
+	END TestProcRing8;
+
+	(* Звезда: S отправителей, каждый шлёт M писем одному приёмнику; порядок от одного отправителя сохраняется. *)
+
+	PROCEDURE StarRun (workers, nSenders, each: INTEGER);
+		VAR sink: ActorV.Ref; snd: ARRAY maxSenders OF ActorV.Ref; i: INTEGER; none: ActorV.Ref; ok: BOOLEAN;
+			f: Flood; gs: GetS; b0: INTEGER;
+	BEGIN
+		b0 := ActorV.BlocksInUse();
+		ActorV.Clear(none);
+		UnitAssert.True(ActorV.Spawn(sinks, none, sink), "приёмник создан");
+		FOR i := 0 TO nSenders - 1 DO UnitAssert.True(ActorV.Spawn(senders, none, snd[i]), "отправитель создан") END;
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		FOR i := 0 TO nSenders - 1 DO
+			f.sink := sink; f.id := i; f.count := each;
+			ok := ActorV.Tell(snd[i], f); UnitAssert.True(ok, "поток заказан");
+			ok := ActorV.Tell(snd[i], f)	(* второй заход: нумерация продолжается *)
+		END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		gs.s.n := -1; UnitAssert.True(ActorV.With(sink, gs), "приёмник жив");
+		UnitAssert.EqualInt(nSenders * each * 2, gs.s.n, "все письма дошли");
+		UnitAssert.EqualInt(0, gs.s.bad, "порядок от каждого отправителя сохранён");
+		ok := ActorV.Stop(sink);
+		FOR i := 0 TO nSenders - 1 DO ok := ActorV.Stop(snd[i]) END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END StarRun;
+
+	PROCEDURE TestProcStarOrder4*;
+	BEGIN StarRun(4, 32, 20000)
+	END TestProcStarOrder4;
+
+	PROCEDURE TestProcStarOrder8*;
+	BEGIN StarRun(8, 48, 20000)
+	END TestProcStarOrder8;
+
+	(* Рождение и остановка из обработчиков на нитях, письма по старым адресам. *)
+
+	PROCEDURE ChurnRun (workers, nSpawners, rounds: INTEGER);
+		VAR sp: ARRAY 32 OF ActorV.Ref; shoot: ARRAY 4 OF ActorV.Ref; i: INTEGER; none: ActorV.Ref; ok: BOOLEAN;
+			g: Go; c: Cfg; b0: INTEGER;
+	BEGIN
+		ActorV.Clear(none);
+		b0 := ActorV.BlocksInUse();
+		FOR i := 0 TO 3 DO UnitAssert.True(ActorV.Spawn(senders, none, shoot[i]), "стрелок создан") END;
+		FOR i := 0 TO nSpawners - 1 DO
+			UnitAssert.True(ActorV.Spawn(spawners, none, sp[i]), "создатель создан");
+			c.id := i + 1; c.extra := 0; c.next := shoot[i MOD 4]; ok := ActorV.Tell(sp[i], c)
+		END;
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		IF 15 IN ActorV.mutations THEN ActorV.testDelayUs := 200 END;	(* окно гонки Finish/Send шире, чтобы порчу было видно *)
+		FOR i := 0 TO nSpawners - 1 DO g.a := rounds; g.b := 0; ok := ActorV.Tell(sp[i], g) END;
+		UnitAssert.True(ActorV.Quiesce(120000), "тишина");
+		UnitAssert.EqualInt(0, childWrong, "письмо не дошло до нового жильца ячейки");
+		FOR i := 0 TO nSpawners - 1 DO ok := ActorV.Stop(sp[i]) END;
+		FOR i := 0 TO 3 DO ok := ActorV.Stop(shoot[i]) END;
+		UnitAssert.True(ActorV.Quiesce(120000), "тишина после остановки");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(0, children.live, "все дети кончились");
+		UnitAssert.EqualInt(0, spawners.live, "все создатели кончились");
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END ChurnRun;
+
+	PROCEDURE TestProcChurn4*;
+	BEGIN ChurnRun(4, 16, 3000)
+	END TestProcChurn4;
+
+	PROCEDURE TestProcChurn8*;
+	BEGIN ChurnRun(8, 32, 3000)
+	END TestProcChurn8;
+
+	(* Таймеры на рабочих нитях. *)
+
+	PROCEDURE TestProcTimers*;
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable, k: INTEGER;
+	BEGIN
+		NEW(refs, 50);
+		NewNodes(50, refs^);
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		FOR i := 0 TO 49 DO g.a := 20; g.b := 0; ok := ActorV.Tell(refs[i], g) END;
+		t0 := Services.Ticks();
+		stable := 0;
+		REPEAT	(* таймеры не в счёте Quiesce: ждём, пока ни таймеров, ни писем не будет трижды подряд с паузой *)
+			ok := ActorV.Quiesce(5);
+			IF (ActorV.Timers() = 0) & ActorV.Quiesce(50) THEN INC(stable) ELSE stable := 0 END;
+			IF stable < 3 THEN k := Thr.usleep(3000) END
+		UNTIL (stable >= 3) OR (Services.Ticks() - t0 > 20000);
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
+		FOR i := 0 TO 49 DO
+			g2.n.n := -1; ok := ActorV.With(refs[i], g2);
+			IF g2.n.timers # 20 THEN
+				Console.WriteStr("TIMERS узел "); Strings.IntToString(i, ts); Console.WriteStr(ts);
+				Strings.IntToString(g2.n.timers, ts); Console.WriteStr(" got "); Console.WriteStr(ts);
+				Strings.IntToString(ActorV.Timers(), ts); Console.WriteStr(" thCount "); Console.WriteStr(ts);
+				Strings.IntToString(ActorV.InFlight(), ts); Console.WriteStr(" inflight "); Console.WriteStr(ts); Console.WriteLn
+			END;
+			UnitAssert.EqualInt(20, g2.n.timers, "все срабатывания таймера дошли")
+		END;
+		SumNodes(refs^, 50, total, hash);
+		StopAll(refs^, 50);
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина после остановки");
+		ActorV.StopWorkers
+	END TestProcTimers;
+
+	(* N = 1 даёт тот же порядок прихода, что Run. *)
+
+	PROCEDURE OrderHash (par: BOOLEAN; OUT total, hash: INTEGER);
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; n, k: INTEGER;
+	BEGIN
+		n := 300;
+		NEW(refs, n);
+		NewNodes(n, refs^);
+		Tokens(refs^, n, 250, 40);	(* письма лежат до старта: порядок разбора задан очередью, а не гонкой отправителя *)
+		IF par THEN UnitAssert.True(ActorV.StartWorkers(1), "нить запущена") END;
+		IF par THEN
+			UnitAssert.True(ActorV.Quiesce(60000), "тишина")
+		ELSE
+			k := ActorV.Run(-1)
+		END;
+		SumNodes(refs^, n, total, hash);
+		StopAll(refs^, n);
+		IF par THEN ActorV.StopWorkers END;
+		k := ActorV.Run(-1)
+	END OrderHash;
+
+	PROCEDURE TestProcSingleWorkerKeepsRunOrder*;
+		VAR t1, h1, t2, h2: INTEGER;
+	BEGIN
+		OrderHash(FALSE, t1, h1);
+		OrderHash(TRUE, t2, h2);
+		UnitAssert.EqualInt(t1, t2, "писем столько же");
+		UnitAssert.EqualInt(h1, h2, "порядок прихода тот же, что у Run (хеш)")
+	END TestProcSingleWorkerKeepsRunOrder;
+
+	(* Письма, ждавшие до StartWorkers и оставшиеся к StopWorkers, не пропадают. *)
+
+	PROCEDURE TestProcModeSwitchKeepsLetters*;
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; n, total, hash, k, b0: INTEGER;
+	BEGIN
+		n := 200;
+		NEW(refs, n);
+		b0 := ActorV.BlocksInUse();
+		NewNodes(n, refs^);
+		Tokens(refs^, n, 100, 30);	(* письма ждут в очереди Run *)
+		UnitAssert.True(ActorV.StartWorkers(3), "нити запущены");
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		SumNodes(refs^, n, total, hash);
+		UnitAssert.EqualInt(100 * 31, total, "письма до StartWorkers разобраны нитями");
+		Tokens(refs^, n, 50, 20);
+		ActorV.StopWorkers;	(* без ожидания тишины: остатки — в очередь Run *)
+		k := ActorV.Run(-1);
+		SumNodes(refs^, n, total, hash);
+		UnitAssert.EqualInt(100 * 31 + 50 * 21, total, "письма, оставшиеся к StopWorkers, разобраны Run");
+		UnitAssert.EqualInt(0, viol, "актор не на двух нитях сразу");
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены снова");
+		Tokens(refs^, n, 10, 10);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		StopAll(refs^, n);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers;
+		k := ActorV.Run(-1);
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END TestProcModeSwitchKeepsLetters;
+
+	(* --- замеры (печатают, не проверяют; docs/measurements.md) ------------------------------ *)
+
+	PROCEDURE Say (IN what: ARRAY OF CHAR; workers: INTEGER; msgs: INTEGER; ns: LONGINT);
+		VAR s: ARRAY 32 OF CHAR; rate: LONGINT;
+	BEGIN
+		IF ns < 1 THEN ns := 1 END;
+		rate := LONG(msgs) * 1000000 DIV ns;
+		Console.WriteStr("BENCH "); Console.WriteStr(what); Console.WriteStr(" N=");
+		Strings.IntToString(workers, s); Console.WriteStr(s); Console.WriteStr(" тыс.писем/с=");
+		Strings.IntToString(SHORT(rate), s); Console.WriteStr(s); Console.WriteStr(" мс=");
+		Strings.IntToString(SHORT(ns DIV 1000000), s); Console.WriteStr(s); Console.WriteLn
+	END Say;
+
+	PROCEDURE BenchRing (workers, ringN, tokens, hops: INTEGER);
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; t0: LONGINT; k: INTEGER;
+	BEGIN
+		NEW(refs, ringN); NewNodes(ringN, refs^);
+		IF workers > 0 THEN UnitAssert.True(ActorV.StartWorkers(workers), "нити") END;
+		t0 := Stress.Now();
+		Tokens(refs^, ringN, tokens, hops);
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") ELSE k := ActorV.Run(-1) END;
+		Say("кольцо", workers, tokens * (hops + 1), Stress.Now() - t0);
+		StopAll(refs^, ringN);
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(60000), "тишина"); ActorV.StopWorkers END;
+		k := ActorV.Run(-1)
+	END BenchRing;
+
+	PROCEDURE BenchStar (workers, nSenders, each: INTEGER);
+		VAR sink: ActorV.Ref; snd: ARRAY maxSenders OF ActorV.Ref; i, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN;
+			f: Flood; t0: LONGINT;
+	BEGIN
+		ActorV.Clear(none);
+		ok := ActorV.Spawn(sinks, none, sink);
+		FOR i := 0 TO nSenders - 1 DO ok := ActorV.Spawn(senders, none, snd[i]) END;
+		IF workers > 0 THEN UnitAssert.True(ActorV.StartWorkers(workers), "нити") END;
+		t0 := Stress.Now();
+		FOR i := 0 TO nSenders - 1 DO f.sink := sink; f.id := i; f.count := each; ok := ActorV.Tell(snd[i], f) END;
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") ELSE k := ActorV.Run(-1) END;
+		Say("звезда", workers, nSenders * each, Stress.Now() - t0);
+		ok := ActorV.Stop(sink);
+		FOR i := 0 TO nSenders - 1 DO ok := ActorV.Stop(snd[i]) END;
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(60000), "тишина"); ActorV.StopWorkers END;
+		k := ActorV.Run(-1)
+	END BenchStar;
+
+	PROCEDURE BenchLatency (workers: INTEGER);
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; t0: LONGINT; k: INTEGER;
+	BEGIN
+		NEW(refs, 2); NewNodes(2, refs^);
+		IF workers > 0 THEN UnitAssert.True(ActorV.StartWorkers(workers), "нити") END;
+		t0 := Stress.Now();
+		Tokens(refs^, 2, 1, 200000);	(* один жетон: каждый шаг — переход между акторами *)
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(120000), "тишина") ELSE k := ActorV.Run(-1) END;
+		Say("задержка-шаг", workers, 200001, Stress.Now() - t0);
+		StopAll(refs^, 2);
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(60000), "тишина"); ActorV.StopWorkers END;
+		k := ActorV.Run(-1)
+	END BenchLatency;
+
+	PROCEDURE TestProcBench*;
+		VAR n: INTEGER;
+	BEGIN
+		BenchRing(0, 4000, 4000, 500);
+		n := 1; WHILE n <= 8 DO BenchRing(n, 4000, 4000, 500); n := n * 2 END;
+		BenchStar(0, 48, 20000);
+		n := 1; WHILE n <= 8 DO BenchStar(n, 48, 20000); n := n * 2 END;
+		BenchLatency(0); BenchLatency(1); BenchLatency(2)
+	END TestProcBench;
+
+END Actor_devVPar.

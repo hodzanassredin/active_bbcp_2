@@ -96,6 +96,8 @@ Actor_devFlow|proc|300|ActorV ActorRx ActorFlow||active
 # Потоки ActorVStream как Orleans Streams (П4 раздела 5а, ADR 0056): подписка по Id, страницы подписчиков в хранилище, надёжный поток на журнале (pos, догоняние, повторы, подъём), лёгкий, у владельца корзины; порчи VSTREAM_MUT.
 Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVNet ActorVStream||active
 Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
+# Многонитевой исполнитель ActorV (ADR 0079): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
+Actor_devVPar|proc|900|ActorV Actor_devStress||active
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
