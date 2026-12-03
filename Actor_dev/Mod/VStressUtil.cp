@@ -3,7 +3,7 @@ MODULE Actor_devVStressUtil;
 	резидентная память, ряд случайных чисел с зерном. Без старого ядра
 	(ActorCore, ActorRun): только ActorVOs. Тесты модуля — Test*. *)
 
-	IMPORT Kernel, Os := ActorVOs, UnitAssert;
+	IMPORT Kernel, Dialog, Os := ActorVOs, UnitAssert;
 
 	CONST
 		seed0* = 20261130;	(** зерно ряда Rand после загрузки модуля *)
@@ -68,7 +68,8 @@ MODULE Actor_devVStressUtil;
 	BEGIN
 		t0 := Now(); x := 0; FOR i := 1 TO 1000000 DO x := (x + i) MOD 7 END; t1 := Now();
 		UnitAssert.True((t0 > 0) & (t1 > t0), "часы идут вперёд");
-		UnitAssert.True(RssKb() > 0, "резидентная память известна")
+		UnitAssert.True(RssKb() >= 0, "резидентная память не отрицательна");
+		IF Dialog.platform = Dialog.linux THEN UnitAssert.True(RssKb() > 0, "резидентная память на Linux известна") END
 	END TestNowMonotonicRss;
 
 BEGIN
