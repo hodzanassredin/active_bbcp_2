@@ -324,6 +324,32 @@ MODULE Actor_devVDebug;
 		UnitAssert.True(t.frame[0].src >= 0, "у верхнего кадра есть позиция в исходнике")
 	END TestTrapIsRecordedWithStack;
 
+	PROCEDURE TestTrapOnWorkerThreadHasFullStack*;
+	(* Трап в Receive на рабочей нити: стек снят из места трапа этой нити (ActorV.SetPlaceHook), а не из Kernel.pc/fp
+	   главной: в нём Crash2, Receive актора и кадры исполнителя ActorV до WorkerLoop. *)
+		VAR r: ActorV.Ref; t: ActorVDebug.Trap; i: INTEGER; foundCrash, foundRecv, foundActorV: BOOLEAN;
+	BEGIN
+		IF ~ActorV.StartWorkers(2) THEN RETURN END;
+		UnitAssert.True(ActorVDebug.Enable(256), "трасса включена");
+		New(r); Drain;
+		SendOp(r, opBoom); Drain;
+		UnitAssert.EqualInt(1, ActorVDebug.TrapCount(), "один трап");
+		UnitAssert.True(ActorVDebug.GetTrap(0, t), "трап записан");
+		UnitAssert.EqualInt(77, t.err, "номер трапа");
+		UnitAssert.True((t.thr >= 0) & (t.thr < 2), "трап на рабочей нити");
+		foundCrash := FALSE; foundRecv := FALSE; foundActorV := FALSE;
+		FOR i := 0 TO t.n - 1 DO
+			IF (t.frame[i].proc = "Crash2") & (t.frame[i].mod = "Actor_devVDebug") THEN foundCrash := TRUE END;
+			IF Has(t.frame[i].proc, "Receive") THEN foundRecv := TRUE END;
+			IF (t.frame[i].mod = "ActorV") & (t.frame[i].proc = "WorkerLoop") THEN foundActorV := TRUE END
+		END;
+		UnitAssert.True(t.n >= 5, "кадры стека нити сняты");
+		UnitAssert.True(foundCrash, "в стеке Crash2");
+		UnitAssert.True(foundRecv, "в стеке Receive актора");
+		UnitAssert.True(foundActorV, "в стеке кадр исполнителя ActorV.WorkerLoop");
+		ActorV.StopWorkers
+	END TestTrapOnWorkerThreadHasFullStack;
+
 	(* --- список акторов ------------------------------------------------------------------------ *)
 
 	PROCEDURE TestScanListsLongestMailboxesFirst*;

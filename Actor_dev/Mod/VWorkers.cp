@@ -156,7 +156,7 @@ MODULE Actor_devVWorkers;
 		RETURN 0
 	END Worker;
 
-	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val: S.ADDRESS);
+	PROCEDURE OnWorkerTrap (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 		VAR self: S.ADDRESS; i: INTEGER; w: W;
 	BEGIN
 		self := Sys.pthread_self();

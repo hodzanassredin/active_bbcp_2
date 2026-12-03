@@ -636,11 +636,12 @@
 
 - (а) Сделано: `ActorVDebug` + `ActorVDebugView` (трасса писем в кольце без выделений, список акторов, письма актора,
   мёртвая почта, трапы со стеком, граф «кто кому пишет», зависшие), крючок в `ActorV` (правки минимальные, слияние
-  с `mtexec` — один конфликт), тесты `Actor_devVDebug` (17), порчи `tools/vdebug-mut.sh` (11 из 11 красные), GUI-сценарий.
-  Руководство `Actors.md` §20. **Новые модули — опытные, интерфейс ждёт одобрения владельца** (ADR 0083, «предложено»).
+  с `mtexec` — один конфликт), тесты `Actor_devVDebug` (18), порчи `tools/vdebug-mut.sh` (12 из 12 красные), GUI-сценарий.
+  Руководство `Actors.md` §20. Интерфейс `ActorVDebug` и `ActorVDebugView` одобрен владельцем 03.12.2026 (ADR 0083, «принято»).
 - (в) Сделано: `docs/debugging-gdb.md`, `tools/gdb/bb.py`, `DevModMap`, проба `Actor_devGdbProbe`,
-  `tools/gdb-probe.sh` (на amd64 под gdb 15.1: SIGSEGV, SIGILL, нити исполнителя, core от `gcore`).
-- Не сделано: трап рабочей нити даёт стек неполной глубины; `bb.py` — только amd64; отладчик для `ActorDense` нет.
+  `tools/gdb-probe.sh` (amd64 и i386 (`--world 32`) под gdb 15.1: SIGSEGV, SIGILL, нити исполнителя, core от `gcore`).
+- Трап на рабочей нити: полный стек (место трапа на нить: `LinKernel.WorkerTrap(…, sp, fp)`, `ActorVOs.TrapProc(pc, sp, fp)`, `ActorV.SetPlaceHook`); тест `Actor_devVPar.TestProcTrapPlaceIsPerThread` проходит и под wine (`tools/test-win64.sh`), `Actor_devVDebug.TestTrapOnWorkerThreadHasFullStack` на Linux.
+- Не сделано: отладчик для `ActorDense` нет.
 
 ## Постквантовый блок, пункт 2: инвентарь и пометки «не CNSA» (03.12.2026, ветка web, ADR 0081)
 
