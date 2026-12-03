@@ -1,5 +1,5 @@
 MODULE ActorVRemind;
-(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС НЕ СОГЛАСОВАН С ВЛАДЕЛЬЦЕМ.
+(** Интерфейс одобрен владельцем 03.12.2026.
 
 	Напоминания виртуальных акторов ActorVGrain (docs/vactors-plan.md, шаг 6;
 	ADR 0050). Напоминание — (адрес актора Id, номер no, срок, период):
@@ -117,7 +117,7 @@ MODULE ActorVRemind;
 		wheelNo, metaNo: INTEGER;
 		remOf: Ints;	(* номер вида ActorVGrain -> номер «remind:<вид>» в словаре хранилища *)
 		tb, cb, hb, mb: Bytes;
-		rmsg: Reminder;
+		lk: ActorV.RLock;	(* замок модуля: напоминания; порядок: lk -> замки ActorVGrain (ядро этого модуля не берёт) *)
 		sysClock: SysClock;
 
 	(* --- часы ----------------------------------------------------------------------- *)
@@ -214,13 +214,55 @@ MODULE ActorVRemind;
 
 	(* --- номера видов -------------------------------------------------------------- *)
 
+	(* --- хранилище: вызовы под замком хранилища ActorVGrain (оно общее с видами зёрен) --------- *)
+
+	PROCEDURE SGet (s: VG.Store; kind: INTEGER; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
+		VAR res0: BOOLEAN;
+	BEGIN
+		VG.StoreLock; res0 := s.Get(kind, key, b, len); VG.StoreUnlock;
+		RETURN res0
+	END SGet;
+
+	PROCEDURE SPut (s: VG.Store; kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+		VAR res0: BOOLEAN;
+	BEGIN
+		VG.StoreLock; res0 := s.Put(kind, key, b, len); VG.StoreUnlock;
+		RETURN res0
+	END SPut;
+
+	PROCEDURE SDelete (s: VG.Store; kind: INTEGER; key: LONGINT);
+	BEGIN
+		VG.StoreLock; s.Delete(kind, key); VG.StoreUnlock
+	END SDelete;
+
+	PROCEDURE STypeNo (s: VG.Store; IN name: ARRAY OF CHAR): INTEGER;
+		VAR res0: INTEGER;
+	BEGIN
+		VG.StoreLock; res0 := s.TypeNo(name); VG.StoreUnlock;
+		RETURN res0
+	END STypeNo;
+
+	PROCEDURE SSync (s: VG.Store): BOOLEAN;
+		VAR res0: BOOLEAN;
+	BEGIN
+		VG.StoreLock; res0 := s.Sync(); VG.StoreUnlock;
+		RETURN res0
+	END SSync;
+
+	PROCEDURE SNext (s: VG.Store; kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+		VAR res0: BOOLEAN;
+	BEGIN
+		VG.StoreLock; res0 := s.Next(kind, pos, key); VG.StoreUnlock;
+		RETURN res0
+	END SNext;
+
 	PROCEDURE RemNo (k: VG.Kind): INTEGER;
 		VAR n: Ints; i: INTEGER; name: ARRAY 256 OF CHAR;
 	BEGIN
 		IF k.id >= LEN(remOf) THEN
 			NEW(n, 2 * k.id + 2); FOR i := 0 TO LEN(remOf) - 1 DO n[i] := remOf[i] END; remOf := n
 		END;
-		IF remOf[k.id] = 0 THEN VG.KindName(k, name); remOf[k.id] := store.TypeNo("remind:" + name) END;
+		IF remOf[k.id] = 0 THEN VG.KindName(k, name); remOf[k.id] := STypeNo(store, "remind:" + name) END;
 		RETURN remOf[k.id]
 	END RemNo;
 
@@ -260,7 +302,7 @@ MODULE ActorVRemind;
 		VAR len, cnt: INTEGER;
 	BEGIN
 		cnt := 0;
-		IF store.Get(wheelNo, b * jBits + hdrJ, hb^, len) & (len >= 4) THEN S.GET(S.ADR(hb[0]), cnt) END;
+		IF SGet(store, wheelNo, b * jBits + hdrJ, hb^, len) & (len >= 4) THEN S.GET(S.ADR(hb[0]), cnt) END;
 		RETURN cnt
 	END HeadCount;
 
@@ -271,11 +313,11 @@ MODULE ActorVRemind;
 		b := BucketOf(due); cnt := HeadCount(b);
 		j := cnt DIV chunkN; at := cnt MOD chunkN * eb;
 		IF j >= hdrJ THEN lastRes := full; RETURN FALSE END;
-		IF (at > 0) & ~store.Get(wheelNo, b * jBits + j, cb^, len) THEN at := 0 END;
+		IF (at > 0) & ~SGet(store, wheelNo, b * jBits + j, cb^, len) THEN at := 0 END;
 		e := S.VAL(HE, S.ADR(cb[at])); e.due := due; e.key := key; e.rem := rem; e.no := no;
-		IF ~store.Put(wheelNo, b * jBits + j, cb^, at + eb) THEN lastRes := storeFailed; RETURN FALSE END;
+		IF ~SPut(store, wheelNo, b * jBits + j, cb^, at + eb) THEN lastRes := storeFailed; RETURN FALSE END;
 		S.PUT(S.ADR(hb[0]), cnt + 1);
-		IF ~store.Put(wheelNo, b * jBits + hdrJ, hb^, 4) THEN lastRes := storeFailed; RETURN FALSE END;
+		IF ~SPut(store, wheelNo, b * jBits + hdrJ, hb^, 4) THEN lastRes := storeFailed; RETURN FALSE END;
 		RETURN TRUE
 	END WheelAdd;
 
@@ -284,7 +326,7 @@ MODULE ActorVRemind;
 	BEGIN
 		cnt := HeadCount(b);
 		FOR j := 0 TO (cnt - 1) DIV chunkN DO
-			IF store.Get(wheelNo, b * jBits + j, cb^, len) THEN
+			IF SGet(store, wheelNo, b * jBits + j, cb^, len) THEN
 				FOR i := 0 TO len DIV eb - 1 DO
 					e := S.VAL(HE, S.ADR(cb[i * eb])); Push(e.due, e.key, e.rem, e.no); INC(loaded)
 				END
@@ -297,15 +339,15 @@ MODULE ActorVRemind;
 	BEGIN
 		cnt := HeadCount(b);
 		IF cnt > 0 THEN
-			FOR j := 0 TO (cnt - 1) DIV chunkN DO store.Delete(wheelNo, b * jBits + j) END;
-			store.Delete(wheelNo, b * jBits + hdrJ)
+			FOR j := 0 TO (cnt - 1) DIV chunkN DO SDelete(store, wheelNo, b * jBits + j) END;
+			SDelete(store, wheelNo, b * jBits + hdrJ)
 		END
 	END Drop;
 
 	PROCEDURE SaveMeta (): BOOLEAN;
 	BEGIN
 		S.PUT(S.ADR(mb[0]), cursor); S.PUT(S.ADR(mb[8]), bucketMs); S.PUT(S.ADR(mb[12]), 0);
-		RETURN store.Put(metaNo, 1, mb^, 16)
+		RETURN SPut(store, metaNo, 1, mb^, 16)
 	END SaveMeta;
 
 	(* --- правда -------------------------------------------------------------------- *)
@@ -314,7 +356,7 @@ MODULE ActorVRemind;
 		VAR len: INTEGER;
 	BEGIN
 		n := 0;
-		IF ~store.Get(rem, key, tb^, len) THEN RETURN FALSE END;
+		IF ~SGet(store, rem, key, tb^, len) THEN RETURN FALSE END;
 		n := MIN(len, LEN(tb)) DIV eb;
 		RETURN TRUE
 	END ReadTruth;
@@ -360,8 +402,8 @@ MODULE ActorVRemind;
 	PROCEDURE WriteTruth (rem: INTEGER; key: LONGINT; n: INTEGER): BOOLEAN;
 	BEGIN
 		dirty := TRUE;
-		IF n = 0 THEN store.Delete(rem, key); RETURN TRUE END;
-		IF ~store.Put(rem, key, tb^, n * eb) THEN lastRes := storeFailed; RETURN FALSE END;
+		IF n = 0 THEN SDelete(store, rem, key); RETURN TRUE END;
+		IF ~SPut(store, rem, key, tb^, n * eb) THEN lastRes := storeFailed; RETURN FALSE END;
 		RETURN TRUE
 	END WriteTruth;
 
@@ -385,9 +427,9 @@ MODULE ActorVRemind;
 	END SetWheelX;
 
 	PROCEDURE SetWheel* (ms, aheadBuckets: INTEGER);
-	(** Как SetWheelX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как SetWheelX, под замком lk (режим нитей, ADR 0079). *)
 	BEGIN
-		ActorV.Lock; SetWheelX(ms, aheadBuckets); ActorV.Unlock
+		lk.Lock; SetWheelX(ms, aheadBuckets); lk.Unlock
 	END SetWheel;
 
 	PROCEDURE OpenX (st: VG.Store; c: Clock);
@@ -401,9 +443,9 @@ MODULE ActorVRemind;
 		store := st;
 		IF c = NIL THEN clock := sysClock ELSE clock := c END;
 		FOR len := 0 TO LEN(remOf) - 1 DO remOf[len] := 0 END;
-		wheelNo := st.TypeNo("remind.wheel"); metaNo := st.TypeNo("remind.meta");
+		wheelNo := STypeNo(st, "remind.wheel"); metaNo := STypeNo(st, "remind.meta");
 		hN := 0; pN := 0; dirty := FALSE;
-		IF st.Get(metaNo, 1, mb^, len) & (len >= 16) & ~(mutNoReload IN mutations) THEN
+		IF SGet(st, metaNo, 1, mb^, len) & (len >= 16) & ~(mutNoReload IN mutations) THEN
 			S.GET(S.ADR(mb[0]), cursor); S.GET(S.ADR(mb[8]), w); IF w > 0 THEN bucketMs := w END
 		ELSE
 			cursor := Bucket(Now());
@@ -414,9 +456,9 @@ MODULE ActorVRemind;
 	END OpenX;
 
 	PROCEDURE Open* (st: VG.Store; c: Clock);
-	(** Как OpenX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как OpenX, под замком lk (режим нитей, ADR 0079). *)
 	BEGIN
-		ActorV.Lock; OpenX(st, c); ActorV.Unlock
+		lk.Lock; OpenX(st, c); lk.Unlock
 	END Open;
 
 	(* --- регистрация ------------------------------------------------------------------ *)
@@ -458,10 +500,10 @@ MODULE ActorVRemind;
 	END RegisterX;
 
 	PROCEDURE Register* (IN id: VG.Id; no: INTEGER; delayMs, periodMs: LONGINT): BOOLEAN;
-	(** Как RegisterX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как RegisterX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := RegisterX(id, no, delayMs, periodMs); ActorV.Unlock;
+		lk.Lock; res0 := RegisterX(id, no, delayMs, periodMs); lk.Unlock;
 		RETURN res0
 	END Register;
 
@@ -484,10 +526,10 @@ MODULE ActorVRemind;
 	END CancelX;
 
 	PROCEDURE Cancel* (IN id: VG.Id; no: INTEGER): BOOLEAN;
-	(** Как CancelX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как CancelX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := CancelX(id, no); ActorV.Unlock;
+		lk.Lock; res0 := CancelX(id, no); lk.Unlock;
 		RETURN res0
 	END Cancel;
 
@@ -503,10 +545,10 @@ MODULE ActorVRemind;
 	END GetX;
 
 	PROCEDURE Get* (IN id: VG.Id; no: INTEGER; OUT due, period: LONGINT): BOOLEAN;
-	(** Как GetX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как GetX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := GetX(id, no, due, period); ActorV.Unlock;
+		lk.Lock; res0 := GetX(id, no, due, period); lk.Unlock;
 		RETURN res0
 	END Get;
 
@@ -520,10 +562,10 @@ MODULE ActorVRemind;
 	END CountX;
 
 	PROCEDURE Count* (IN id: VG.Id): INTEGER;
-	(** Как CountX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как CountX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: INTEGER;
 	BEGIN
-		ActorV.Lock; res0 := CountX(id); ActorV.Unlock;
+		lk.Lock; res0 := CountX(id); lk.Unlock;
 		RETURN res0
 	END Count;
 
@@ -570,13 +612,14 @@ MODULE ActorVRemind;
 	END CommitX;
 
 	PROCEDURE Commit* ;
-	(** Как CommitX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как CommitX, под замком lk (режим нитей, ADR 0079). *)
 	BEGIN
-		ActorV.Lock; CommitX(); ActorV.Unlock
+		lk.Lock; CommitX(); lk.Unlock
 	END Commit;
 
-	PROCEDURE Deliver (IN e: HRec; now: LONGINT): BOOLEAN;
-		VAR k: VG.Kind; id: VG.Id; n, i: INTEGER; late: LONGINT; p: HE;
+	PROCEDURE Prepare (IN e: HRec; OUT id: VG.Id; OUT msg: Reminder): BOOLEAN;
+	(* Под lk: вход кучи сверен с правдой, письмо собрано. FALSE — отдавать нечего (счётчики учтены). *)
+		VAR k: VG.Kind; n, i: INTEGER;
 	BEGIN
 		k := KindByRem(e.rem);
 		IF k = NIL THEN INC(stale); RETURN FALSE END;
@@ -587,9 +630,16 @@ MODULE ActorVRemind;
 		IF ~(mutNoVerify IN mutations) & ((i < 0) OR (DueAt(i) # e.due) & ~(mutAnyDue IN mutations)) THEN
 			INC(stale); RETURN FALSE
 		END;
-		rmsg.no := e.no; rmsg.pad := 0; rmsg.due := e.due;
-		IF i >= 0 THEN rmsg.period := PeriodAt(i) ELSE rmsg.period := 0 END;
-		IF ~VG.Tell(id, rmsg) THEN INC(failed); lastRes := undelivered; RETURN FALSE END;
+		msg.no := e.no; msg.pad := 0; msg.due := e.due;
+		IF i >= 0 THEN msg.period := PeriodAt(i) ELSE msg.period := 0 END;
+		RETURN TRUE
+	END Prepare;
+
+	PROCEDURE Done (IN e: HRec; now: LONGINT; sent: BOOLEAN): BOOLEAN;
+	(* Под lk: письмо ушло (sent) или нет — учёт и правка правды после разбора. *)
+		VAR late: LONGINT; p: HE;
+	BEGIN
+		IF ~sent THEN INC(failed); lastRes := undelivered; RETURN FALSE END;
 		late := now - e.due; IF late < 0 THEN late := 0 END;
 		INC(lateSum, late); IF late > lateMax THEN lateMax := late END;
 		INC(fired);
@@ -599,34 +649,42 @@ MODULE ActorVRemind;
 			p := At(pend, pN); p^ := e; INC(pN)
 		END;
 		RETURN TRUE
-	END Deliver;
+	END Done;
 
 	PROCEDURE FireX (max: INTEGER): INTEGER;
 	(** Главный цикл, после ActorV.Run (и ActorVGrain.Flush): Commit, чтение
 		подошедших корзин, письма Reminder срокам не позже «сейчас» (не
-		больше max; max < 0 — все). Пред: не из обработчика — 20.
+		больше max; max < 0 — все). Входы выбираются и сверяются под замком lk, письмо уходит вне его: Tell берёт замки
+		ActorVGrain, а обработчик зерна под ними зовёт Register (ADR 0079). Пред: не из обработчика — 20.
 		Пост: писем отдано. *)
-		VAR now, target: LONGINT; n: INTEGER; x: HRec;
+		VAR now, target: LONGINT; n: INTEGER; x: HRec; id: VG.Id; msg: Reminder; sent: BOOLEAN;
 	BEGIN
 		ASSERT(~ActorV.Running(), 20);
-		IF store = NIL THEN RETURN 0 END;
+		lk.Lock;
+		IF store = NIL THEN lk.Unlock; RETURN 0 END;
 		Commit;
 		now := Now(); target := Bucket(now) + ahead; pendNow := now;
 		WHILE loadedTo < target DO INC(loadedTo); Load(loadedTo) END;
 		n := 0;
 		WHILE (hN > 0) & (At(heap, 0).due <= now) & (max # 0) DO
 			Pop(x);
-			IF Deliver(x, now) THEN INC(n); IF max > 0 THEN DEC(max) END END
+			IF Prepare(x, id, msg) THEN
+				lk.Unlock;
+				sent := VG.Tell(id, msg);
+				lk.Lock;
+				IF Done(x, now, sent) THEN INC(n); IF max > 0 THEN DEC(max) END END
+			END
 		END;
 		IF ((hN = 0) OR (At(heap, 0).due > now)) & (Bucket(now) > pendCursor) THEN pendCursor := Bucket(now) END;
+		lk.Unlock;
 		RETURN n
 	END FireX;
 
 	PROCEDURE Fire* (max: INTEGER): INTEGER;
-	(** Как FireX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** FireX: замок lk берёт сама (письма уходят вне его, ADR 0079). *)
 		VAR res0: INTEGER;
 	BEGIN
-		ActorV.Lock; res0 := FireX(max); ActorV.Unlock;
+		res0 := FireX(max);
 		RETURN res0
 	END Fire;
 
@@ -639,10 +697,10 @@ MODULE ActorVRemind;
 	END NextDueX;
 
 	PROCEDURE NextDue* (): LONGINT;
-	(** Как NextDueX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как NextDueX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: LONGINT;
 	BEGIN
-		ActorV.Lock; res0 := NextDueX(); ActorV.Unlock;
+		lk.Lock; res0 := NextDueX(); lk.Unlock;
 		RETURN res0
 	END NextDue;
 
@@ -653,10 +711,10 @@ MODULE ActorVRemind;
 	END NearX;
 
 	PROCEDURE Near* (): INTEGER;
-	(** Как NearX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как NearX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: INTEGER;
 	BEGIN
-		ActorV.Lock; res0 := NearX(); ActorV.Unlock;
+		lk.Lock; res0 := NearX(); lk.Unlock;
 		RETURN res0
 	END Near;
 
@@ -667,15 +725,15 @@ MODULE ActorVRemind;
 		ASSERT(~ActorV.Running(), 20);
 		IF store = NIL THEN RETURN TRUE END;
 		Commit;
-		IF dirty THEN dirty := FALSE; RETURN store.Sync() END;
+		IF dirty THEN dirty := FALSE; RETURN SSync(store) END;
 		RETURN TRUE
 	END FlushX;
 
 	PROCEDURE Flush* (): BOOLEAN;
-	(** Как FlushX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как FlushX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := FlushX(); ActorV.Unlock;
+		lk.Lock; res0 := FlushX(); lk.Unlock;
 		RETURN res0
 	END Flush;
 
@@ -688,9 +746,9 @@ MODULE ActorVRemind;
 	END CloseX;
 
 	PROCEDURE Close* ;
-	(** Как CloseX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как CloseX, под замком lk (режим нитей, ADR 0079). *)
 	BEGIN
-		ActorV.Lock; CloseX(); ActorV.Unlock
+		lk.Lock; CloseX(); lk.Unlock
 	END Close;
 
 	PROCEDURE AbandonX;
@@ -701,9 +759,9 @@ MODULE ActorVRemind;
 	END AbandonX;
 
 	PROCEDURE Abandon* ;
-	(** Как AbandonX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как AbandonX, под замком lk (режим нитей, ADR 0079). *)
 	BEGIN
-		ActorV.Lock; AbandonX(); ActorV.Unlock
+		lk.Lock; AbandonX(); lk.Unlock
 	END Abandon;
 
 	(* --- переезд (ActorVNet) ------------------------------------------------------------ *)
@@ -715,14 +773,14 @@ MODULE ActorVRemind;
 		ASSERT(k # NIL, 20);
 		key := 0;
 		IF store = NIL THEN RETURN FALSE END;
-		RETURN store.Next(RemNo(k), pos, key)
+		RETURN SNext(store, RemNo(k), pos, key)
 	END NextKeyX;
 
 	PROCEDURE NextKey* (k: VG.Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
-	(** Как NextKeyX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как NextKeyX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := NextKeyX(k, pos, key); ActorV.Unlock;
+		lk.Lock; res0 := NextKeyX(k, pos, key); lk.Unlock;
 		RETURN res0
 	END NextKey;
 
@@ -739,16 +797,16 @@ MODULE ActorVRemind;
 		rem := RemNo(k);
 		IF ~ReadTruth(rem, key, n) OR (n = 0) OR (n * eb > LEN(b)) THEN RETURN FALSE END;
 		len := n * eb; S.MOVE(S.ADR(tb[0]), S.ADR(b[0]), len);
-		IF ~(mutKeepMoved IN mutations) THEN store.Delete(rem, key); dirty := TRUE END;
+		IF ~(mutKeepMoved IN mutations) THEN SDelete(store, rem, key); dirty := TRUE END;
 		INC(movedOut);
 		RETURN TRUE
 	END TakeOutX;
 
 	PROCEDURE TakeOut* (k: VG.Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
-	(** Как TakeOutX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как TakeOutX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := TakeOutX(k, key, b, len); ActorV.Unlock;
+		lk.Lock; res0 := TakeOutX(k, key, b, len); lk.Unlock;
 		RETURN res0
 	END TakeOut;
 
@@ -771,15 +829,21 @@ MODULE ActorVRemind;
 	END PutInX;
 
 	PROCEDURE PutIn* (k: VG.Kind; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
-	(** Как PutInX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	(** Как PutInX, под замком lk (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
-		ActorV.Lock; res0 := PutInX(k, key, b, len); ActorV.Unlock;
+		lk.Lock; res0 := PutInX(k, key, b, len); lk.Unlock;
 		RETURN res0
 	END PutIn;
 
+	PROCEDURE DropLk;
+	BEGIN
+		lk.Drop
+	END DropLk;
+
 	PROCEDURE Init;
 	BEGIN
+		ActorV.OnTrap(DropLk);
 		NEW(sysClock); clock := sysClock;
 		bucketMs := 1000; ahead := 2;
 		NEW(tb, maxPerActor * eb); NEW(cb, chunkN * eb); NEW(hb, 16); NEW(mb, 16); NEW(remOf, 16)

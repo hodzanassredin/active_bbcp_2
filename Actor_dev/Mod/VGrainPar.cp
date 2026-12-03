@@ -30,6 +30,7 @@ MODULE Actor_devVGrainPar;
 		Peek = RECORD (ActorV.Msg) END;
 		Arm = RECORD (ActorV.Msg) x: INTEGER END;
 		Hop = RECORD (ActorV.Msg) left, pad: INTEGER END;
+		HopP = RECORD (ActorV.Msg) left, pad: INTEGER END;	(* жетон кольца с выгрузкой: передал дальше и выгрузился *)
 		Info = RECORD (ActorV.Msg) n, sum, started, passes: INTEGER END;
 
 		Get = RECORD (ActorV.Visitor) a: Acc END;
@@ -48,7 +49,7 @@ MODULE Actor_devVGrainPar;
 		base: INTEGER;	(* ключи теста: тесты идут в одном процессе, хранилище общее *)
 
 	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
-		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER; h: Hop; nid: VG.Id;
+		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER; h: Hop; hp: HopP; nid: VG.Id;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
 		| m: Hop DO
@@ -58,6 +59,14 @@ MODULE Actor_devVGrainPar;
 				VG.IdOf(acc, ringBase + (SHORT(self.key) - ringBase + 1) MOD ringN, nid);
 				ok := VG.Tell(nid, h)
 			END
+		| m: HopP DO
+			INC(s.n);
+			IF m.left > 0 THEN
+				hp.left := m.left - 1; hp.pad := 0;
+				VG.IdOf(acc, ringBase + (SHORT(self.key) - ringBase + 1) MOD ringN, nid);
+				ok := VG.Tell(nid, hp)
+			END;
+			ok := VG.Passivate(self)
 		| m: Add DO INC(s.n); INC(s.sum, m.x); INC(s.total, m.x); INC(t(Tmp).hits)
 		| m: Pass DO INC(s.passes); ok := VG.Passivate(self)
 		| m: Peek DO
@@ -229,6 +238,44 @@ MODULE Actor_devVGrainPar;
 		ActorV.StopWorkers
 	END TestProcPassivateUnderRing;
 
+	PROCEDURE TestProcRingChurn*;
+	(* Кольцо с выгрузкой: каждый жетон будит следующее зерно (подъём из хранилища на нити) и выгружает своё (снимок и
+		остановка на нити) — подъёмы и выгрузки идут на нитях разом, без общего замка. Ни один шаг не потерян. *)
+		VAR k, j, tot, tokens, hops: INTEGER; h: HopP; i: Info; id: VG.Id; act0, pas0: LONGINT;
+	BEGIN
+		act0 := acc.activations; pas0 := acc.passivations;
+		base := 0; ringBase := 40000; ringN := 64; tokens := 16; hops := 400;
+		Start(4);
+		FOR j := 0 TO tokens - 1 DO VG.IdOf(acc, ringBase + j * 4, id); h.left := hops; h.pad := 0; UnitAssert.True(VG.Tell(id, h), "жетон") END;
+		Settle;
+		tot := 0;
+		FOR k := 0 TO ringN - 1 DO Look(ringBase + k, i); INC(tot, i.n) END;
+		UnitAssert.EqualInt(tokens * (hops + 1), tot, "жетоны прошли все шаги: письма не потеряны при подъёме и выгрузке");
+		UnitAssert.True(acc.passivations - pas0 > tokens, "выгрузки состоялись");
+		UnitAssert.True(acc.activations - act0 + ringN >= acc.passivations - pas0, "каждая выгрузка, кроме последних, — подъём");
+		ActorV.StopWorkers
+	END TestProcRingChurn;
+
+	PROCEDURE TestProcUnderRingRepeat*;
+	(* Повтор TestProcPassivateUnderRing на новых ключах: гонка редкая. *)
+		VAR it, k, j, r, tot, rounds, bad: INTEGER; h: Hop; i: Info; ok: BOOLEAN; id: VG.Id;
+	BEGIN
+		base := 0; rounds := 1500; bad := 0;
+		Start(4);
+		FOR it := 1 TO 150 DO
+			ringBase := 100000 + it * 30; ringN := 24;
+			FOR j := 0 TO 5 DO VG.IdOf(acc, ringBase + j * 4, id); h.left := rounds; h.pad := 0; UnitAssert.True(VG.Tell(id, h), "жетон") END;
+			FOR r := 1 TO 1500 DO
+				FOR k := 1 TO 3 DO ok := PassK(ringBase + (r * 5 + k * 11) MOD 24) END
+			END;
+			Settle;
+			tot := 0;
+			FOR k := 0 TO 23 DO Look(ringBase + k, i); INC(tot, i.n) END;
+			IF tot # 6 * (rounds + 1) THEN INC(bad) END
+		END;
+		UnitAssert.EqualInt(0, bad, "повторы: ни одного потерянного жетона")
+	END TestProcUnderRingRepeat;
+
 	PROCEDURE TestProcAfterOnWorkers*;
 		VAR k, j, stable: INTEGER; m: Arm; i: Info; t0: LONGINT; ok: BOOLEAN; r: INTEGER;
 	BEGIN
@@ -374,6 +421,23 @@ MODULE Actor_devVGrainPar;
 		IF workers > 0 THEN ActorV.StopWorkers END
 	END BenchRing;
 
+	PROCEDURE BenchRingPass (workers, n, tokens, hops: INTEGER);
+	(* Кольцо с выгрузкой: на каждый шаг — подъём следующего зерна и выгрузка своего, оба на нитях. *)
+		VAR j, r: INTEGER; h: HopP; t0: LONGINT; id: VG.Id;
+	BEGIN
+		ringBase := 60000 + workers * 1000; ringN := n;
+		IF workers > 0 THEN Start(workers) END;
+		t0 := Stress.Now();
+		FOR j := 0 TO tokens - 1 DO
+			VG.IdOf(acc, ringBase + j * n DIV tokens, id); h.left := hops; h.pad := 0;
+			UnitAssert.True(VG.Tell(id, h), "жетон")
+		END;
+		r := ActorV.Drain();
+		IF workers > 0 THEN UnitAssert.True(ActorV.Quiesce(300000), "тишина") END;
+		Say("зёрна-кольцо-выгрузка", workers, tokens * (hops + 1), Stress.Now() - t0);
+		IF workers > 0 THEN ActorV.StopWorkers END
+	END BenchRingPass;
+
 	PROCEDURE TestProcBench*;
 		VAR n: INTEGER;
 	BEGIN
@@ -381,6 +445,8 @@ MODULE Actor_devVGrainPar;
 		n := 1; WHILE n <= 8 DO BenchRing(n, 256, 256, 400); n := n * 2 END;
 		BenchTell(0, 256, 400);
 		n := 1; WHILE n <= 8 DO BenchTell(n, 256, 400); n := n * 2 END;
+		BenchRingPass(0, 256, 256, 400);
+		n := 1; WHILE n <= 8 DO BenchRingPass(n, 256, 256, 400); n := n * 2 END;
 		BenchCycle(0, 2000, 20);
 		n := 1; WHILE n <= 8 DO BenchCycle(n, 2000, 20); n := n * 2 END
 	END TestProcBench;

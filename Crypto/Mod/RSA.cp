@@ -2,7 +2,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 (* Excerpt of Crypt.Mod  jm 23.8.95.*)
 
-	IMPORT B := CryptoAosBigNumbers, U := CryptoUtils, MD5 := CryptoMD5, Ciphers := CryptoCiphers, Base64 := CryptoBase64, Streams := CryptoAosStreams, Clock := CryptoAosClock, AO := CryptoAosCompat, MX := CryptoModExp;
+	IMPORT Cnsa := CryptoCnsa, B := CryptoAosBigNumbers, U := CryptoUtils, MD5 := CryptoMD5, Ciphers := CryptoCiphers, Base64 := CryptoBase64, Streams := CryptoAosStreams, Clock := CryptoAosClock, AO := CryptoAosCompat, MX := CryptoModExp;
 
 	CONST
 		chinese = TRUE;
@@ -107,6 +107,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 
 	BEGIN
+		IF ~Cnsa.RsaBitsOk(SHORT(SELF.modulus.BitSize())) THEN Cnsa.Note("RSA key under 3072 bits") END;
 		ASSERT(SELF.private);
 		B.AssignBin(msg, digest, 0, dlen);
 		RETURN SELF.Private(msg)
@@ -132,6 +133,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 
 	BEGIN
+		IF ~Cnsa.RsaBitsOk(SHORT(SELF.modulus.BitSize())) THEN Cnsa.Note("RSA key under 3072 bits") END;
 		ASSERT(~SELF.private & (dlen >= 16));
 		msg := MX.ModExp(signature, SELF.exponent, SELF.modulus);
 		l := msg.len;

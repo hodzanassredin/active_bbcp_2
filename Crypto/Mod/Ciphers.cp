@@ -5,7 +5,7 @@ MODULE CryptoCiphers;
 	2002.07.22	g.f.
 *)
 
-	IMPORT AO := CryptoAosCompat, Meta;
+	IMPORT AO := CryptoAosCompat, Meta, Cnsa := CryptoCnsa;
 
 	CONST
 		ECB* = 0;
@@ -133,7 +133,8 @@ MODULE CryptoCiphers;
 		IF modname # "" THEN
 			GETPROCEDURE(modname, "NewCipher", factory);
 			IF (factory # NIL) THEN
-				cipher := factory()
+				cipher := factory();
+				IF (cipher # NIL) & (modname # "CryptoAES") THEN Cnsa.Note(modname) END
 			END
 		ELSE
 			NEW(cipher)
