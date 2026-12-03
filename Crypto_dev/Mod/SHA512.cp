@@ -4,7 +4,7 @@ MODULE Crypto_devSHA512;
 	Проверяются пустое сообщение, короткий и длинный вход, а также
 	совпадение результата при одном и нескольких вызовах Update. *)
 
-	IMPORT CryptoHashes, CryptoUtils, UnitAssert;
+	IMPORT CryptoHashes, CryptoUtils, Sse := CryptoSha512Sse, UnitAssert;
 
 	PROCEDURE StrLen (IN s: ARRAY OF SHORTCHAR): INTEGER;
 		VAR i: INTEGER;
@@ -97,6 +97,28 @@ MODULE Crypto_devSHA512;
 		split.GetHash(b, 0);
 		UnitAssert.True(Equal(a, b, 48), "SHA-384 one Update equals three Updates")
 	END TestUpdateSplit;
+
+	(* Путь на SSE2 (кодовая вставка) и программный путь дают один хеш на длинных входах. *)
+	PROCEDURE TestSseAgainstPascal*;
+		VAR h: CryptoHashes.Hash; a, b: ARRAY 64 OF SHORTCHAR;
+			data: ARRAY 1100 OF SHORTCHAR; i, n, k: INTEGER; was: BOOLEAN;
+			name: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		was := Sse.Enabled;
+		FOR i := 0 TO 1099 DO data[i] := SHORT(CHR((i * 7 + i DIV 3) MOD 256)) END;
+		FOR k := 0 TO 1 DO
+			IF k = 0 THEN name := "CryptoSHA512" ELSE name := "CryptoSHA384" END;
+			FOR n := 0 TO 5 DO
+				h := CryptoHashes.NewHash(name);
+				Sse.Enabled := TRUE;
+				h.Initialize; h.Update(data, 0, 1 + n * 211); h.GetHash(a, 0);
+				Sse.Enabled := FALSE;
+				h.Initialize; h.Update(data, 0, 1 + n * 211); h.GetHash(b, 0);
+				UnitAssert.True(Equal(a, b, h.size), "SSE2 and Pascal SHA-2 hashes agree")
+			END
+		END;
+		Sse.Enabled := was
+	END TestSseAgainstPascal;
 
 	PROCEDURE TestSize*;
 		VAR h: CryptoHashes.Hash;

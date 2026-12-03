@@ -7,7 +7,7 @@ MODULE Crypto_devTlsMem;
 
 	TYPE Sessions = POINTER TO ARRAY OF CryptoTLSPush.Session;
 
-	VAR sctx, cctx: CryptoTLS.Context; srvs, clis: Sessions; n: INTEGER;
+	VAR sctx, cctx: CryptoTLS.Context; srvs, clis: Sessions; n: INTEGER; base: LONGINT;
 
 	PROCEDURE Env (IN n: ARRAY OF SHORTCHAR; OUT v: ARRAY OF CHAR);
 		VAR nm: ARRAY 32 OF SHORTCHAR; e: Libc.PtrSTR; i: INTEGER;
@@ -31,7 +31,12 @@ MODULE Crypto_devTlsMem;
 	END Pump;
 
 	PROCEDURE Done (IN what: ARRAY OF CHAR);
-	BEGIN Console.WriteStr("OK "); Console.WriteStr(what); Console.WriteLn
+		VAR st: ARRAY 24 OF CHAR;
+	BEGIN
+		IF what = "setup" THEN base := Kernel.Used() END;
+		Strings.IntToString(SHORT((Kernel.Used() - base) DIV n), st);
+		Console.WriteStr("куча на сессию, байт: "); Console.WriteStr(st); Console.WriteLn;
+		Console.WriteStr("OK "); Console.WriteStr(what); Console.WriteLn
 	END Done;
 
 	PROCEDURE Setup*;
@@ -77,6 +82,20 @@ MODULE Crypto_devTlsMem;
 		Strings.IntToString(SHORT(t0 * 1000 DIV n), st); Console.WriteStr("мкс на рукопожатие (клиент и сервер): "); Console.WriteStr(st); Console.WriteLn;
 		Kernel.Collect; Kernel.Collect; Kernel.Collect; Done("handshakes")
 	END Handshakes;
+
+	PROCEDURE HandshakesDrop*;
+		VAR i, k: INTEGER; ok: BOOLEAN; c: CryptoTLSPush.Session;
+	BEGIN
+		FOR i := 0 TO n - 1 DO
+			c := CryptoTLSPush.NewClient(cctx, "localhost");
+			k := 0;
+			WHILE ~(srvs[i].Established() & c.Established() & (srvs[i].Pending() = 0) & (c.Pending() = 0)) & (k < 50) DO
+				ok := Pump(c, srvs[i]); ok := Pump(srvs[i], c); INC(k)
+			END
+		END;
+		c := NIL;
+		Kernel.Collect; Kernel.Collect; Kernel.Collect; Done("handshakesdrop")
+	END HandshakesDrop;
 
 	PROCEDURE DropClients*;
 	BEGIN
