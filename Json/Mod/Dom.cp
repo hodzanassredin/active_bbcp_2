@@ -71,7 +71,7 @@ BEGIN
     RETURN n
 END NewNode;
 
-PROCEDURE CopyString(base, start, len: INTEGER; OUT dst: JsonBase.pchar; OUT dlen: INTEGER);
+PROCEDURE CopyString(base: SYSTEM.ADDRESS; start, len: INTEGER; OUT dst: JsonBase.pchar; OUT dlen: INTEGER);
 BEGIN
     IF len <= 0 THEN dst := NIL; dlen := 0; RETURN END;
     IF (curBuf = NIL) OR (curFree + len + 1 > curCap) THEN err := -2; dst := NIL; dlen := 0; RETURN END;
@@ -89,13 +89,13 @@ BEGIN
     parent.lastChild := child
 END AddChild;
 
-PROCEDURE Peek(base, pos, len: INTEGER): SHORTCHAR;
+PROCEDURE Peek(base: SYSTEM.ADDRESS; pos, len: INTEGER): SHORTCHAR;
 VAR ch: SHORTCHAR;
 BEGIN
     IF pos < len THEN SYSTEM.GET(base + pos, ch); RETURN ch ELSE RETURN 0X END
 END Peek;
 
-PROCEDURE SkipWs(base: INTEGER; VAR pos, len: INTEGER);
+PROCEDURE SkipWs(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER);
 VAR ch: SHORTCHAR;
 BEGIN
     LOOP
@@ -167,7 +167,7 @@ BEGIN
 	slen := j
 END DecodeEscapes;
 
-PROCEDURE ParseStringRaw(base: INTEGER; VAR pos, len: INTEGER; OUT s: JsonBase.pchar; OUT slen: INTEGER);
+PROCEDURE ParseStringRaw(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER; OUT s: JsonBase.pchar; OUT slen: INTEGER);
 VAR start: INTEGER; ch: SHORTCHAR;
 BEGIN
     s := NIL; slen := 0;
@@ -186,7 +186,7 @@ BEGIN
     IF pos < len THEN INC(pos) END
 END ParseStringRaw;
 
-PROCEDURE ParseString(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseString(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node;
 BEGIN
     n := NewNode(); n.typ := str;
@@ -194,7 +194,7 @@ BEGIN
     RETURN n
 END ParseString;
 
-PROCEDURE ParseNumber(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseNumber(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node; start, slen, i, res: INTEGER; ch: SHORTCHAR; isInt: BOOLEAN; neg: BOOLEAN; s2: ARRAY 64 OF CHAR;
 BEGIN
     n := NewNode(); n.typ := num;
@@ -236,7 +236,7 @@ BEGIN
     RETURN n
 END ParseNumber;
 
-PROCEDURE ParseBool(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseBool(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node;
 BEGIN
     n := NewNode(); n.typ := bool;
@@ -247,7 +247,7 @@ BEGIN
     RETURN n
 END ParseBool;
 
-PROCEDURE ParseNull(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseNull(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node;
 BEGIN
     n := NewNode(); n.typ := null;
@@ -257,10 +257,10 @@ BEGIN
     RETURN n
 END ParseNull;
 
-PROCEDURE^ ParseObject(base: INTEGER; VAR pos, len: INTEGER): Node;
-PROCEDURE^ ParseArray(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE^ ParseObject(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
+PROCEDURE^ ParseArray(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 
-PROCEDURE ParseValue(base: INTEGER; VAR pos, len: INTEGER; parent: Node; key: JsonBase.pchar; keyLen: INTEGER): Node;
+PROCEDURE ParseValue(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER; parent: Node; key: JsonBase.pchar; keyLen: INTEGER): Node;
 VAR n: Node; ch: SHORTCHAR;
 BEGIN
     SkipWs(base, pos, len);
@@ -281,7 +281,7 @@ BEGIN
     RETURN n
 END ParseValue;
 
-PROCEDURE ParseObject(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseObject(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node; key: JsonBase.pchar; keyLen: INTEGER;
 BEGIN
     n := NewNode(); n.typ := obj;
@@ -305,7 +305,7 @@ BEGIN
     END
 END ParseObject;
 
-PROCEDURE ParseArray(base: INTEGER; VAR pos, len: INTEGER): Node;
+PROCEDURE ParseArray(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node;
 BEGIN
     n := NewNode(); n.typ := arr;
@@ -323,7 +323,7 @@ BEGIN
     END
 END ParseArray;
 
-PROCEDURE Parse*(base: INTEGER; len: INTEGER; OUT root: Node): INTEGER;
+PROCEDURE Parse*(base: SYSTEM.ADDRESS; len: INTEGER; OUT root: Node): INTEGER;
 VAR pos, cap: INTEGER;
 BEGIN
     Init; root := NIL;
@@ -365,7 +365,7 @@ BEGIN
     END
 END Recycle;
 
-PROCEDURE ParseInto* (d: Doc; base: INTEGER; len: INTEGER; OUT root: Node): INTEGER;
+PROCEDURE ParseInto* (d: Doc; base: SYSTEM.ADDRESS; len: INTEGER; OUT root: Node): INTEGER;
 VAR pos, need: INTEGER;
 BEGIN
     root := NIL;
@@ -403,7 +403,7 @@ BEGIN
         IF n.keyLen = k THEN
             match := TRUE;
             FOR i := 0 TO k - 1 DO
-                SYSTEM.GET(SYSTEM.VAL(INTEGER, n.key) + i, nch);
+                SYSTEM.GET(SYSTEM.VAL(SYSTEM.ADDRESS, n.key) + i, nch);
                 IF nch # name[i] THEN match := FALSE END
             END;
             IF match THEN RETURN n END
@@ -446,10 +446,10 @@ BEGIN
     IF (src = NIL) OR (slen <= 0) THEN dst[0] := 0X; ok := TRUE; RETURN END;
     i := 0; j := 0;
     WHILE (i < slen) & (j < LEN(dst) - 1) DO
-        SYSTEM.GET(SYSTEM.VAL(INTEGER, src) + i, ch); INC(i);
+        SYSTEM.GET(SYSTEM.VAL(SYSTEM.ADDRESS, src) + i, ch); INC(i);
         IF ch = '\' THEN
             IF i >= slen THEN RETURN END;
-            SYSTEM.GET(SYSTEM.VAL(INTEGER, src) + i, esc); INC(i);
+            SYSTEM.GET(SYSTEM.VAL(SYSTEM.ADDRESS, src) + i, esc); INC(i);
             IF esc = '"' THEN dst[j] := LONG('"')
             ELSIF esc = '\' THEN dst[j] := LONG('\')
             ELSIF esc = '/' THEN dst[j] := LONG('/')

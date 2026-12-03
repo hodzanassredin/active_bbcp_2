@@ -11,7 +11,7 @@ MODULE JsonWrite;
 
 **)
 
-IMPORT Files, Strings;
+IMPORT SYSTEM, Files, Strings;
 
 CONST
 	maxDepth = 64;
@@ -31,12 +31,13 @@ TYPE
 		cap: INTEGER;
 		top: INTEGER;
 		ctx: ARRAY maxDepth OF Context;
-		rootWritten: BOOLEAN
+		rootWritten: BOOLEAN;
+		compact*: BOOLEAN	(* TRUE: separators "," and ":" without spaces; default FALSE keeps the original ", " ": " *)
 	END;
 
 PROCEDURE New* (OUT w: Writer);
 BEGIN
-	NEW(w); w.len := 0; w.cap := 1024; w.top := -1; w.rootWritten := FALSE;
+	NEW(w); w.len := 0; w.cap := 1024; w.top := -1; w.rootWritten := FALSE; w.compact := FALSE;
 	NEW(w.buf, w.cap)
 END New;
 
@@ -52,7 +53,7 @@ BEGIN
 		ncap := w.cap * 2;
 		WHILE ncap < w.len + add DO ncap := ncap * 2 END;
 		NEW(nbuf, ncap);
-		FOR i := 0 TO w.len - 1 DO nbuf[i] := w.buf[i] END;
+		IF w.len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(w.buf[0]), SYSTEM.ADR(nbuf[0]), w.len) END;
 		w.buf := nbuf; w.cap := ncap
 	END
 END Ensure;
@@ -68,52 +69,73 @@ BEGIN
 END Char;
 
 PROCEDURE Chars (w: Writer; IN s: ARRAY OF CHAR);
-	VAR i: INTEGER;
+	VAR i, n: INTEGER;
 BEGIN
-	i := 0;
-	WHILE (i < LEN(s)) & (s[i] # 0X) DO w.Char(s[i]); INC(i) END
+	n := 0; WHILE (n < LEN(s)) & (s[n] # 0X) DO INC(n) END;
+	Ensure(w, n);
+	FOR i := 0 TO n - 1 DO w.buf[w.len + i] := SHORT(s[i]) END;
+	INC(w.len, n)
 END Chars;
 
-PROCEDURE Hex2 (w: Writer; x: INTEGER);
-	PROCEDURE Digit (d: INTEGER);
-	BEGIN
-		IF d < 10 THEN w.Char(CHR(d + ORD("0"))) ELSE w.Char(CHR(d - 10 + ORD("A"))) END
-	END Digit;
+PROCEDURE Sep (w: Writer);
 BEGIN
-	w.Char(backslash); w.Char("u"); w.Char("0"); w.Char("0"); Digit(x DIV 16); Digit(x MOD 16)
-END Hex2;
+	IF w.compact THEN SChar(w, ",") ELSE Ensure(w, 2); w.buf[w.len] := ","; w.buf[w.len + 1] := " "; INC(w.len, 2) END
+END Sep;
 
-PROCEDURE Hex4 (w: Writer; x: INTEGER);
-	PROCEDURE Digit (d: INTEGER);
-	BEGIN
-		IF d < 10 THEN w.Char(CHR(d + ORD("0"))) ELSE w.Char(CHR(d - 10 + ORD("A"))) END
-	END Digit;
+PROCEDURE Colon (w: Writer);
 BEGIN
-	w.Char(backslash); w.Char("u");
-	Digit(x DIV 1000H MOD 16); Digit(x DIV 100H MOD 16); Digit(x DIV 16 MOD 16); Digit(x MOD 16)
+	IF w.compact THEN SChar(w, ":") ELSE Ensure(w, 2); w.buf[w.len] := ":"; w.buf[w.len + 1] := " "; INC(w.len, 2) END
+END Colon;
+
+PROCEDURE HexDigit (d: INTEGER): SHORTCHAR;
+BEGIN
+	IF d < 10 THEN RETURN SHORT(CHR(d + ORD("0"))) ELSE RETURN SHORT(CHR(d - 10 + ORD("A"))) END
+END HexDigit;
+
+(* \uXXXX at buf[len..] (room already ensured) *)
+PROCEDURE Hex4 (w: Writer; x: INTEGER);
+BEGIN
+	w.buf[w.len] := "\"; w.buf[w.len + 1] := "u";
+	w.buf[w.len + 2] := HexDigit(x DIV 1000H MOD 16); w.buf[w.len + 3] := HexDigit(x DIV 100H MOD 16);
+	w.buf[w.len + 4] := HexDigit(x DIV 16 MOD 16); w.buf[w.len + 5] := HexDigit(x MOD 16);
+	INC(w.len, 6)
 END Hex4;
 
-PROCEDURE Quoted (w: Writer; IN s: ARRAY OF CHAR);
-	VAR i, c: INTEGER; ch: CHAR;
+(* escape one code unit; room for 6 bytes already ensured *)
+PROCEDURE Esc (w: Writer; c: INTEGER);
+	VAR t: SHORTCHAR;
 BEGIN
-	w.Char(quote); i := 0;
-	WHILE (i < LEN(s)) & (s[i] # 0X) DO
-		ch := s[i];
-		IF ch = quote THEN w.Char(backslash); w.Char(quote)
-		ELSIF ch = backslash THEN w.Char(backslash); w.Char(backslash)
-		ELSIF ch = 8X THEN w.Char(backslash); w.Char("b")
-		ELSIF ch = 9X THEN w.Char(backslash); w.Char("t")
-		ELSIF ch = 0AX THEN w.Char(backslash); w.Char("n")
-		ELSIF ch = 0CX THEN w.Char(backslash); w.Char("f")
-		ELSIF ch = 0DX THEN w.Char(backslash); w.Char("r")
-		ELSIF ch < " " THEN c := ORD(ch); Hex2(w, c)
-		ELSIF ch > 07FX THEN Hex4(w, ORD(ch)) (* non-ASCII: \uXXXX, keeps JSON ASCII-safe *)
-		ELSE w.Char(ch)
-		END;
-		INC(i)
-	END;
-	w.Char(quote)
+	IF (c >= 32) & (c < 128) & (c # 34) & (c # 92) THEN w.buf[w.len] := SHORT(CHR(c)); INC(w.len)
+	ELSE
+		t := 0X;
+		IF c = 34 THEN t := '"' ELSIF c = 92 THEN t := "\" ELSIF c = 8 THEN t := "b" ELSIF c = 9 THEN t := "t"
+		ELSIF c = 10 THEN t := "n" ELSIF c = 12 THEN t := "f" ELSIF c = 13 THEN t := "r" END;
+		IF t # 0X THEN w.buf[w.len] := "\"; w.buf[w.len + 1] := t; INC(w.len, 2)
+		ELSE Hex4(w, c)	(* control chars and non-ASCII: \uXXXX, keeps JSON ASCII-safe *)
+		END
+	END
+END Esc;
+
+PROCEDURE Quoted (w: Writer; IN s: ARRAY OF CHAR);
+	VAR i, n: INTEGER;
+BEGIN
+	n := 0; WHILE (n < LEN(s)) & (s[n] # 0X) DO INC(n) END;
+	Ensure(w, 6 * n + 2);
+	w.buf[w.len] := '"'; INC(w.len);
+	FOR i := 0 TO n - 1 DO Esc(w, ORD(s[i])) END;
+	w.buf[w.len] := '"'; INC(w.len)
 END Quoted;
+
+(* the same for a byte string (ASCII or Latin-1 bytes) without widening *)
+PROCEDURE QuotedS (w: Writer; IN s: ARRAY OF SHORTCHAR);
+	VAR i, n: INTEGER;
+BEGIN
+	n := 0; WHILE (n < LEN(s)) & (s[n] # 0X) DO INC(n) END;
+	Ensure(w, 6 * n + 2);
+	w.buf[w.len] := '"'; INC(w.len);
+	FOR i := 0 TO n - 1 DO Esc(w, ORD(s[i])) END;
+	w.buf[w.len] := '"'; INC(w.len)
+END QuotedS;
 
 PROCEDURE BeforeValue (w: Writer);
 BEGIN
@@ -121,7 +143,7 @@ BEGIN
 		IF w.ctx[w.top].obj THEN
 			ASSERT(w.ctx[w.top].expectVal, 20); w.ctx[w.top].expectVal := FALSE
 		ELSE
-			IF w.ctx[w.top].n > 0 THEN Chars(w, ", ") END;
+			IF w.ctx[w.top].n > 0 THEN Sep(w) END;
 			INC(w.ctx[w.top].n)
 		END
 	ELSE
@@ -132,7 +154,7 @@ END BeforeValue;
 PROCEDURE (w: Writer) Key* (IN name: ARRAY OF CHAR), NEW;
 BEGIN
 	ASSERT((w.top >= 0) & w.ctx[w.top].obj & ~w.ctx[w.top].expectVal, 20);
-	IF w.ctx[w.top].n > 0 THEN Chars(w, ", ") END;
+	IF w.ctx[w.top].n > 0 THEN Sep(w) END;
 	Quoted(w, name); Chars(w, ": ");
 	INC(w.ctx[w.top].n); w.ctx[w.top].expectVal := TRUE
 END Key;
@@ -168,15 +190,40 @@ BEGIN
 	BeforeValue(w); Quoted(w, s)
 END String;
 
+PROCEDURE (w: Writer) KeyS* (IN name: ARRAY OF SHORTCHAR), NEW;
+BEGIN
+	ASSERT((w.top >= 0) & w.ctx[w.top].obj & ~w.ctx[w.top].expectVal, 20);
+	IF w.ctx[w.top].n > 0 THEN Sep(w) END;
+	QuotedS(w, name); Colon(w);
+	INC(w.ctx[w.top].n); w.ctx[w.top].expectVal := TRUE
+END KeyS;
+
+PROCEDURE (w: Writer) StringS* (IN s: ARRAY OF SHORTCHAR), NEW;
+BEGIN
+	BeforeValue(w); QuotedS(w, s)
+END StringS;
+
 PROCEDURE (w: Writer) Number* (IN s: ARRAY OF CHAR), NEW;
 BEGIN
 	BeforeValue(w); Chars(w, s)
 END Number;
 
-PROCEDURE (w: Writer) Int* (x: INTEGER), NEW;
-	VAR s: ARRAY 32 OF CHAR;
+PROCEDURE (w: Writer) Long* (x: LONGINT), NEW;
+	VAR t: ARRAY 24 OF SHORTCHAR; n, i: INTEGER; neg: BOOLEAN;
 BEGIN
-	Strings.IntToString(x, s); w.Number(s)
+	IF x = MIN(LONGINT) THEN w.Number("-9223372036854775808"); RETURN END;
+	BeforeValue(w);
+	neg := x < 0; IF neg THEN x := -x END;
+	n := 0;
+	REPEAT t[n] := SHORT(CHR(ORD("0") + SHORT(x MOD 10))); x := x DIV 10; INC(n) UNTIL x = 0;
+	Ensure(w, n + 1);
+	IF neg THEN w.buf[w.len] := "-"; INC(w.len) END;
+	FOR i := n - 1 TO 0 BY -1 DO w.buf[w.len] := t[i]; INC(w.len) END
+END Long;
+
+PROCEDURE (w: Writer) Int* (x: INTEGER), NEW;
+BEGIN
+	w.Long(x)
 END Int;
 
 PROCEDURE (w: Writer) Real* (x: REAL), NEW;
