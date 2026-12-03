@@ -44,11 +44,11 @@ MODULE Dev_devProfLin;
 
 	PROCEDURE Hot (ms: INTEGER);
 		(* ms миллисекунд процессорного времени в арифметике; часы — раз в 200000 шагов, чтобы выборки не падали в libc *)
-		VAR t0, x: LONGINT; i: INTEGER;
+		VAR t0: LONGINT; x, i: INTEGER;
 	BEGIN
 		t0 := CpuMs(); x := 1;
 		WHILE CpuMs() - t0 < ms DO
-			FOR i := 1 TO 200000 DO x := x * 3 + i END
+			FOR i := 1 TO 200000 DO x := x DIV 2 + i END	(* без переполнения: на i386 оно трапает *)
 		END;
 		sink := x
 	END Hot;
