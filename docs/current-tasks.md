@@ -661,7 +661,7 @@
 
 ## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
 
-- 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0082. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
+- 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
 - Готово и проверено под wine (`tools/test-win64.sh --kernel active --rebuild`, 15 из 15): нити ОС и многонитевая куча (`Kernel.WinThreads`, остановка `SuspendThread`/`GetThreadContext`, `ThreadReg` по TEB; тест `System_devWinThreadHeap`);
   `ActorV` через `ActorVOs` (память, нити, замок, откат после трапа — векторный обработчик + `RtlCaptureContext`; `Actor_devV/VSup/VGrain/VPar`); журнал `ActorVJournal` через `ActorVOs` (файлы, `FlushFileBuffers`, rename со сквозной записью; `Actor_devVJournal`);
   `CryptoOsRandom` (`BCryptGenRandom`; тест `Crypto_devOsRandom`; под wine куски по 64 КБ не заполняют буфер — делегат берёт 4 КБ).

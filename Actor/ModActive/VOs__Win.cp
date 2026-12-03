@@ -1,5 +1,5 @@
 MODULE ActorVOs__Win;
-(** Windows-делегат ActorVOs (ADR 0082): VirtualAlloc, CreateThread, CRITICAL_SECTION и CONDITION_VARIABLE,
+(** Windows-делегат ActorVOs (ADR 0085): VirtualAlloc, CreateThread, CRITICAL_SECTION и CONDITION_VARIABLE,
 	откат после трапа нити — RtlCaptureContext в Guard и подмена контекста в векторном обработчике исключений
 	(тот же приём, что WinKernel.WkRun/Catch; прыжка из самого обработчика нет). *)
 
