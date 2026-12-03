@@ -2,7 +2,7 @@ MODULE Web_devBench;
 (** Сервер для сравнения по методике TechEmpower: /plaintext и /json.
 	Порт — WEB_PORT (по умолчанию 18080). Запуск: tools/web-bench/techempower.sh. *)
 
-	IMPORT S := SYSTEM, WebServer, JsonWrite, Libc := LinLibc, Console, Strings;
+	IMPORT S := SYSTEM, WebServer, WebTls, CryptoTLS, JsonWrite, Libc := LinLibc, Console, Strings;
 
 	TYPE
 		Bytes = POINTER TO ARRAY OF BYTE;
@@ -37,8 +37,18 @@ MODULE Web_devBench;
 		c.Reply(200, "application/json", bb^, n)
 	END Serve;
 
+	PROCEDURE Env (IN n: ARRAY OF SHORTCHAR; OUT v: ARRAY OF CHAR);
+		VAR nm: ARRAY 32 OF SHORTCHAR; e: Libc.PtrSTR; i: INTEGER;
+	BEGIN
+		nm := n$; v[0] := 0X;
+		e := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(nm)));
+		IF e # NIL THEN
+			i := 0; WHILE (i < LEN(v) - 1) & (e[i] # 0X) DO v[i] := e[i]; INC(i) END; v[i] := 0X
+		END
+	END Env;
+
 	PROCEDURE Serve*;
-		VAR p: Plain; j: Json; port: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER; name: ARRAY 16 OF SHORTCHAR;
+		VAR p: Plain; cert, key: ARRAY 256 OF CHAR; ctx: CryptoTLS.Context; ok: BOOLEAN; j: Json; port: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER; name: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		Fill("Hello, World!", plain, plainLen);
 		message := "Hello, World!";
@@ -48,6 +58,13 @@ MODULE Web_devBench;
 		srv.Handle("/plaintext", WebServer.allMethods, TRUE, p);
 		srv.Handle("/json", WebServer.allMethods, TRUE, j);
 		srv.SetLimits(100000, 8192, 16384, 1048576);
+		Env("WEB_TLS_CERT", cert); Env("WEB_TLS_KEY", key);
+		IF cert[0] # 0X THEN	(* HTTPS: тот же набор путей поверх TLS *)
+			ctx := CryptoTLS.NewContext();
+			ok := ctx.LoadCertificateFile(cert);
+			IF ~ctx.LoadPrivateKeyFile(key) THEN ok := ctx.LoadEcPrivateKeyFile(key) END;
+			srv.SetWrap(WebTls.NewWrapper(ctx))
+		END;
 		name := "WEB_PORT";
 		port := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
 		addr := "18080";

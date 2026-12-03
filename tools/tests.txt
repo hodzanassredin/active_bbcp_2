@@ -203,7 +203,9 @@ Web_devWs||180|WebWs CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosC
 Web_devJson||180|WebJson JsonWrite||active
 Web_devJsonPkg||180|JsonBase JsonNative JsonWrite||active
 Web_devWsServer|proc|300|WebHttp WebServer WebWs WebWsServer CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
-Web_devWsClient|proc|300|WebHttp WebServer WebWs WebWsServer WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devWsClient|proc|300|WebHttp WebServer WebWs WebWsServer CryptoAosCommStreams CryptoTLS CryptoTLSPush WebTls WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+# wss:// и HTTPS: WebTls (TLS-автомат) на сервере и в клиенте, проверка сертификата.
+Web_devWsTls|proc|300|WebHttp WebServer WebWs WebWsServer CryptoAosCommStreams CryptoTLS CryptoTLSPush WebTls WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 Web_devWsActor|proc|300|WebHttp WebServer WebWs WebWsServer WebWsActor ActorCore ActorSup ActorRun CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth

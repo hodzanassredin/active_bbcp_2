@@ -51,6 +51,8 @@ MODULE WebServer;
 		(** Сессия соединения после BeginStream или Upgrade: данные от клиента и закрытие. *)
 		Session* = POINTER TO ABSTRACT RECORD END;
 
+		StreamWrap* = POINTER TO ABSTRACT RECORD END;	(* оборачивает принятый сокет (TLS): точка расширения *)
+
 		(** Источник тела: сервер берёт куски по мере того, как сокет принимает. *)
 		Source* = POINTER TO ABSTRACT RECORD END;
 
@@ -105,6 +107,7 @@ MODULE WebServer;
 		Server* = POINTER TO RECORD
 			l: CommStreams.Listener;
 			lw: LWaiter;
+			wrap: StreamWrap;
 			lfd: INTEGER;
 			conns-: INTEGER;
 			maxConns, maxLine, maxHeader, maxBody: INTEGER;
@@ -746,6 +749,8 @@ MODULE WebServer;
 		res := Net.setsockopt(fd, Net.IPPROTO_TCP, S.VAL(Net.intFlags, 1), S.ADR(one), 4)	(* TCP_NODELAY = 1 *)
 	END SetNoDelay;
 
+	PROCEDURE (w: StreamWrap) Wrap* (s: CommStreams.Stream): CommStreams.Stream, NEW, ABSTRACT;
+
 	PROCEDURE (w: LWaiter) Ready* (events: SET);
 		VAR s: CommStreams.Stream; c: Conn; i: INTEGER; srv: Server;
 	BEGIN
@@ -761,6 +766,7 @@ MODULE WebServer;
 				INC(srv.rejected); s.Close
 			ELSE
 				INC(srv.accepted); INC(srv.conns);
+				IF srv.wrap # NIL THEN s := srv.wrap.Wrap(s) END;
 				NEW(c); c.srv := srv; c.s := s; c.fd := s.Handle(); c.state := sIdle;
 				SetNoDelay(c.fd);
 				srv.Touch(c, lstIdle);
@@ -832,6 +838,12 @@ MODULE WebServer;
 		(** Журнал запросов: строка «адрес путь» на каждый обслуженный запрос. *)
 	BEGIN srv.log := log
 	END SetLog;
+
+	PROCEDURE (srv: Server) SetWrap* (w: StreamWrap), NEW;
+		(** Принятые соединения оборачиваются w.Wrap (HTTPS: WebTls). До Listen. *)
+	BEGIN
+		srv.wrap := w
+	END SetWrap;
 
 	PROCEDURE (srv: Server) Listen* (IN addr: ARRAY OF CHAR): BOOLEAN, NEW;
 		VAR res: INTEGER; ta: TickAction;
