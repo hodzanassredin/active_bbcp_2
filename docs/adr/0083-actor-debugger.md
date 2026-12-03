@@ -1,6 +1,6 @@
 # 0083. Отладчик акторов `ActorVDebug` и отладка BlackBox через gdb
 
-Статус: предложено — интерфейс новых модулей `ActorVDebug` и `ActorVDebugView` ждёт одобрения владельца; реализация и проверки сделаны.
+Статус: принято — интерфейс одобрен владельцем 03.12.2026; реализация и проверки сделаны.
 Дата: 03.12.2026. Ветка `adbg` от `main-obx`. Поручение владельца 03.12.2026, пункты (а) и (в).
 
 ## Задача
@@ -40,7 +40,7 @@
 **Отладка под gdb.** `DevModMap.Print` (карта модулей) и `tools/gdb/bb.py` (команды `bb-load`, `bb-modules`,
 `bb-where`, `bb-bt`, `bb-threads`, `bb-trapno`): скрипт читает из памяти процесса `Kernel.modList` и ссылки модулей
 (порт `Kernel.GetRefProc` и `SourcePos`), поэтому работает и на живом процессе, и на core. Документ — `docs/debugging-gdb.md`,
-проверка — `tools/gdb-probe.sh` (проба `Actor_devGdbProbe`).
+проверка — `tools/gdb-probe.sh` и `--world 32` (amd64 и i386) (проба `Actor_devGdbProbe`).
 
 ## Почему так
 
@@ -53,14 +53,15 @@
 
 ## Что не сделано, ограничения
 
-- Трап на рабочей нити: общие `Kernel.pc/fp` дают стек неполной глубины; трасса событий и `Traps` его показывают,
-  как есть.
+- Трап на рабочей нити (решено 03.12.2026, пункт 3 поручения): место трапа — на нить. `LinKernel.WorkerTrap` получил
+  параметры sp и fp; `ActorVOs.TrapProc` стала `PROCEDURE (pc, sp, fp)` (Windows берёт их из CONTEXT исключения);
+  `ActorV.SetPlaceHook` зовёт крючок на нити до отката, `ActorVDebug` копирует стек по цепочке кадров в буфер
+  этой нити. Kernel.pc/fp главной нити для рабочей больше не используются.
 - Длина ящика в режиме нитей не считает непринятые письма (флаг `iPending`): число «ящик» — нижняя оценка.
 - «Переход к стеку» — след кадров со ссылками в исходник; окно `DevDebug` с переменными не открывается из крючка.
 - `ActorDense` оставлен опытным; для него отладчика нет.
-- `bb.py` читает только amd64; на i386 — отчёт о трапе.
 
 ## Проверки
 
-Тесты `Actor_devVDebug` (17, `tools/tests.txt`, `tools/test32.sh`), GUI-сценарий `Actor_devVDebugGui`
-(`tools/test-gui.sh Actor_devVDebugGui`), порчи `tools/vdebug-mut.sh` (11 из 11 красные), `tools/gdb-probe.sh`.
+Тесты `Actor_devVDebug` (18, включая стек трапа на рабочей нити; `tools/tests.txt`, `tools/test32.sh`), GUI-сценарий `Actor_devVDebugGui`
+(`tools/test-gui.sh Actor_devVDebugGui`), порчи `tools/vdebug-mut.sh` (12 из 12 красные; порча 11 — разбор трапа нити по месту главной), `tools/gdb-probe.sh`.

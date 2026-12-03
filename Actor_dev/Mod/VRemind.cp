@@ -7,7 +7,7 @@ MODULE Actor_devVRemind;
 	Actor_devVNet): провод-ловушка запоминает кадры, узел «становится»
 	другим и отдаёт их Deliver. Убийство процесса — tools/vremind-crash.sh. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Libc := LinLibc,
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs,
 		ActorV, VG := ActorVGrain, VR := ActorVRemind, VN := ActorVNet, UnitAssert;
 
 	CONST maxCap = 64; maxKey = 4096; t0 = 1000000000000;
@@ -68,15 +68,11 @@ MODULE Actor_devVRemind;
 	(* --- помощники ------------------------------------------------------------------ *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Num (IN s: ARRAY OF CHAR; x: LONGINT);

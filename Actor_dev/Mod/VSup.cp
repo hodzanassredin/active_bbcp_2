@@ -5,7 +5,7 @@ MODULE Actor_devVSup;
 	VSUP_MUT=n включает порчу ActorV.mutations n (проверка, что тесты её
 	видят). SYSTEM — только чтобы читать переменную среды. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Libc := LinLibc, ActorV, UnitAssert;
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs, ActorV, UnitAssert;
 
 	CONST
 		opBoom = 1; opHold = 2; opRelease = 3; opAsk = 4;
@@ -155,15 +155,11 @@ MODULE Actor_devVSup;
 	END PosOf;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Setup*;

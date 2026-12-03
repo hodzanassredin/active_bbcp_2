@@ -6,7 +6,7 @@ MODULE Actor_devVJournal;
 	и читать переменные среды VGRAIN_MUT (порча ActorVGrain.mutations) и
 	VJ_MUT (порча ActorVJournal.mutations). Файлы — в каталоге запуска. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Libc := LinLibc,
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs,
 		ActorJournal, ActorV, VG := ActorVGrain, VJ := ActorVJournal, UnitAssert;
 
 	CONST
@@ -96,27 +96,21 @@ MODULE Actor_devVJournal;
 	END Crash;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Spoil (IN path: ARRAY OF CHAR; back: INTEGER; x: BYTE);
-	(* байт за back байт до конца файла path := x *)
-		VAR u: ARRAY 256 OF SHORTCHAR; fd, r: INTEGER; len, w: LONGINT; b: ARRAY 1 OF BYTE;
+	(* Портит один байт на back байт от конца файла. *)
+		VAR fd: INTEGER; len: LONGINT; b: ARRAY 1 OF BYTE;
 	BEGIN
-		u := SHORT(path$);
-		fd := Libc.open(u, Libc.O_RDWR, {}); UnitAssert.True(fd >= 0, "файл открыт");
-		len := Libc.lseek64(fd, 0, Libc.SEEK_END);
-		w := Libc.lseek64(fd, len - back, Libc.SEEK_SET);
-		b[0] := x; r := SYSTEM.VAL(INTEGER, Libc.write(fd, SYSTEM.ADR(b[0]), 1));
-		r := Libc.close(fd)
+		fd := Os.hook.FOpen(path, FALSE); UnitAssert.True(fd >= 0, "файл открыт");
+		len := Os.hook.FLength(fd);
+		b[0] := x; UnitAssert.True(Os.hook.FWriteAt(fd, len - back, SYSTEM.ADR(b[0]), 1), "байт записан");
+		Os.hook.FClose(fd)
 	END Spoil;
 
 	PROCEDURE Setup*;
