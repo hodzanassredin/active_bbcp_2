@@ -4,7 +4,7 @@ MODULE Obx_devTrafficCity;
 	жителей сходятся со счётчиками мест (Audit); пассивные жители выгружаются; хеш детерминирован и одинаков на i386 и amd64;
 	с двумя моделями движения (IDM у камеры, мезо вне) итог тот же по смыслу; нехватка машин — очередь, не потеря. *)
 
-	IMPORT SYSTEM, Console, Strings, Services, Os := ActorVOs, UnitAssert, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap,
+	IMPORT SYSTEM, Console, Strings, Services, Os, UnitAssert, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap,
 		T := ObxTraffic, Map := ObxTrafficMap, TC := ObxTrafficCity;
 
 	CONST half = 400; goldHash = 263923649;

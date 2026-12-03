@@ -13,7 +13,7 @@ MODULE Actor_devVGrainPar;
 	  проигрыша — отказ актора без утечки блоков.
 	Замеры (BENCH): письма зёрнам и серия «выгрузка — подъём» под замком при N = 0 (Run), 1, 2, 4, 8. *)
 
-	IMPORT S := SYSTEM, Console, Strings, Services, Os := ActorVOs, ActorV, VG := ActorVGrain, Stress := Actor_devVStressUtil, UnitAssert;
+	IMPORT S := SYSTEM, Console, Strings, Services, Os, ActorV, VG := ActorVGrain, Stress := Actor_devVStressUtil, UnitAssert;
 
 	CONST
 		keys = 64;

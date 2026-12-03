@@ -33,7 +33,7 @@ BEGIN
 END LoadFile;
 
 PROCEDURE TestString*;
-VAR s: ARRAY 64 OF SHORTCHAR; i, res: INTEGER; base: INTEGER; name: ARRAY 16 OF CHAR;
+VAR s: ARRAY 64 OF SHORTCHAR; i, res: INTEGER; base: SYSTEM.ADDRESS; name: ARRAY 16 OF CHAR;
 BEGIN
     s := '{"a":1}';
     FOR i := 0 TO 6 DO jsonBuf[i] := s[i] END;
@@ -46,7 +46,7 @@ BEGIN
 END TestString;
 
 PROCEDURE TestNative*;
-VAR res, base, sum, n, i: INTEGER; recAdr: INTEGER;
+VAR res, sum, n, i: INTEGER; base, recAdr: SYSTEM.ADDRESS;
 BEGIN
     IF ~LoadFile("large.json") THEN StdLog.String("file not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);
@@ -65,7 +65,7 @@ BEGIN
 END TestNative;
 
 PROCEDURE TestC*;
-VAR res, sum, n, i, base, recAdr: INTEGER;
+VAR res, sum, n, i: INTEGER; base, recAdr: SYSTEM.ADDRESS;
 BEGIN
     IF ~LoadFile("large.json") THEN StdLog.String("file not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);

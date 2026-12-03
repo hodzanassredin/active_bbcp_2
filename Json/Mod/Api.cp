@@ -17,7 +17,7 @@ MODULE JsonApi;
  * fails, the native hook remains active.
  *)
 
-IMPORT JsonBase, JsonNative, Kernel, SYSTEM;
+IMPORT JsonBase, JsonNative, SYSTEM;
 
 TYPE
     Hook* = POINTER TO ABSTRACT RECORD END;
@@ -35,28 +35,28 @@ BEGIN
     END
 END SetHook;
 
-PROCEDURE (h: Hook) Validate* (base, len: INTEGER): INTEGER, NEW, ABSTRACT;
-PROCEDURE (h: Hook) ExtractUsers* (base, len, recAdr, maxRec: INTEGER): INTEGER, NEW, ABSTRACT;
-PROCEDURE (h: Hook) SumScores* (base, len: INTEGER): INTEGER, NEW, ABSTRACT;
+PROCEDURE (h: Hook) Validate* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER, NEW, ABSTRACT;
+PROCEDURE (h: Hook) ExtractUsers* (base: SYSTEM.ADDRESS; len: INTEGER; recAdr: SYSTEM.ADDRESS; maxRec: INTEGER): INTEGER, NEW, ABSTRACT;
+PROCEDURE (h: Hook) SumScores* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER, NEW, ABSTRACT;
 
-PROCEDURE (h: NativeHook) Validate* (base, len: INTEGER): INTEGER;
+PROCEDURE (h: NativeHook) Validate* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 BEGIN
     RETURN JsonNative.ValidateBuffer(base, len)
 END Validate;
 
-PROCEDURE (h: NativeHook) ExtractUsers* (base, len, recAdr, maxRec: INTEGER): INTEGER;
+PROCEDURE (h: NativeHook) ExtractUsers* (base: SYSTEM.ADDRESS; len: INTEGER; recAdr: SYSTEM.ADDRESS; maxRec: INTEGER): INTEGER;
 BEGIN
     RETURN JsonNative.ExtractUsers(base, len, recAdr, maxRec)
 END ExtractUsers;
 
-PROCEDURE (h: NativeHook) SumScores* (base, len: INTEGER): INTEGER;
+PROCEDURE (h: NativeHook) SumScores* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 BEGIN
     RETURN JsonNative.SumScores(base, len)
 END SumScores;
 
 (* Validate a JSON buffer given by base address and length.
  * Returns 0 on success, negative error code otherwise. *)
-PROCEDURE Validate* (base: INTEGER; len: INTEGER): INTEGER;
+PROCEDURE Validate* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 BEGIN
     RETURN hook.Validate(base, len)
 END Validate;
@@ -64,13 +64,13 @@ END Validate;
 (* Extract user records from the large.json layout.
  * recAdr is the address of an array of UserRec.
  * Returns count of records, or negative error code. *)
-PROCEDURE ExtractUsers* (base: INTEGER; len: INTEGER; recAdr: INTEGER; maxRec: INTEGER): INTEGER;
+PROCEDURE ExtractUsers* (base: SYSTEM.ADDRESS; len: INTEGER; recAdr: SYSTEM.ADDRESS; maxRec: INTEGER): INTEGER;
 BEGIN
     RETURN hook.ExtractUsers(base, len, recAdr, maxRec)
 END ExtractUsers;
 
 (* Sum the integer parts of all "score" values. *)
-PROCEDURE SumScores* (base: INTEGER; len: INTEGER): INTEGER;
+PROCEDURE SumScores* (base: SYSTEM.ADDRESS; len: INTEGER): INTEGER;
 BEGIN
     RETURN hook.SumScores(base, len)
 END SumScores;
@@ -88,6 +88,5 @@ BEGIN
 END InstallNative;
 
 BEGIN
-    InstallNative;
-    Kernel.LoadMod("JsonCHook")
+    InstallNative
 END JsonApi.

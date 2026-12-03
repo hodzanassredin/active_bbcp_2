@@ -7,7 +7,7 @@ MODULE Actor_devVRemind;
 	Actor_devVNet): провод-ловушка запоминает кадры, узел «становится»
 	другим и отдаёт их Deliver. Убийство процесса — tools/vremind-crash.sh. *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs,
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os,
 		ActorV, VG := ActorVGrain, VR := ActorVRemind, VN := ActorVNet, UnitAssert;
 
 	CONST maxCap = 64; maxKey = 4096; t0 = 1000000000000;

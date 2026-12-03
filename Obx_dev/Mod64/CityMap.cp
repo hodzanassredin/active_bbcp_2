@@ -13,7 +13,7 @@ MODULE Obx_devCityMap;
 	начальные больные по всему городу, заражённые ими не заразны (порча mutNoOnward):
 	заражений на одного больного. *)
 
-	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os := ActorVOs, VG := ActorVGrain, UnitAssert, City := ObxCity, Map := ObxCityMap, Obx_devCity;
+	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os, VG := ActorVGrain, UnitAssert, City := ObxCity, Map := ObxCityMap, Obx_devCity;
 
 	CONST
 		half = 1100;	(* половина стороны куска карты, метров *)

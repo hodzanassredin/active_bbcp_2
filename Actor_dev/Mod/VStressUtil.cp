@@ -1,9 +1,9 @@
 MODULE Actor_devVStressUtil;
 (** Помощники нагрузочных тестов нового ядра (ADR 0091, этап развязки): часы,
 	резидентная память, ряд случайных чисел с зерном. Без старого ядра
-	(ActorCore, ActorRun): только ActorVOs. Тесты модуля — Test*. *)
+	(ActorCore, ActorRun): только Os. Тесты модуля — Test*. *)
 
-	IMPORT Kernel, Dialog, Os := ActorVOs, UnitAssert;
+	IMPORT Kernel, Dialog, Os, UnitAssert;
 
 	CONST
 		seed0* = 20261130;	(** зерно ряда Rand после загрузки модуля *)

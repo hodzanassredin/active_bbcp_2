@@ -100,7 +100,7 @@ END FillFromJson;
 
 (* 5. Parse a small JSON object with JsonDom and fill a CP record via Meta. *)
 PROCEDURE FillPerson*;
-VAR s: ARRAY 128 OF CHAR; root: JsonDom.Node; i, res, base: INTEGER; ok: BOOLEAN;
+VAR s: ARRAY 128 OF CHAR; root: JsonDom.Node; i, res: INTEGER; base: SYSTEM.ADDRESS; ok: BOOLEAN;
 BEGIN
     IF person = NIL THEN NEW(person) END;
     person.name := ""; person.age := 0; person.score := 0; person.active := FALSE;
@@ -124,7 +124,7 @@ END FillPerson;
 (* 6. Load test for the native DOM parser: parse large.json many times. *)
 PROCEDURE DomBench*;
 CONST iterations = 100;
-VAR i, res, base, nodes: INTEGER; start: LONGINT; root: JsonDom.Node; doc: JsonDom.Doc;
+VAR i, res, nodes: INTEGER; base: SYSTEM.ADDRESS; start: LONGINT; root: JsonDom.Node; doc: JsonDom.Doc;
 BEGIN
     IF ~LoadLarge() THEN StdLog.String("large.json not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);
@@ -192,7 +192,7 @@ END LoadLarge;
 
 (* 1. Validate a JSON literal via the dispatcher (C impl if available, else native). *)
 PROCEDURE ValidateString*;
-VAR s: ARRAY 64 OF SHORTCHAR; i, res, base: INTEGER; impl: ARRAY 16 OF CHAR;
+VAR s: ARRAY 64 OF SHORTCHAR; i, res: INTEGER; base: SYSTEM.ADDRESS; impl: ARRAY 16 OF CHAR;
 BEGIN
     s := '{"name":"bb","scores":[1,2,3],"ok":true}';
     i := 0;
@@ -208,7 +208,7 @@ END ValidateString;
 
 (* 2. Validate large.json via the dispatcher. *)
 PROCEDURE ValidateFile*;
-VAR res, base: INTEGER; impl: ARRAY 16 OF CHAR;
+VAR res: INTEGER; base: SYSTEM.ADDRESS; impl: ARRAY 16 OF CHAR;
 BEGIN
     IF ~LoadLarge() THEN StdLog.String("large.json not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);
@@ -221,7 +221,7 @@ END ValidateFile;
 
 (* 3. Sum all "score" values via the dispatcher (C if available, else native). *)
 PROCEDURE SumScores*;
-VAR sum, base: INTEGER; impl: ARRAY 16 OF CHAR;
+VAR sum: INTEGER; base: SYSTEM.ADDRESS; impl: ARRAY 16 OF CHAR;
 BEGIN
     IF ~LoadLarge() THEN StdLog.String("large.json not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);
@@ -234,7 +234,7 @@ END SumScores;
 PROCEDURE ExtractUsers*;
 CONST maxRecords = 2000; show = 5;
 VAR records: ARRAY maxRecords OF JsonBase.UserRec;
-    i, j, n, recAdr, base: INTEGER; ch: SHORTCHAR;
+    i, j, n: INTEGER; recAdr, base: SYSTEM.ADDRESS; ch: SHORTCHAR;
 BEGIN
     IF ~LoadLarge() THEN StdLog.String("large.json not found"); StdLog.Ln; RETURN END;
     base := SYSTEM.ADR(jsonBuf[0]);

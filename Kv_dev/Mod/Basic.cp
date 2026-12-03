@@ -2,7 +2,7 @@ MODULE Kv_devBasic;
 (** Тесты Kv: страницы и мета, хранилище со сбоями, изоляция читателя,
 	настоящий файл и повреждённые меты, нарушения контракта. *)
 
-	IMPORT ActorVOs, KvPages, KvStore, KvFault, KvLin, KvDb, M := Kv_devModel, UnitAssert;
+	IMPORT Os, KvPages, KvStore, KvFault, KvLin, KvDb, M := Kv_devModel, UnitAssert;
 
 	VAR
 		gdb: KvDb.Db;
@@ -12,7 +12,7 @@ MODULE Kv_devBasic;
 	PROCEDURE Setup*;
 		VAR dir: ARRAY 256 OF CHAR;
 	BEGIN
-		ActorVOs.hook.TempDir(dir); path := dir + "/kv-test.db"; KvLin.Delete(path)
+		Os.hook.TempDir(dir); path := dir + "/kv-test.db"; KvLin.Delete(path)
 	END Setup;
 
 	PROCEDURE Teardown*;
