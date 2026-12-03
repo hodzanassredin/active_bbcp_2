@@ -1,8 +1,8 @@
 MODULE ObxFile;
-(** Чтение и запись файлов данных примеров Obx (карты, графы, здания) через ActorVOs: Linux и Windows (ADR 0085).
+(** Чтение и запись файлов данных примеров Obx (карты, графы, здания) через Os: Linux и Windows (ADR 0085).
 	Дескриптор ОС с позицией; чтение всегда с начала файла подряд. *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs;
+	IMPORT S := SYSTEM, Os;
 
 	TYPE
 		File* = POINTER TO RECORD

@@ -55,7 +55,7 @@ MODULE ActorV;
 	(Addrs) — массивы чисел. Сборщик обходит только массивы состояний видов
 	с указателями. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Loop, Os := ActorVOs;
+	IMPORT S := SYSTEM, Kernel, Services, Loop, VOs := ActorVOs, Os;
 
 	CONST
 		freedBit = 10000000H;	(* в hold: ячейка освобождена (Finish); младшие биты — держатели *)
@@ -278,8 +278,8 @@ MODULE ActorV;
 		Runner = POINTER TO RECORD (Services.Action) END;
 
 		(* Рабочая нить (вне кучи, своя страница): очередь готовых акторов и частное состояние. *)
-		PMutex = POINTER [untagged] TO Os.Mutex;
-		PCond = POINTER [untagged] TO Os.Cond;
+		PMutex = POINTER [untagged] TO VOs.Mutex;
+		PCond = POINTER [untagged] TO VOs.Cond;
 		WorkerRec = RECORD
 			tcb, q: S.ADDRESS;
 			qLock, qHead, qCount, qCap: INTEGER;
@@ -357,7 +357,7 @@ MODULE ActorV;
 		slowOwner, extT: S.ADDRESS;
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
 		extHead, extCnt: ARRAY nClasses OF INTEGER;	(* запас блоков нитей вне исполнителя (главная нить), под extLock: без общего poolLock на каждое письмо *)
-		threads: ARRAY maxW OF Os.Thread;
+		threads: ARRAY maxW OF VOs.Thread;
 		mu: PMutex; cv: PCond;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
@@ -394,12 +394,12 @@ MODULE ActorV;
 
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
 	BEGIN
-		RETURN Os.hook.Map(bytes)
+		RETURN VOs.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 	BEGIN
-		Os.hook.Unmap(a, bytes)
+		VOs.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Pages (n, unit: INTEGER): S.ADDRESS;
@@ -469,7 +469,7 @@ MODULE ActorV;
 		n := 0;
 		WHILE (NextAtP(a) # 0) OR (Xchg(a, 1) # 0) DO
 			INC(n);
-			IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END
+			IF n < 100 THEN Relax ELSE VOs.hook.Yield; n := 0 END
 		END
 	END LockAt;
 
@@ -1300,9 +1300,9 @@ MODULE ActorV;
 		IF (sleepers > 0) & (spinners = 0) THEN
 			(* Крутящаяся нить сама увидит работу (перед сном она перечитывает очереди после sleepers); будить спящую
 			   сигналом дорого (futex), поэтому один непринятый сигнал за раз: wakePend снимает проснувшаяся нить. *)
-			Os.hook.Lock(mu^);
-			IF (sleepers > 0) & (wakePend = 0) THEN wakePend := 1; Os.hook.Signal(cv^) END;
-			Os.hook.Unlock(mu^)
+			VOs.hook.Lock(mu^);
+			IF (sleepers > 0) & (wakePend = 0) THEN wakePend := 1; VOs.hook.Signal(cv^) END;
+			VOs.hook.Unlock(mu^)
 		END
 	END WakeSleepers;
 
@@ -1987,7 +1987,7 @@ MODULE ActorV;
 			   (барьер), а потом читаем slowUsers и ext: либо видим его (берём замок и ждём), либо он видит наше поколение и
 			   расширения не создаёт. *)
 			IF (NextAtP(S.ADR(slowUsers)) # 0) OR (NextAtP(S.ADR(c.ext)) # 0) THEN SlowLock; locked := TRUE END;
-			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO Os.hook.Yield END;
+			WHILE (NextAtP(S.ADR(c.inflight)) > 0) & ~(mutParNoInflight IN mutations) DO VOs.hook.Yield END;
 			Take(c, FALSE); Take(c, TRUE);
 			(* письма, не дошедшие до разбора, пропадают: для счёта «в пути» они разобраны *)
 			n := c.mh; r := 0; WHILE n # 0 DO INC(r); n := NextAt(BlockAdr(n)) END;
@@ -2971,19 +2971,19 @@ MODULE ActorV;
 	BEGIN
 		IF idle < spinN THEN
 			IF w.spin = 0 THEN w.spin := 1; x := Xadd(S.ADR(spinners), 1) END;
-			IF idle < 64 THEN Relax; Relax; Relax; Relax ELSE Os.hook.Yield END
+			IF idle < 64 THEN Relax; Relax; Relax; Relax ELSE VOs.hook.Yield END
 		ELSE
 			IF w.spin # 0 THEN w.spin := 0; IF ~(mutParSpinStuck IN mutations) THEN x := Xadd(S.ADR(spinners), -1) END END;
-			Os.hook.Lock(mu^);
+			VOs.hook.Lock(mu^);
 			x := Xadd(S.ADR(sleepers), 1);
 			IF AnyWork() OR (quitting # 0) THEN
-				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^)
+				x := Xadd(S.ADR(sleepers), -1); VOs.hook.Unlock(mu^)
 			ELSIF nextDl >= 0 THEN
-				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^); Os.hook.SleepUs(100)
+				x := Xadd(S.ADR(sleepers), -1); VOs.hook.Unlock(mu^); Os.hook.SleepUs(100)
 			ELSE
-				Os.hook.Wait(cv^, mu^);
+				VOs.hook.Wait(cv^, mu^);
 				IF ~(mutParWakeStuck IN mutations) THEN wakePend := 0 END;
-				x := Xadd(S.ADR(sleepers), -1); Os.hook.Unlock(mu^)
+				x := Xadd(S.ADR(sleepers), -1); VOs.hook.Unlock(mu^)
 			END
 		END
 	END Park;
@@ -3023,7 +3023,7 @@ MODULE ActorV;
 			w := wrk[i];
 			IF (w.tcb = me) & (w.armed = 1) THEN
 				IF placeHook # NIL THEN placeHook(i, pc, sp, fp) END;	(* отладчик снимает стек трапа, пока он цел *)
-				w.armed := 0; Os.hook.Unwind(i); RETURN
+				w.armed := 0; VOs.hook.Unwind(i); RETURN
 			END
 		END
 	END OnWorkerTrap;
@@ -3060,7 +3060,7 @@ MODULE ActorV;
 		VAR w: W; x: INTEGER; trapped: BOOLEAN;
 	BEGIN
 		w := S.VAL(W, arg);
-		Os.hook.BlockSignals;
+		VOs.hook.BlockSignals;
 		IF ~Kernel.RegisterThread() THEN	(* зовётся из процедуры-входа нити, до всякого NEW *)
 			w.spare := 1; x := Xadd(S.ADR(started), 1); RETURN
 		END;
@@ -3068,7 +3068,7 @@ MODULE ActorV;
 		x := Xadd(S.ADR(started), 1);
 		REPEAT
 			w := S.VAL(W, arg);
-			trapped := Os.hook.Guard(w.idx, WorkerLoop, arg);
+			trapped := VOs.hook.Guard(w.idx, WorkerLoop, arg);
 			IF trapped THEN w := S.VAL(W, arg); RecoverPar(w) END
 		UNTIL ~trapped;
 		Kernel.UnregisterThread
@@ -3121,7 +3121,7 @@ MODULE ActorV;
 				IF InFlight() = 0 THEN RETURN TRUE END
 			END;
 			IF Services.Ticks() - t0 >= timeoutMs THEN RETURN FALSE END;
-			Os.hook.Yield
+			VOs.hook.Yield
 		END
 	END Quiesce;
 
@@ -3185,7 +3185,7 @@ MODULE ActorV;
 		IF (Kernel.ThisThread() = 0) OR ~Kernel.AllowThreads() THEN RETURN FALSE END;
 		a := Map(wBytes); IF a = 0 THEN RETURN FALSE END;
 		mu := S.VAL(PMutex, a); cv := S.VAL(PCond, a + 1024);
-		IF ~Os.hook.MutexInit(mu^) OR ~Os.hook.CondInit(cv^) THEN Unmap(a, wBytes); RETURN FALSE END;
+		IF ~VOs.hook.MutexInit(mu^) OR ~VOs.hook.CondInit(cv^) THEN Unmap(a, wBytes); RETURN FALSE END;
 		FOR i := 0 TO n - 1 DO
 			a := Map(wBytes);
 			IF a = 0 THEN
@@ -3222,13 +3222,13 @@ MODULE ActorV;
 		nextDl := -1; PubDl;
 		par := TRUE;
 		ok := TRUE; created := 0;
-		Os.hook.SetTrap(OnWorkerTrap);
+		VOs.hook.SetTrap(OnWorkerTrap);
 		FOR i := 0 TO n - 1 DO
 			IF ok THEN
-				IF Os.hook.Start(WorkerMain, S.VAL(S.ADDRESS, wrk[i]), threads[i]) THEN INC(created) ELSE ok := FALSE END
+				IF VOs.hook.Start(WorkerMain, S.VAL(S.ADDRESS, wrk[i]), threads[i]) THEN INC(created) ELSE ok := FALSE END
 			END
 		END;
-		WHILE started < created DO Os.hook.Yield END;
+		WHILE started < created DO VOs.hook.Yield END;
 		FOR i := 0 TO created - 1 DO IF wrk[i].spare # 0 THEN ok := FALSE END END;
 		INC(parts, created);
 		IF ~ok THEN StopWorkers; RETURN FALSE END;
@@ -3244,9 +3244,9 @@ MODULE ActorV;
 		IF ~par THEN RETURN END;
 		ASSERT(MyW() = NIL, 20);
 		quitting := 1;
-		Os.hook.Lock(mu^); Os.hook.Broadcast(cv^); Os.hook.Unlock(mu^);
-		FOR i := 0 TO created - 1 DO Os.hook.Join(threads[i]) END;
-		Os.hook.SetTrap(NIL);
+		VOs.hook.Lock(mu^); VOs.hook.Broadcast(cv^); VOs.hook.Unlock(mu^);
+		FOR i := 0 TO created - 1 DO VOs.hook.Join(threads[i]) END;
+		VOs.hook.SetTrap(NIL);
 		par := FALSE;
 		FOR kid := 1 TO nKinds - 1 DO
 			k := kinds[kid];
@@ -3439,7 +3439,7 @@ MODULE ActorV;
 				END;
 				n := 0;
 				WHILE (NextAtP(S.ADR(l.w)) # 0) OR (Xchg(S.ADR(l.w), 1) # 0) DO
-					INC(n); IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END
+					INC(n); IF n < 100 THEN Relax ELSE VOs.hook.Yield; n := 0 END
 				END;
 				l.owner := me; l.depth := 1
 			END
@@ -3479,7 +3479,7 @@ MODULE ActorV;
 	(** Уступает процессор другой нити (для ожидания занятого актора, Claim = 1). *)
 		VAR r: INTEGER;
 	BEGIN
-		Os.hook.Yield
+		VOs.hook.Yield
 	END Yield;
 
 	PROCEDURE Claim* (IN r: Ref): INTEGER;
@@ -3512,7 +3512,7 @@ MODULE ActorV;
 		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
 		IF ~Occupied(r, k, c) OR ~SetStopping(c) THEN RETURN FALSE END;	(* флаг — Cas с барьером (Деккер с отправителем) *)
 		n := 0;
-		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE Os.hook.Yield; n := 0 END END;
+		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE VOs.hook.Yield; n := 0 END END;
 		IF Pending(c) THEN
 			n := Xchg(S.ADR(c.flags), ORD(BITS(c.flags) - {fStopping})); res0 := FALSE
 		ELSIF c.ext = 0 THEN

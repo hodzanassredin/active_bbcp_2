@@ -37,7 +37,7 @@ MODULE Actor_devStress;
 	Задержки копятся в гистограмме с четырьмя корзинами на удвоение:
 	p50 и p99 — верхние границы корзин, max — точное значение. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Tasks, Console, Strings, Dialog, Os := ActorVOs,
+	IMPORT S := SYSTEM, Kernel, Services, Tasks, Console, Strings, Dialog, Os,
 		ActorCore, ActorRun;
 
 	CONST
