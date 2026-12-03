@@ -12,23 +12,21 @@ MODULE ActorVNetTcp;
 	кладёт кадр в буфер и пробует отдать сокету без ожидания (MSG_DONTWAIT);
 	остаток уходит в Poll. Буфер полон — кадр теряется (сколько — dropped).
 	Обрыв — соединение закрывается, следующий кадр откроет новое; доставка
-	«не более одного раза». Poll зовёт главный цикл узла. Только Linux. *)
+	«не более одного раза». Poll зовёт главный цикл узла. Сокеты — через ActorVOs (Linux: poll, Windows: WSAPoll; ADR 0085). *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc, Net := LinNet, ActorVNet;
+	IMPORT S := SYSTEM, Os := ActorVOs, ActorVNet;
 
 	CONST
 		maxConns = 64;
 		outCap = 8 * ActorVNet.frameCap;
 		inCap = ActorVNet.frameCap + 8;
-		POLLIN = 1; POLLOUT = 4;
-		dontWait = {6}; noSignal = {14};
 
 	TYPE
 		Bytes = POINTER TO ARRAY OF BYTE;
 
 		PeerRec = RECORD
 			name: ActorVNet.Name;
-			adr: Net.sockaddr_in;
+			ip, port: INTEGER;
 			fd: INTEGER;
 			out: Bytes; beg, end: INTEGER
 		END;
@@ -47,50 +45,46 @@ MODULE ActorVNetTcp;
 			ls: INTEGER;
 			p: ARRAY ActorVNet.maxNodes OF PeerRec; np: INTEGER;
 			c: ARRAY maxConns OF Conn; nc: INTEGER;
-			fds: ARRAY maxConns + ActorVNet.maxNodes + 1 OF Net.pollfd;
+			fds: ARRAY maxConns + ActorVNet.maxNodes + 1 OF Os.PollItem;
 			hello: ARRAY 256 OF BYTE
 		END;
 
 	PROCEDURE Close (fd: INTEGER);
-		VAR res: INTEGER;
 	BEGIN
-		IF fd >= 0 THEN res := Libc.close(fd) END
+		Os.hook.NetClose(fd)
 	END Close;
 
-	PROCEDURE ParseAdr (IN s: ARRAY OF CHAR; OUT a: Net.sockaddr_in): BOOLEAN;
-	(* "a.b.c.d:port" *)
-		VAR i, colon, port: INTEGER; host: ARRAY 64 OF SHORTCHAR;
+	PROCEDURE ParseAdr (IN s: ARRAY OF CHAR; OUT ip, port: INTEGER): BOOLEAN;
+	(* "a.b.c.d:port": четыре байта адреса в порядке сети (первый — младший) и порт *)
+		VAR i, k, n, digits: INTEGER; x: LONGINT;
 	BEGIN
-		colon := -1; i := 0; WHILE (i < LEN(s)) & (s[i] # 0X) DO IF s[i] = ":" THEN colon := i END; INC(i) END;
-		IF (colon <= 0) OR (colon >= LEN(host)) THEN RETURN FALSE END;
-		FOR i := 0 TO colon - 1 DO host[i] := SHORT(s[i]) END; host[colon] := 0X;
-		port := 0; i := colon + 1;
-		WHILE (s[i] >= "0") & (s[i] <= "9") DO port := port * 10 + ORD(s[i]) - ORD("0"); INC(i) END;
-		a.sin_family := Net.PF_INET; a.sin_port := Net.htons(SHORT(port));
-		a.sin_addr.S_un.S_addr := Net.inet_addr(host);
-		RETURN TRUE
+		x := 0; ip := 0; port := 0; i := 0;
+		FOR k := 0 TO 3 DO
+			n := 0; digits := 0;
+			WHILE (i < LEN(s)) & (s[i] >= "0") & (s[i] <= "9") & (digits < 4) DO n := n * 10 + ORD(s[i]) - ORD("0"); INC(i); INC(digits) END;
+			IF (digits = 0) OR (n > 255) THEN RETURN FALSE END;
+			x := x + LONG(n) * ASH(1, 8 * k);
+			IF k < 3 THEN IF (i >= LEN(s)) OR (s[i] # ".") THEN RETURN FALSE END; INC(i) END
+		END;
+		IF (i >= LEN(s)) OR (s[i] # ":") THEN RETURN FALSE END;
+		IF x >= 2147483648 THEN x := x - 4294967296 END;
+		ip := SHORT(x);
+		INC(i); digits := 0;
+		WHILE (i < LEN(s)) & (s[i] >= "0") & (s[i] <= "9") & (digits < 6) DO port := port * 10 + ORD(s[i]) - ORD("0"); INC(i); INC(digits) END;
+		RETURN (digits > 0) & (port <= 65535)
 	END ParseAdr;
-
-	PROCEDURE NoDelay (fd: INTEGER);
-		VAR one, res: INTEGER;
-	BEGIN
-		one := 1; res := Net.setsockopt(fd, Net.IPPROTO_TCP, {0}, S.ADR(one), 4)	(* TCP_NODELAY *)
-	END NoDelay;
 
 	PROCEDURE New* (IN listen: ARRAY OF CHAR; OUT w: Wire; OUT res: INTEGER);
 	(** Провод, слушающий listen ("a.b.c.d:port"). Пост: res = 0 — w готов;
 		иначе w = NIL: 1 — адрес, 2 — сокет, 3 — bind/listen. *)
-		VAR a: Net.sockaddr_in; one, r: INTEGER;
+		VAR ip, port, ls: INTEGER;
 	BEGIN
 		w := NIL;
-		IF ~ParseAdr(listen, a) THEN res := 1; RETURN END;
-		NEW(w); w.np := 0; w.nc := 0;
-		w.ls := Net.socket(Net.PF_INET, Net.SOCK_STREAM, Net.IPPROTO_TCP);
-		IF w.ls < 0 THEN w := NIL; res := 2; RETURN END;
-		one := 1; r := Net.setsockopt(w.ls, Net.SOL_SOCKET, Net.SO_REUSEADDR, S.ADR(one), 4);
-		IF (Net.bind(w.ls, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0) OR (Net.listen(w.ls, 64) # 0) THEN
-			Close(w.ls); w := NIL; res := 3; RETURN
-		END;
+		IF ~ParseAdr(listen, ip, port) THEN res := 1; RETURN END;
+		ls := Os.hook.NetListen(ip, port, 64);
+		IF ls = -2 THEN res := 2; RETURN END;
+		IF ls < 0 THEN res := 3; RETURN END;
+		NEW(w); w.np := 0; w.nc := 0; w.ls := ls;
 		res := 0
 	END New;
 
@@ -101,7 +95,7 @@ MODULE ActorVNetTcp;
 		i := 0; WHILE (i < w.np) & (w.p[i].name # name) DO INC(i) END;
 		IF i = w.np THEN ASSERT(w.np < ActorVNet.maxNodes, 21); INC(w.np); w.p[i].fd := -1; w.p[i].out := NIL END;
 		w.p[i].name := name$;
-		ASSERT(ParseAdr(adr, w.p[i].adr), 20)
+		ASSERT(ParseAdr(adr, w.p[i].ip, w.p[i].port), 20)
 	END Peer;
 
 	PROCEDURE Drop (w: Wire; VAR p: PeerRec);
@@ -109,22 +103,14 @@ MODULE ActorVNetTcp;
 		Close(p.fd); p.fd := -1; p.beg := 0; p.end := 0; INC(w.lost)
 	END Drop;
 
-	PROCEDURE Errno (): INTEGER;
-		VAR e: INTEGER;
-	BEGIN
-		S.GET(Libc.__errno_location(), e); RETURN e
-	END Errno;
-
 	PROCEDURE Push (w: Wire; VAR p: PeerRec);
 	(* отдать сокету, что влезет, без ожидания *)
-		VAR k: S.ADDRESS;
+		VAR k: INTEGER;
 	BEGIN
 		WHILE (p.fd >= 0) & (p.beg < p.end) DO
-			k := Net.send(p.fd, S.ADR(p.out[p.beg]), p.end - p.beg, dontWait + noSignal);
-			IF k > 0 THEN INC(p.beg, S.VAL(INTEGER, k))
-			ELSIF k < 0 THEN
-				IF Errno() = Libc.EAGAIN THEN RETURN END;
-				Drop(w, p)
+			k := Os.hook.NetSend(p.fd, S.ADR(p.out[p.beg]), p.end - p.beg);
+			IF k > 0 THEN INC(p.beg, k)
+			ELSIF k < 0 THEN Drop(w, p)
 			ELSE RETURN
 			END
 		END;
@@ -145,10 +131,8 @@ MODULE ActorVNetTcp;
 	PROCEDURE Connect (w: Wire; VAR p: PeerRec): BOOLEAN;
 		VAR hl: INTEGER; okp: BOOLEAN;
 	BEGIN
-		p.fd := Net.socket(Net.PF_INET, Net.SOCK_STREAM, Net.IPPROTO_TCP);
-		IF p.fd < 0 THEN RETURN FALSE END;
-		IF Net.connect(p.fd, S.VAL(Net.sockaddr, p.adr), SIZE(Net.sockaddr_in)) # 0 THEN Close(p.fd); p.fd := -1; RETURN FALSE END;
-		NoDelay(p.fd);
+		p.fd := Os.hook.NetConnect(p.ip, p.port);
+		IF p.fd < 0 THEN p.fd := -1; RETURN FALSE END;
 		IF p.out = NIL THEN NEW(p.out, outCap) END;
 		p.beg := 0; p.end := 0;
 		ActorVNet.HelloFrame(w.hello, hl); okp := Put(p, w.hello, hl);
@@ -201,17 +185,17 @@ MODULE ActorVNetTcp;
 	(** Ждёт сокеты до ms мс: принимает соединения, читает кадры (Deliver),
 		дописывает исходящие буферы. Не из обработчика.
 		Пост: кадров и соединений обработано (0 — ничего не пришло). *)
-		VAR nf, i, j, r, fd, ev: INTEGER; k: S.ADDRESS; a: Net.sockaddr_in; al: Net.socklen_t; did: INTEGER;
+		VAR nf, i, j, r, fd, ev, k: INTEGER; did: INTEGER;
 	BEGIN
 		did := 0;
-		w.fds[0].fd := w.ls; w.fds[0].events := POLLIN; w.fds[0].revents := 0; nf := 1;
-		FOR j := 0 TO w.nc - 1 DO w.fds[nf].fd := w.c[j].fd; w.fds[nf].events := POLLIN; w.fds[nf].revents := 0; INC(nf) END;
+		w.fds[0].fd := w.ls; w.fds[0].events := Os.evIn; w.fds[0].revents := 0; nf := 1;
+		FOR j := 0 TO w.nc - 1 DO w.fds[nf].fd := w.c[j].fd; w.fds[nf].events := Os.evIn; w.fds[nf].revents := 0; INC(nf) END;
 		FOR i := 0 TO w.np - 1 DO
 			IF (w.p[i].fd >= 0) & (w.p[i].beg < w.p[i].end) THEN
-				w.fds[nf].fd := w.p[i].fd; w.fds[nf].events := POLLOUT; w.fds[nf].revents := 0; INC(nf)
+				w.fds[nf].fd := w.p[i].fd; w.fds[nf].events := Os.evOut; w.fds[nf].revents := 0; INC(nf)
 			END
 		END;
-		r := Net.poll(w.fds, nf, ms);
+		r := Os.hook.NetPoll(w.fds, nf, ms);
 		IF r <= 0 THEN RETURN 0 END;
 		(* исходящие *)
 		FOR i := 0 TO w.np - 1 DO IF (w.p[i].fd >= 0) & (w.p[i].beg < w.p[i].end) THEN Push(w, w.p[i]) END END;
@@ -220,20 +204,18 @@ MODULE ActorVNetTcp;
 		WHILE j >= 0 DO
 			ev := w.fds[j + 1].revents;
 			IF ev # 0 THEN
-				k := Net.recv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), inCap - w.c[j].n, dontWait);
+				k := Os.hook.NetRecv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), inCap - w.c[j].n);
 				IF k > 0 THEN
-					INC(w.c[j].n, S.VAL(INTEGER, k)); INC(did);
+					INC(w.c[j].n, k); INC(did);
 					IF ~Frames(w, j) THEN Shut(w, j) END
-				ELSIF (k = 0) OR (Errno() # Libc.EAGAIN) THEN Shut(w, j); INC(w.lost)
+				ELSIF k # -1 THEN Shut(w, j); INC(w.lost)	(* 0 — собеседник закрыл, -2 — ошибка; -1 — нечего читать *)
 				END
 			END;
 			DEC(j)
 		END;
 		IF w.fds[0].revents # 0 THEN
-			al := SIZE(Net.sockaddr_in);
-			fd := Net.accept(w.ls, S.VAL(Net.sockaddr, a), al);
+			fd := Os.hook.NetAccept(w.ls);
 			IF (fd >= 0) & (w.nc < maxConns) THEN
-				NoDelay(fd);
 				w.c[w.nc].fd := fd; w.c[w.nc].n := 0; w.c[w.nc].hello := FALSE;
 				IF w.c[w.nc].in = NIL THEN NEW(w.c[w.nc].in, inCap) END;
 				INC(w.nc); INC(w.accepted); INC(did)
