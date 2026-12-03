@@ -380,16 +380,22 @@ MODULE ActorVRemind;
 
 	(* --- открытие --------------------------------------------------------------------- *)
 
-	PROCEDURE SetWheel* (ms, aheadBuckets: INTEGER);
+	PROCEDURE SetWheelX (ms, aheadBuckets: INTEGER);
 	(** Ширина корзины ms (для нового хранилища: открытое берёт свою из
 		meta) и сколько корзин впереди держать в памяти.
 		Пред: ms >= 1 — 20; aheadBuckets >= 1 — 21. *)
 	BEGIN
 		ASSERT(ms >= 1, 20); ASSERT(aheadBuckets >= 1, 21);
 		bucketMs := ms; ahead := aheadBuckets
+	END SetWheelX;
+
+	PROCEDURE SetWheel* (ms, aheadBuckets: INTEGER);
+	(** Как SetWheelX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; SetWheelX(ms, aheadBuckets); ActorV.Unlock
 	END SetWheel;
 
-	PROCEDURE Open* (st: VG.Store; c: Clock);
+	PROCEDURE OpenX (st: VG.Store; c: Clock);
 	(** Хранилище напоминаний узла (может быть тем же, что у видов) и часы
 		(NIL — CLOCK_REALTIME). Курсор и ширина корзины — из хранилища:
 		корзины с курсора до «сейчас» прочтутся первым Fire, пропущенные за
@@ -410,6 +416,12 @@ MODULE ActorVRemind;
 		END;
 		loadedTo := cursor - 1; pendCursor := cursor;
 		lastRes := ok
+	END OpenX;
+
+	PROCEDURE Open* (st: VG.Store; c: Clock);
+	(** Как OpenX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; OpenX(st, c); ActorV.Unlock
 	END Open;
 
 	(* --- регистрация ------------------------------------------------------------------ *)
@@ -421,7 +433,7 @@ MODULE ActorVRemind;
 		RETURN k
 	END Check;
 
-	PROCEDURE Register* (IN id: VG.Id; no: INTEGER; delayMs, periodMs: LONGINT): BOOLEAN;
+	PROCEDURE RegisterX (IN id: VG.Id; no: INTEGER; delayMs, periodMs: LONGINT): BOOLEAN;
 	(** Напоминание no актору id: через delayMs мс, затем каждые periodMs
 		(0 — один раз). Тот же no — заменяет прежнее. Из обработчика и
 		снаружи; на проигрыше журнала (ActorVGrain.Replaying) молчит (TRUE):
@@ -448,9 +460,17 @@ MODULE ActorVRemind;
 		IF ~WriteTruth(rem, id.key, n) THEN RETURN FALSE END;
 		INC(registered);
 		RETURN TRUE
+	END RegisterX;
+
+	PROCEDURE Register* (IN id: VG.Id; no: INTEGER; delayMs, periodMs: LONGINT): BOOLEAN;
+	(** Как RegisterX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := RegisterX(id, no, delayMs, periodMs); ActorV.Unlock;
+		RETURN res0
 	END Register;
 
-	PROCEDURE Cancel* (IN id: VG.Id; no: INTEGER): BOOLEAN;
+	PROCEDURE CancelX (IN id: VG.Id; no: INTEGER): BOOLEAN;
 	(** Снять напоминание no актора id (вход корзины устаревает сам).
 		Пред: id — адрес зарегистрированного вида — 20.
 		Пост: TRUE — было и снято; FALSE — не было или lastRes. *)
@@ -466,9 +486,17 @@ MODULE ActorVRemind;
 		IF ~WriteTruth(rem, id.key, n) THEN RETURN FALSE END;
 		INC(cancelled);
 		RETURN TRUE
+	END CancelX;
+
+	PROCEDURE Cancel* (IN id: VG.Id; no: INTEGER): BOOLEAN;
+	(** Как CancelX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := CancelX(id, no); ActorV.Unlock;
+		RETURN res0
 	END Cancel;
 
-	PROCEDURE Get* (IN id: VG.Id; no: INTEGER; OUT due, period: LONGINT): BOOLEAN;
+	PROCEDURE GetX (IN id: VG.Id; no: INTEGER; OUT due, period: LONGINT): BOOLEAN;
 	(** Пост: TRUE — напоминание есть: ближайший срок (мс часов) и период. *)
 		VAR k: VG.Kind; n, i: INTEGER;
 	BEGIN
@@ -477,15 +505,31 @@ MODULE ActorVRemind;
 		i := FindNo(n, no); IF i < 0 THEN RETURN FALSE END;
 		due := DueAt(i); period := PeriodAt(i);
 		RETURN TRUE
+	END GetX;
+
+	PROCEDURE Get* (IN id: VG.Id; no: INTEGER; OUT due, period: LONGINT): BOOLEAN;
+	(** Как GetX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := GetX(id, no, due, period); ActorV.Unlock;
+		RETURN res0
 	END Get;
 
-	PROCEDURE Count* (IN id: VG.Id): INTEGER;
+	PROCEDURE CountX (IN id: VG.Id): INTEGER;
 	(** Пост: напоминаний у актора id. *)
 		VAR k: VG.Kind; n: INTEGER;
 	BEGIN
 		k := Check(id);
 		IF (store = NIL) OR ~ReadTruth(RemNo(k), id.key, n) THEN RETURN 0 END;
 		RETURN n
+	END CountX;
+
+	PROCEDURE Count* (IN id: VG.Id): INTEGER;
+	(** Как CountX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := CountX(id); ActorV.Unlock;
+		RETURN res0
 	END Count;
 
 	(* --- срабатывание --------------------------------------------------------------- *)
@@ -512,7 +556,7 @@ MODULE ActorVRemind;
 		END
 	END Apply;
 
-	PROCEDURE Commit*;
+	PROCEDURE CommitX;
 	(** Правка правды по письмам прошлого Fire (их уже разобрали) и сдвиг
 		курсора: сработавшие корзины удаляются. Fire и Flush зовут сами.
 		Пред: не из обработчика — 20. *)
@@ -528,6 +572,12 @@ MODULE ActorVRemind;
 			b := cursor; WHILE b < pendCursor DO Drop(b); INC(b) END;
 			cursor := pendCursor; okw := SaveMeta(); dirty := TRUE
 		END
+	END CommitX;
+
+	PROCEDURE Commit* ;
+	(** Как CommitX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; CommitX(); ActorV.Unlock
 	END Commit;
 
 	PROCEDURE Deliver (IN e: HRec; now: LONGINT): BOOLEAN;
@@ -556,7 +606,7 @@ MODULE ActorVRemind;
 		RETURN TRUE
 	END Deliver;
 
-	PROCEDURE Fire* (max: INTEGER): INTEGER;
+	PROCEDURE FireX (max: INTEGER): INTEGER;
 	(** Главный цикл, после ActorV.Run (и ActorVGrain.Flush): Commit, чтение
 		подошедших корзин, письма Reminder срокам не позже «сейчас» (не
 		больше max; max < 0 — все). Пред: не из обработчика — 20.
@@ -575,23 +625,47 @@ MODULE ActorVRemind;
 		END;
 		IF ((hN = 0) OR (At(heap, 0).due > now)) & (Bucket(now) > pendCursor) THEN pendCursor := Bucket(now) END;
 		RETURN n
+	END FireX;
+
+	PROCEDURE Fire* (max: INTEGER): INTEGER;
+	(** Как FireX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := FireX(max); ActorV.Unlock;
+		RETURN res0
 	END Fire;
 
-	PROCEDURE NextDue* (): LONGINT;
+	PROCEDURE NextDueX (): LONGINT;
 	(** Пост: ближайший срок в памяти (мс часов) или -1; дальние корзины
 		не читаются — ждать не дольше bucketMs. *)
 	BEGIN
 		IF hN = 0 THEN RETURN -1 END;
 		RETURN At(heap, 0).due
+	END NextDueX;
+
+	PROCEDURE NextDue* (): LONGINT;
+	(** Как NextDueX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: LONGINT;
+	BEGIN
+		ActorV.Lock; res0 := NextDueX(); ActorV.Unlock;
+		RETURN res0
 	END NextDue;
 
-	PROCEDURE Near* (): INTEGER;
+	PROCEDURE NearX (): INTEGER;
 	(** Пост: входов в куче сроков (ближние, с устаревшими). *)
 	BEGIN
 		RETURN hN
+	END NearX;
+
+	PROCEDURE Near* (): INTEGER;
+	(** Как NearX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: INTEGER;
+	BEGIN
+		ActorV.Lock; res0 := NearX(); ActorV.Unlock;
+		RETURN res0
 	END Near;
 
-	PROCEDURE Flush* (): BOOLEAN;
+	PROCEDURE FlushX (): BOOLEAN;
 	(** Commit и Sync хранилища (если писали). Пред: не из обработчика — 20.
 		Пост: TRUE — напоминания на носителе. *)
 	BEGIN
@@ -600,26 +674,46 @@ MODULE ActorVRemind;
 		Commit;
 		IF dirty THEN dirty := FALSE; RETURN store.Sync() END;
 		RETURN TRUE
+	END FlushX;
+
+	PROCEDURE Flush* (): BOOLEAN;
+	(** Как FlushX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := FlushX(); ActorV.Unlock;
+		RETURN res0
 	END Flush;
 
-	PROCEDURE Close*;
+	PROCEDURE CloseX;
 	(** Flush и отцепить хранилище; куча сроков забывается. *)
 		VAR okf: BOOLEAN;
 	BEGIN
 		IF store # NIL THEN okf := Flush() END;
 		store := NIL; hN := 0; pN := 0
+	END CloseX;
+
+	PROCEDURE Close* ;
+	(** Как CloseX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; CloseX(); ActorV.Unlock
 	END Close;
 
-	PROCEDURE Abandon*;
+	PROCEDURE AbandonX;
 	(** Как падение процесса: несделанные правки (Commit) и куча забываются,
 		хранилище отцепляется без Sync. Для проверки подъёма. *)
 	BEGIN
 		store := NIL; hN := 0; pN := 0
+	END AbandonX;
+
+	PROCEDURE Abandon* ;
+	(** Как AbandonX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+	BEGIN
+		ActorV.Lock; AbandonX(); ActorV.Unlock
 	END Abandon;
 
 	(* --- переезд (ActorVNet) ------------------------------------------------------------ *)
 
-	PROCEDURE NextKey* (k: VG.Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	PROCEDURE NextKeyX (k: VG.Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
 	(** Обход ключей вида k с напоминаниями (Store.Next; хранилище без
 		обхода — FALSE). Начать с pos = 0. Пред: k # NIL — 20. *)
 	BEGIN
@@ -627,9 +721,17 @@ MODULE ActorVRemind;
 		key := 0;
 		IF store = NIL THEN RETURN FALSE END;
 		RETURN store.Next(RemNo(k), pos, key)
+	END NextKeyX;
+
+	PROCEDURE NextKey* (k: VG.Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+	(** Как NextKeyX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := NextKeyX(k, pos, key); ActorV.Unlock;
+		RETURN res0
 	END NextKey;
 
-	PROCEDURE TakeOut* (k: VG.Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
+	PROCEDURE TakeOutX (k: VG.Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
 	(** Переезд: напоминания ключа уходят с узла — их байты (по 24 на
 		напоминание: номер, 0, срок, период) в b, запись удаляется; входы
 		куч и корзин устаревают. Пред: k # NIL — 20; не из обработчика — 21.
@@ -645,9 +747,17 @@ MODULE ActorVRemind;
 		IF ~(mutKeepMoved IN mutations) THEN store.Delete(rem, key); dirty := TRUE END;
 		INC(movedOut);
 		RETURN TRUE
+	END TakeOutX;
+
+	PROCEDURE TakeOut* (k: VG.Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
+	(** Как TakeOutX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := TakeOutX(k, key, b, len); ActorV.Unlock;
+		RETURN res0
 	END TakeOut;
 
-	PROCEDURE PutIn* (k: VG.Kind; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	PROCEDURE PutInX (k: VG.Kind; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
 	(** Переезд: напоминания ключа пришли с другого узла (байты TakeOut) —
 		вместо здешних; каждое — во вход корзины (и в кучу, если близко).
 		Просроченные сработают на ближайшем Fire.
@@ -663,6 +773,14 @@ MODULE ActorVRemind;
 		IF ~WriteTruth(rem, key, n) THEN RETURN FALSE END;
 		INC(movedIn);
 		RETURN TRUE
+	END PutInX;
+
+	PROCEDURE PutIn* (k: VG.Kind; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	(** Как PutInX, под замком ActorV.Lock (режим нитей, ADR 0079). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		ActorV.Lock; res0 := PutInX(k, key, b, len); ActorV.Unlock;
+		RETURN res0
 	END PutIn;
 
 	PROCEDURE Init;
