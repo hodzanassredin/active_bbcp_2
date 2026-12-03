@@ -4,7 +4,7 @@ MODULE Obx_devTrafficCity;
 	жителей сходятся со счётчиками мест (Audit); пассивные жители выгружаются; хеш детерминирован и одинаков на i386 и amd64;
 	с двумя моделями движения (IDM у камеры, мезо вне) итог тот же по смыслу; нехватка машин — очередь, не потеря. *)
 
-	IMPORT SYSTEM, Console, Strings, Services, Libc := LinLibc, UnitAssert, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap,
+	IMPORT SYSTEM, Console, Strings, Services, Os := ActorVOs, UnitAssert, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap,
 		T := ObxTraffic, Map := ObxTrafficMap, TC := ObxTrafficCity;
 
 	CONST half = 400; goldHash = 263923649;
@@ -135,18 +135,8 @@ MODULE Obx_devTrafficCity;
 	(* --- замеры --- *)
 
 	PROCEDURE RssKb (): LONGINT;
-		VAR nm: ARRAY 24 OF SHORTCHAR; buf: ARRAY 128 OF BYTE; fd, len, i: INTEGER; x: LONGINT;
 	BEGIN
-		nm := "/proc/self/statm";
-		fd := Libc.open(nm, Libc.O_RDONLY + Libc.O_CLOEXEC, {});
-		IF fd < 0 THEN RETURN 0 END;
-		len := SHORT(Libc.read(fd, SYSTEM.ADR(buf), LEN(buf) - 1));
-		IF Libc.close(fd) # 0 THEN END;
-		i := 0;
-		WHILE (i < len) & (buf[i] # ORD(" ")) DO INC(i) END;
-		INC(i); x := 0;
-		WHILE (i < len) & (buf[i] >= ORD("0")) & (buf[i] <= ORD("9")) DO x := x * 10 + (buf[i] - ORD("0")); INC(i) END;
-		RETURN x * 4
+		RETURN Os.hook.RssKb()
 	END RssKb;
 
 	PROCEDURE BenchRun (halfM, cars, lastHour: INTEGER; meso: BOOLEAN);

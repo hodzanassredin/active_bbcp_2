@@ -23,7 +23,7 @@ MODULE ObxTrafficMap;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT S := SYSTEM, Math, Libc := LinLibc;
+	IMPORT S := SYSTEM, Math, F := ObxFile;
 
 	CONST
 		ok* = 0; noFile* = 1; badFile* = 2;	(** результаты Load *)
@@ -55,18 +55,6 @@ MODULE ObxTrafficMap;
 		rc0: RouteCtx;	(* рабочие массивы Route по умолчанию (одна нить) *)
 		ngw, ngh: INTEGER; ngStart, ngList: Ints; ngBuilt: BOOLEAN;	(* сетка перекрёстков 200 м для Nearest *)
 
-	PROCEDURE ReadAll (fd: INTEGER; VAR buf: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
-		VAR got, k: INTEGER;
-	BEGIN
-		got := 0;
-		WHILE got < n DO
-			k := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf[got]), n - got));
-			IF k <= 0 THEN RETURN FALSE END;
-			INC(got, k)
-		END;
-		RETURN TRUE
-	END ReadAll;
-
 	PROCEDURE U8 (b: BYTE): INTEGER;
 		VAR v: INTEGER;
 	BEGIN
@@ -92,21 +80,19 @@ MODULE ObxTrafficMap;
 	PROCEDURE Load* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Читает файл графа (путь от каталога процесса, затем от корня репозитория на два каталога выше).
 		Пост: res = ok и граф в nn, ne, nx, ny, sig, first, e*, bx, by, cost; noFile — файла нет; badFile — не тот формат. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; q: ARRAY 520 OF CHAR; fd, i, o, cp, n, m, k: INTEGER; head: ARRAY 32 OF BYTE;
+		VAR fd: F.File; i, o, cp, n, m, k: INTEGER; head: ARRAY 32 OF BYTE;
 			body: POINTER TO ARRAY OF BYTE; good: BOOLEAN;
 	BEGIN
 		nn := 0; res := noFile; ngBuilt := FALSE;
-		p := SHORT(path$);
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN q := "../../" + path; p := SHORT(q$); fd := Libc.open(p, Libc.O_RDONLY, {}) END;
-		IF fd < 0 THEN RETURN END;
+		fd := F.OpenUp(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
+		IF F.ReadAll(fd, head, headLen) & (Word(head, 0) = magic) & (Word(head, 4) = 1) THEN
 			n := Word(head, 8); m := Word(head, 12); k := Word(head, 16);
 			mapW := Word(head, 20); mapH := Word(head, 24); nsig := Word(head, 28);
 			IF (n > 1) & (n < 65535) & (m > 0) & (m < 4000000) & (k >= 0) & (k < 8000000) THEN
 				NEW(body, n * nodeRec + m * edgeRec + k * 4);
-				good := ReadAll(fd, body^, LEN(body^));
+				good := F.ReadAll(fd, body^, LEN(body^));
 				IF good THEN
 					nn := n; ne := m; nb := k;
 					NEW(nx, n); NEW(ny, n); NEW(sig, n); NEW(first, n + 1);
@@ -134,7 +120,7 @@ MODULE ObxTrafficMap;
 				END
 			END
 		END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END Load;
 
 	PROCEDURE SetCost* (e, c: INTEGER);
@@ -188,11 +174,11 @@ MODULE ObxTrafficMap;
 	PROCEDURE SaveProfile* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Таблица загрузки в файл: заголовок 16 байт (метка, число рёбер, окон, ячеек с данными), затем 2 байта на ячейку (десятые секунды,
 		0 — нет данных; время больше 6553 с записывается как 65535). res = ok или noFile (не открылся или не записался). *)
-		VAR p: ARRAY 512 OF SHORTCHAR; fd, i, n, v, cp, k: INTEGER; buf: POINTER TO ARRAY OF BYTE;
+		VAR fd: F.File; i, n, v, k: INTEGER; buf: POINTER TO ARRAY OF BYTE;
 	BEGIN
-		p := SHORT(path$); res := noFile;
-		fd := Libc.open(p, Libc.O_WRONLY + Libc.O_CREAT + Libc.O_TRUNC, {2, 5, 6, 8});
-		IF fd < 0 THEN RETURN END;
+		res := noFile;
+		fd := F.Create(path);
+		IF fd = NIL THEN RETURN END;
 		n := LEN(prof^); NEW(buf, 16 + 2 * n);
 		PutByte(buf^, 0, 50H); PutByte(buf^, 1, 4CH); PutByte(buf^, 2, 50H); PutByte(buf^, 3, 31H);
 		FOR i := 0 TO 2 DO
@@ -203,22 +189,22 @@ MODULE ObxTrafficMap;
 			v := (prof[i] + 5) DIV 10; IF (prof[i] > 0) & (v < 1) THEN v := 1 END; IF v > 65535 THEN v := 65535 END;
 			PutByte(buf^, 16 + 2 * i, v); PutByte(buf^, 17 + 2 * i, v DIV 256)
 		END;
-		k := S.VAL(INTEGER, Libc.write(fd, S.ADR(buf[0]), 16 + 2 * n));
-		cp := Libc.close(fd);
-		IF k = 16 + 2 * n THEN res := ok END
+		k := 0;
+		IF F.WriteAll(fd, buf^, 16 + 2 * n) THEN res := ok END;
+		F.Close(fd)
 	END SaveProfile;
 
 	PROCEDURE LoadProfile* (IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Поднять таблицу загрузки из файла SaveProfile; badFile — рёбер или окон не столько, сколько в графе. *)
-		VAR p: ARRAY 512 OF SHORTCHAR; fd, i, n, v, cp: INTEGER; head: ARRAY 16 OF BYTE; buf: POINTER TO ARRAY OF BYTE;
+		VAR fd: F.File; i, n, v: INTEGER; head: ARRAY 16 OF BYTE; buf: POINTER TO ARRAY OF BYTE;
 	BEGIN
-		p := SHORT(path$); res := noFile;
-		fd := Libc.open(p, Libc.O_RDONLY, {});
-		IF fd < 0 THEN RETURN END;
+		res := noFile;
+		fd := F.OpenRead(path);
+		IF fd = NIL THEN RETURN END;
 		res := badFile;
-		IF ReadAll(fd, head, 16) & (Word(head, 0) = profMagic) & (Word(head, 4) = ne) & (Word(head, 8) = windows) THEN
+		IF F.ReadAll(fd, head, 16) & (Word(head, 0) = profMagic) & (Word(head, 4) = ne) & (Word(head, 8) = windows) THEN
 			n := windows * ne; NEW(buf, 2 * n);
-			IF ReadAll(fd, buf^, 2 * n) THEN
+			IF F.ReadAll(fd, buf^, 2 * n) THEN
 				profCells := 0;
 				FOR i := 0 TO n - 1 DO
 					v := U16(buf^, 2 * i); prof[i] := v * 10; IF v > 0 THEN INC(profCells) END
@@ -226,7 +212,7 @@ MODULE ObxTrafficMap;
 				res := ok
 			END
 		END;
-		cp := Libc.close(fd)
+		F.Close(fd)
 	END LoadProfile;
 
 	(* --- ближайший перекрёсток ----------------------------------------------------------- *)

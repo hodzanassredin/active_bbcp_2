@@ -202,6 +202,17 @@ MODULE ActorVOs__Win;
 		RETURN n
 	END EnvInt;
 
+	PROCEDURE (h: Impl) EnvStr (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR);
+		VAR s: ARRAY 64 OF SHORTCHAR; b: ARRAY 1024 OF SHORTCHAR; n, i: INTEGER;
+	BEGIN
+		val := ""; s := name$;
+		n := W.GetEnvironmentVariableA(S.ADR(s), S.ADR(b), LEN(b));
+		IF (n > 0) & (n < LEN(b)) & (n < LEN(val)) THEN
+			FOR i := 0 TO n - 1 DO val[i] := b[i] END;
+			val[n] := 0X
+		END
+	END EnvStr;
+
 	PROCEDURE (h: Impl) FOpen (IN path: ARRAY OF CHAR; trunc: BOOLEAN): INTEGER;
 		VAR fd: S.ADDRESS; disp: INTEGER;
 	BEGIN
@@ -210,6 +221,25 @@ MODULE ActorVOs__Win;
 		IF fd = -1 THEN RETURN -1 END;	(* INVALID_HANDLE_VALUE *)
 		RETURN S.VAL(INTEGER, fd)
 	END FOpen;
+
+	PROCEDURE (h: Impl) FOpenRead (IN path: ARRAY OF CHAR): INTEGER;
+		VAR fd: S.ADDRESS;
+	BEGIN
+		fd := W.CreateFileW(S.ADR(path), W.GENERIC_READ, W.FILE_SHARE_ALL, 0, W.OPEN_EXISTING, W.FILE_ATTRIBUTE_NORMAL, 0);
+		IF fd = -1 THEN RETURN -1 END;
+		RETURN S.VAL(INTEGER, fd)
+	END FOpenRead;
+
+	PROCEDURE (h: Impl) TempDir (OUT dir: ARRAY OF CHAR);
+		VAR n: INTEGER;
+	BEGIN
+		n := W.GetTempPathW(LEN(dir), S.ADR(dir));
+		IF (n <= 0) OR (n >= LEN(dir)) THEN dir := "C:\Windows\Temp"
+		ELSE
+			dir[n] := 0X;
+			IF (n > 0) & ((dir[n - 1] = "\") OR (dir[n - 1] = "/")) THEN dir[n - 1] := 0X END
+		END
+	END TempDir;
 
 	PROCEDURE (h: Impl) FClose (fd: INTEGER);
 		VAR r: INTEGER;

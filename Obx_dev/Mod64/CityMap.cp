@@ -13,7 +13,7 @@ MODULE Obx_devCityMap;
 	начальные больные по всему городу, заражённые ими не заразны (порча mutNoOnward):
 	заражений на одного больного. *)
 
-	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Libc := LinLibc, VG := ActorVGrain, UnitAssert, City := ObxCity, Map := ObxCityMap, Obx_devCity;
+	IMPORT SYSTEM, Kernel, Services, Dialog, Strings, Console, Os := ActorVOs, VG := ActorVGrain, UnitAssert, City := ObxCity, Map := ObxCityMap, Obx_devCity;
 
 	CONST
 		half = 1100;	(* половина стороны куска карты, метров *)
@@ -26,15 +26,8 @@ MODULE Obx_devCityMap;
 		mapPath: ARRAY 512 OF CHAR;
 
 	PROCEDURE EnvStr (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR);
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; i: INTEGER;
 	BEGIN
-		s := name$; val := "";
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p # NIL THEN
-			i := 0;
-			WHILE (p[i] # 0X) & (i < LEN(val) - 1) DO val[i] := p[i]; INC(i) END;
-			val[i] := 0X
-		END
+		Os.hook.EnvStr(name, val)
 	END EnvStr;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;

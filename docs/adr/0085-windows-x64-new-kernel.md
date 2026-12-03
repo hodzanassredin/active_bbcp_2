@@ -1,6 +1,6 @@
 # 0085. Windows x64: нити, акторы ActorV, журнал и энтропия на новом ядре
 
-Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) и Kv — готовы и проверены под wine 9.0; Obx, Gl3d, Pace — нет).
+Статус: принято, в работе (части: ядро и нити, ActorV и журнал, сеть ActorVNetTcp, Crypto, Web целиком (Poller на WSAPoll, WebOs, статические файлы, клиент, TLS, WebSocket) и Kv, данные и часы Obx (Traffic, City) — готовы и проверены под wine 9.0; Ants, Gl3d, звук, Pace — нет).
 Дата: 03.12.2026. Ветка `win` от `main-obx` (23bc6868). Решение владельца 03.12: новое ядро и наработки `main-obx` работают на Windows.
 
 ## Задача
@@ -69,6 +69,12 @@ Windows-сервер под нагрузкой не нужен, делаем п�
 ## Kv на Windows (04.12.2026)
 
 `KvLin` (`Kv/ModActive/Lin.cp`) переписан на файлы `ActorVOs` (`FOpen`, `FReadAt`, `FWriteAt`, `FLength`, `FSync`, `FClose`, `FRemove`) по образцу `ActorVJournal`: `libc` в нём больше нет, платформу даёт делегат. Поведение на Linux прежнее (права 0600, `fsync`); имя модуля историческое. Под wine 9.0 зелёные `Kv_devBasic` 12, `Kv_devTree` 7, `Kv_devCrash` 2, `Kv_devTasks` 5. Тесты пишут в `/tmp/kv-test.db`: под wine это `Z:\tmp`, на настоящей Windows каталога `\tmp` может не быть (не проверено).
+
+## Obx на акторах: данные, время, окружение (04.12.2026)
+
+Новый `ObxFile` (`Obx/Mod64Active/File.cp`): чтение подряд и запись файла данных через `ActorVOs`, плюс поиск файла от каталога процесса и от корня репозитория на два каталога выше. Модули `ObxTrafficMap/Bld/Dem/Lc/Bus/Ped` и `ObxCityMap` читают данные (карты, графы, здания) и пишут таблицу загрузки через него, а не через `LinLibc`; `ObxAntsNode` берёт время (`NowMs`) и чтение файла из `ActorVOs`/`ObxFile`. В `ActorVOs` добавлены `FOpenRead` (без создания файла), `TempDir` (Linux — `TMPDIR` или `/tmp`, Windows — `GetTempPathW`) и `EnvStr`; тесты `Obx_dev*` берут переменные окружения, часы, `FRemove` и `RssKb` оттуда же (на Windows `RssKb` возвращает 0). Тесты Kv и `Web_devServer` пишут во временный каталог ОС, а не в `/tmp`. Под wine 9.0 зелёные `Obx_devCity` 12, `Obx_devCityMap` 12, `Obx_devTraffic` 27, `Obx_devTrafficCity` 7.
+
+Не перенесено: `ObxAntsView` запускает и убивает процессы (`kill`, `readlink`, `mkdir` через `LinLibc`/`LinNative`) — остаётся только на Linux (решение владельца 03.12). `Obx_devAnts` и кластер Ants (Raft, `ActorNet*`, `AsyncIO`) под Windows не собирался — не проверено. `Obx_devLifeSnap`, `Obx_devLifeNet` ещё берут `LinLibc` напрямую — не проверено.
 
 ## Последний шаг переноса: оценка дублирования платформенных прослоек (решение владельца 03.12.2026)
 

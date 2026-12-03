@@ -3,7 +3,7 @@ MODULE Web_devServer;
 	тем же главным циклом (Poller.Wait), задач нет. *)
 
 	IMPORT S := SYSTEM, Kernel, Console, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebStatic,
-		WebOs, UnitAssert;
+		ActorVOs, WebOs, UnitAssert;
 
 	CONST
 		rxCap = 2 * 1024 * 1024;
@@ -17,6 +17,7 @@ MODULE Web_devServer;
 		Sess = POINTER TO RECORD (WebServer.Session) END;
 
 	VAR
+		root: ARRAY 300 OF SHORTCHAR;
 		srv: WebServer.Server;
 		cli: ARRAY 8 OF CommStreams.Stream;
 		rx: ARRAY rxCap OF BYTE;
@@ -87,13 +88,15 @@ MODULE Web_devServer;
 	END WriteFile;
 
 	PROCEDURE MakeFiles;
+		VAR d: ARRAY 256 OF CHAR; sub: ARRAY 300 OF SHORTCHAR;
 	BEGIN
-		WebOs.MakeDir("/tmp");
-		WebOs.MakeDir("/tmp/webstatic");
-		WebOs.MakeDir("/tmp/webstatic/sub");
-		WriteFile("/tmp/webstatic/a.txt", 10, 0);
-		WriteFile("/tmp/webstatic/big.bin", 1048576, 0);
-		WriteFile("/tmp/webstatic/sub/index.html", 5, 0)
+		ActorVOs.hook.TempDir(d);
+		root := SHORT(d$) + "/webstatic";
+		WebOs.MakeDir(SHORT(d$)); WebOs.MakeDir(root);
+		sub := root + "/sub"; WebOs.MakeDir(sub);
+		sub := root + "/a.txt"; WriteFile(sub, 10, 0);
+		sub := root + "/big.bin"; WriteFile(sub, 1048576, 0);
+		sub := root + "/sub/index.html"; WriteFile(sub, 5, 0)
 	END MakeFiles;
 
 	PROCEDURE Setup*;
@@ -108,7 +111,7 @@ MODULE Web_devServer;
 		srv.Handle("/later", WebServer.allMethods, TRUE, l);
 		srv.Handle("/stream", WebServer.allMethods, TRUE, st);
 		MakeFiles;
-		srv.Handle("/s/", {WebHttp.mGet, WebHttp.mHead, WebHttp.mPost}, FALSE, WebStatic.New("/tmp/webstatic", "/s"));
+		srv.Handle("/s/", {WebHttp.mGet, WebHttp.mHead, WebHttp.mPost}, FALSE, WebStatic.New(root, "/s"));
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		rxLen := 0; deferred := NIL; sessClosed := 0; logLines := 0
 	END Setup;

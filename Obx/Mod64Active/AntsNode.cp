@@ -31,7 +31,7 @@ MODULE ObxAntsNode;
 	стада; stop — всем узлам выйти; leave-N<IDX> — узлу выйти из состава
 	и завершиться; pause — стадам стоять. *)
 
-	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Services, Files, Dialog, Strings, CommStreams,
+	IMPORT S := SYSTEM, Utf, Os := ActorVOs, F := ObxFile, Services, Files, Dialog, Strings, CommStreams,
 		AsyncIO, ActorCore, ActorRun, ActorNet, ActorNetTcp, ActorNetTls, ActorGrain,
 		KvLin, KvStore, KvDb, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
 		RaftMembership, RaftGrainMembership, ObxAnts;
@@ -66,10 +66,8 @@ MODULE ObxAntsNode;
 	PROCEDURE Now* (): LONGINT;
 	(** Пост: время машины в миллисекундах (CLOCK_REALTIME): общее время
 		аренды для узлов на разных машинах. *)
-		VAR ts: Libc.timespec_t;
 	BEGIN
-		IF Libc.clock_gettime(Libc.CLOCK_REALTIME, ts) # 0 THEN RETURN Services.Ticks() END;
-		RETURN ts.tv_sec * 1000 + ts.tv_nsec DIV 1000000
+		RETURN Os.hook.NowMs()
 	END Now;
 
 	PROCEDURE GetPar (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR);
@@ -223,21 +221,19 @@ MODULE ObxAntsNode;
 	END Delete;
 
 	PROCEDURE ReadPath (IN path: ARRAY OF CHAR; OUT text: ARRAY OF CHAR): BOOLEAN;
-	(* Чтение через libc: сосед подменяет файл переименованием. *)
-		VAR nm: ARRAY 1100 OF SHORTCHAR; buf: ARRAY maxText OF BYTE; fd, n, r, i: INTEGER;
+	(* Чтение прямо через ОС (ObxFile): сосед подменяет файл переименованием. *)
+		VAR buf: ARRAY maxText OF BYTE; fd: F.File; n, i: INTEGER;
 	BEGIN
 		text := "";
-		Utf.StringToUtf8(path, nm, r);
-		IF r # 0 THEN RETURN FALSE END;
-		fd := Libc.open(nm, Libc.O_RDONLY + Libc.O_CLOEXEC, {});
-		IF fd < 0 THEN RETURN FALSE END;
-		n := S.VAL(INTEGER, Libc.read(fd, S.ADR(buf), LEN(buf) - 1));
+		fd := F.OpenRead(path);
+		IF fd = NIL THEN RETURN FALSE END;
+		n := F.Read(fd, buf, LEN(buf) - 1);
 		IF n > LEN(text) - 1 THEN n := LEN(text) - 1 END;
 		IF n > 0 THEN
 			FOR i := 0 TO n - 1 DO text[i] := CHR(buf[i] MOD 256) END;
 			text[n] := 0X
 		END;
-		IF Libc.close(fd) # 0 THEN END;
+		F.Close(fd);
 		RETURN TRUE
 	END ReadPath;
 
@@ -249,14 +245,12 @@ MODULE ObxAntsNode;
 
 	PROCEDURE Exists* (IN name: ARRAY OF CHAR): BOOLEAN;
 	(** Пост: в каталоге прогона есть файл name. *)
-		VAR nm: ARRAY 1100 OF SHORTCHAR; r, fd: INTEGER; path: ARRAY 1100 OF CHAR;
+		VAR fd: F.File; path: ARRAY 1100 OF CHAR;
 	BEGIN
 		path := dir + "/" + name;
-		Utf.StringToUtf8(path, nm, r);
-		IF r # 0 THEN RETURN FALSE END;
-		fd := Libc.open(nm, Libc.O_RDONLY + Libc.O_CLOEXEC, {});
-		IF fd < 0 THEN RETURN FALSE END;
-		IF Libc.close(fd) # 0 THEN END;
+		fd := F.OpenRead(path);
+		IF fd = NIL THEN RETURN FALSE END;
+		F.Close(fd);
 		RETURN TRUE
 	END Exists;
 

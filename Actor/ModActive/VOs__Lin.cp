@@ -187,6 +187,20 @@ MODULE ActorVOs__Lin;
 		RETURN n
 	END EnvInt;
 
+	PROCEDURE (h: Impl) EnvStr (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR);
+		VAR p: Libc.PtrSTR; s: ARRAY 64 OF SHORTCHAR; u: ARRAY 1024 OF SHORTCHAR; i, r: INTEGER;
+	BEGIN
+		val := ""; s := name$;
+		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(s)));
+		IF p # NIL THEN
+			i := 0;
+			WHILE (p[i] # 0X) & (i < LEN(u) - 1) DO u[i] := p[i]; INC(i) END;
+			u[i] := 0X;
+			Utf.Utf8ToString(u, val, r);
+			IF r # 0 THEN val := "" END
+		END
+	END EnvStr;
+
 	PROCEDURE Utf8 (IN s: ARRAY OF CHAR; OUT u: ARRAY OF SHORTCHAR): BOOLEAN;
 		VAR r: INTEGER;
 	BEGIN
@@ -200,6 +214,28 @@ MODULE ActorVOs__Lin;
 		fl := Libc.O_RDWR + Libc.O_CREAT + Libc.O_CLOEXEC; IF trunc THEN fl := fl + Libc.O_TRUNC END;
 		RETURN Libc.open(u, fl, {7, 8})
 	END FOpen;
+
+	PROCEDURE (h: Impl) FOpenRead (IN path: ARRAY OF CHAR): INTEGER;
+		VAR u: ARRAY 1024 OF SHORTCHAR;
+	BEGIN
+		IF ~Utf8(path, u) THEN RETURN -1 END;
+		RETURN Libc.open(u, Libc.O_RDONLY + Libc.O_CLOEXEC, {})
+	END FOpenRead;
+
+	PROCEDURE (h: Impl) TempDir (OUT dir: ARRAY OF CHAR);
+		VAR p: Libc.PtrSTR; nm: ARRAY 8 OF SHORTCHAR; u: ARRAY 1024 OF SHORTCHAR; r, i: INTEGER;
+	BEGIN
+		nm := "TMPDIR";
+		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(nm)));
+		dir := "/tmp";
+		IF (p # NIL) & (p[0] # 0X) THEN
+			i := 0;
+			WHILE (p[i] # 0X) & (i < LEN(u) - 1) DO u[i] := p[i]; INC(i) END;
+			u[i] := 0X;
+			Utf.Utf8ToString(u, dir, r);
+			IF r # 0 THEN dir := "/tmp" END
+		END
+	END TempDir;
 
 	PROCEDURE (h: Impl) FClose (fd: INTEGER);
 		VAR r: INTEGER;
