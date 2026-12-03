@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
 done
 mkdir -p "$(dirname "$OUT")"
 "$BB/tools/go64.sh" ActorV ActorVGrain ActorJournal ActorVJournal KvPages KvStore KvFault KvLin KvTree KvDb \
-	ActorKvJournal RaftCore RaftStorage RaftKvStorage Actor_devStress Actor_devVGrainLog >/dev/null 2>&1 \
+	ActorKvJournal RaftCore RaftStorage RaftKvStorage Actor_devVStressUtil Actor_devVGrainLog >/dev/null 2>&1 \
 	|| { echo "stress-vjournal: компиляция не удалась" >&2; exit 1; }
 : > "$OUT"
 FAILED=0

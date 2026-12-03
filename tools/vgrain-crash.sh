@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 done
 [ -x "$INTERP" ] || { echo "vgrain-crash: нет $INTERP" >&2; exit 2; }
 "$BB/tools/go64.sh" ActorV ActorVGrain ActorJournal ActorVJournal KvPages KvStore KvFault KvLin KvTree KvDb \
-	ActorKvJournal RaftCore RaftStorage RaftKvStorage Actor_devStress Actor_devVGrainLog >/dev/null 2>&1 \
+	ActorKvJournal RaftCore RaftStorage RaftKvStorage Actor_devVStressUtil Actor_devVGrainLog >/dev/null 2>&1 \
 	|| { echo "vgrain-crash: компиляция не удалась" >&2; exit 1; }
 W="$BB/.work/vgrain-crash"; rm -rf "$W"; mkdir -p "$W"
 STATUS="$W/status"; : > "$STATUS"

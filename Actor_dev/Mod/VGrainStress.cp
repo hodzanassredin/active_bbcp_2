@@ -18,7 +18,7 @@ MODULE Actor_devVGrainStress;
 		allocs	объектов кучи за tell, rally, pass и react;
 		done	ok=1 — суммы сошлись. *)
 
-	IMPORT Kernel, Console, Strings, Dialog, ActorV, VG := ActorVGrain, Stress := Actor_devStress;
+	IMPORT Kernel, Console, Strings, Dialog, ActorV, VG := ActorVGrain, Stress := Actor_devVStressUtil;
 
 	TYPE
 		Tick = RECORD (ActorV.Msg) x: INTEGER END;

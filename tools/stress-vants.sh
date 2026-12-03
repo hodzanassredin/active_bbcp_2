@@ -70,7 +70,7 @@ mkdir -p "$WORK" "$(dirname "$OUT")" || exit 1
 pass=0
 while [ "$pass" -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" ActorV ActorVGrain ActorJournal ActorVJournal UnitAssert Actor_devStress \
+	if "$BB/tools/go64.sh" ActorV ActorVGrain ActorJournal ActorVJournal UnitAssert Actor_devVStressUtil \
 		Actor_devVAnts Actor_devVAntsStress >"$WORK/vants-compile.log" 2>&1; then break; fi
 	if [ "$pass" -eq 3 ]; then
 		echo "stress-vants: компиляция не удалась:" >&2; tail -40 "$WORK/vants-compile.log" >&2; exit 1
