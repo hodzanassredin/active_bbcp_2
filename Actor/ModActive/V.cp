@@ -109,7 +109,7 @@ MODULE ActorV;
 		spinN = 400;	(* пустых оборотов нити до сна *)
 		wBytes = 4096;
 
-		(** события отладочного крючка (SetDebugHook, ADR 0081) *)
+		(** события отладочного крючка (SetDebugHook, ADR 0083) *)
 		evSend* = 1;	(** письмо положено в ящик: to — адресат, from — отправитель, mtype — тип *)
 		evRecv* = 2;	(** письмо разбирается: to — актор, from — отправитель, mtype — тип *)
 		evDead* = 3;	(** мёртвое письмо: x — причина (deadActor, mailboxFull, lateReply, remoteLost) *)
@@ -2712,10 +2712,10 @@ MODULE ActorV;
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
 				w.lastC := NIL;
 				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
-				INC(w.done); IF w.done = cnt30 THEN w.done := 0 END;
 				INC(q);
 				DonePar(w, c, stopping);
-				IF stopping THEN Finish(k, i) END
+				IF stopping THEN Finish(k, i) END;	(* Terminated и Stopping детям — письма: «разобрано» считаем после них, иначе Quiesce проскочит *)
+				INC(w.done); IF w.done = cnt30 THEN w.done := 0 END
 			END
 		END;
 		Requeue(w, k, i, c, gen)
@@ -2775,7 +2775,6 @@ MODULE ActorV;
 		FOR h := 0 TO nHooks - 1 DO hooks[h]() END;
 		IF w.curOuter # 0 THEN Free(w.curBlk); w.curBlk := w.curOuter; w.curOuter := 0 END;	(* трап в Replay *)
 		stopping := (w.curBlk # 0) & (MTypeAt(BlockAdr(w.curBlk)) = tStopping);
-		IF ~(mutParTrapNoDone IN mutations) THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END;
 		w.curStashed := 0;
 		DonePar(w, c, stopping);
 		SlowLock;
@@ -2783,6 +2782,9 @@ MODULE ActorV;
 		ELSIF ~(mutParTrapDrop IN mutations) THEN Fail(k, i)
 		END;
 		SlowUnlock;
+		(* «Разобрано» — после Fail/Finish: они посылают письма и заказы перезапуска (надзор); раньше учёта Quiesce
+		   видел ноль в пути между учётом и этими отправками и возвращал тишину до перезапуска братьев *)
+		IF ~(mutParTrapNoDone IN mutations) THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END;
 		Requeue(w, k, i, c, gen)
 	END RecoverPar;
 
@@ -3243,7 +3245,7 @@ MODULE ActorV;
 		SlowLock; UnregisterX(name); SlowUnlock
 	END Unregister;
 
-	(* --- наблюдение для отладчика (ActorVDebug, ADR 0081) --------------------------------------------------- *)
+	(* --- наблюдение для отладчика (ActorVDebug, ADR 0083) --------------------------------------------------- *)
 
 	PROCEDURE SetDebugHook* (h: DebugHook);
 	(** Ставит крючок наблюдения (NIL — снимает). Крючок зовётся при каждом Tell, разборе письма, мёртвом письме и

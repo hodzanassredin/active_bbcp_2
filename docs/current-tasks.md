@@ -628,7 +628,7 @@
 - Дальше: пункт 2 (инвентарь алгоритмов и пометки «не CNSA»), 3 (режим CNSA), 4 (ML-DSA), 5 (SLH-DSA, LMS/XMSS).
 
 
-## Отладчик акторов и отладка через gdb (03.12.2026, ветка adbg, ADR 0081)
+## Отладчик акторов и отладка через gdb (03.12.2026, ветка adbg, ADR 0083)
 
 Решения владельца 03.12: интерфейсы нового ядра (ActorV, ActorVGrain, ActorVJournal, ActorVNet, ActorVRemind,
 надзор, ActorSeq и др.) **одобрены** — пометки «опытный / ждёт одобрения» сняты в заголовках модулей, ADR 0045–0059
@@ -637,7 +637,12 @@
 - (а) Сделано: `ActorVDebug` + `ActorVDebugView` (трасса писем в кольце без выделений, список акторов, письма актора,
   мёртвая почта, трапы со стеком, граф «кто кому пишет», зависшие), крючок в `ActorV` (правки минимальные, слияние
   с `mtexec` — один конфликт), тесты `Actor_devVDebug` (17), порчи `tools/vdebug-mut.sh` (11 из 11 красные), GUI-сценарий.
-  Руководство `Actors.md` §20. **Новые модули — опытные, интерфейс ждёт одобрения владельца** (ADR 0081, «предложено»).
+  Руководство `Actors.md` §20. **Новые модули — опытные, интерфейс ждёт одобрения владельца** (ADR 0083, «предложено»).
 - (в) Сделано: `docs/debugging-gdb.md`, `tools/gdb/bb.py`, `DevModMap`, проба `Actor_devGdbProbe`,
   `tools/gdb-probe.sh` (на amd64 под gdb 15.1: SIGSEGV, SIGILL, нити исполнителя, core от `gcore`).
 - Не сделано: трап рабочей нити даёт стек неполной глубины; `bb.py` — только amd64; отладчик для `ActorDense` нет.
+
+## Постквантовый блок, пункт 2: инвентарь и пометки «не CNSA» (03.12.2026, ветка web, ADR 0081)
+
+- 6684d30b (пункт 1) влит в main-obx и web. Инвентарь — Crypto/Docu/Algorithms.md; `CryptoCnsa` (Note, Count, Distinct, WarnHook, SetStrict, проверки списка CNSA); хуки в NewHash, NewCipher, AES.InitKey, EC.P256, X25519, Ed25519.Verify, DiffieHellman.Init, RSA Sign/Verify; `Connection.CnsaReasons/NegotiatedCnsa/NonCnsaReasons`, `Session.Cnsa/NonCnsaReasons`; предупреждения по окончании рукопожатия. Старое не отключено. Тесты `Crypto_devCnsa`, `Crypto_devTlsPush.TestCnsaFlag`; замыкания в tools/tests.txt обновлены (все модули, тянущие Hashes/Ciphers/EC/X25519/Ed25519/DiffieHellman/RSA).
+- Дальше: пункт 3 (режим CNSA, ADR 0082).

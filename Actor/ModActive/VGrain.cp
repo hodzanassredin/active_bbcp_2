@@ -1667,7 +1667,7 @@ MODULE ActorVGrain;
 	END ActiveRefX;
 
 	PROCEDURE ActiveRef* (IN id: Id; OUT r: ActorV.Ref): BOOLEAN;
-	(** Адрес ActorV поднятого актора id (для отладчика ActorVDebug, ADR 0081). Пост: FALSE — не поднят.
+	(** Адрес ActorV поднятого актора id (для отладчика ActorVDebug, ADR 0083). Пост: FALSE — не поднят.
 		Под замком ActorV.Lock (режим нитей, ADR 0079). *)
 		VAR res0: BOOLEAN;
 	BEGIN
@@ -1676,7 +1676,7 @@ MODULE ActorVGrain;
 	END ActiveRef;
 
 	PROCEDURE IdOfRef* (IN r: ActorV.Ref; OUT id: Id): BOOLEAN;
-	(** Id виртуального актора по адресу ActorV (для отладчика, ADR 0081). Пост: FALSE — ячейка не виртуального
+	(** Id виртуального актора по адресу ActorV (для отладчика, ADR 0083). Пост: FALSE — ячейка не виртуального
 		актора или актор выгружен. Без замков: в режиме нитей ответ годится как снимок. *)
 		VAR i: INTEGER; k: Kind; sd: Side;
 	BEGIN

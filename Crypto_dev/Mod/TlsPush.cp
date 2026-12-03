@@ -3,7 +3,7 @@ MODULE Crypto_devTlsPush;
 	его состояние (TrimHandshake: ожидающие состояния записи TLS 1.2, группа ECDHE, хеши транскрипта, сессия), а
 	записи идут дальше, итоги согласования читаются. *)
 
-	IMPORT CryptoTLS, CryptoTLSPush, UnitAssert;
+	IMPORT CryptoTLS, CryptoTLSPush, CryptoCnsa, UnitAssert;
 
 	CONST big = 40000;	(* несколько записей TLS (предел записи 16 КиБ) *)
 
@@ -132,5 +132,18 @@ MODULE Crypto_devTlsPush;
 		s.Negotiated(ss, sg);
 		UnitAssert.True((ss = cs) & (sg = cg), "итоги согласования те же после обмена")
 	END TestTrimmedSession;
+
+	PROCEDURE TestCnsaFlag*;
+		(* по умолчанию соединение не CNSA (TLS_AES_128_GCM_SHA256, гибрид с X25519); флаг и причины видны с обеих сторон *)
+		VAR s, c: CryptoTLSPush.Session; rs, rc: ARRAY 400 OF SHORTCHAR;
+	BEGIN
+		CryptoCnsa.Reset;
+		Session(TRUE, TRUE, s, c);
+		UnitAssert.True(~s.Cnsa() & ~c.Cnsa(), "соединение по умолчанию не CNSA");
+		s.NonCnsaReasons(rs); c.NonCnsaReasons(rc);
+		UnitAssert.True((rs # "") & (rc # ""), "причины названы");
+		UnitAssert.True(CryptoCnsa.Distinct() > 0, "предупреждения записаны");
+		UnitAssert.True(Send(c, s, 3), "флаг не мешает обмену")
+	END TestCnsaFlag;
 
 END Crypto_devTlsPush.
