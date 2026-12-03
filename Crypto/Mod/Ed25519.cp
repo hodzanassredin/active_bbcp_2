@@ -1,7 +1,7 @@
 MODULE CryptoEd25519;
 (** PURPOSE "Ed25519 (RFC 8032): проверка подписи"; *)
 
-	IMPORT FE := CryptoFieldElement, SHA := CryptoSHA512, Hashes := CryptoHashes,
+	IMPORT Cnsa := CryptoCnsa, FE := CryptoFieldElement, SHA := CryptoSHA512, Hashes := CryptoHashes,
 		U := CryptoUtils, AO := CryptoAosCompat;
 
 	TYPE
@@ -261,6 +261,7 @@ MODULE CryptoEd25519;
 			i : INTEGER;
 			buf : ARRAY 32 OF SHORTCHAR;
 	BEGIN
+		Cnsa.Note("Ed25519");
 		IF (LEN(pub) < 32) OR (LEN(sig) < 64) THEN
 			RETURN FALSE
 		END;
