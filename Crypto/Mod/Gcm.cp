@@ -12,11 +12,11 @@ MODULE CryptoGcm;
 		GcmMode* = POINTER TO RECORD
 			cipher: Ciphers.Cipher;
 			H(*authKey*), J0(*iv*) : FieldElement;
-			tbl: ARRAY 16 OF FieldElement;	(* i·H для 4-битных i (метод Шоупа); строится при смене H *)
+			tbl: POINTER TO ARRAY OF FieldElement;	(* 16 строк i·H для 4-битных i (метод Шоупа); только когда нет AES-NI *)
 			tblH: FieldElement; haveTbl: BOOLEAN;
 			useNi: BOOLEAN;	(* AES-NI и PCLMULQDQ: состояния ниже заполнены под текущие H и ключ *)
-			cst: ARRAY 304 OF SHORTCHAR;	(* раундовые ключи 0, маска 240, единица 256, счётчик 272, раунды 288, байты 292 *)
-			gst: ARRAY 64 OF SHORTCHAR	(* H 0, y 16, маска 32, байты 48 *)
+			cst: POINTER TO ARRAY OF SHORTCHAR;	(* раундовые ключи 0, маска 240, единица 256, счётчик 272, раунды 288, байты 292 *)
+			gst: POINTER TO ARRAY OF SHORTCHAR	(* H 0, y 16, маска 32, байты 48 *)
 		END;
 
 	VAR
@@ -145,6 +145,7 @@ MODULE CryptoGcm;
 	BEGIN
 		IF ~(g.cipher IS AES.Cipher) THEN RETURN FALSE END;
 		g.cipher(AES.Cipher).RoundKeys(rk, rounds);
+		IF g.cst = NIL THEN NEW(g.cst, 304); NEW(g.gst, 64) END;
 		FOR i := 0 TO 239 DO g.cst[i] := rk[i] END;
 		FOR i := 240 TO 303 DO g.cst[i] := 0X END;
 		FOR i := 0 TO 11 DO g.cst[240 + i] := SHORT(CHR(i)) END;
@@ -161,6 +162,7 @@ MODULE CryptoGcm;
 		(* tbl[i] = i·H: индекс 8 — x^0 (H), 4 — x^1, 2 — x^2, 1 — x^3; остальные — суммы *)
 		VAR i, j: INTEGER;
 	BEGIN
+		IF g.tbl = NIL THEN NEW(g.tbl, 16) END;
 		Zero(g.tbl[0]);
 		Copy(g.H, g.tbl[8]);
 		MulP(g.tbl[8], g.tbl[4]); MulP(g.tbl[4], g.tbl[2]); MulP(g.tbl[2], g.tbl[1]);
@@ -169,8 +171,7 @@ MODULE CryptoGcm;
 			FOR j := 1 TO i - 1 DO Add(g.tbl[i], g.tbl[j], g.tbl[i + j]) END;
 			i := i * 2
 		END;
-		Copy(g.H, g.tblH); g.haveTbl := TRUE;
-		g.useNi := FALSE
+		Copy(g.H, g.tblH); g.haveTbl := TRUE
 	END BuildTable;
 
 	PROCEDURE (g: GcmMode) MulH (VAR y: FieldElement), NEW;
@@ -200,7 +201,7 @@ MODULE CryptoGcm;
 		IF g.useNi & (nb > 0) THEN
 			ToBytes(y, g.gst, 16);
 			g.gst[48] := SHORT(CHR(nb MOD 256)); g.gst[49] := SHORT(CHR(nb DIV 256 MOD 256)); g.gst[50] := SHORT(CHR(nb DIV 65536 MOD 256)); g.gst[51] := 0X;
-			Ni.GhRun(SYSTEM.ADR(g.gst), SYSTEM.ADR(d[ofs]));
+			Ni.GhRun(SYSTEM.ADR(g.gst[0]), SYSTEM.ADR(d[ofs]));
 			FromBytes(g.gst, 16, y);
 			i := nb
 		END;
@@ -213,9 +214,16 @@ MODULE CryptoGcm;
 		IF i < len THEN
 			FOR k := 0 TO 15 DO pad[k] := 0X END;
 			FOR k := 0 TO len - i - 1 DO pad[k] := d[ofs + i + k] END;
-			FromBytes(pad, 0, x);
-			y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
-			g.MulH(y)
+			IF g.useNi THEN
+				ToBytes(y, g.gst, 16);
+				g.gst[48] := 10X; g.gst[49] := 0X; g.gst[50] := 0X; g.gst[51] := 0X;
+				Ni.GhRun(SYSTEM.ADR(g.gst[0]), SYSTEM.ADR(pad[0]));
+				FromBytes(g.gst, 16, y)
+			ELSE
+				FromBytes(pad, 0, x);
+				y[0] := y[0] / x[0]; y[1] := y[1] / x[1]; y[2] := y[2] / x[2]; y[3] := y[3] / x[3];
+				g.MulH(y)
+			END
 		END
 	END GhashPart;
 
@@ -264,7 +272,7 @@ MODULE CryptoGcm;
 		IF g.useNi & (nb > 0) THEN
 			ToBytes(CB, g.cst, 272);
 			g.cst[292] := SHORT(CHR(nb MOD 256)); g.cst[293] := SHORT(CHR(nb DIV 256 MOD 256)); g.cst[294] := SHORT(CHR(nb DIV 65536 MOD 256)); g.cst[295] := 0X;
-			Ni.CtrRun(SYSTEM.ADR(g.cst), SYSTEM.ADR(X[xOfs]), SYSTEM.ADR(Y[yOfs]));
+			Ni.CtrRun(SYSTEM.ADR(g.cst[0]), SYSTEM.ADR(X[xOfs]), SYSTEM.ADR(Y[yOfs]));
 			FromBytes(g.cst, 272, CB);
 			INC(xOfs, nb); INC(yOfs, nb); DEC(xLen, nb);
 			IF xLen = 0 THEN RETURN END
@@ -323,13 +331,15 @@ MODULE CryptoGcm;
 		U.PrintHex(zero, 0, 16); StdLog.Ln;*)
 		FromBytes(zero, 0, g.H);
 		IF ~g.haveTbl OR (g.H[0] # g.tblH[0]) OR (g.H[1] # g.tblH[1]) OR (g.H[2] # g.tblH[2]) OR (g.H[3] # g.tblH[3]) THEN
-			g.BuildTable
+			Copy(g.H, g.tblH); g.haveTbl := TRUE;	(* новый ключ: состояния и таблица строятся заново *)
+			g.useNi := FALSE; g.tbl := NIL
 		END;
 		IF Ni.Use() THEN
 			IF ~g.useNi THEN g.useNi := g.SetupNi() END
 		ELSE
 			g.useNi := FALSE
 		END;
+		IF ~g.useNi & (g.tbl = NIL) THEN g.BuildTable END;
 
 		len_IV_bits := nonceLen * 8;
 		IF len_IV_bits = 96 THEN
