@@ -2651,12 +2651,15 @@ MODULE ActorV;
 				SlowLock; Restart(k, i, c); SlowUnlock;
 				IF x # 0 THEN INC(w.done); IF w.done = cnt30 THEN w.done := 0 END END
 			END;
+			(* Письма — раньше служебных: служебное, положенное до взятого письма, обязано быть видно (Spawn кладёт Started и
+			   аргумент, потом отправитель — письмо; прежний порядок «служебные, потом письма» между двумя чтениями мог
+			   отдать письмо раньше аргумента) *)
+			IF (c.mh = 0) & (c.inbox # 0) & MailOk(c) THEN Take(c, FALSE) END;
 			IF c.sinbox # 0 THEN Take(c, TRUE) END;
 			n := 0;
 			IF (c.sh # 0) & SysOk(c) THEN
 				n := c.sh; c.sh := NextAt(BlockAdr(n)); IF c.sh = 0 THEN c.st := 0 END
 			ELSE
-				IF (c.mh = 0) & (c.inbox # 0) & MailOk(c) THEN Take(c, FALSE) END;
 				IF (c.mh # 0) & MailOk(c) THEN
 					n := c.mh; c.mh := NextAt(BlockAdr(n)); IF c.mh = 0 THEN c.mt := 0 END;
 					IF c.ext # 0 THEN
