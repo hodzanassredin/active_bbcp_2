@@ -81,7 +81,7 @@ MODULE Actor_devVOs;
 
 	(* ---------- откат после трапа нити ---------- *)
 
-	PROCEDURE Trap;
+	PROCEDURE Trap (pc, sp, fp: S.ADDRESS);
 	BEGIN
 		Os.hook.Unwind(slot)
 	END Trap;
