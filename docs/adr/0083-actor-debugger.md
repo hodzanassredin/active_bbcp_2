@@ -53,13 +53,15 @@
 
 ## Что не сделано, ограничения
 
-- Трап на рабочей нити: общие `Kernel.pc/fp` дают стек неполной глубины; трасса событий и `Traps` его показывают,
-  как есть.
+- Трап на рабочей нити (решено 03.12.2026, пункт 3 поручения): место трапа — на нить. `LinKernel.WorkerTrap` получил
+  параметры sp и fp; `ActorVOs.TrapProc` стала `PROCEDURE (pc, sp, fp)` (Windows берёт их из CONTEXT исключения);
+  `ActorV.SetPlaceHook` зовёт крючок на нити до отката, `ActorVDebug` копирует стек по цепочке кадров в буфер
+  этой нити. Kernel.pc/fp главной нити для рабочей больше не используются.
 - Длина ящика в режиме нитей не считает непринятые письма (флаг `iPending`): число «ящик» — нижняя оценка.
 - «Переход к стеку» — след кадров со ссылками в исходник; окно `DevDebug` с переменными не открывается из крючка.
 - `ActorDense` оставлен опытным; для него отладчика нет.
 
 ## Проверки
 
-Тесты `Actor_devVDebug` (17, `tools/tests.txt`, `tools/test32.sh`), GUI-сценарий `Actor_devVDebugGui`
-(`tools/test-gui.sh Actor_devVDebugGui`), порчи `tools/vdebug-mut.sh` (11 из 11 красные), `tools/gdb-probe.sh`.
+Тесты `Actor_devVDebug` (18, включая стек трапа на рабочей нити; `tools/tests.txt`, `tools/test32.sh`), GUI-сценарий `Actor_devVDebugGui`
+(`tools/test-gui.sh Actor_devVDebugGui`), порчи `tools/vdebug-mut.sh` (12 из 12 красные; порча 11 — разбор трапа нити по месту главной), `tools/gdb-probe.sh`.
