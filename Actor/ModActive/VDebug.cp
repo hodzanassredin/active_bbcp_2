@@ -17,12 +17,12 @@ MODULE ActorVDebug;
 	- Трапы под надзором (GetTrap): номер, актор, кадры стека «Модуль.Процедура» с позицией в
 	  исходнике — снимаются в крючке первым делом, пока стек трапа цел.
 
-	Ограничения: трап на рабочей нити (режим нитей, ADR 0079) даёт глубину кадров, какую успел
-	пройти обход (Kernel хранит pc и fp общими для нитей); длина ящика в режиме нитей не считает
+	Ограничения: стек трапа рабочей нити снимается из места трапа этой нити (ActorV.SetPlaceHook), копия — 2 КБ
+	от fp; длина ящика в режиме нитей не считает
 	письма, ещё не принятые нитью (флаг iPending). Читатели не берут замков: срез согласован
 	только при тишине. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Strings, Utf, Libc := LinLibc, ActorV, VG := ActorVGrain;
+	IMPORT S := SYSTEM, Kernel, Services, Strings, Utf, Libc := LinLibc, ActorV, ActorVOs, VG := ActorVGrain;
 
 	CONST
 		(** причины зависания (StuckRow.why) *)
@@ -35,7 +35,7 @@ MODULE ActorVDebug;
 
 		maxFrames* = 16;	(** кадров стека в записи о трапе *)
 		maxTraps = 16;
-		stackCopy = 2048;	(* байт стека трапа, которые копирует SaveStack *)
+		stackCopy = 2048;	(* байт стека трапа, которые копируют SaveMain и SaveWorker *)
 		entryBytes = 64;
 		defCap* = 65536;	(** места в кольце по умолчанию *)
 		maxCap* = 4194304;
@@ -54,6 +54,7 @@ MODULE ActorVDebug;
 		mutDisableKeepsHook* = 8;	(** Disable не снимает крючок *)
 		mutGraphIgnoreKind* = 9;	(** граф по видам не сворачивает ячейки в вид *)
 		mutScanAscending* = 10;	(** Scan отдаёт акторов с самым коротким ящиком первыми *)
+		mutWorkerUsesMainPlace* = 11;	(** трап рабочей нити разбирается по месту трапа главной нити (Kernel.pc/fp) *)
 
 	TYPE
 		(** Событие трассы. *)
@@ -98,13 +99,21 @@ MODULE ActorVDebug;
 			flags: SET
 		END;
 
+	TYPE
+		Place = RECORD
+			buf: ARRAY stackCopy OF BYTE;
+			fp, pc: S.ADDRESS; len: INTEGER
+		END;
+
 	VAR
 		mutations*: SET;	(** порчи для тестов *)
 		on-: BOOLEAN;	(** крючок стоит *)
 
 		ring: S.ADDRESS; cap, head, startHead: INTEGER;
 		traps: ARRAY maxTraps OF Trap; trapHead: INTEGER;
-		sbuf: ARRAY stackCopy OF BYTE; sfp, spc: S.ADDRESS; slen: INTEGER;	(* копия стека последнего трапа *)
+		mainPl: Place;	(* копия стека последнего трапа главной нити *)
+		wpl: ARRAY ActorVOs.maxSlots OF Place;	(* копии стека трапов рабочих нитей, по номеру нити *)
+		wvalid: ARRAY ActorVOs.maxSlots OF BOOLEAN;	(* копия нити снята и ещё не разобрана *)
 		samp: ARRAY maxSamples OF SRec; nsamp, sampT: INTEGER; sampled: BOOLEAN;
 
 	PROCEDURE [code] Xadd (adr: S.ADDRESS; x: INTEGER): INTEGER
@@ -131,39 +140,70 @@ MODULE ActorVDebug;
 		d[i] := 0X
 	END CopyName;
 
-	PROCEDURE SaveStack;
-	(* Копия стека трапа от fp вверх: зовётся первым делом, пока вызовы крючка не затёрли мёртвые кадры (кадры
-	   крючка лежат под кадром Run; чем меньше они, тем больше кадров трапа уцелело). Разбор — по копии, Capture. *)
+	PROCEDURE SaveMain (VAR pl: Place);
+	(* Копия стека трапа главной нити от Kernel.fp вверх до вершины стека: зовётся первым делом, пока вызовы крючка
+	   не затёрли мёртвые кадры (кадры крючка лежат под кадром Run). Разбор — по копии, Capture. *)
 		VAR la: LONGINT; n: INTEGER;
 	BEGIN
-		n := stackCopy; sfp := Kernel.fp; spc := Kernel.pc;
-		la := Kernel.stack; la := la - sfp;
+		n := stackCopy; pl.fp := Kernel.fp; pl.pc := Kernel.pc;
+		la := Kernel.stack; la := la - pl.fp;
 		IF (la > 0) & (la < n) THEN n := SHORT(la) END;
 		IF n < 0 THEN n := 0 END;
-		slen := n;
-		IF n > 0 THEN S.MOVE(sfp, S.ADR(sbuf), n) END
-	END SaveStack;
+		pl.len := n;
+		IF n > 0 THEN S.MOVE(pl.fp, S.ADR(pl.buf), n) END
+	END SaveMain;
 
-	PROCEDURE Word (adr: S.ADDRESS; OUT v: S.ADDRESS): BOOLEAN;
+	PROCEDURE SaveWorker (VAR pl: Place; pc, fp: S.ADDRESS);
+	(* Копия стека рабочей нити от её fp: вершины стека нити ядро не знает, поэтому длину задаёт сама цепочка кадров
+	   (fp растёт, шаг не больше 4 КБ, не больше maxFrames звеньев); читается только то, что цепочка уже прошла. *)
+		VAR a, nx: S.ADDRESS; n, k: INTEGER; la: LONGINT;
+	BEGIN
+		pl.fp := fp; pl.pc := pc; pl.len := 0;
+		a := fp; k := 0;
+		LOOP
+			IF (k >= maxFrames) OR (a MOD 4 # 0) OR (a = 0) THEN EXIT END;
+			S.GET(a, nx);
+			la := nx; la := la - a;	(* i386: адреса выше 2^31 отрицательны — считаем в LONGINT *)
+			IF (la <= 0) OR (la > 4096) THEN EXIT END;
+			a := nx; INC(k);
+			la := a; la := la - fp;
+			IF la + 2 * SIZE(S.ADDRESS) > stackCopy THEN EXIT END
+		END;
+		la := a; la := la - fp + 2 * SIZE(S.ADDRESS);
+		IF la > stackCopy THEN la := stackCopy END;
+		n := SHORT(la);
+		pl.len := n;
+		S.MOVE(fp, S.ADR(pl.buf), n)
+	END SaveWorker;
+
+	PROCEDURE OnPlace (slot: INTEGER; pc, sp, fp: S.ADDRESS);
+	(* Крючок ActorV.SetPlaceHook: на рабочей нити в обработчике трапа, до отката. Без выделений. *)
+	BEGIN
+		IF (slot >= 0) & (slot < ActorVOs.maxSlots) THEN
+			SaveWorker(wpl[slot], pc, fp); wvalid[slot] := TRUE
+		END
+	END OnPlace;
+
+	PROCEDURE Word (VAR pl: Place; adr: S.ADDRESS; OUT v: S.ADDRESS): BOOLEAN;
 	(* Слово стека по адресу adr из копии. *)
 		VAR la: LONGINT; off: INTEGER;
 	BEGIN
-		v := 0; la := adr; la := la - sfp;	(* i386: адреса выше 2^31 отрицательны — считаем в LONGINT *)
-		IF (la < 0) OR (la + SIZE(S.ADDRESS) > slen) THEN RETURN FALSE END;
+		v := 0; la := adr; la := la - pl.fp;	(* i386: адреса выше 2^31 отрицательны — считаем в LONGINT *)
+		IF (la < 0) OR (la + SIZE(S.ADDRESS) > pl.len) THEN RETURN FALSE END;
 		off := SHORT(la);
-		S.GET(S.ADR(sbuf) + off, v);
+		S.GET(S.ADR(pl.buf) + off, v);
 		RETURN TRUE
 	END Word;
 
-	PROCEDURE Capture (VAR t: Trap);
-	(* Кадры стека по цепочке fp, как DevDebug.ShowStack, но по копии стека (SaveStack): pc и fp трапа лежат в
-	   Kernel. Кадр — модуль, процедура, смещение в коде и позиция в исходнике. *)
+	PROCEDURE Capture (VAR t: Trap; VAR pl: Place);
+	(* Кадры стека по цепочке fp, как DevDebug.ShowStack, но по копии стека (SaveMain, SaveWorker): pc и fp трапа лежат в Place.
+	   Кадр — модуль, процедура, смещение в коде и позиция в исходнике. *)
 		VAR a, b, prev: S.ADDRESS; mod: Kernel.Module; end, res, n, guard: INTEGER; r: S.ADDRESS;
 			nn: Kernel.Utf8Name; name: Kernel.Name; mn: Kernel.Name; sp: INTEGER; la: LONGINT; first: BOOLEAN;
 	BEGIN
 		t.n := 0;
 		IF mutNoFrames IN mutations THEN RETURN END;
-		a := spc; b := sfp; prev := 0; n := 0; guard := 0; first := TRUE;
+		a := pl.pc; b := pl.fp; prev := 0; n := 0; guard := 0; first := TRUE;
 		LOOP
 			IF (n >= maxFrames) OR (guard >= 64) THEN EXIT END;
 			INC(guard);
@@ -184,9 +224,9 @@ MODULE ActorVDebug;
 				INC(n)
 			ELSE EXIT
 			END;
-			IF (first OR (b > prev)) & Word(b + SIZE(S.ADDRESS), a) THEN
+			IF (first OR (b > prev)) & Word(pl, b + SIZE(S.ADDRESS), a) THEN
 				first := FALSE; prev := b;
-				IF ~Word(b, b) THEN EXIT END;
+				IF ~Word(pl, b, b) THEN EXIT END;
 				DEC(a)
 			ELSE EXIT
 			END
@@ -211,13 +251,18 @@ MODULE ActorVDebug;
 	(* --- трасса ------------------------------------------------------------------------------------ *)
 
 	PROCEDURE OnEvent (ev: INTEGER; IN to, from: ActorV.Ref; mtype, x: INTEGER);
-		VAR i, ti: INTEGER; p: S.ADDRESS;
+		VAR i, ti, wi: INTEGER; p: S.ADDRESS;
 	BEGIN
 		IF ring = 0 THEN RETURN END;
 		IF ev = ActorV.evTrap THEN
-			SaveStack;
 			ti := Xadd(S.ADR(trapHead), 1) MOD maxTraps;
-			Capture(traps[ti]);
+			wi := ActorV.WorkerIndex();
+			IF (wi >= 0) & (wi < ActorVOs.maxSlots) & wvalid[wi] & ~(mutWorkerUsesMainPlace IN mutations) THEN
+				Capture(traps[ti], wpl[wi])	(* копия снята в OnPlace из места трапа этой нити *)
+			ELSE
+				SaveMain(mainPl); Capture(traps[ti], mainPl)
+			END;
+			IF (wi >= 0) & (wi < ActorVOs.maxSlots) THEN wvalid[wi] := FALSE END;
 			traps[ti].seq := trapHead; traps[ti].t := SHORT(Services.Ticks() MOD ms30);
 			traps[ti].err := x; traps[ti].ref := to; traps[ti].thr := ActorV.WorkerIndex();
 			traps[ti].mtype := LastRecvType(to)
@@ -244,7 +289,7 @@ MODULE ActorVDebug;
 		IF capacity > maxCap THEN capacity := maxCap END;
 		n := 64; WHILE n < capacity DO n := n * 2 END;
 		IF (ring # 0) & (n # cap) THEN
-			ActorV.SetDebugHook(NIL); on := FALSE;
+			ActorV.SetDebugHook(NIL); ActorV.SetPlaceHook(NIL); on := FALSE;
 			IF Libc.munmap(ring, cap * entryBytes) = 0 THEN END; ring := 0
 		END;
 		IF ring = 0 THEN
@@ -253,21 +298,21 @@ MODULE ActorVDebug;
 			ring := a; cap := n
 		END;
 		startHead := head; trapHead := 0;
-		ActorV.SetDebugHook(OnEvent); on := TRUE;
+		ActorV.SetDebugHook(OnEvent); ActorV.SetPlaceHook(OnPlace); on := TRUE;
 		RETURN TRUE
 	END Enable;
 
 	PROCEDURE Disable*;
 	(** Снимает крючок; записанное остаётся для чтения (Get, Letters, Graph). Кольцо отдаёт системе Free. *)
 	BEGIN
-		IF ~(mutDisableKeepsHook IN mutations) THEN ActorV.SetDebugHook(NIL) END;
+		IF ~(mutDisableKeepsHook IN mutations) THEN ActorV.SetDebugHook(NIL); ActorV.SetPlaceHook(NIL) END;
 		on := FALSE
 	END Disable;
 
 	PROCEDURE Free*;
 	(** Снимает крючок и отдаёт кольцо системе. Пред: при тишине (нити исполнителя не в крючке). *)
 	BEGIN
-		ActorV.SetDebugHook(NIL); on := FALSE;
+		ActorV.SetDebugHook(NIL); ActorV.SetPlaceHook(NIL); on := FALSE;
 		IF ring # 0 THEN
 			IF Libc.munmap(ring, cap * entryBytes) = 0 THEN END
 		END;
