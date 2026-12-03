@@ -3,7 +3,7 @@ MODULE ActorVOs__Win;
 	откат после трапа нити — RtlCaptureContext в Guard и подмена контекста в векторном обработчике исключений
 	(тот же приём, что WinKernel.WkRun/Catch; прыжка из самого обработчика нет). *)
 
-	IMPORT S := SYSTEM, W := WinNative, N := WinNtdll, K := WinSock, ActorVOs;
+	IMPORT S := SYSTEM, A := WinApi, W := WinNative, N := WinNtdll, K := WinSock, ActorVOs;
 
 	CONST
 		maxPoll = 256;
@@ -15,6 +15,7 @@ MODULE ActorVOs__Win;
 		Ctx = RECORD [align8] b: ARRAY ctxBytes OF BYTE END;
 
 	VAR
+		launchCl: ARRAY 8192 OF CHAR; launchArg: ARRAY 4096 OF CHAR; launchPayload: ARRAY 60001 OF SHORTCHAR;
 		wsa: BOOLEAN;
 		pfds: ARRAY maxPoll OF K.PollFd;
 		ctx: ARRAY ActorVOs.maxSlots OF Ctx;
@@ -201,6 +202,114 @@ MODULE ActorVOs__Win;
 		IF i = 0 THEN RETURN -1 END;
 		RETURN n
 	END EnvInt;
+
+	(* --- процессы --- *)
+
+	PROCEDURE Quote (IN a: ARRAY OF CHAR; VAR cl: ARRAY OF CHAR; VAR n: INTEGER);
+		(* добавить к командной строке аргумент в кавычках (правила CommandLineToArgvW: «"» — «\"», обратные косые перед ним удваиваются) *)
+		VAR i, bs: INTEGER;
+	BEGIN
+		IF n < LEN(cl) - 1 THEN cl[n] := " "; INC(n) END;
+		IF n < LEN(cl) - 1 THEN cl[n] := '"'; INC(n) END;
+		i := 0; bs := 0;
+		WHILE (a[i] # 0X) & (n < LEN(cl) - 4) DO
+			IF a[i] = "\" THEN INC(bs)
+			ELSIF a[i] = '"' THEN
+				WHILE bs > 0 DO cl[n] := "\"; INC(n); DEC(bs) END;
+				cl[n] := "\"; INC(n)
+			ELSE bs := 0 END;
+			cl[n] := a[i]; INC(n); INC(i)
+		END;
+		WHILE (bs > 0) & (n < LEN(cl) - 3) DO cl[n] := "\"; INC(n); DEC(bs) END;
+		cl[n] := '"'; INC(n); cl[n] := 0X
+	END Quote;
+
+	PROCEDURE (h: Impl) ProcLaunch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER);
+		VAR n, i, j, r, k, written, cnt: INTEGER; rd, wr, out, so, se, hp: S.ADDRESS; ok: BOOLEAN;
+			si: ARRAY 104 OF BYTE; pi: ARRAY 24 OF BYTE;
+	BEGIN
+		ASSERT(exe # "", 20);
+		ASSERT((LEN(exe$) < 512) & (LEN(args$) < 4096) & (LEN(cmd$) < 60000), 21);
+		pid := -1; n := 0; launchCl[0] := 0X;
+		Quote(exe, launchCl, n);
+		i := 0; cnt := 0;
+		WHILE (args[i] # 0X) & (cnt < 32) DO
+			j := 0;
+			WHILE (args[i] # 0X) & (args[i] # 0AX) DO launchArg[j] := args[i]; INC(j); INC(i) END;
+			launchArg[j] := 0X;
+			IF args[i] = 0AX THEN INC(i) END;
+			Quote(launchArg, launchCl, n); INC(cnt)
+		END;
+		(* stdin процесса — канал с текстом команд (UTF-8); его закрываем после записи, процесс видит конец файла *)
+		k := A.WideCharToMultiByte(65001, 0, S.ADR(cmd), LEN(cmd$), S.ADR(launchPayload), LEN(launchPayload) - 1, 0, 0);
+		IF k < 0 THEN k := 0 END;
+		launchPayload[k] := 0X;
+		IF W.CreatePipe(rd, wr, 0, 65536) = 0 THEN RETURN END;
+		out := -1;
+		IF log # "" THEN
+			out := W.CreateFileW(S.ADR(log), W.FILE_APPEND_DATA, W.FILE_SHARE_ALL, 0, W.OPEN_ALWAYS, W.FILE_ATTRIBUTE_NORMAL, 0);
+			IF out = -1 THEN r := W.CloseHandle(rd); r := W.CloseHandle(wr); RETURN END;
+			so := out; se := out
+		ELSE
+			so := W.GetStdHandle(-11); se := W.GetStdHandle(-12)
+		END;
+		r := W.SetHandleInformation(rd, W.HANDLE_FLAG_INHERIT, W.HANDLE_FLAG_INHERIT);
+		r := W.SetHandleInformation(so, W.HANDLE_FLAG_INHERIT, W.HANDLE_FLAG_INHERIT);
+		IF se # so THEN r := W.SetHandleInformation(se, W.HANDLE_FLAG_INHERIT, W.HANDLE_FLAG_INHERIT) END;
+		FOR i := 0 TO 103 DO si[i] := 0 END;
+		S.PUT(S.ADR(si[0]), 104);	(* cb: INTEGER *)
+		S.PUT(S.ADR(si[60]), W.STARTF_USESTDHANDLES);
+		S.PUT(S.ADR(si[80]), rd); S.PUT(S.ADR(si[88]), so); S.PUT(S.ADR(si[96]), se);
+		FOR i := 0 TO 23 DO pi[i] := 0 END;
+		IF W.CreateProcessW(S.ADR(exe), S.ADR(launchCl), 0, 0, 1, W.CREATE_NO_WINDOW, 0, 0, S.ADR(si[0]), S.ADR(pi[0])) # 0 THEN
+			S.GET(S.ADR(pi[16]), pid);
+			S.GET(S.ADR(pi[0]), hp); r := W.CloseHandle(hp);
+			S.GET(S.ADR(pi[8]), hp); r := W.CloseHandle(hp)
+		END;
+		r := W.CloseHandle(rd);
+		IF pid > 0 THEN
+			j := 0; ok := TRUE;
+			WHILE ok & (j < k) DO
+				written := 0;
+				ok := (W.WriteFile(wr, S.ADR(launchPayload[j]), k - j, written, 0) # 0) & (written > 0);
+				IF ok THEN INC(j, written) END
+			END
+		END;
+		r := W.CloseHandle(wr);
+		IF out # -1 THEN r := W.CloseHandle(out) END
+	END ProcLaunch;
+
+	PROCEDURE (h: Impl) ProcAlive (pid: INTEGER): BOOLEAN;
+		VAR p: S.ADDRESS; code, r: INTEGER; alive: BOOLEAN;
+	BEGIN
+		IF pid <= 0 THEN RETURN FALSE END;
+		p := W.OpenProcess(W.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+		IF p = 0 THEN RETURN FALSE END;
+		code := 0; alive := (W.GetExitCodeProcess(p, code) # 0) & (code = W.STILL_ACTIVE);
+		r := W.CloseHandle(p);
+		RETURN alive
+	END ProcAlive;
+
+	PROCEDURE (h: Impl) ProcKill (pid: INTEGER);
+		VAR p: S.ADDRESS; r: INTEGER;
+	BEGIN
+		IF pid <= 0 THEN RETURN END;
+		p := W.OpenProcess(W.PROCESS_TERMINATE, 0, pid);
+		IF p # 0 THEN r := W.TerminateProcess(p, 9); r := W.CloseHandle(p) END
+	END ProcKill;
+
+	PROCEDURE (h: Impl) SelfExe (OUT path: ARRAY OF CHAR);
+		VAR n: INTEGER;
+	BEGIN
+		n := W.GetModuleFileNameW(0, S.ADR(path), LEN(path));
+		IF (n <= 0) OR (n >= LEN(path)) THEN path := "" ELSE path[n] := 0X END
+	END SelfExe;
+
+	PROCEDURE (h: Impl) MakeDir (IN path: ARRAY OF CHAR);
+		VAR r: INTEGER;
+	BEGIN
+		r := W.CreateDirectoryW(S.ADR(path), 0)
+	END MakeDir;
 
 	PROCEDURE (h: Impl) EnvStr (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR);
 		VAR s: ARRAY 64 OF SHORTCHAR; b: ARRAY 1024 OF SHORTCHAR; n, i: INTEGER;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Замер WebChain против голого WebServer (ADR 0091): /json и /users/42 через таблицу маршрутов и цепочку
+# Замер WebChain против голого WebServer (ADR 0092): /json и /users/42 через таблицу маршрутов и цепочку
 # против /bare/json и /bare/users/42 обычными WebServer.Handle. Клиент — tools/web-bench/load (.work/web-load).
 #
 #   tools/web-bench/chain.sh [повторов] [секунд] [соединений]

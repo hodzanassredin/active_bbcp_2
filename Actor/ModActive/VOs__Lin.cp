@@ -1,17 +1,24 @@
 MODULE ActorVOs__Lin;
 (** Linux-делегат ActorVOs (ADR 0085): mmap, pthread, sigsetjmp. Те же вызовы, что стояли в ActorV. *)
 
-	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Net := LinNet, Thr := LinThreads, LinKernel, ActorVOs;
+	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Net := LinNet, Thr := LinThreads, LinKernel, LinNative, ActorVOs;
 
 	CONST
+		maxLaunchArgs = 32;
 		dontWait = {6}; noSignal = {14};	(* MSG_DONTWAIT, MSG_NOSIGNAL *)
 		maxPoll = 256;
 
 	TYPE
 		Impl = POINTER TO RECORD (ActorVOs.Hook) END;
+		Argv = POINTER [untagged] TO ARRAY [untagged] OF Libc.PtrSTR;
 		Start = POINTER TO RECORD body: ActorVOs.Body; arg: S.ADDRESS END;
 
 	VAR
+		(* ProcLaunch: строки должны жить до execv в потомке *)
+		launchExe: ARRAY 512 OF SHORTCHAR;
+		launchArgs: ARRAY 4096 OF SHORTCHAR;
+		launchPayload: ARRAY 60001 OF SHORTCHAR;
+		launchArgv: ARRAY [untagged] maxLaunchArgs + 1 OF Libc.PtrSTR;
 		pfds: ARRAY maxPoll OF Net.pollfd;
 		jb: ARRAY ActorVOs.maxSlots OF Libc.sigjmp_buf;
 		starts: ARRAY ActorVOs.maxSlots OF Start;	(* записи запуска нитей живы, пока нить их не прочла *)
@@ -303,6 +310,90 @@ MODULE ActorVOs__Lin;
 	BEGIN
 		IF Utf8(path, u) THEN r := Libc.remove(u) END
 	END FRemove;
+
+	(* --- процессы --- *)
+
+	PROCEDURE WriteAllFd (fd: INTEGER; VAR b: ARRAY OF SHORTCHAR; len: INTEGER): BOOLEAN;
+		VAR off, n: INTEGER;
+	BEGIN
+		off := 0;
+		WHILE off < len DO
+			n := S.VAL(INTEGER, Libc.write(fd, S.ADR(b[off]), len - off));
+			IF n <= 0 THEN RETURN FALSE END;
+			INC(off, n)
+		END;
+		RETURN TRUE
+	END WriteAllFd;
+
+	PROCEDURE (h: Impl) ProcLaunch (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER);
+		VAR cmdP: ARRAY 2 OF INTEGER; res, i, n, k, out: INTEGER; ok: BOOLEAN; path: ARRAY 512 OF SHORTCHAR;
+	BEGIN
+		ASSERT(exe # "", 20);
+		pid := -1;
+		Utf.StringToUtf8(exe, launchExe, res); ASSERT(res = 0, 21);
+		Utf.StringToUtf8(args, launchArgs, res); ASSERT(res = 0, 21);
+		Utf.StringToUtf8(cmd, launchPayload, res); ASSERT(res = 0, 21);
+		launchArgv[0] := S.VAL(Libc.PtrSTR, S.ADR(launchExe[0]));
+		n := 1; i := 0;
+		WHILE (launchArgs[i] # 0X) & (n < maxLaunchArgs) DO
+			launchArgv[n] := S.VAL(Libc.PtrSTR, S.ADR(launchArgs[i])); INC(n);
+			WHILE (launchArgs[i] # 0X) & (launchArgs[i] # 0AX) DO INC(i) END;
+			IF launchArgs[i] = 0AX THEN launchArgs[i] := 0X; INC(i) END
+		END;
+		launchArgv[n] := NIL;
+		out := -1;
+		IF log # "" THEN
+			Utf.StringToUtf8(log, path, res); ASSERT(res = 0, 21);
+			out := Libc.open(path, Libc.O_WRONLY + Libc.O_CREAT + Libc.O_APPEND, {2, 5, 7, 8});
+			IF out < 0 THEN RETURN END
+		END;
+		res := LinNative.pipe(S.VAL(LinNative.IntPtr, S.ADR(cmdP[0])));
+		IF res # 0 THEN IF out >= 0 THEN res := Libc.close(out) END; RETURN END;
+		k := 0; WHILE launchPayload[k] # 0X DO INC(k) END;
+		ok := WriteAllFd(cmdP[1], launchPayload, k);
+		pid := Libc.fork();
+		IF pid = 0 THEN	(* ребёнок: только async-signal-safe вызовы до exec *)
+			res := LinNative.dup2(cmdP[0], 0);
+			res := Libc.close(cmdP[0]);
+			IF out >= 0 THEN
+				res := LinNative.dup2(out, 1); res := LinNative.dup2(out, 2);
+				res := Libc.close(out)
+			END;
+			res := Libc.close(cmdP[1]);
+			res := Libc.execv(S.VAL(Libc.PtrSTR, S.ADR(launchExe[0])), S.VAL(Argv, S.ADR(launchArgv[0])));
+			LinNative._exit(127)
+		END;
+		res := Libc.close(cmdP[0]); res := Libc.close(cmdP[1]);
+		IF out >= 0 THEN res := Libc.close(out) END
+	END ProcLaunch;
+
+	PROCEDURE (h: Impl) ProcAlive (pid: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN (pid > 0) & (LinNative.kill(pid, 0) = 0)
+	END ProcAlive;
+
+	PROCEDURE (h: Impl) ProcKill (pid: INTEGER);
+		VAR r: INTEGER;
+	BEGIN
+		IF pid > 0 THEN r := LinNative.kill(pid, 9) END
+	END ProcKill;
+
+	PROCEDURE (h: Impl) SelfExe (OUT path: ARRAY OF CHAR);
+		VAR self: ARRAY 16 OF SHORTCHAR; buf: ARRAY 1024 OF SHORTCHAR; n, r: INTEGER;
+	BEGIN
+		self := "/proc/self/exe";
+		n := SHORT(Libc.readlink(self, buf, LEN(buf) - 1));
+		IF n < 0 THEN n := 0 END;
+		buf[n] := 0X;
+		Utf.Utf8ToString(buf, path, r);
+		IF r # 0 THEN path := "" END
+	END SelfExe;
+
+	PROCEDURE (h: Impl) MakeDir (IN path: ARRAY OF CHAR);
+		VAR u: ARRAY 1024 OF SHORTCHAR; r: INTEGER;
+	BEGIN
+		IF Utf8(path, u) THEN r := Libc.mkdir(u, {0, 2, 3, 5 .. 8}) END	(* 0755 *)
+	END MakeDir;
 
 	(* --- TCP --- *)
 

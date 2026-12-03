@@ -1,7 +1,7 @@
 # Web: server, routes, replies
 
 Short English note; the full guide is in Russian: `Web/Docu/ru/Web.md`. The interfaces of `WebChain` and `WebReply` are not agreed and
-may change (ADR 0091).
+may change (ADR 0092).
 
 - `WebServer` — HTTP/1.1 server, connection as an automaton record; `Handler.Serve`, `Handle(prefix, methods, exact, handler)`.
 - `WebChain` — route table built at start (segment tree: literal, `{id:i}` integer, `{name}` string), chain of steps

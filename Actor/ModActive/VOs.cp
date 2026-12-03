@@ -81,6 +81,22 @@ MODULE ActorVOs;
 	PROCEDURE (h: Hook) EnvStr* (IN name: ARRAY OF SHORTCHAR; OUT val: ARRAY OF CHAR), NEW, ABSTRACT;
 	(** Значение переменной окружения name; пусто, если нет переменной. *)
 
+	(* --- процессы (ObxAntsView, кластер муравьёв; ADR 0085) --- *)
+
+	PROCEDURE (h: Hook) ProcLaunch* (IN exe, args, cmd, log: ARRAY OF CHAR; OUT pid: INTEGER), NEW, ABSTRACT;
+	(** Запустить программу exe отдельным процессом. args — аргументы, по одному в строке (разделитель 0AX), не больше
+		32; cmd — текст, который процесс прочтёт со stdin, после него — конец файла; log — файл, куда дописываются
+		stdout и stderr ("" — как у родителя). Каталог и окружение — как у родителя.
+		Пред: exe # "" — 20; длины exe, args, cmd в UTF-8 меньше 512, 4096 и 60000 — 21.
+		Пост: pid > 0 — номер процесса; pid <= 0 — не запущен. Процесс не ждут; гасит его владелец (ProcKill). *)
+	PROCEDURE (h: Hook) ProcAlive* (pid: INTEGER): BOOLEAN, NEW, ABSTRACT;
+	PROCEDURE (h: Hook) ProcKill* (pid: INTEGER), NEW, ABSTRACT;
+	(** Немедленно (SIGKILL, TerminateProcess). Нет такого процесса — не ошибка. *)
+	PROCEDURE (h: Hook) SelfExe* (OUT path: ARRAY OF CHAR), NEW, ABSTRACT;
+	(** Полный путь исполняемого файла этого процесса (Linux — /proc/self/exe, Windows — GetModuleFileNameW). *)
+	PROCEDURE (h: Hook) MakeDir* (IN path: ARRAY OF CHAR), NEW, ABSTRACT;
+	(** Каталог (Linux — права 0755); уже есть или не вышло — без последствий. *)
+
 	(* --- файлы журнала (ActorVJournal, ADR 0085): дескрипторы — числа; -1 — нет --- *)
 
 	PROCEDURE (h: Hook) FOpen* (IN path: ARRAY OF CHAR; trunc: BOOLEAN): INTEGER, NEW, ABSTRACT;
