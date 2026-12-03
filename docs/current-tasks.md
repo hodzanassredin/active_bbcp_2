@@ -770,6 +770,11 @@ Reliable, Router, Persist (+ Hash после переноса `Weight`). Про�
 - `WebWsActor` на `ActorV`: письма-записи без указателей, `Letter` по использованной длине (короткое проходит в ящик
   `ActorVTask`), непринятое — в счёте `lost`; `Web_devWsActor` — актор, задача, переносимость писем, счёт lost.
 
+**Этап 3 (Raft на новом ядре), начат 04.12.2026:** `RaftVNode` (узел — актор `ActorV`, кадры байтов через `Wire`/`Deliver`)
+и `RaftVMembers` (состав `ActorVNet` из Raft: аренда, участник, `Sync` -> `SetAlive`), тесты `Raft_devVNode`, `Raft_devVMembers`.
+Осталось до удаления старой обвязки: журнал стойких акторов на Raft (`RaftJournal` -> `ActorVJournal`), провод TCP узла и клиент
+службы из другого процесса, сетевой сценарий вместо `test-cluster.sh`, перенос сценариев `Raft_devNode`/`Membership`/`Grain*`/`Journal`/`Persist`.
+
 **Тесты `Actor_dev` (удалить):** Main, Router, Event, Persist, Net, Grain, Reliable, Bounded, Tls (+TlsData), Bench, Cluster,
 Stress, StressNode, ZeroProbe, DenseStress (проверить: Dense новый), Cluster. **`Raft_dev`:** Node, Membership, Grain,
 GrainJournal, Journal, Persist — решение отдельно (переписать или удалить с ядром); `Raft_devSim`, `Raft_devBench` и

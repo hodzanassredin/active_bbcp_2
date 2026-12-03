@@ -209,6 +209,26 @@ confirmed commands, kills the leader, and the client continues from the new lead
 operation number. Over loopback TCP with storage in memory the client confirms about 930 commands per
 second; the numbers are in `docs/measurements.md`.
 
+### Node on the ActorV kernel (experimental)
+
+ADR 0091, stage 3: the Raft actor layer moves to the new actor kernel; `RaftNode` and everything on
+`ActorCore`/`ActorNet` stay until the new layer covers their tests. The interface of the new modules awaits
+the owner's approval.
+
+`RaftVNode` runs the same `Ready` loop (save → send → apply → `Advance`); the node is an `ActorV` actor of a
+kind with pointers, inputs are pointer-free letters. Raft messages between nodes are byte frames: the node
+hands a frame to `Config.wire` (`Wire.Send(from, to, b, len)`), the wire delivers it with `Deliver` (copied
+into the node queue under a lock, the actor is woken by a letter; callable from any thread). A broken or
+foreign frame is rejected and counted in `badFrames`. Clients send `Propose` or `Query` from their `Receive`
+and get `Reply` (`ok`, `notLeader`, `lost`, `tooBig` above `bodyCap` = 3968 bytes). Clock: `tickMs > 0`
+(`ActorV.After`) or the owner's `Tick`. Tests: `Raft_devVNode`.
+
+`RaftVMembers` gives `ActorVNet` its membership from Raft and replaces the removed `ActorVNet.Follow`: a
+lease state machine (`Join`, `Leave`, `Purge`, list read with `now`), a participant actor that renews its
+lease and reads the list via ReadIndex, and `Sync`, which moves the list into `ActorVNet.SetAlive` (absent
+members are dead; keys move on `ActorVNet.Rebalance`). Participants and the service are in one process for
+now; processes and a network scenario are the next step. Tests: `Raft_devVMembers`.
+
 ### Journal of persistent actors
 
 `RaftJournal` turns Raft into an `ActorJournal.Journal`. The state machine `RaftJournal.Machine` keeps a

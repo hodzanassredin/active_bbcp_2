@@ -43,3 +43,5 @@ Obx_devCityMap|proc|passed 12|ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain 
 Obx_devTraffic|proc|passed 27|ActorVOs ActorVOs__Win ObxFile ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic|active
 Obx_devTrafficCity|proc|passed 7|ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity|active
 Gl3d_devAudio||passed 16|Gl3dAudioSynth|
+Raft_devVNode|proc|passed 12|ActorV RaftCore RaftSm RaftStorage RaftVNode|active
+Raft_devVMembers|proc|passed 6|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers|active
