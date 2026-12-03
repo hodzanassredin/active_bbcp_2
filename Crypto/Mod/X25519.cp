@@ -3,7 +3,7 @@ MODULE CryptoX25519;
 (*Port from c#(https://github.com/HirbodBehnam/X25519-CSharp/) by Anton Shelin 2023*)
 (* https://www.rfc-editor.org/rfc/rfc7748 *)
 
-	IMPORT CryptoFieldElement, AO := CryptoAosCompat, fe := CryptoFieldElement, SYSTEM, bn := CryptoAosBigNumbers, StdLog, Rng := CryptoFortunaRng;
+	IMPORT CryptoFieldElement, AO := CryptoAosCompat, fe := CryptoFieldElement, SYSTEM, bn := CryptoAosBigNumbers, StdLog, Cnsa := CryptoCnsa, Rng := CryptoFortunaRng;
 
 	TYPE
 		X25519KeyPair* = RECORD
@@ -125,6 +125,7 @@ MODULE CryptoX25519;
 	
 		PROCEDURE GenerateKeyPair*(OUT key : X25519KeyPair);
 		BEGIN
+			Cnsa.Note("X25519");
 			Rng.Generate(key.PrivateKey, 0, 32);
 
 			(* as defined in https://cr.yp.to/ecdh.html do these operation to finalize the private key *)
@@ -158,6 +159,7 @@ MODULE CryptoX25519;
 		/// <returns>A shared secret</returns> *)
 		PROCEDURE Agreement*(myPrivateKey, otherPublicKey: ARRAY OF SHORTCHAR; OUT res:ARRAY OF SHORTCHAR);
 		BEGIN
+			Cnsa.Note("X25519");
 			ScalarMultiplication(myPrivateKey, otherPublicKey, res);
 		END Agreement;
 
@@ -167,6 +169,7 @@ MODULE CryptoX25519;
 				OUT res:ARRAY OF SHORTCHAR): BOOLEAN;
 			VAR i, acc: INTEGER;
 		BEGIN
+			Cnsa.Note("X25519");
 			ScalarMult(myPrivateKey, otherPublicKey, res);
 			(* Без ветвления по байтам общего секрета: ИЛИ всех байтов, одна проверка в конце. *)
 			acc := 0;

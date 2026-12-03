@@ -1,6 +1,6 @@
 MODULE CryptoHashes;(** AUTHOR "G.F."; PURPOSE "Empty Hash"; *)
 
-	IMPORT AO := CryptoAosCompat, Meta;
+	IMPORT AO := CryptoAosCompat, Meta, Cnsa := CryptoCnsa;
 
 	TYPE
 		Hash* = POINTER TO EXTENSIBLE RECORD
@@ -73,7 +73,8 @@ MODULE CryptoHashes;(** AUTHOR "G.F."; PURPOSE "Empty Hash"; *)
 		hash := NIL;
 		GETPROCEDURE(modname, "NewHash", factory);
 		IF factory # NIL THEN
-			hash := factory()
+			hash := factory();
+			IF (hash # NIL) & ~Cnsa.HashOk(modname) THEN Cnsa.Note(modname) END
 		END;
 		RETURN hash
 	END NewHash;

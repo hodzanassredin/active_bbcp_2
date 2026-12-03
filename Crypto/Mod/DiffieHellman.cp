@@ -1,6 +1,6 @@
 MODULE CryptoDiffieHellman;
 
-	IMPORT B := CryptoAosBigNumbers, Log := (*CONV FROM KernelLog*)
+	IMPORT Cnsa := CryptoCnsa, B := CryptoAosBigNumbers, Log := (*CONV FROM KernelLog*)
 StdLog, AO := CryptoAosCompat, MX := CryptoModExp;
 
 	TYPE
@@ -169,6 +169,7 @@ StdLog, AO := CryptoAosCompat, MX := CryptoModExp;
 		ASSERT((prkeybits > 0) OR (pname # ""));
 		IF pname # "" THEN
 			GetDHPrime(pname, SELF.p, SELF.g);
+			IF ~Cnsa.RsaBitsOk(SHORT(SELF.p.BitSize())) THEN Cnsa.Note("DH group under 3072 bits") END;
 			SELF.priv := B.NewRandRange(SELF.p);
 			SELF.initstate := {1, 2, 3}
 		ELSE

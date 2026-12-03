@@ -6,7 +6,7 @@ MODULE CryptoAES;
 
 (* Port from AOS to CP by Anton Shelin 07.2023*)
 
-	IMPORT Ciphers := CryptoCiphers, U := CryptoUtils, AO := CryptoAosCompat, SYSTEM;
+	IMPORT Cnsa := CryptoCnsa, Ciphers := CryptoCiphers, U := CryptoUtils, AO := CryptoAosCompat, SYSTEM;
 
 	CONST
 		MaxRounds = 14;
@@ -180,6 +180,7 @@ MODULE CryptoAES;
 	PROCEDURE (SELF: Cipher) InitKey* (IN src : ARRAY OF SHORTCHAR; keybits : AO.SIZE);
 
 	BEGIN
+		IF keybits # 256 THEN Cnsa.NoteNum("AES key bits", SHORT(keybits)) END;
 		SELF.InitKey^(src, keybits);
 		IF keybits = 128 THEN
 			SELF.rounds := SELF.Init128(src)
