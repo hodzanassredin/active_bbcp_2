@@ -188,6 +188,18 @@ MODULE CryptoTLSPush;
 		IF s.outBeg >= s.outEnd THEN s.outq := NIL; s.outBeg := 0; s.outEnd := 0 END
 	END Consumed;
 
+	PROCEDURE (s: Session) Cnsa* (): BOOLEAN, NEW;
+	(** Согласованное соединение целиком из списка CNSA (версия, набор, группа, подпись, ключ сертификата). *)
+	BEGIN
+		RETURN s.tls.NegotiatedCnsa()
+	END Cnsa;
+
+	PROCEDURE (s: Session) NonCnsaReasons* (OUT r: ARRAY OF SHORTCHAR), NEW;
+	(** Причины «не CNSA» словами; пусто, если соединение CNSA. *)
+	BEGIN
+		s.tls.NonCnsaReasons(r)
+	END NonCnsaReasons;
+
 	PROCEDURE (s: Session) Negotiated* (OUT suite, group: INTEGER), NEW;
 	(** Набор шифров (код RFC) и группа обмена ключами, согласованные рукопожатием; помнятся и после того, как автомат
 		отпустил его состояние. *)
