@@ -1,6 +1,6 @@
 MODULE WebChain;
 (** Мини-фреймворк Web, слой 1: маршруты, цепочка звеньев, параметры пути, обратная печать
-	(docs/adr/0091-web-chain-reply.md; материал — docs/research/fsharp-web-primitives-2026-12-03.md).
+	(docs/adr/0092-web-chain-reply.md; материал — docs/research/fsharp-web-primitives-2026-12-03.md).
 
 	Звено — запись с методом Run (как Seq.Pred в ActorSeq), замыканий нет. Исход звена: next (идём к следующему),
 	done (ответ дан, стоп), skip (не моё: пробуем следующий подходящий маршрут той же группы). «Следующее звено» —

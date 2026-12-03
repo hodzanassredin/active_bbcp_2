@@ -1,4 +1,4 @@
-# 0091. Мини-фреймворк Web, слой 1: WebChain (маршруты, цепочка, обратная печать) и WebReply (ответ, разметка, JSON)
+# 0092. Мини-фреймворк Web, слой 1: WebChain (маршруты, цепочка, обратная печать) и WebReply (ответ, разметка, JSON)
 
 Статус: принято (решения владельца от 03.12.2026; ветка `web`). Материал — `docs/research/fsharp-web-primitives-2026-12-03.md`,
 шаг «веб в стиле BlackBox» в `docs/current-tasks.md`. Слои выше (`WebElm`, `WebForm`, `WebStream`) — после.
