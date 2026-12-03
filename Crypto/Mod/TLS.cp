@@ -307,6 +307,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			verifyFlags : SET;
 			owned : BOOLEAN
 		END;
+		(** Приёмник открытого текста автомата: вместо трубы приложения. *)
+		PlainSink* = POINTER TO ABSTRACT RECORD END;
 		Connection* = POINTER TO EXTENSIBLE RECORD(TCP.Connection)
 			conn : TCP.Connection;
 			(* "in", "out" are tcp stream reader writers, decoded data from "in" stream pushes into appdatawriter and finaly to applicationDataPipe, cosumers read decoded data directly from  applicationDataPipe, appDataReader unused, consumers send raw data by Send and write encoded data into out *)
@@ -318,7 +320,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			session : Session;
 			tlsErrorCause : AO.SIGNED32;
 			handshakeState : AO.SIGNED32;
-			outbuf, inbuf : ARRAY Buflen OF SHORTCHAR;
+			outbuf, inbuf : POINTER TO ARRAY OF SHORTCHAR;	(* свои на соединение; у автомата (push) — общие на процесс *)
+			push : BOOLEAN;	(* автомат: без трубы открытого текста, буферы общие, открытый текст — в sink *)
+			sink : PlainSink;
 			hsMD5send, hsMD5verify : CryptoMD5.Hash;
 			hsSHAsend, hsSHAverify : CryptoSHA1.Hash;
 			hsHashSend, hsHashVerify : CryptoHashes.Hash;
@@ -378,6 +382,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SessionCacheCleaner = POINTER TO RECORD(Services.Action) ctx:Context END;
 		
 	VAR
+		pushIn, pushOut : POINTER TO ARRAY OF SHORTCHAR;
 		systemCtx : Context;
 		defaultCipherPolicy: Policy;
 		LastCertError*: AO.SIGNED32;
@@ -389,6 +394,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 
 	(* ------------------- группа ECDHE ------------------- *)
+
+	PROCEDURE (k: PlainSink) Plain* (IN data: ARRAY OF SHORTCHAR; ofs, len: AO.SIZE), NEW, ABSTRACT;
 
 	PROCEDURE (g: Group) Generate* , NEW, ABSTRACT;
 
@@ -2025,11 +2032,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 
 	BEGIN
-		ASSERT(s.resumable);
-		i := ORD(s.id[0]) + 256 * ORD(s.id[1]);
-		i := i MOD SessionHashtableSize;
-		s.next := SELF.sessionCache[i];
-		SELF.sessionCache[i] := s
+		(* Сеанс, ставший негодным до конца рукопожатия (срок, отказ), в кэш не кладём. *)
+		IF (s # NIL) & s.resumable THEN
+			i := ORD(s.id[0]) + 256 * ORD(s.id[1]);
+			i := i MOD SessionHashtableSize;
+			s.next := SELF.sessionCache[i];
+			SELF.sessionCache[i] := s
+		END
 	END StoreSession;
 
 
@@ -2077,11 +2086,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.state := TCP.Unused;
 		SELF.tlsErrorCause := NoError;
 
-				NEW(SELF.asyncWriter); SELF.asyncWriter.conn := SELF;
-		NEW(SELF.applicationDataPipe); SELF.applicationDataPipe.Init(AppBufferSize,SELF.asyncWriter);
-		NEW(SELF.appDataWriter);
-				SELF.appDataWriter.InitWriter(SELF.applicationDataPipe.sender, AppBufferSize);
-		Streams.OpenReader(SELF.appDataReader, SELF.applicationDataPipe.receiver);
+		IF SELF.push THEN
+			IF pushIn = NIL THEN NEW(pushIn, Buflen); NEW(pushOut, Buflen) END;
+			SELF.inbuf := pushIn; SELF.outbuf := pushOut
+		ELSE
+			NEW(SELF.inbuf, Buflen); NEW(SELF.outbuf, Buflen);
+			NEW(SELF.asyncWriter); SELF.asyncWriter.conn := SELF;
+			NEW(SELF.applicationDataPipe); SELF.applicationDataPipe.Init(AppBufferSize,SELF.asyncWriter);
+			NEW(SELF.appDataWriter);
+			SELF.appDataWriter.InitWriter(SELF.applicationDataPipe.sender, AppBufferSize);
+			Streams.OpenReader(SELF.appDataReader, SELF.applicationDataPipe.receiver)
+		END;
 		NEW(SELF.pendingWriteState);SELF.pendingWriteState.Init();
 		NEW(SELF.currentWriteState);SELF.currentWriteState.Init();
 		NEW(SELF.pendingReadState);SELF.pendingReadState.Init();
@@ -2717,8 +2732,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		ASSERT(SELF.conn = NIL);
 		ASSERT(SELF.State() = TCP.Unused);
 		SELF.conn := c;
-		Streams.OpenReader(SELF.in, SELF.conn.receiver);
-		Streams.OpenWriter(SELF.out, SELF.conn.sender);
+		IF SELF.push THEN
+			(* Автомат: транспорт — память, буферы потоков не нужны (4 КиБ на каждый по умолчанию). *)
+			NEW(SELF.in); SELF.in.InitReader(SELF.conn.receiver, 16);
+			NEW(SELF.out); SELF.out.InitWriter(SELF.conn.sender, 16)
+		ELSE
+			Streams.OpenReader(SELF.in, SELF.conn.receiver);
+			Streams.OpenWriter(SELF.out, SELF.conn.sender)
+		END;
 		SELF.SetState((*WARN CONV CAST*)SHORT(ServerHandshake));
 		SELF.handshakeState := AwaitClientHello
 	END SetConnection;
@@ -2907,7 +2928,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				END;
 		SELF.conn.Close();
 				
-		SELF.applicationDataPipe.Close();
+		IF SELF.applicationDataPipe # NIL THEN SELF.applicationDataPipe.Close() END;
 		SELF.handshakeState := NotAValidHandshakeState;
 				IF SELF.ownsContext & (SELF.context # NIL) THEN
 					SELF.context.Dispose()
@@ -3738,18 +3759,21 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 								& (SELF.shareCount < MaxTLS13Shares) DO
 								gid := 256 * ORD(data[ipos]) + ORD(data[ipos + 1]);
 								klen := 256 * ORD(data[ipos + 2]) + ORD(data[ipos + 3]);
-								IF (ipos + 4 + klen > epos + 6 + listLen)
-									OR (klen > MaxGroupPublic) THEN
+								IF ipos + 4 + klen > epos + 6 + listLen THEN
 									SELF.SendError(DecodeError);
 									RETURN (-1)
 								END;
-								SELF.shareGroup[SELF.shareCount] := gid;
-								SELF.shareLen[SELF.shareCount] := klen;
-								FOR k := 0 TO klen - 1 DO
-									SELF.sharePub[SELF.shareCount * MaxGroupPublic + k] :=
-										data[ipos + 4 + k]
+								(* Доля длиннее нашей группы (гибрид X25519+ML-KEM у Go и браузеров) — чужая
+								   группа: пропускаем, не отказываем; выберется x25519 из следующей. *)
+								IF klen <= MaxGroupPublic THEN
+									SELF.shareGroup[SELF.shareCount] := gid;
+									SELF.shareLen[SELF.shareCount] := klen;
+									FOR k := 0 TO klen - 1 DO
+										SELF.sharePub[SELF.shareCount * MaxGroupPublic + k] :=
+											data[ipos + 4 + k]
+									END;
+									INC(SELF.shareCount)
 								END;
-								INC(SELF.shareCount);
 								INC(ipos, 4 + klen)
 							END
 						END
@@ -5819,8 +5843,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				(* Пустая запись приложения законна (RFC 8446, 5.4):
 				   передавать в поток нечего. *)
 				IF plainLen > 0 THEN
-					SELF.appDataWriter.Bytes(SELF.inbuf, 0, plainLen);
-					SELF.appDataWriter.Update
+					IF SELF.push THEN
+						SELF.sink.Plain(SELF.inbuf, 0, plainLen)
+					ELSE
+						SELF.appDataWriter.Bytes(SELF.inbuf, 0, plainLen);
+						SELF.appDataWriter.Update
+					END
 				END
 		|       Alert :
 				IF plainLen # 2 THEN
@@ -5832,6 +5860,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.SendError(UnexpectedMessage)
 		END
 	END ReceiveRecord13;
+
+	PROCEDURE (SELF: Connection) PlainAvailable* (): AO.SIZE, NEW;
+	(** Сколько расшифрованных байтов приложения уже лежит в очереди (Receive их отдаст без ожидания). *)
+	BEGIN
+		IF SELF.push THEN RETURN 0 END;
+		RETURN SELF.applicationDataPipe.Available()
+	END PlainAvailable;
 
 	PROCEDURE (SELF: Connection) ReceiveRecord , NEW;
 		VAR
@@ -6002,8 +6037,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			Handshake :
 				SELF.ReceiveHandshake(SELF.inbuf, ofs, len)
 		|       ApplicationData :
-				SELF.appDataWriter.Bytes(SELF.inbuf, ofs, len);
-				SELF.appDataWriter.Update
+				IF SELF.push THEN
+					SELF.sink.Plain(SELF.inbuf, ofs, len)
+				ELSE
+					SELF.appDataWriter.Bytes(SELF.inbuf, ofs, len);
+					SELF.appDataWriter.Update
+				END
 		|       Alert :
 				IF len # 2 THEN
 					SELF.SendError(DecodeError);
@@ -6021,6 +6060,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN
 		END
 		END ReceiveRecord;
+
+	PROCEDURE (SELF: Connection) ProcessRecord* , NEW;
+	(** Разобрать одну запись из входного потока; для автомата (CryptoTLSPush) звать, только когда запись
+		целиком в потоке: чтение тогда не блокируется. *)
+	BEGIN
+		SELF.ReceiveRecord
+	END ProcessRecord;
 
 	PROCEDURE (SELF: Connection) StartHandshake , NEW;
 
@@ -6042,6 +6088,32 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		NEW(con); con.Init();
 		RETURN con
 	END GetConnection;
+
+	PROCEDURE (SELF: Connection) TrimHandshake* , NEW;
+	(** После рукопожатия: отпустить то, что нужно только ему (запись транскрипта — килобайты на соединение). *)
+	BEGIN
+		SELF.transcript := NIL; SELF.transcriptLen := 0; SELF.transcriptCap := 0
+	END TrimHandshake;
+
+	PROCEDURE (SELF: Connection) StartPushClient* (IN name : ARRAY OF SHORTCHAR), NEW;
+	(** Клиент автомата: после SetContext и SetConnection — имя сервера для SNI и проверки сертификата, ClientHello
+		кладётся в транспорт сразу. *)
+	BEGIN
+		SELF.client := TRUE;
+		SELF.SetServerName(name);
+		SELF.SetState((*WARN CONV CAST*)SHORT(ClientHandshake));
+		SELF.handshakeState := GenerateClientHello;
+		SELF.Transition(SELF.outbuf, Handshake, 0, 0, 0)
+	END StartPushClient;
+
+	PROCEDURE GetPushConnection* (sink: PlainSink): Connection;
+		(** Соединение для автомата (CryptoTLSPush): без трубы открытого текста, буферы записи общие на процесс
+			(запись разбирается и отправляется за один вызов), открытый текст — в sink.Plain. *)
+		VAR con: Connection;
+	BEGIN
+		NEW(con); con.push := TRUE; con.sink := sink; con.Init();
+		RETURN con
+	END GetPushConnection;
 
 	PROCEDURE NewContext* (): Context;
 		VAR
