@@ -261,8 +261,10 @@ costs about 2.7 KB of heap (measured at 5000 connections, docs/web-bench.md). `W
 as a `CommStreams.Stream` for `WebServer.SetWrap` (HTTPS, wss) and for `WebWsClient.OpenTls` (wss://, certificate
 checked against the context's roots). Also fixed on this path: a ClientHello `key_share` entry longer than our groups
 (the X25519+ML-KEM hybrid sent by Go and browsers) is skipped instead of failing the handshake, `StoreSession` no
-longer asserts on an already invalidated session, and AES-GCM multiplies by H with a 4-bit table per key
-(`CryptoGcm`, x13 faster than the bitwise loop).
+longer asserts on an already invalidated session, and AES-GCM runs on AES-NI and PCLMULQDQ through code
+inserts (`CryptoAesNi`, CPUID check, a Pascal fallback with a 4-bit table per key, checked against each other in
+`Crypto_devGcm.TestNiAgainstSoftware`). The Montgomery multiplication core is a code insert too (`CryptoMontAsm`,
+fallback `CryptoArch.MontCorePas`); a TLS 1.3 handshake of both sides in one process dropped from 56 to 22 ms.
 
 ## Limitations
 
