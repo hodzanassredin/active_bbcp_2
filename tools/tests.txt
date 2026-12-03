@@ -46,6 +46,8 @@ Async_devCtxSleep|proc|600|AsyncSelect AsyncChan||active
 Async_devCtxChan|proc|600|AsyncSelect AsyncChan||active
 # Ввод-вывод задач поверх неблокирующих потоков Comm.
 Async_devIO|proc|600|AsyncIO AsyncSelect AsyncChan||active
+# Poller на epoll: много ожидающих (>4096), одноразовость, два на дескриптор, Remove, повтор из Ready, обрыв, файл, повторный номер.
+Async_devPoller|proc|300|||active
 # Рабочие нити ОС и компутоны.
 Async_devWorkers|proc|300|LinThreads LinNative AsyncWork AsyncWorkLin||active
 Async_devComputons|proc|600|AsyncComputon AsyncIO AsyncSelect AsyncChan LinNative LinThreads||active
@@ -94,7 +96,7 @@ Actor_devFlow|proc|300|ActorV ActorRx ActorFlow||active
 # Потоки ActorVStream как Orleans Streams (П4 раздела 5а, ADR 0056): подписка по Id, страницы подписчиков в хранилище, надёжный поток на журнале (pos, догоняние, повторы, подъём), лёгкий, у владельца корзины; порчи VSTREAM_MUT.
 Actor_devVStream|proc|300|ActorV ActorVGrain ActorSeq ActorVRemind ActorVNet ActorVStream||active
 Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
-# Многонитевой исполнитель ActorV (ADR 0078): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
+# Многонитевой исполнитель ActorV (ADR 0079): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
 Actor_devVPar|proc|900|ActorV Actor_devStress||active
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
@@ -135,10 +137,12 @@ Obx_devCityFile|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJour
 # Режим «карта» ObxCity на карте OpenStreetMap (кусок центра Калуги, Obx/Rsrc/City/kaluga.cmap): единицы мест и привязки жителей (дом, работа, школа, магазин по гравитации), расчётный и измеренный R0 гриппа, сохранение жителей и S + E + I + R, детерминизм по зерну, равенство последовательному счёту, выгрузка жителей, кривая SEIR, хеш одинаков на i386 и amd64; порчи CITY_MUT.
 Obx_devCityMap|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCity||active
 # Машины-акторы на графе дорог Калуги (ObxTraffic, ObxTrafficMap): граф и A* (маршрут связный, обход затора по текущим временам проезда), детерминизм по зерну, машины в гаражах и на дорогах постоянны, наездов нет, светофоры держат, вход на участок только при месте, участки копят время проезда, поездка Trip извне; хеш одинаков на i386 и amd64; порчи TRAFFIC_MUT (0 машина не тормозит, 1 вход без места, 2 красный не виден).
-Obx_devTraffic|proc|600|ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic||active
+Obx_devTraffic|proc|600|ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic||active
 # Жители едут по расписанию (ObxTrafficCity, ADR 0076): ObxCity в режиме «карта» + поездки по графу дорог ObxTraffic, пул машин, пассивные жители в хранилище.
-Obx_devTrafficCity|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic ObxTrafficCity||active
-Obx_devTrafficCityFile|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJournal ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTraffic ObxTrafficCity Obx_devTrafficCity||active
+Obx_devTrafficCity|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity||active
+Obx_devTrafficCityFile|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ActorVJournal ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity Obx_devTrafficCity||active
+# Автобусы и пешеходы (ADR 0078): маршруты и остановки OpenStreetMap, автобусы-акторы (интервал, остановки, посадка, вместимость, две модели), пешеходный граф и светофоры, вид поездки жителя (пешком, автобус, машина).
+Obx_devTrafficTransit|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity||active
 # Положение Солнца, восход/закат, часовой пояс (ObxSun, ADR 0074): эталон — tools/sun_ref.py и api.sunrise-sunset.org.
 Obx_devSun||180|ObxSun
 # Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
@@ -191,5 +195,17 @@ Comm_devFixes|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
+Web_devHttp||180|WebHttp||active
+# Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
+Web_devServer|proc|300|WebHttp WebServer WebStatic||active
+Web_devSse|proc|300|WebHttp WebServer WebSse||active
+Web_devClient|proc|300|WebHttp WebServer WebClient||active
+Web_devWs||180|WebWs CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devJson||180|WebJson JsonWrite||active
+Web_devJsonPkg||180|JsonBase JsonNative JsonWrite||active
+Web_devWsServer|proc|300|WebHttp WebServer WebWs WebWsServer CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devWsClient|proc|300|WebHttp WebServer WebWs WebWsServer WebWsClient CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
+Web_devWsActor|proc|300|WebHttp WebServer WebWs WebWsServer WebWsActor ActorCore ActorSup ActorRun CryptoHashes CryptoSHA1 CryptoBase64 CryptoUtils CryptoAosCompat CryptoAosStreams||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth

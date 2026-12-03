@@ -84,6 +84,7 @@ MODULE CryptoTLSStream;(* AUTHOR "Anton Shelin" *)
 		NEW(conn); 
 		NEW(conn.tls); 
 		conn.tls.Init();
+		conn.tls.SetContext(CryptoTLS.SystemContext());	(* корни системного хранилища; имя для проверки — из remoteAdr *)
 		conn.tls.Open("0.0.0.0:0", remoteAdr, res);
 		ASSERT(res = 0);
 		s := conn;

@@ -59,7 +59,7 @@ trap 'rm -rf "$work"' EXIT INT TERM
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" LinPace LinInit ActorV ObxTrafficMap ObxTraffic ObxTrafficView Obx_devTrafficGui >"$work/compile.log" 2>&1; then break; fi
+	if "$BB/tools/go64.sh" LinPace LinInit ActorV ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficView Obx_devTrafficGui >"$work/compile.log" 2>&1; then break; fi
 	if [ $pass -eq 3 ]; then
 		echo "test-traffic-gui: компиляция не удалась:" >&2
 		tail -40 "$work/compile.log" >&2; exit 1

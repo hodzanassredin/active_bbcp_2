@@ -18,7 +18,9 @@ MODULE Poller;
 		Hup* = {4};
 
 	TYPE
-		Waiter* = POINTER TO ABSTRACT RECORD END;
+		Waiter* = POINTER TO ABSTRACT RECORD
+			slot*: INTEGER	(* служебное поле платформенного хука: номер записи + 1, 0 — не зарегистрирован *)
+		END;
 		Hook* = POINTER TO ABSTRACT RECORD END;
 
 	VAR

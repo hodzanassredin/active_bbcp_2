@@ -70,7 +70,7 @@ echo "build32: компиляция подсистем"
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 	if [ "$BB_KERNEL" = active ]; then
-		# ActorV (ADR 0078) импортирует LinThreads: объявления pthread из Mod64Active нужны до подсистемы Actor
+		# ActorV (ADR 0079) импортирует LinThreads: объявления pthread из Mod64Active нужны до подсистемы Actor
 		# (CompileThis находит исходник только после того, как Lin уже разобрана).
 		echo "DevCompiler.CompileSubs @Lin $SUBS_PRE"
 		echo 'DevLibrarian.DisableDevLib'
