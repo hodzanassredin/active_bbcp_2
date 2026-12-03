@@ -13,7 +13,7 @@ MODULE Actor_devVGrainPar;
 	  проигрыша — отказ актора без утечки блоков.
 	Замеры (BENCH): письма зёрнам и серия «выгрузка — подъём» под замком при N = 0 (Run), 1, 2, 4, 8. *)
 
-	IMPORT S := SYSTEM, Console, Strings, Services, Os := ActorVOs, ActorV, VG := ActorVGrain, Stress := Actor_devVStressUtil, UnitAssert;
+	IMPORT S := SYSTEM, Console, Strings, Services, Os, ActorV, VG := ActorVGrain, Stress := Actor_devVStressUtil, UnitAssert;
 
 	CONST
 		keys = 64;
@@ -202,7 +202,7 @@ MODULE Actor_devVGrainPar;
 	END TestProcPassivateChurn;
 
 	PROCEDURE TestProcBatchPassivate*;
-	(* Пачка главной нити (ActorV.BeginBatch, ADR 0093): письма с подъёмом и выгрузки с главной нити внутри одной
+	(* Пачка главной нити (ActorV.BeginBatch, ADR 0094): письма с подъёмом и выгрузки с главной нити внутри одной
 	   пачки без явных публикаций. Выгрузка актора, ждущего в пачке, публикует её (Claim занятого) и не виснет;
 	   Settle (Drain) публикует сам; состояние переживает выгрузки. *)
 		VAR k, r: INTEGER; a: Add; i: Info; pas0: LONGINT;
@@ -394,7 +394,7 @@ MODULE Actor_devVGrainPar;
 	END Say;
 
 	PROCEDURE BenchTell (workers, nkeys, each: INTEGER; batch: BOOLEAN);
-	(* batch — письма главной нити пачкой (ActorV.BeginBatch/EndBatch, ADR 0093). *)
+	(* batch — письма главной нити пачкой (ActorV.BeginBatch/EndBatch, ADR 0094). *)
 		VAR k, j: INTEGER; a: Add; t0: LONGINT; n: INTEGER;
 	BEGIN
 		base := 5000;
@@ -415,7 +415,7 @@ MODULE Actor_devVGrainPar;
 
 	PROCEDURE BenchCycle (workers, nkeys, rounds: INTEGER; batch: BOOLEAN);
 	(* Серия «письмо — выгрузка — подъём»: каждая операция выгрузки — снимок и остановка под замком. batch — письма и
-	   выгрузки главной нити пачкой (ADR 0093): Drain публикует её сам. *)
+	   выгрузки главной нити пачкой (ADR 0094): Drain публикует её сам. *)
 		VAR k, r: INTEGER; a: Add; t0: LONGINT; n: INTEGER;
 	BEGIN
 		base := 1000 + workers * 3000;

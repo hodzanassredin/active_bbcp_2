@@ -3,10 +3,10 @@ MODULE WebStatic;
 	If-None-Match, If-Modified-Since, Last-Modified, Content-Type по расширению,
 	индексный файл каталога. Путь нормализуется: «..», NUL и обратная косая —
 	403, процентное кодирование разбирается. Тело отдаётся кусками по мере того,
-	как сокет принимает (WebServer.Source), файл читается синхронно (WebOs) без
+	как сокет принимает (WebServer.Source), файл читается синхронно (Os) без
 	загрузки целиком. *)
 
-	IMPORT S := SYSTEM, WebServer, WebHttp, WebOs;
+	IMPORT S := SYSTEM, WebServer, WebHttp, Os;
 
 	CONST
 		maxPath = 1024;
@@ -25,13 +25,13 @@ MODULE WebStatic;
 	PROCEDURE (s: FileSource) Fill* (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; OUT eof: BOOLEAN);
 		VAR r: INTEGER;
 	BEGIN
-		r := WebOs.Read(s.fd, S.ADR(x[beg]), max);
+		r := Os.hook.Read(s.fd, S.ADR(x[beg]), max);
 		IF r > 0 THEN n := r; eof := FALSE ELSE n := 0; eof := TRUE END
 	END Fill;
 
 	PROCEDURE (s: FileSource) Release*;
 		BEGIN
-		IF s.fd >= 0 THEN WebOs.Close(s.fd); s.fd := -1 END
+		IF s.fd >= 0 THEN Os.hook.FClose(s.fd); s.fd := -1 END
 	END Release;
 
 	(** Корень файлов; prefix — часть пути маршрута, которую не искать в файловой системе
@@ -167,16 +167,16 @@ MODULE WebStatic;
 			END;
 			INC(i)
 		END;
-		WebOs.Stat(path, fkind, size, mtime);
-		IF fkind = WebOs.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
-		IF fkind = WebOs.kindDir THEN
+		Os.hook.Stat(path, fkind, size, mtime);
+		IF fkind = Os.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
+		IF fkind = Os.kindDir THEN
 			IF (n > 0) & (path[n - 1] # "/") THEN path[n] := "/"; INC(n) END;
 			i := 0; WHILE h.index[i] # 0X DO path[n] := h.index[i]; INC(n); INC(i) END;
 			path[n] := 0X;
-			WebOs.Stat(path, fkind, size, mtime);
-			IF fkind = WebOs.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END
+			Os.hook.Stat(path, fkind, size, mtime);
+			IF fkind = Os.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END
 		END;
-		IF fkind # WebOs.kindFile THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
+		IF fkind # Os.kindFile THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
 		(* валидаторы *)
 		hn := 0; etag := 'W/"';
 		hn := 3; Num(size, etag, hn); etag[hn] := "-"; INC(hn); Num(mtime, etag, hn); etag[hn] := '"'; etag[hn + 1] := 0X;
@@ -205,11 +205,11 @@ MODULE WebStatic;
 			ELSE c.ReplySource(200, mime, size, NIL) END;
 			RETURN
 		END;
-		fd := WebOs.Open(path);
+		fd := Os.hook.Open(path);
 		IF fd < 0 THEN c.ReplyStr(403, "text/plain", "Forbidden"); RETURN END;
 		NEW(src); src.fd := fd;
 		IF kind = 1 THEN
-			IF ~WebOs.Seek(fd, start) THEN WebOs.Close(fd); c.ReplyStr(500, "text/plain", "Internal Server Error"); RETURN END;
+			IF ~Os.hook.Seek(fd, start) THEN Os.hook.FClose(fd); c.ReplyStr(500, "text/plain", "Internal Server Error"); RETURN END;
 			hdr := "bytes "; hn := 6; Num(start, hdr, hn); hdr[hn] := "-"; INC(hn); Num(last, hdr, hn);
 			hdr[hn] := "/"; INC(hn); Num(size, hdr, hn);
 			c.AddHeader("Content-Range", hdr);

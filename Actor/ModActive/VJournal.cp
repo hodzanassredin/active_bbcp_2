@@ -27,11 +27,11 @@ MODULE ActorVJournal;
 	большинством; Append с ожиданием — только из задачи). Trim — снимок
 	потока с пустыми байтами: Read начинает после его номера.
 
-	Ввод-вывод — через ActorVOs (Linux: open, lseek64, read, write, fsync; Windows: CreateFileW, WriteFile, FlushFileBuffers):
+	Ввод-вывод — через Os (Linux: open, lseek64, read, write, fsync; Windows: CreateFileW, WriteFile, FlushFileBuffers):
 	вызовы синхронные, на время записи останавливают все задачи.
 	Только Linux. *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs, ActorJournal, VG := ActorVGrain;
+	IMPORT S := SYSTEM, VOs := ActorVOs, Os, ActorJournal, VG := ActorVGrain;
 
 	CONST
 		ok* = 0;
@@ -133,12 +133,12 @@ MODULE ActorVJournal;
 
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
 	BEGIN
-		RETURN Os.hook.Map(bytes)
+		RETURN VOs.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 	BEGIN
-		Os.hook.Unmap(a, bytes)
+		VOs.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Off (i, unit: INTEGER): S.ADDRESS;

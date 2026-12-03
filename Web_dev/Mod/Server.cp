@@ -3,7 +3,7 @@ MODULE Web_devServer;
 	тем же главным циклом (Poller.Wait), задач нет. *)
 
 	IMPORT S := SYSTEM, Kernel, Console, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebStatic,
-		ActorVOs, WebOs, UnitAssert;
+		Os, UnitAssert;
 
 	CONST
 		rxCap = 2 * 1024 * 1024;
@@ -76,24 +76,24 @@ MODULE Web_devServer;
 		(* файл из n байт: цифры 0..9 по кругу, начиная с first *)
 		VAR fd, i, res: INTEGER; b: ARRAY 65536 OF BYTE; left, k: INTEGER;
 	BEGIN
-		fd := WebOs.Create(path);
+		fd := Os.hook.Create(path);
 		left := n; i := 0;
 		WHILE left > 0 DO
 			k := LEN(b); IF k > left THEN k := left END;
 			FOR res := 0 TO k - 1 DO b[res] := S.VAL(BYTE, 48 + (i + res + first) MOD 10) END;
-			res := WebOs.Write(fd, S.ADR(b[0]), k);
+			res := Os.hook.Write(fd, S.ADR(b[0]), k);
 			INC(i, k); DEC(left, k)
 		END;
-		WebOs.Close(fd)
+		Os.hook.FClose(fd)
 	END WriteFile;
 
 	PROCEDURE MakeFiles;
 		VAR d: ARRAY 256 OF CHAR; sub: ARRAY 300 OF SHORTCHAR;
 	BEGIN
-		ActorVOs.hook.TempDir(d);
+		Os.hook.TempDir(d);
 		root := SHORT(d$) + "/webstatic";
-		WebOs.MakeDir(SHORT(d$)); WebOs.MakeDir(root);
-		sub := root + "/sub"; WebOs.MakeDir(sub);
+		Os.hook.MakeDir(d); Os.hook.MakeDir(LONG(root$));
+		sub := root + "/sub"; Os.hook.MakeDir(LONG(sub$));
 		sub := root + "/a.txt"; WriteFile(sub, 10, 0);
 		sub := root + "/big.bin"; WriteFile(sub, 1048576, 0);
 		sub := root + "/sub/index.html"; WriteFile(sub, 5, 0)

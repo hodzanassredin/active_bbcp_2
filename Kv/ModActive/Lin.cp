@@ -1,7 +1,7 @@
 MODULE KvLin;
-(** Файл базы Kv: KvStore.Store поверх файлов ActorVOs (Linux и Windows, ADR 0085).
+(** Файл базы Kv: KvStore.Store поверх файлов Os (Linux и Windows, ADR 0085, 0093).
 
-	Файл открывается прямо через ОС (ActorVOs: open/pread-запись/fsync на Linux, CreateFileW/FlushFileBuffers на
+	Файл открывается прямо через ОС (Os: open/pread-запись/fsync на Linux, CreateFileW/FlushFileBuffers на
 	Windows), мимо модуля Files: Files.File не отдаёт дескриптор, а File.Flush только передаёт буферы ядру ОС и не
 	ждёт носителя. Sync ждёт носителя: после него записанные страницы переживают выключение питания.
 	Имя модуля историческое (первым был Linux).
@@ -9,7 +9,7 @@ MODULE KvLin;
 	Вызовы синхронные и блокируют всю систему задач на время ввода-вывода:
 	внутри них нет точек переключения. *)
 
-	IMPORT SYSTEM, Os := ActorVOs, KvPages, KvStore;
+	IMPORT SYSTEM, Os, KvPages, KvStore;
 
 	CONST
 		size = KvPages.size;
