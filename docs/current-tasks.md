@@ -645,10 +645,10 @@
 - (а) Сделано: `ActorVDebug` + `ActorVDebugView` (трасса писем в кольце без выделений, список акторов, письма актора,
   мёртвая почта, трапы со стеком, граф «кто кому пишет», зависшие), крючок в `ActorV` (правки минимальные, слияние
   с `mtexec` — один конфликт), тесты `Actor_devVDebug` (17), порчи `tools/vdebug-mut.sh` (11 из 11 красные), GUI-сценарий.
-  Руководство `Actors.md` §20. **Новые модули — опытные, интерфейс ждёт одобрения владельца** (ADR 0083, «предложено»).
+  Руководство `Actors.md` §20. Интерфейс `ActorVDebug` и `ActorVDebugView` одобрен владельцем 03.12.2026 (ADR 0083, «принято»).
 - (в) Сделано: `docs/debugging-gdb.md`, `tools/gdb/bb.py`, `DevModMap`, проба `Actor_devGdbProbe`,
-  `tools/gdb-probe.sh` (на amd64 под gdb 15.1: SIGSEGV, SIGILL, нити исполнителя, core от `gcore`).
-- Не сделано: трап рабочей нити даёт стек неполной глубины; `bb.py` — только amd64; отладчик для `ActorDense` нет.
+  `tools/gdb-probe.sh` (amd64 и i386 (`--world 32`) под gdb 15.1: SIGSEGV, SIGILL, нити исполнителя, core от `gcore`).
+- Не сделано: трап рабочей нити даёт стек неполной глубины; отладчик для `ActorDense` нет.
 
 ## Постквантовый блок, пункт 2: инвентарь и пометки «не CNSA» (03.12.2026, ветка web, ADR 0081)
 
@@ -666,3 +666,12 @@
 - Решение владельца 03.12: проверить и починить BlackBox под Wayland и HiDPI. Вложенный sway (headless), масштабы 1 и 2, и X11 с `GDK_SCALE=2`: окно, ввод, выделение мышью, меню, диалоги, буфер обмена, окно SDL/OpenGL на `SDL_VIDEODRIVER=wayland` работают; поломок три — размытый документ при масштабе больше 1, неизвестное начало окна на Wayland (перетаскивание из окна в окно), рисунки в двойном растяжении.
 - Сделано: подложка порта с `cairo_surface_set_device_scale` (`LinPorts.Port.SyncScale`, `MarkRect`/`SaveRect`/`Scroll` с масштабом), `LinGtk4Util.GetOrigin` без глобальных координат (полоса на окно верхнего уровня), рисунки `RastersPng` в разрешении экрана. Тест `tools/test-wayland.sh` (до правки красный), инструменты `tools/wayland-tools.sh`, `tools/wl-pointer.py`, `tools/wl-sharp.py`; проба `Lin_devWaylandProbe`.
 - Не сделано: дробные масштабы на настоящем композиторе, ввод и IME на настоящей клавиатуре, перенос между окном BlackBox и диалогом (нужен `GtkDragSource`), `SDL_WINDOW_ALLOW_HIGHDPI` в окне 3D (решение — отдельно, ADR 0084).
+
+## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
+
+- 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
+- Готово и проверено под wine (`tools/test-win64.sh --kernel active --rebuild`, 15 из 15): нити ОС и многонитевая куча (`Kernel.WinThreads`, остановка `SuspendThread`/`GetThreadContext`, `ThreadReg` по TEB; тест `System_devWinThreadHeap`);
+  `ActorV` через `ActorVOs` (память, нити, замок, откат после трапа — векторный обработчик + `RtlCaptureContext`; `Actor_devV/VSup/VGrain/VPar`); журнал `ActorVJournal` через `ActorVOs` (файлы, `FlushFileBuffers`, rename со сквозной записью; `Actor_devVJournal`);
+  `CryptoOsRandom` (`BCryptGenRandom`; тест `Crypto_devOsRandom`; под wine куски по 64 КБ не заполняют буфер — делегат берёт 4 КБ).
+- Осталось по порядку: сеть (`ActorVNetTcp`, `VNet`, `VRemind` на Windows), Web/HTTP/TLS, Kv, Obx на акторах, Gl3d/Pace.
+- Уроки: (1) `tools/test-kernel-variants.sh` видит первые 20 сообщений компилятора о символьном файле — новые экспорты `Kernel` называть после `Time`; (2) Windows не заменяет открытый файл при rename — старый дескриптор закрывать; (3) `Actor_devDense.TestProcCollectorDoesNotSeeActors` (пауза сборки) краснеет под нагрузкой машины и зеленеет в тишине.
