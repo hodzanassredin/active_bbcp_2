@@ -33,7 +33,7 @@ MODULE Actor_devVAntsStress;
 		allocs, done — как в mem. *)
 
 	IMPORT Kernel, Console, Strings, Dialog, ActorV, VG := ActorVGrain, VJ := ActorVJournal,
-		A := Actor_devVAnts, Stress := Actor_devStress;
+		A := Actor_devVAnts, Stress := Actor_devVStressUtil;
 
 	CONST batchMem = 1000000; mb = 1048576;
 

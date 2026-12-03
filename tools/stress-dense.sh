@@ -73,7 +73,7 @@ mkdir -p "$WORK" "$(dirname "$OUT")" || exit 1
 pass=0
 while [ "$pass" -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" ActorDense UnitAssert Actor_devStress Actor_devDenseStress >"$WORK/dense-compile.log" 2>&1; then break; fi
+	if "$BB/tools/go64.sh" ActorDense UnitAssert Actor_devVStressUtil Actor_devDenseStress >"$WORK/dense-compile.log" 2>&1; then break; fi
 	if [ "$pass" -eq 3 ]; then
 		echo "stress-dense: компиляция не удалась:" >&2; tail -40 "$WORK/dense-compile.log" >&2; exit 1
 	fi

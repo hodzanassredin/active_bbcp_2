@@ -55,7 +55,7 @@ mkdir -p "$WORK" "$(dirname "$OUT")" || exit 1
 pass=0
 while [ "$pass" -lt 3 ]; do
 	pass=$((pass + 1))
-	if "$BB/tools/go64.sh" ActorV UnitAssert Actor_devStress Actor_devVStress >"$WORK/v-compile.log" 2>&1; then break; fi
+	if "$BB/tools/go64.sh" ActorV UnitAssert Actor_devVStressUtil Actor_devVStress >"$WORK/v-compile.log" 2>&1; then break; fi
 	if [ "$pass" -eq 3 ]; then
 		echo "stress-v: компиляция не удалась:" >&2; tail -40 "$WORK/v-compile.log" >&2; exit 1
 	fi

@@ -15,7 +15,7 @@ MODULE Actor_devVPar;
 	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен.
 	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..29): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
-	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
+	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
 
 	CONST
 		maxSenders = 64;

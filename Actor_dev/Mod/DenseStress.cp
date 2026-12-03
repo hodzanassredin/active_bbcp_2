@@ -33,7 +33,7 @@ MODULE Actor_devDenseStress;
 			пауза сборки при нём;
 		done	ступень прошла целиком, ok=1 — суммы состояний сошлись. *)
 
-	IMPORT Kernel, Console, Strings, Dialog, ActorDense, Stress := Actor_devStress;
+	IMPORT Kernel, Console, Strings, Dialog, ActorDense, Stress := Actor_devVStressUtil;
 
 	CONST
 		tick = 1; ball = 2;

@@ -24,7 +24,7 @@ MODULE Actor_devVGrainLog;
 	IMPORT S := SYSTEM, Kernel, Console, Strings, Dialog, Libc := LinLibc,
 		KvStore, KvLin, KvDb, ActorJournal, ActorKvJournal,
 		Core := RaftCore, RaftStorage, RaftKvStorage,
-		ActorV, VG := ActorVGrain, VJ := ActorVJournal, Stress := Actor_devStress;
+		ActorV, VG := ActorVGrain, VJ := ActorVJournal, Stress := Actor_devVStressUtil;
 
 	CONST
 		rn = 3; poolSize = 100000;

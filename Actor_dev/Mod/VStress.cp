@@ -22,7 +22,7 @@ MODULE Actor_devVStress;
 		timer	BALLS таймеров After(1 мс) за круг, ждём срабатывания всех;
 		done	ok=1 — суммы сошлись. *)
 
-	IMPORT Kernel, Console, Strings, Dialog, Services, ActorV, Stress := Actor_devStress;
+	IMPORT Kernel, Console, Strings, Dialog, Services, ActorV, Stress := Actor_devVStressUtil;
 
 	CONST
 		batch = 65536;

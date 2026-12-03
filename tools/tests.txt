@@ -103,10 +103,12 @@ Actor_devVTask|proc|300|ActorV ActorVTask||active
 Actor_devVWindow|proc|300|ActorV ActorVGrain ActorVRemind ActorVWindow||active
 # Отладчик акторов ActorVDebug (ADR 0081): трасса писем без выделений, нулевая цена выключенной, список акторов, письма актора, мёртвая почта, трапы со стеком, граф, зависшие; порчи VDBG_MUT=0..10 (tools/vdebug-mut.sh).
 Actor_devVDebug|proc|300|ActorV ActorVGrain ActorVDebug ActorVDebugView||active
+# Помощники нагрузочных тестов нового ядра (ADR 0091): часы, память, ряд Лемера с зерном.
+Actor_devVStressUtil||60|ActorVOs ActorVOs__Lin||active
 # Многонитевой исполнитель ActorV (ADR 0079): кольцо, звезда с порядком MPSC, рождение и остановка из обработчиков, таймеры, N = 1 как Run, переключение режимов; порчи VPAR_MUT=13..16 (tools/vpar-mut.sh).
-Actor_devVPar|proc|900|ActorV Actor_devStress||active
+Actor_devVPar|proc|900|ActorV ActorVOs__Lin Actor_devVStressUtil||active
 # Зёрна ActorVGrain, напоминания и ActorV.Replay на нитях под грубым замком ActorV.Lock (ADR 0079): суммы, выгрузка и подъём серией, After, Ask, проигрыш и трап в нём.
-Actor_devVGrainPar|proc|900|ActorV ActorVGrain Actor_devStress||active
+Actor_devVGrainPar|proc|900|ActorV ActorVGrain ActorVOs__Lin Actor_devVStressUtil||active
 # Согласованный журнал Raft: симуляция ядра по зёрнам, инварианты, мутации.
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
