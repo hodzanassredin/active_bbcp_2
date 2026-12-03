@@ -196,7 +196,7 @@ MODULE Actor_devVPar;
 	PROCEDURE Teardown*;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
-		ActorV.mutations := {}
+		ActorV.mutations := {}; ActorV.testDelayUs := 0
 	END Teardown;
 
 	PROCEDURE NewNodes (n: INTEGER; VAR refs: ARRAY OF ActorV.Ref);
@@ -321,6 +321,7 @@ MODULE Actor_devVPar;
 			c.id := i + 1; c.extra := 0; c.next := shoot[i MOD 4]; ok := ActorV.Tell(sp[i], c)
 		END;
 		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		IF 15 IN ActorV.mutations THEN ActorV.testDelayUs := 200 END;	(* окно гонки Finish/Send шире, чтобы порчу было видно *)
 		FOR i := 0 TO nSpawners - 1 DO g.a := rounds; g.b := 0; ok := ActorV.Tell(sp[i], g) END;
 		UnitAssert.True(ActorV.Quiesce(120000), "тишина");
 		UnitAssert.EqualInt(0, childWrong, "письмо не дошло до нового жильца ячейки");

@@ -247,6 +247,7 @@ MODULE ActorV;
 		deadLetters-: LONGINT;	(** писем DeadLetter послано наблюдателю *)
 		deadDropped-: LONGINT;	(** мёртвых писем сверх предела частоты: без письма *)
 		mutations*: SET;	(** порчи для тестов *)
+		testDelayUs*: INTEGER;	(** тест: пауза отправителя между проверкой поколения и записью письма (расширяет окно гонки); 0 — нет *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
 		slabs-: INTEGER;	(** участков по 1 МБ взято *)
 
@@ -1474,6 +1475,7 @@ MODULE ActorV;
 					SlowLock; lastRes := noMemory; INC(refused); SlowUnlock;
 					RETURN FALSE
 				END;
+				IF testDelayUs > 0 THEN x := Thr.usleep(testDelayUs) END;
 				w := MyW();
 				Deposit(w, c, n, FALSE);
 				IF capped THEN x := Xadd(S.ADR(c.count), 1) END;
