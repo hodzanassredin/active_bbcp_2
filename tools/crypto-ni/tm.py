@@ -7,20 +7,20 @@ f=ctypes.CFUNCTYPE(None,ctypes.c_void_p)(ctypes.addressof(ctypes.c_char.from_buf
 def limbs(x,n): return [(x>>(32*i))&0xffffffff for i in range(n)]
 def run(n,p,a,bv):
     n0=(-pow(p,-1,1<<32))%(1<<32)
-    ws=(ctypes.c_uint32*64)()
+    ws=(ctypes.c_uint32*324)()
     ws[0]=n; ws[1]=n0
     for i,v in enumerate(limbs(p,n)): ws[2+i]=v
-    for i,v in enumerate(limbs(a,n)): ws[14+i]=v
-    for i,v in enumerate(limbs(bv,n)): ws[26+i]=v
+    for i,v in enumerate(limbs(a,n)): ws[66+i]=v
+    for i,v in enumerate(limbs(bv,n)): ws[130+i]=v
     f(ctypes.addressof(ws))
-    t=sum(ws[38+i]<<(32*i) for i in range(2*n+1))
+    t=sum(ws[194+i]<<(32*i) for i in range(2*n+1))
     R=1<<(32*n)
     mm=((a*bv)%R*((-pow(p,-1,R))%R))%R
     ref=a*bv+mm*p
     return t==ref
 ok=True
-for n in (1,2,4,6,8,12):
-    for _ in range(300):
+for n in (1,2,4,6,8,12,16,32,48,64):
+    for _ in range(100):
         p=random.getrandbits(32*n)|1|(1<<(32*n-1))
         a=random.randrange(p); bv=random.randrange(p)
         if not run(n,p,a,bv): ok=False; print("FAIL",n); break

@@ -2,7 +2,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 
 (* Excerpt of Crypt.Mod  jm 23.8.95.*)
 
-	IMPORT B := CryptoAosBigNumbers, U := CryptoUtils, MD5 := CryptoMD5, Ciphers := CryptoCiphers, Base64 := CryptoBase64, Streams := CryptoAosStreams, Clock := CryptoAosClock, AO := CryptoAosCompat;
+	IMPORT B := CryptoAosBigNumbers, U := CryptoUtils, MD5 := CryptoMD5, Ciphers := CryptoCiphers, Base64 := CryptoBase64, Streams := CryptoAosStreams, Clock := CryptoAosClock, AO := CryptoAosCompat, MX := CryptoModExp;
 
 	CONST
 		chinese = TRUE;
@@ -52,11 +52,11 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 		temp1 := B.Sub(p, one);
 		temp2 := BlindedExp(d, temp1);
 		temp1 := B.Mod(msg, p);
-		p2 := B.ModExp(temp1, temp2, p);
+		p2 := MX.ModExp(temp1, temp2, p);
 		temp1 := B.Sub(q, one);
 		temp2 := BlindedExp(d, temp1);
 		temp1 := B.Mod(msg, q);
-		q2 := B.ModExp(temp1, temp2, q);
+		q2 := MX.ModExp(temp1, temp2, q);
 		IF B.Cmp(q2, p2) = 0 THEN
 			RETURN p2
 		ELSE
@@ -89,7 +89,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 					rb := B.ModExp(r, SELF.pubExp, SELF.modulus);
 					m1 := B.Mod(B.Mul(B.Mod(msg, SELF.modulus), rb), SELF.modulus);
 					IF chinese THEN s1 := ChineseRemainder(m1, SELF.exponent, SELF.p, SELF.q, SELF.u)
-					ELSE s1 := B.ModExp(m1, SELF.exponent, SELF.modulus) END;
+					ELSE s1 := MX.ModExp(m1, SELF.exponent, SELF.modulus) END;
 					RETURN B.Mod(B.Mul(s1, rinv), SELF.modulus)
 				END
 			END
@@ -97,7 +97,7 @@ MODULE CryptoRSA;	(** AUTHOR "G.F."; PURPOSE "RSA"; *)
 		IF chinese THEN
 			RETURN ChineseRemainder(msg, SELF.exponent, SELF.p, SELF.q, SELF.u)
 		ELSE
-			RETURN B.ModExp(msg, SELF.exponent, SELF.modulus)
+			RETURN MX.ModExp(msg, SELF.exponent, SELF.modulus)
 		END
 	END Private;
 

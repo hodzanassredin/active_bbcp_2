@@ -1,7 +1,7 @@
 MODULE CryptoSHA512;
 (** AUTHOR "GF"; PURPOSE "SHA2-512 and SHA2-384"; *)
 
-	IMPORT Hashes := CryptoHashes, U := CryptoUtils, AO := CryptoAosCompat;
+	IMPORT Hashes := CryptoHashes, U := CryptoUtils, AO := CryptoAosCompat, Sse := CryptoSha512Sse;
 
 	CONST
 		BlockSize* = 128;
@@ -103,6 +103,11 @@ MODULE CryptoSHA512;
 			t1, t2, s0, s1, ch, maj : AO.SIGNED64;
 			i : AO.SIZE;
 	BEGIN
+		IF Sse.Use() THEN
+			Sse.Compress(SELF.hash, K512, data, pos);
+			SELF.cn := 0;
+			RETURN
+		END;
 		FOR i := 0 TO 15 DO
 			W[i] := Read64(data, pos + 8 * i)
 		END;
