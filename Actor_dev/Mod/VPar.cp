@@ -367,19 +367,21 @@ MODULE Actor_devVPar;
 	(* Таймеры на рабочих нитях. *)
 
 	PROCEDURE TestProcTimers*;
-		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable, k: INTEGER;
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable: INTEGER;
 	BEGIN
 		NEW(refs, 50);
 		NewNodes(50, refs^);
 		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
 		FOR i := 0 TO 49 DO g.a := 20; g.b := 0; ok := ActorV.Tell(refs[i], g) END;
 		t0 := Services.Ticks();
-		stable := 0;
-		REPEAT	(* таймеры не в счёте Quiesce: ждём, пока ни таймеров, ни писем не будет трижды подряд с паузой *)
-			ok := ActorV.Quiesce(5);
-			IF (ActorV.Timers() = 0) & ActorV.Quiesce(50) THEN INC(stable) ELSE stable := 0 END;
-			IF stable < 3 THEN Os.hook.SleepUs(3000) END
-		UNTIL (stable >= 3) OR (Services.Ticks() - t0 > 20000);
+		(* таймеры не в счёте Quiesce, а «нет таймеров и нет писем» читается не атомарно: письмо от сработавшего таймера
+		   успевает перезавести таймер между двумя чтениями (под нагрузкой тишина объявлялась раньше срока).
+		   Ждём по самому результату: у каждого узла 20 срабатываний (счётчик читается без замка — слово целое). *)
+		REPEAT
+			stable := 0;
+			FOR i := 0 TO 49 DO g2.n.timers := -1; ok := ActorV.With(refs[i], g2); IF g2.n.timers = 20 THEN INC(stable) END END;
+			IF stable < 50 THEN Os.hook.SleepUs(3000) END
+		UNTIL (stable = 50) OR (Services.Ticks() - t0 > 20000);
 		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
 		FOR i := 0 TO 49 DO
 			g2.n.n := -1; ok := ActorV.With(refs[i], g2);

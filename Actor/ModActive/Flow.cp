@@ -1,5 +1,5 @@
 MODULE ActorFlow;
-(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС НЕ СОГЛАСОВАН С ВЛАДЕЛЬЦЕМ.
+(** Интерфейс одобрен владельцем 03.12.2026.
 
 	Стадии со спросом между акторами ActorV (как Reactive Streams, GenStage,
 	Akka Streams; docs/vactors-plan.md, раздел 5а, П3; ADR 0055).

@@ -23,7 +23,7 @@ The support modules keep the names of the A2 sources:
 | Host support | `CryptoAosClock`, `CryptoAosDates`, `CryptoAosFileStreams`, `CryptoAosPipes`, `CryptoAosIP`, `CryptoAosCommStreams`, `CryptoAosTCP`, `CryptoTCPServices` |
 | Primitives | `CryptoUtils`, `CryptoCiphers`, `CryptoAES`, `CryptoDES`, `CryptoDES3`, `CryptoARC4`, `CryptoBlowfish`, `CryptoCAST`, `CryptoIDEA`, `CryptoGcm`, `CryptoChaCha20` |
 | Hashes and MAC | `CryptoHashes`, `CryptoMD5`, `CryptoSHA1`, `CryptoSHA256`, `CryptoSHA384`, `CryptoSHA512`, `CryptoKeccakF1600`, `CryptoKeccakSponge`, `CryptoSHA3`, `CryptoHMAC`, `CryptoHKDF`, `CryptoBase64` |
-| Public key | `CryptoAosBigNumbers`, `CryptoPrimes`, `CryptoRSA`, `CryptoPKCS1`, `CryptoDiffieHellman`, `CryptoFieldElement`, `CryptoX25519`, `CryptoEC`, `CryptoECDSA`, `CryptoEd25519`, `CryptoPSS`, `CryptoASN1`, `CryptoX509` |
+| Public key | `CryptoMLKEM`, `CryptoCnsa`, `CryptoAosBigNumbers`, `CryptoPrimes`, `CryptoRSA`, `CryptoPKCS1`, `CryptoDiffieHellman`, `CryptoFieldElement`, `CryptoX25519`, `CryptoEC`, `CryptoECDSA`, `CryptoEd25519`, `CryptoPSS`, `CryptoASN1`, `CryptoX509` |
 | Random | `CryptoOsRandom`, `CryptoFortuna`, `CryptoFortunaRng` |
 | TLS | `CryptoTLS`, `CryptoTLSStream`, `CryptoTLSPush` (active kernel: automaton over an in-memory transport) |
 
@@ -134,8 +134,10 @@ ECDHE-ECDSA suites.
   `HKDF-Extract` and `HKDF-Expand-Label` with the labels `derived`, `c hs traffic`,
   `s hs traffic`, `c ap traffic`, `s ap traffic`, `finished`, `key`, `iv` and `traffic upd`.
   The schedule hash is SHA-256 or SHA-384 according to the suite. The client sends a `key_share`
-  for X25519 and, after a `HelloRetryRequest`, for secp256r1 or secp384r1; the server accepts a
-  share for any of the three. `supported_versions` lists 1.3 and 1.2.
+  for the hybrid `X25519MLKEM768` (0x11EC: ML-KEM-768 key and X25519 key, 1216 bytes) and for X25519 and,
+  after a `HelloRetryRequest`, for secp256r1 or secp384r1; the server accepts a share for any of the four and
+  prefers the hybrid (`Context.SetPqHybrid(FALSE)` removes it, ADR 0080). `CryptoMLKEM` is ML-KEM-512/768/1024
+  (FIPS 203), constant time in the secret values. `supported_versions` lists 1.3 and 1.2.
 - In TLS 1.3 `CertificateVerify` signs 64 spaces, `TLS 1.3, server CertificateVerify` (or
   `client`), a zero byte and the transcript hash without the `CertificateVerify` itself.
   `rsa_pss_rsae_sha256/384`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` and `ed25519`
