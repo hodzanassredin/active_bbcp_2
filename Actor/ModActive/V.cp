@@ -96,12 +96,14 @@ MODULE ActorV;
 		mutParNoInflight* = 15;	(** многонитевой: Finish не ждёт отправителей внутри Send — письмо уходит следующему жильцу *)
 		mutParTrapDrop* = 17;	(** многонитевой: после трапа на нити надзор не зовётся (актор остаётся с прежним состоянием) *)
 		mutParTrapNoDone* = 18;	(** многонитевой: письмо с трапом не засчитано разобранным — InFlight не доходит до нуля *)
+		mutParBatchDrop* = 19;	(** многонитевой: пачка писем отправителя уходит в ящик одним письмом — остальные теряются *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
 		cacheMax = 128;	(* блоков одного класса в запасе нити; больше — половина в общий список *)
 		refillN = 32;	(* блоков за один заход нити в общий список *)
+		batchMax = 64;	(* писем одному получателю подряд, которые нить копит до одной записи в ящик *)
 		stealMax = 16;	(* наибольшая кража, актором *)
 		cnt30 = 40000000H;	(* счётчики писем: по модулю 2^30 *)
 		spinN = 400;	(* пустых оборотов нити до сна *)
@@ -232,6 +234,7 @@ MODULE ActorV;
 			curKid, curI, curBlk, curStashed, curOuter: INTEGER;	(* разбираемое письмо; curKid = 0 — вне Receive *)
 			curRef: Ref;
 			sent, done, seed: INTEGER;	(* письма в ящики и разобранные, по модулю 2^30; ПСЧ выбора жертвы *)
+			lastC, bufC: Cell; bufKid, bufI, bufHead, bufTail, bufN: INTEGER;	(* пачка: письма подряд одному получателю, ещё не в ящике (стек, новые первыми); bufN писем держат inflight ячейки *)
 			cHead, cCnt: ARRAY nClasses OF INTEGER	(* запас блоков по классам *)
 		END;
 		W = POINTER [untagged] TO WorkerRec;
@@ -406,11 +409,16 @@ MODULE ActorV;
 		S.PUT(a, 0)
 	END UnlockAt;
 
+	PROCEDURE ^ FlushBuf (w: W);
+	PROCEDURE ^ MyW (): W;
+
 	PROCEDURE SlowLock;
 	(* Замок редких операций (Spawn, Stop, таймеры, каталог и др.), вложенный. Вне многонитевого режима — ничего. *)
-		VAR me: S.ADDRESS;
+		VAR me: S.ADDRESS; w: W;
 	BEGIN
 		IF par THEN
+			w := MyW();
+			IF (w # NIL) & (w.bufN > 0) THEN FlushBuf(w) END;	(* держатель замка может ждать наши письма в Send (Finish) *)
 			me := Kernel.ThisThread();
 			IF slowOwner = me THEN INC(slowDepth)
 			ELSE LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := 1
@@ -1233,6 +1241,24 @@ MODULE ActorV;
 		END
 	END Deposit;
 
+	PROCEDURE FlushBuf (w: W);
+	(* Пачка нити w — в ящик получателя одной записью (Cas), получатель — в очередь, письма уходят из inflight ячейки. *)
+		VAR a: S.ADDRESS; old, x, cnt, kid, i: INTEGER; c: Cell;
+	BEGIN
+		IF w.bufN = 0 THEN RETURN END;
+		c := w.bufC; kid := w.bufKid; i := w.bufI; cnt := w.bufN;
+		IF mutParBatchDrop IN mutations THEN w.bufTail := w.bufHead END;
+		a := S.ADR(c.inbox);
+		LOOP
+			old := NextAtP(a);
+			SetNext(BlockAdr(w.bufTail), old);
+			IF Cas(a, old, w.bufHead) = old THEN EXIT END
+		END;
+		w.bufN := 0; w.bufHead := 0; w.bufTail := 0;
+		WakePar(kid, i, c);
+		x := Xadd(S.ADR(c.inflight), -cnt)
+	END FlushBuf;
+
 	PROCEDURE SysOk (c: Cell): BOOLEAN;
 	(* Служебные письма разбираются: не ждёт перезапуска или уже останавливается. *)
 		VAR f: SET;
@@ -1480,6 +1506,19 @@ MODULE ActorV;
 				END;
 				IF testDelayUs > 0 THEN x := Thr.usleep(testDelayUs) END;
 				w := MyW();
+				IF (w # NIL) & ~capped THEN
+					(* Второе письмо подряд тому же получателю в одном Receive начинает пачку: она уходит одной записью в
+					   ящик (FlushBuf); inflight держится до этого. Первое письмо идёт сразу — письма в разные ячейки,
+					   как в кольце, пачек не заводят и ничего не теряют по скорости. *)
+					IF (w.bufN > 0) & ((w.bufC # c) OR (w.bufN >= batchMax)) THEN FlushBuf(w); w.lastC := NIL END;
+					IF (w.bufN > 0) OR (w.lastC = c) THEN
+						IF w.bufN = 0 THEN w.bufC := c; w.bufKid := to.kind; w.bufI := to.i; w.bufHead := 0; w.bufTail := n END;
+						SetNext(BlockAdr(n), w.bufHead); w.bufHead := n; INC(w.bufN);
+						INC(w.sent); IF w.sent = cnt30 THEN w.sent := 0 END;
+						RETURN TRUE
+					END;
+					w.lastC := c
+				END;
 				Deposit(w, c, n, FALSE);
 				IF capped THEN x := Xadd(S.ADR(c.count), 1) END;
 				WakePar(to.kind, to.i, c);
@@ -2580,6 +2619,8 @@ MODULE ActorV;
 				END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				w.lastC := NIL;
+				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
 				INC(w.done); IF w.done = cnt30 THEN w.done := 0 END;
 				INC(q);
 				DonePar(w, c, stopping);
@@ -2636,6 +2677,7 @@ MODULE ActorV;
 		VAR k: Kind; i, gen: INTEGER; c: Cell; stopping: BOOLEAN;
 	BEGIN
 		IF w.curKid = 0 THEN RETURN END;
+		IF w.bufN > 0 THEN FlushBuf(w) END;
 		k := Find(w.curKid); i := w.curI; c := CellOf(k, i); gen := w.curRef.gen;
 		WHILE slowOwner = w.tcb DO SlowUnlock END;	(* трап под замком редких операций — замок снимаем *)
 		stopping := (w.curBlk # 0) & (MTypeAt(BlockAdr(w.curBlk)) = tStopping);
