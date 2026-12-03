@@ -30,8 +30,8 @@ for a in "$@"; do
 done
 
 SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft"
-SUBS_PRE="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv"
-SUBS_POST="Actor Raft"
+SUBS_PRE="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async"
+SUBS_POST="Actor Kv Raft"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
 MOD64_PORTABLE="LinThreads LinNative AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
 
