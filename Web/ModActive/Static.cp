@@ -3,10 +3,10 @@ MODULE WebStatic;
 	If-None-Match, If-Modified-Since, Last-Modified, Content-Type по расширению,
 	индексный файл каталога. Путь нормализуется: «..», NUL и обратная косая —
 	403, процентное кодирование разбирается. Тело отдаётся кусками по мере того,
-	как сокет принимает (WebServer.Source), файл читается read(2) без загрузки
-	целиком. *)
+	как сокет принимает (WebServer.Source), файл читается синхронно (WebOs) без
+	загрузки целиком. *)
 
-	IMPORT S := SYSTEM, WebServer, WebHttp, Libc := LinLibc;
+	IMPORT S := SYSTEM, WebServer, WebHttp, WebOs;
 
 	CONST
 		maxPath = 1024;
@@ -23,16 +23,15 @@ MODULE WebStatic;
 		END;
 
 	PROCEDURE (s: FileSource) Fill* (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; OUT eof: BOOLEAN);
-		VAR r: LONGINT;
+		VAR r: INTEGER;
 	BEGIN
-		r := Libc.read(s.fd, S.ADR(x[beg]), max);
-		IF r > 0 THEN n := SHORT(r); eof := FALSE ELSE n := 0; eof := TRUE END
+		r := WebOs.Read(s.fd, S.ADR(x[beg]), max);
+		IF r > 0 THEN n := r; eof := FALSE ELSE n := 0; eof := TRUE END
 	END Fill;
 
 	PROCEDURE (s: FileSource) Release*;
-		VAR res: INTEGER;
-	BEGIN
-		IF s.fd >= 0 THEN res := Libc.close(s.fd); s.fd := -1 END
+		BEGIN
+		IF s.fd >= 0 THEN WebOs.Close(s.fd); s.fd := -1 END
 	END Release;
 
 	(** Корень файлов; prefix — часть пути маршрута, которую не искать в файловой системе
@@ -133,10 +132,10 @@ MODULE WebStatic;
 
 	PROCEDURE (h: Handler) Serve* (c: WebServer.Conn);
 		VAR w: WebServer.Work; req: WebHttp.Request; path: ARRAY maxPath OF SHORTCHAR;
-			i, n, hv, hi, bt, ln, d: INTEGER; ch: INTEGER; st: Libc.stat_t; res: INTEGER; fd: INTEGER;
+			i, n, hv, hi, bt, ln, d: INTEGER; ch: INTEGER; fd: INTEGER; fkind: INTEGER;
 			src: FileSource; size, start, last: LONGINT; kind: INTEGER; mtime: LONGINT;
 			mime, date: ARRAY 40 OF SHORTCHAR; etag, hdr: ARRAY 96 OF SHORTCHAR; hn: INTEGER;
-			empty: ARRAY 1 OF BYTE; mode: INTEGER; segStart: INTEGER;
+			empty: ARRAY 1 OF BYTE; segStart: INTEGER;
 	BEGIN
 		w := c.w; req := w.req;
 		IF (req.method # WebHttp.mGet) & (req.method # WebHttp.mHead) THEN
@@ -168,19 +167,16 @@ MODULE WebStatic;
 			END;
 			INC(i)
 		END;
-		res := Libc.stat(S.VAL(Libc.PtrSTR, S.ADR(path)), st);
-		IF res # 0 THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
-		mode := S.VAL(INTEGER, st.st_mode) MOD 65536;
-		IF mode DIV 4096 MOD 16 = 4 THEN
+		WebOs.Stat(path, fkind, size, mtime);
+		IF fkind = WebOs.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
+		IF fkind = WebOs.kindDir THEN
 			IF (n > 0) & (path[n - 1] # "/") THEN path[n] := "/"; INC(n) END;
 			i := 0; WHILE h.index[i] # 0X DO path[n] := h.index[i]; INC(n); INC(i) END;
 			path[n] := 0X;
-			res := Libc.stat(S.VAL(Libc.PtrSTR, S.ADR(path)), st);
-			IF res # 0 THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
-			mode := S.VAL(INTEGER, st.st_mode) MOD 65536
+			WebOs.Stat(path, fkind, size, mtime);
+			IF fkind = WebOs.kindNone THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END
 		END;
-		IF mode DIV 4096 MOD 16 # 8 THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
-		size := st.st_size; mtime := st.st_mtim.tv_sec;
+		IF fkind # WebOs.kindFile THEN c.ReplyStr(404, "text/plain", "Not Found"); RETURN END;
 		(* валидаторы *)
 		hn := 0; etag := 'W/"';
 		hn := 3; Num(size, etag, hn); etag[hn] := "-"; INC(hn); Num(mtime, etag, hn); etag[hn] := '"'; etag[hn + 1] := 0X;
@@ -209,11 +205,11 @@ MODULE WebStatic;
 			ELSE c.ReplySource(200, mime, size, NIL) END;
 			RETURN
 		END;
-		fd := Libc.open(S.VAL(Libc.PtrSTR, S.ADR(path)), Libc.O_RDONLY, S.VAL(Libc.mode_t, 0));
+		fd := WebOs.Open(path);
 		IF fd < 0 THEN c.ReplyStr(403, "text/plain", "Forbidden"); RETURN END;
 		NEW(src); src.fd := fd;
 		IF kind = 1 THEN
-			IF Libc.lseek64(fd, start, 0) < 0 THEN res := Libc.close(fd); c.ReplyStr(500, "text/plain", "Internal Server Error"); RETURN END;
+			IF ~WebOs.Seek(fd, start) THEN WebOs.Close(fd); c.ReplyStr(500, "text/plain", "Internal Server Error"); RETURN END;
 			hdr := "bytes "; hn := 6; Num(start, hdr, hn); hdr[hn] := "-"; INC(hn); Num(last, hdr, hn);
 			hdr[hn] := "/"; INC(hn); Num(size, hdr, hn);
 			c.AddHeader("Content-Range", hdr);

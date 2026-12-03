@@ -48,7 +48,9 @@ MODULE Crypto_devTLSWeb;
 		VAR ok: BOOLEAN;
 	BEGIN
 		ok := ctx.LoadCertificateFile(cert);
-		IF ~ctx.LoadPrivateKeyFile(key) THEN ok := ctx.LoadEcPrivateKeyFile(key) END;
+		IF ~ctx.LoadPrivateKeyFile(key) THEN
+			IF ~ctx.LoadEcPrivateKeyFile(key) THEN ok := ctx.LoadMlDsaPrivateKeyFile(key) END
+		END;
 		IF alpn[0] # 0X THEN ctx.SetAlpn(alpn) END
 	END LoadHost;
 
@@ -130,7 +132,7 @@ MODULE Crypto_devTLSWeb;
 	END Serve;
 
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW, cnsaW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
+		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
 			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
 	BEGIN
 		GetPar("CRYPTO_TLS_ADDR", addr); GetPar("CRYPTO_TLS_CA", ca); GetPar("CRYPTO_TLS_NAME", name);
@@ -139,6 +141,11 @@ MODULE Crypto_devTLSWeb;
 		ctx := CryptoTLS.NewContext();
 		GetPar("CRYPTO_TLS_CNSA", cnsaW);
 		IF cnsaW[0] # 0X THEN ctx.SetCnsa(TRUE) END;
+		GetPar("CRYPTO_TLS_CCERT", ccert); GetPar("CRYPTO_TLS_CKEY", ckey);
+		IF ccert[0] # 0X THEN
+			ok := ctx.LoadClientCertificateFile(ccert);
+			ok := ctx.LoadClientMlDsaPrivateKeyFile(ckey)
+		END;
 		ok := ctx.AddTrustedFile(ca);
 		IF alpn[0] # 0X THEN ctx.SetAlpn(alpn) END;
 		con := CryptoTLS.GetConnection();
@@ -150,6 +157,7 @@ MODULE Crypto_devTLSWeb;
 			StdLog.String("client alpn="); StdLog.String(LONG(a));
 			StdLog.String(" group="); StdLog.Int(con.NegotiatedGroup());
 			StdLog.String(" suite="); StdLog.Int(con.NegotiatedSuite());
+			StdLog.String(" scheme="); StdLog.Int(con.NegotiatedScheme());
 			IF con.NegotiatedCnsa() THEN StdLog.String(" cnsa=yes") ELSE StdLog.String(" cnsa=no") END;
 			StdLog.Ln
 		ELSE

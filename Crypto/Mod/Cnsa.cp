@@ -20,6 +20,7 @@ MODULE CryptoCnsa;
 		SigEcdsaP384* = 503H;
 		SigRsaPkcs1Sha384* = 501H;
 		SigRsaPssSha384* = 805H;
+		SigMlDsa87* = 906H;
 		MinRsaBits* = 3072;
 		CurveBits* = 384;
 
@@ -116,7 +117,7 @@ MODULE CryptoCnsa;
 	BEGIN RETURN (id = GroupP384MlKem1024) OR (id = GroupMlKem1024) END GroupOk;
 
 	PROCEDURE SchemeOk* (id: INTEGER): BOOLEAN;
-	BEGIN RETURN (id = SigEcdsaP384) OR (id = SigRsaPkcs1Sha384) OR (id = SigRsaPssSha384) END SchemeOk;
+	BEGIN RETURN (id = SigEcdsaP384) OR (id = SigRsaPkcs1Sha384) OR (id = SigRsaPssSha384) OR (id = SigMlDsa87) END SchemeOk;
 
 	PROCEDURE ReasonText* (reasons: SET; OUT s: ARRAY OF SHORTCHAR);
 	(** Причины словами, через «; ». Пусто, если соединение CNSA. *)

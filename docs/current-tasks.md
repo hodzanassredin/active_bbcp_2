@@ -684,10 +684,15 @@
 - Готово и проверено под wine (`tools/test-win64.sh --kernel active --rebuild`, 17 из 17): сеть `ActorVNetTcp` через `ActorVOs`/`WinSock` (`Actor_devVOs`, `Actor_devVNetTcp`); нити ОС и многонитевая куча (`Kernel.WinThreads`, остановка `SuspendThread`/`GetThreadContext`, `ThreadReg` по TEB; тест `System_devWinThreadHeap`);
   `ActorV` через `ActorVOs` (память, нити, замок, откат после трапа — векторный обработчик + `RtlCaptureContext`; `Actor_devV/VSup/VGrain/VPar`); журнал `ActorVJournal` через `ActorVOs` (файлы, `FlushFileBuffers`, rename со сквозной записью; `Actor_devVJournal`);
   `CryptoOsRandom` (`BCryptGenRandom`; тест `Crypto_devOsRandom`; под wine куски по 64 КБ не заполняют буфер — делегат берёт 4 КБ).
-- Осталось по порядку: Web/HTTP/TLS, Kv, Obx на акторах, Gl3d/Pace.
+- 04.12: Web на Windows, пункты 1–4 ADR 0085 (сервер): хук `Poller` на `WSAPoll` в `Win/Mod64Active/Console.cp`, `Handle` в `CommTCP__Win`, исправление А6 в `CommTCP__Win.WriteBytes`, фасад `WebOs` (`__Lin`/`__Win`), `Web_devHttp/Server/Sse` и `Comm_devFixes` под wine (21 из 21). `Comm_devFixes` разделён: А7 — `Comm_devFixesLin`. `WinSock.cp` переименован в `Sock.cp`.
+- Осталось по порядку: WebClient/WebTls на Windows, Kv, Obx на акторах, Gl3d/Pace; последний шаг — оценка дублирования прослоек ОС (ADR 0085).
 - Уроки: (1) `tools/test-kernel-variants.sh` видит первые 20 сообщений компилятора о символьном файле — новые экспорты `Kernel` называть после `Time`; (2) Windows не заменяет открытый файл при rename — старый дескриптор закрывать; (3) `Actor_devDense.TestProcCollectorDoesNotSeeActors` (пауза сборки) краснеет под нагрузкой машины и зеленеет в тишине.
 - 03.12: шаг 4 исполнителя (ветка `mtexec`, ADR 0079 «Без замка в рождении и остановке», `measurements.md` 44.2): `Spawn`/`StopQuiet`/`Finish` без `SlowLock` (стек свободных на `Cas`, `slowUsers`, `Xadd`-счётчики), `MemStore` по 16 долям и `Store.Concurrent`; пачка журнала осталась под `gl` (решение, обратимо). Найдено и исправлено: ячейка клалась в стек свободных дважды (`Requeue` читал поколение после выхода из `hold`) — редкое зависание `TestProcUnderRingRepeat` (1–4 %); теперь метка `freedBit` в `hold`. Тесты `TestProcChurn8`, `TestProcChurnFree4`; порчи 23, 24, 25 красные. Серии 30 одновременно: amd64 по 250 прогонов `Actor_devVPar` и `Actor_devVGrainPar`, i386 по 150, 0 провалов. Масштаб выгрузки на N=8 выше `Run` не показан: машина под load 120+ (чужие процессы), замер шумный; повторить на тихой.
 
+## ML-DSA в TLS 1.3 (03.12.2026, ветка web, ADR 0090)
+
+- Схемы mldsa44/65/87 (0x0904-0x0906) в signature_algorithms, CertificateRequest и CertificateVerify у клиента и сервера; закрытый ключ PKCS#8 (seed, расширенный, обе формы) — `CryptoX509.ReadPemMlDsaPrivateKey`, `Context.LoadMlDsaPrivateKeyPem/File`, `LoadClientMlDsaPrivateKeyPem/File`; режим CNSA — только mldsa87.
+- Тесты: `Crypto_devTlsMlDsa` (в памяти, данные `Crypto_devTlsMlDsaData`), `tools/test-crypto-mldsa-tls.sh` (openssl 3.5.4 в обе стороны, нужен `OPENSSL=…` и `LD_LIBRARY_PATH`). Нужен пересобранный active-каталог после слияния main-obx (старая установка давала ложные провалы CNSA в `Crypto_devTlsPush`).
 ## Потом (владелец 02.12): веб после HTTP/1.1
 - ALPN в CryptoTLS (клиент и сервер), SNI-выбор сертификата.
 - HTTP/2: HPACK, мультиплексирование потоков, управление потоком, приоритеты; h2 через ALPN, h2c — по желанию.
@@ -731,7 +736,7 @@
   Feliz/Fable.Lit. Итог — записка в `docs/research/`: какие примитивы и комбинаторы ложатся на Component
   Pascal без выделений в горячем пути (обработчик как запись-описатель вместо замыкания, цепочка — массив
   звеньев, как в ActorSeq), что берём для маршрутов, цепочки обработчиков и Elm-сессий на акторах, что не
-  берём и почему. Только после записки — дизайн мини-фреймворка Web на согласование.
+  берём и почему. Записка готова (03.12): `docs/research/fsharp-web-primitives-2026-12-03.md`. Только после записки — дизайн мини-фреймворка Web на согласование.
 
 
 - Не сделано: дробные масштабы на настоящем композиторе, ввод и IME на настоящей клавиатуре, перенос между окном BlackBox и диалогом (нужен `GtkDragSource`) (`--HIDPI=1` у окна 3D сделан, ADR 0084: HUD не смотрел глазами).
