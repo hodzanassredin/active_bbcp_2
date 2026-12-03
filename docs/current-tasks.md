@@ -741,3 +741,41 @@
 
 - Не сделано: дробные масштабы на настоящем композиторе, ввод и IME на настоящей клавиатуре, перенос между окном BlackBox и диалогом (нужен `GtkDragSource`) (`--HIDPI=1` у окна 3D сделан, ADR 0084: HUD не смотрел глазами).
 - 03.12: шаг 5 исполнителя (ветка `mtexec`, ADR 0079 «Путь главная нить -> рабочие», `measurements.md` 44.2): пробуждение без сигнала на каждое письмо (`spinners`, `wakePend`, `Fence`), запас блоков внешних нитей, быстрый `MyW`, замки шардов зёрен по строке кеша, `AtomicAdd`/`AtomicInc` вместо общего замка счётчиков, 64 шарда зёрен. Кольцо с выгрузкой N=8 выше Run на 49%, выгрузка+подъём N=8 в 4 раза быстрее прежнего (1,5 от Run), письма с главной нити x1,8 (всё ещё ниже Run: промахи кеша на письмо). Порчи 26-29, тесты `TestProcExtCacheBalance`, `TestProcSleepWake`, `TestProcAtomicCounters`. Найдена причина «флейка» `TestProcTrapPlaceIsPerThread` (4-50% на amd64): тест читал кадр трапа после отката нити, когда нить уже затёрла стек; теперь кадр читает крючок внутри обработчика (0 из 250).
+
+## Инвентаризация старого поколения акторов, 03.12.2026 (ветка vtask, ADR 0091)
+
+Решение владельца: одно ядро — `ActorV`/`ActorVGrain`/`ActorVNet`; старое (`ActorCore`, `ActorGrain`, `ActorNet` и всё на
+них) удаляется последним этапом, отдельным вливанием, с полным прогоном. Список — замыкание импортов от трёх модулей
+(скрипт обхода `git ls-files '*.cp'`), дальше сверено вручную.
+
+**Модули старого ядра (`Actor/ModActive`, удалить):** Core, Sup, Run, Grain, Net, NetMem, Sim, NetTcp, NetTls, Event,
+Reliable, Router, Persist (+ Hash после переноса `Weight`). Проверить поштучно: Codec (нужен Net, Persist), Dense (импортирует
+только `ActorVOs`, новое), Seq/Rx/Flow (на `ActorV`, новое). Общие, остаются: Journal, FileJournal, KvJournal (нужны
+`ActorVJournal`).
+
+**Новое, но зависит от старого (развязать ДО удаления):**
+- `ActorVNet` -> ActorCore (Name), ActorGrain (Follow, состав), ActorHash (Weight); тем самым `ActorVNetTcp`, `Actor_devVNet`,
+  `VNetTcp`, `VNode`, `VRemind`, `VStream`, `VAntsNet`, `Obx_devLifeNet` (по цепочке).
+- `Actor_devStress` (Now/Rand/RssKb/SetSeed) -> `Actor_devVPar`, `VStress`, `VGrainPar`, `VGrainLog`, `VGrainStress`,
+  `VAntsStress`. Помощники вынести, режимы Stress удалить.
+- Мост `WebWsActor`, `Web_devWsActor` (строки `tests.txt` 227, `tests-win.txt` 31): переписать на `ActorV`.
+
+**Тесты `Actor_dev` (удалить):** Main, Router, Event, Persist, Net, Grain, Reliable, Bounded, Tls (+TlsData), Bench, Cluster,
+Stress, StressNode, ZeroProbe, DenseStress (проверить: Dense новый), Cluster. **`Raft_dev`:** Node, Membership, Grain,
+GrainJournal, Journal, Persist — решение отдельно (переписать или удалить с ядром); `Raft_devSim`, `Raft_devBench` и
+`Raft/ModActive` Core, Sm, Storage, KvStorage остаются; Node, Membership, Journal, GrainMembership — старые.
+
+**Примеры `Obx`:** Actor0–Actor11 (кроме Actor12–16: проверить, Actor12 — Dense), Cluster, Raft0, Raft1 — удалить;
+`ObxAnts`, `ObxAntsNode`, `ObxAntsView`, `Obx_devAnts`, `Obx_devAntsGui`, `Obx_devCluster` — переписать на новое
+ядро (этап 4), старое удалить. Документы `Obx/Docu/{,ru/}Actor0..11.md`, `Cluster.md`, `Raft0/1.md`, `Ants.md`.
+
+**Скрипты:** `tools/stress-actors.sh`, `test-cluster.sh`, `test-ants.sh`, `test-ants-gui.sh` (на новое), `stress-vgrain.sh`,
+`stress-v.sh`, `stress-vjournal.sh`, `stress-vants.sh`, `vgrain-crash.sh`, `test-vcluster.sh`, `test-vants-net.sh`,
+`test-life-net.sh`, `stress-dense.sh`, `test32.sh` (списки модулей) — сверить, убрать ссылки на старое.
+**Списки:** `tools/tests.txt` (строки Actor_dev*: 65-74, 111-121, 134-135, 155-158, 227; Raft_dev*), `tools/tests-win.txt` (14, 18, 31).
+**Документы:** `Actor/Docu/{,ru/}Actors.md` §1-16, `Cluster.md`, `Raft/Docu/{,ru/}Raft.md`, `docs/{cluster-plan,
+implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.md`; ADR остаются (статус «заменено 0091» у 0018, 0023-0026, 0034-0039, 0041-0044, 0063).
+
+**Этапы vtask:** 1 — интерфейс `ActorVTask` (согласует владелец; отправлен 03.12) -> 2 — реализация -> 3 — инвентаризация
+(этот раздел) -> 4 — муравьи на `ActorVGrain`/`ActorVNet`, процессы `ActorVOs` (Proc*, согласовать с агентом Windows) ->
+5 — развязки и удаление отдельным вливанием.
