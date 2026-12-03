@@ -75,7 +75,7 @@ echo "build32: компиляция подсистем"
 		echo "DevCompiler.CompileSubs @Lin $SUBS_PRE"
 		echo 'DevLibrarian.DisableDevLib'
 		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
-		echo "DevCompiler.CompileThis LinThreads"
+		echo "DevCompiler.CompileThis LinThreads LinNative"
 		echo 'DevLibrarian.DisableDevLib'
 		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
 		echo "DevCompiler.CompileSubs @Lin $SUBS_POST"

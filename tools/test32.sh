@@ -111,8 +111,9 @@ done
 # Переносимые модули из Mod64 — примеры Obx и тесты рабочих нитей и
 # компутонов (компилируются с фильтром Mod64, см. compile_dev32); строки
 # манифеста — из tools/tests.txt.
+OBXFILE=""; [ "$BB_KERNEL" = active ] && OBXFILE=ObxFile
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents ObxCluster Obx_devCluster
-ObxLife Obx_devLife Obx_devLifeFile ObxFile ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
+ObxLife Obx_devLife Obx_devLifeFile $OBXFILE ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
 ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed Obx_devTraffic ObxTrafficCity Obx_devTrafficCity Obx_devTrafficCityFile Obx_devTrafficTransit
 Async_devWorkers Async_devComputons
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap

@@ -218,6 +218,11 @@ Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
 Web_devServer|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebStatic||active
 Web_devSse|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebSse||active
+# Мини-фреймворк Web (ADR 0092): ответ и потоковая разметка/JSON (WebReply), маршруты, цепочка, обратная печать (WebChain); порчи mutations.
+Web_devReply|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply||active
+Web_devChain|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply WebChain||active
+# Пример ObxWebApp: приложение на WebChain/WebReply (группа с журналом и проверкой заголовка, JSON, HTML, редирект по обратной печати).
+Obx_devWebApp|proc|300|ActorVOs ActorVOs__Lin WebHttp WebOs WebOs__Lin WebServer WebReply WebChain ObxWebApp||active
 Web_devClient|proc|300|WebHttp WebOs WebOs__Lin WebServer WebClient||active
 Web_devWs||180|WebWs CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 Web_devJson||180|WebJson JsonWrite||active
