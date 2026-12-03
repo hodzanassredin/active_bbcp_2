@@ -11,7 +11,7 @@ MODULE Actor_devVPar;
 	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..25): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
@@ -28,6 +28,7 @@ MODULE Actor_devVPar;
 		Inc = RECORD (ActorV.Msg) a: INTEGER END;
 		Boom = RECORD (ActorV.Msg) a: INTEGER END;
 		Flood = RECORD (ActorV.Msg) sink: ActorV.Ref; id, count: INTEGER END;
+		Churn = RECORD (ActorV.Msg) left: INTEGER END;
 
 		Node = RECORD (ActorV.State)
 			next: ActorV.Ref;
@@ -42,6 +43,7 @@ MODULE Actor_devVPar;
 		END;
 
 		Child = RECORD (ActorV.State) id, got, wrong: INTEGER END;
+		Churner = RECORD (ActorV.State) id, spawned, bad: INTEGER END;
 
 		Sink = RECORD (ActorV.State)
 			last: ARRAY maxSenders OF INTEGER;
@@ -57,9 +59,9 @@ MODULE Actor_devVPar;
 		GetS = RECORD (ActorV.Visitor) s: Sink END;
 
 	VAR
-		nodes, spawners, children, sinks, senders, crashies, bosses: ActorV.Kind;
+		nodes, spawners, children, sinks, senders, crashies, bosses, churners: ActorV.Kind;
 		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp: S.ADDRESS;	(* место трапа, снятое крючком *)
-		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss;
+		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss; sChurn: Churner;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
@@ -141,6 +143,28 @@ MODULE Actor_devVPar;
 		END
 	END Receive;
 
+	PROCEDURE (VAR s: Churner) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	(* Круг без родителя и без аргумента (Spawn без общего замка): ребёнок, два письма, Stop, письмо по старому адресу, следующий круг
+	   письмом себе — ячейки сразу возвращаются в стек свободных и берутся снова с разных нитей. *)
+		VAR c, none: ActorV.Ref; cfg: Cfg; p: Ping; n: Churn; ok: BOOLEAN;
+	BEGIN
+		WITH m: Cfg DO s.id := m.id
+		| m: Churn DO
+			cfg.id := s.id * 1000000 + s.spawned; INC(s.spawned); ActorV.Clear(cfg.next);
+			ActorV.Clear(none);
+			IF ActorV.Spawn(children, none, c) THEN
+				ok := ActorV.Tell(c, cfg);	(* номер жильца — первым письмом *)
+				p.target := cfg.id; p.seq := 1; ok := ActorV.Tell(c, p);
+				p.seq := 2; ok := ActorV.Tell(c, p);
+				ok := ActorV.Stop(c);
+				p.seq := 3; ok := ActorV.Tell(c, p)
+			ELSE INC(s.bad)
+			END;
+			IF m.left > 1 THEN n.left := m.left - 1; ok := ActorV.Tell(self, n); ASSERT(ok, 104) END
+		ELSE
+		END
+	END Receive;
+
 	PROCEDURE (VAR s: Sink) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Ping DO	(* target — номер отправителя, seq — его порядковый номер *)
@@ -211,7 +235,8 @@ MODULE Actor_devVPar;
 			ActorV.RegisterKind(sSink, sinks, res); ASSERT(res = ActorV.ok, 103);
 			ActorV.RegisterKind(sSender, senders, res); ASSERT(res = ActorV.ok, 104);
 			ActorV.RegisterKind(sCrash, crashies, res); ASSERT(res = ActorV.ok, 105);
-			ActorV.RegisterKind(sBoss, bosses, res); ASSERT(res = ActorV.ok, 106)
+			ActorV.RegisterKind(sBoss, bosses, res); ASSERT(res = ActorV.ok, 106);
+			ActorV.RegisterKind(sChurn, churners, res); ASSERT(res = ActorV.ok, 107)
 		END;
 		viol := 0; childWrong := 0
 	END Setup;
@@ -356,6 +381,39 @@ MODULE Actor_devVPar;
 		UnitAssert.EqualInt(0, spawners.live, "все создатели кончились");
 		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
 	END ChurnRun;
+
+	PROCEDURE ChurnFree (workers, nChurners, rounds: INTEGER);
+	(* Рождение и остановка без родителя на нитях: стек свободных ячеек и Finish без общего замка. Ячейки возвращаются:
+	   занято мест (hi) на порядок меньше числа рождений; жильцы не путаются. *)
+		VAR ch: ARRAY 32 OF ActorV.Ref; i: INTEGER; none: ActorV.Ref; ok: BOOLEAN; n: Churn; c: Cfg; b0: INTEGER;
+	BEGIN
+		ActorV.Clear(none);
+		b0 := ActorV.BlocksInUse();
+		FOR i := 0 TO nChurners - 1 DO
+			UnitAssert.True(ActorV.Spawn(churners, none, ch[i]), "создатель создан");
+			c.id := i + 1; c.extra := 0; ActorV.Clear(c.next); ok := ActorV.Tell(ch[i], c)
+		END;
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены");
+		FOR i := 0 TO nChurners - 1 DO n.left := rounds; ok := ActorV.Tell(ch[i], n) END;
+		UnitAssert.True(ActorV.Quiesce(120000), "тишина");
+		UnitAssert.EqualInt(0, childWrong, "письмо не дошло до нового жильца ячейки");
+		UnitAssert.EqualInt(0, viol, "актор не на двух нитях сразу");
+		FOR i := 0 TO nChurners - 1 DO ok := ActorV.Stop(ch[i]) END;
+		UnitAssert.True(ActorV.Quiesce(120000), "тишина после остановки");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(0, children.live, "все дети кончились");
+		UnitAssert.EqualInt(0, churners.live, "все создатели кончились");
+		UnitAssert.EqualInt(children.hi, ActorV.FreeCells(children), "каждая ячейка вида — в стеке свободных (ни потерянных, ни дважды)");
+		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
+	END ChurnFree;
+
+	PROCEDURE TestProcChurnFree4*;
+	BEGIN ChurnFree(4, 16, 3000)
+	END TestProcChurnFree4;
+
+	PROCEDURE TestProcChurnFree8*;
+	BEGIN ChurnFree(8, 32, 3000)
+	END TestProcChurnFree8;
 
 	PROCEDURE TestProcChurn4*;
 	BEGIN ChurnRun(4, 16, 3000)
