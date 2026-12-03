@@ -1,5 +1,5 @@
 MODULE Actor_devVProf;
-(** Профиль акторов ActorV (ProfileOn, ProfileOf, ProfileTotal; ADR 0080) и выборочный профилировщик на нитях
+(** Профиль акторов ActorV (ProfileOn, ProfileOf, ProfileTotal; ADR 0086) и выборочный профилировщик на нитях
 	исполнителя (DevProfiler__Lin).
 
 	Проверяется:

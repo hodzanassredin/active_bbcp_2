@@ -1,5 +1,5 @@
 MODULE Actor_devVProfBenchSamp;
-(** Включает выборочный профилировщик Linux на время замера Actor_devVProfBench (ADR 0080); грузится по BENCH_SAMP=1. *)
+(** Включает выборочный профилировщик Linux на время замера Actor_devVProfBench (ADR 0086); грузится по BENCH_SAMP=1. *)
 	IMPORT DevProfiler, DevProfiler__Lin, Console, Strings, Bench := Actor_devVProfBench;
 
 	PROCEDURE On (on: BOOLEAN);

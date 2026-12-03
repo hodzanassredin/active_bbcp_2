@@ -1,5 +1,5 @@
 MODULE Actor_devVProfBenchOn;
-(** Включает профиль акторов для замера Actor_devVProfBench (ADR 0080); грузится по BENCH_PROF=1. *)
+(** Включает профиль акторов для замера Actor_devVProfBench (ADR 0086); грузится по BENCH_PROF=1. *)
 	IMPORT ActorV, Bench := Actor_devVProfBench;
 
 	PROCEDURE On (on: BOOLEAN);

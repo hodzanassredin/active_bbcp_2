@@ -1,5 +1,5 @@
 #!/bin/sh
-# Выборочный профилировщик консольного BlackBox на Linux (DevProfiler__Lin, ADR 0082): свёрнутые стеки для flamegraph.
+# Выборочный профилировщик консольного BlackBox на Linux (DevProfiler__Lin, ADR 0086): свёрнутые стеки для flamegraph.
 #
 #   tools/profile.sh 'UnitRunner.Run System_devTasks proc slow noquit'
 #   tools/profile.sh --kernel active -o /tmp/vv.folded -u 500 -d 24 -l 'ActorV MyMod' 'Cmd1' 'Cmd2'
