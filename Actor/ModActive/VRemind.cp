@@ -1,5 +1,5 @@
 MODULE ActorVRemind;
-(** ОПЫТНЫЙ МОДУЛЬ: ИНТЕРФЕЙС НЕ СОГЛАСОВАН С ВЛАДЕЛЬЦЕМ.
+(** Интерфейс одобрен владельцем 03.12.2026.
 
 	Напоминания виртуальных акторов ActorVGrain (docs/vactors-plan.md, шаг 6;
 	ADR 0050). Напоминание — (адрес актора Id, номер no, срок, период):
@@ -42,7 +42,7 @@ MODULE ActorVRemind;
 	Без выделений на горячем пути (Register, Cancel, Fire): буферы —
 	переменные модуля, куча сроков — mmap. Только Linux. *)
 
-	IMPORT S := SYSTEM, Kernel, Libc := LinLibc, ActorV, VG := ActorVGrain;
+	IMPORT S := SYSTEM, Kernel, Os := ActorVOs, ActorV, VG := ActorVGrain;
 
 	CONST
 		(** lastRes *)
@@ -126,11 +126,8 @@ MODULE ActorVRemind;
 	(** Пост: мс; не убывает. *)
 
 	PROCEDURE (c: SysClock) Now (): LONGINT;
-		VAR ts: Libc.timespec_t; res: INTEGER; sec: LONGINT;
 	BEGIN
-		res := Libc.clock_gettime(Libc.CLOCK_REALTIME, ts);
-		sec := ts.tv_sec;
-		RETURN sec * 1000 + ts.tv_nsec DIV 1000000
+		RETURN Os.hook.NowMs()
 	END Now;
 
 	PROCEDURE Now* (): LONGINT;
@@ -144,15 +141,13 @@ MODULE ActorVRemind;
 	PROCEDURE Map (bytes: S.ADDRESS): S.ADDRESS;
 		VAR a: S.ADDRESS;
 	BEGIN
-		a := Libc.mmap(0, bytes, Libc.PROT_READ + Libc.PROT_WRITE, Libc.MAP_PRIVATE + Libc.MAP_ANON, -1, 0);
-		IF a = Libc.MAP_FAILED THEN a := 0 END;
-		RETURN a
+		RETURN Os.hook.Map(bytes)
 	END Map;
 
 	PROCEDURE Unmap (a, bytes: S.ADDRESS);
 		VAR res: INTEGER;
 	BEGIN
-		IF a # 0 THEN res := Libc.munmap(a, bytes); ASSERT(res = 0, 102) END
+		Os.hook.Unmap(a, bytes)
 	END Unmap;
 
 	PROCEDURE Pages (n: INTEGER): S.ADDRESS;

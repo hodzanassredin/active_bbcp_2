@@ -50,7 +50,7 @@ MODULE Crypto_devCnsa;
 		UnitAssert.True(CryptoCnsa.CurveBitsOk(384) & ~CryptoCnsa.CurveBitsOk(256), "P-384");
 		UnitAssert.True(CryptoCnsa.VersionOk(772) & ~CryptoCnsa.VersionOk(771) & ~CryptoCnsa.VersionOk(769), "TLS 1.3");
 		UnitAssert.True(CryptoCnsa.SuiteOk(4866) & ~CryptoCnsa.SuiteOk(4865) & ~CryptoCnsa.SuiteOk(4867), "набор AES-256");
-		UnitAssert.True(CryptoCnsa.GroupOk(24) & ~CryptoCnsa.GroupOk(23) & ~CryptoCnsa.GroupOk(29) & ~CryptoCnsa.GroupOk(4588), "группы");
+		UnitAssert.True(CryptoCnsa.GroupOk(4589) & CryptoCnsa.GroupOk(514) & ~CryptoCnsa.GroupOk(24) & ~CryptoCnsa.GroupOk(23) & ~CryptoCnsa.GroupOk(29) & ~CryptoCnsa.GroupOk(4588), "группы");
 		UnitAssert.True(CryptoCnsa.SchemeOk(0503H) & CryptoCnsa.SchemeOk(0805H) & ~CryptoCnsa.SchemeOk(0403H) & ~CryptoCnsa.SchemeOk(0807H), "подписи");
 		CryptoCnsa.ReasonText({}, s);
 		UnitAssert.True(s = "", "причин нет");

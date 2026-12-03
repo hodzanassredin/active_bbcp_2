@@ -11,9 +11,9 @@ MODULE Actor_devVPar;
 	- N = 1 разбирает письма в том же порядке, что Run: хеш порядка прихода тот же;
 	- StartWorkers/StopWorkers переносят письма из ящиков в очередь Run и обратно без потерь;
 	- блоки возвращаются: ActorV.BlocksInUse до и после равны.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..22): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..25): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc, Thr := LinThreads, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
+	IMPORT S := SYSTEM, Os := ActorVOs, Console, Strings, Services, ActorV, Stress := Actor_devStress, UnitAssert;
 
 	CONST
 		maxSenders = 64;
@@ -60,19 +60,16 @@ MODULE Actor_devVPar;
 
 	VAR
 		nodes, spawners, children, sinks, senders, crashies, bosses, churners: ActorV.Kind;
+		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp: S.ADDRESS;	(* место трапа, снятое крючком *)
 		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss; sChurn: Churner;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Mix (h, x: INTEGER): INTEGER;
@@ -429,7 +426,7 @@ MODULE Actor_devVPar;
 	(* Таймеры на рабочих нитях. *)
 
 	PROCEDURE TestProcTimers*;
-		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable, k: INTEGER;
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; i, total, hash: INTEGER; g: Go; ok: BOOLEAN; g2: Get; t0: LONGINT; ts: ARRAY 32 OF CHAR; stable: INTEGER;
 	BEGIN
 		NEW(refs, 50);
 		NewNodes(50, refs^);
@@ -442,7 +439,7 @@ MODULE Actor_devVPar;
 		REPEAT
 			stable := 0;
 			FOR i := 0 TO 49 DO g2.n.timers := -1; ok := ActorV.With(refs[i], g2); IF g2.n.timers = 20 THEN INC(stable) END END;
-			IF stable < 50 THEN k := Thr.usleep(3000) END
+			IF stable < 50 THEN Os.hook.SleepUs(3000) END
 		UNTIL (stable = 50) OR (Services.Ticks() - t0 > 20000);
 		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
 		FOR i := 0 TO 49 DO
@@ -568,6 +565,36 @@ MODULE Actor_devVPar;
 	PROCEDURE TestProcSupRestart4*;
 	BEGIN SupRestartRun(4, 64, 40)
 	END TestProcSupRestart4;
+
+	PROCEDURE OnPlace (slot: INTEGER; pc, sp, fp: S.ADDRESS);
+	BEGIN
+		INC(placeN); placeSlot := slot; placePc := pc; placeSp := sp; placeFp := fp
+	END OnPlace;
+
+	PROCEDURE TestProcTrapPlaceIsPerThread*;
+	(* Трап в Receive на рабочей нити: крючок SetPlaceHook получает место трапа этой нити (pc, sp, fp), по нему читается
+	   её стек: fp не ниже sp и ведёт к следующему кадру выше. *)
+		VAR r: ActorV.Ref; none: ActorV.Ref; ok: BOOLEAN; bm: Boom; nx: S.ADDRESS; d, e: LONGINT;
+	BEGIN
+		ActorV.Clear(none);
+		ActorV.SetRootStrategy(ActorV.restart, 1000000);
+		UnitAssert.True(ActorV.Spawn(crashies, none, r), "актор создан");
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены");
+		placeN := 0; ActorV.SetPlaceHook(OnPlace);
+		bm.a := 1; ok := ActorV.Tell(r, bm);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после трапа");
+		ActorV.SetPlaceHook(NIL);
+		UnitAssert.EqualInt(1, placeN, "крючок места трапа позван один раз");
+		UnitAssert.True((placeSlot >= 0) & (placeSlot < 2), "номер рабочей нити");
+		UnitAssert.True(placePc # 0, "pc трапа");
+		d := placeFp; e := placeSp;	(* i386: адреса выше 2^31 отрицательны — сравниваем в LONGINT *)
+		UnitAssert.True(d >= e, "fp не ниже sp");
+		S.GET(placeFp, nx); e := nx;
+		UnitAssert.True(e > d, "цепочка кадров ведёт вверх");
+		ok := ActorV.Stop(r);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина после остановки");
+		ActorV.StopWorkers
+	END TestProcTrapPlaceIsPerThread;
 
 	PROCEDURE TestProcSupStopAfterMax*;
 		VAR refs: ARRAY 16 OF ActorV.Ref; i, k: INTEGER; none: ActorV.Ref; ok: BOOLEAN; inc: Inc; bm: Boom;

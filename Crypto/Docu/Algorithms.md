@@ -31,9 +31,9 @@ AES-256, SHA-384 и SHA-512, ML-KEM-1024 (с P-384 в TLS), ECDH и ECDSA на P
 
 | Алгоритм | Модуль | Где используется | CNSA |
 |---|---|---|---|
-| ML-KEM-1024 | `CryptoMLKEM` | библиотека; в TLS — после пункта 3 | да |
+| ML-KEM-1024 | `CryptoMLKEM` | библиотека; в TLS — группы SecP384r1MLKEM1024 (0x11ED) и MLKEM1024 (0x0202), режим CNSA (`Context.SetCnsa`, ADR 0082) | да |
 | ML-KEM-512, ML-KEM-768 | `CryptoMLKEM` | библиотека; гибрид X25519MLKEM768 (0x11EC) в TLS 1.3, по умолчанию | нет |
-| ECDH P-384 | `CryptoEC` | TLS 1.3 группа secp384r1, TLS 1.2 ECDHE | да |
+| ECDH P-384 | `CryptoEC` | TLS 1.3 группа secp384r1, TLS 1.2 ECDHE, доля группы SecP384r1MLKEM1024 | да (в TLS 1.3 только внутри гибрида с ML-KEM-1024) |
 | ECDH P-256 | `CryptoEC` | TLS 1.3 группа secp256r1, TLS 1.2 ECDHE | нет |
 | X25519 | `CryptoX25519` | TLS 1.3, 1.2; доля гибрида | нет |
 | DH 3072+ | `CryptoDiffieHellman` | библиотека (SSH-группы) | да |
@@ -49,7 +49,11 @@ AES-256, SHA-384 и SHA-512, ML-KEM-1024 (с P-384 в TLS), ECDH и ECDSA на P
 | RSA PSS/PKCS#1 от 3072 бит с SHA-384 и выше | `CryptoRSA`, `CryptoPSS`, `CryptoPKCS1` | TLS, X.509 | да |
 | RSA меньше 3072 бит, RSA с SHA-1, MD5 или SHA-256 | то же | TLS, X.509 | нет |
 | Ed25519 | `CryptoEd25519` | TLS (проверка), X.509 | нет |
-| ML-DSA, SLH-DSA, LMS, XMSS | — | пункты 4 и 5 решения | да (87 / все / все) |
+| ML-DSA-87 | `CryptoMLDSA` | библиотека; X.509 (ключ и подпись сертификата) | да |
+| ML-DSA-44, ML-DSA-65 | `CryptoMLDSA` | библиотека; X.509 | нет (предупреждение) |
+| SLH-DSA (12 наборов FIPS 205) | `CryptoSLHDSA` | библиотека: подпись и проверка кода и пакетов (ADR 0088) | да |
+| LMS, HSS (SHA-256, n = 32) | `CryptoLMS` | библиотека: только проверка подписи кода и пакетов (ADR 0089) | да |
+| XMSS | — | не сделан (ADR 0089) | да (в списке CNSA 2.0) |
 
 ## Протоколы
 

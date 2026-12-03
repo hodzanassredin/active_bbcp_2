@@ -69,5 +69,11 @@ Displays the most recently measured profile in a new window.
 PROCEDURE Reset
 Releases memory used for the profiler, including the most recently measured profile and the module list.
 
+PROCEDURE SetStackDepth (depth: INTEGER)
+Call stack depth recorded with every sample (0 - flat profile only; default 0, the Linux commands DevProfiler__Lin.Begin and tools/profile.sh use 24). Takes effect at the next Start.
+
+PROCEDURE Stack (i: INTEGER; OUT line: ARRAY OF CHAR; OUT count: INTEGER)
+The i-th recorded call stack (0 <= i < stSlots): line = "Mod.Proc;Mod.Proc;..." from the outermost to the running procedure (the folded format of flamegraph.pl), count = samples. count = 0: empty slot. Together with StackCount, StacksLost, Samples, Procs, Find and CountStack this is the interface of platform implementations; on Linux see DevProfiler__Lin (Dev/Docu/ru/Profiler__Lin.md).
+
 PROCEDURE Execute
 Same as DevDebug.Execute. The execution time (in milliseconds) is written to the log.

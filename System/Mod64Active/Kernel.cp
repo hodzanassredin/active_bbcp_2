@@ -56,6 +56,7 @@ MODULE Kernel;
 		foreignThread* = 124;
 		(* Трап «нить не остановилась на сигнал сборщика» (docs/adr/0065-multithread-heap.md). *)
 		threadNotStopped* = 127;
+		regsBytes = 1280;	(* копия CONTEXT остановленной нити: 160 слов *)
 		maxThreads = 64;	(* зарегистрированных нитей, включая главную *)
 		stopTimeout = 10000;	(* мс ожидания остановки или возобновления нити *)
 		spinsBeforeYield = 100;	(* оборотов ожидания замка до sched_yield *)
@@ -301,6 +302,7 @@ MODULE Kernel;
 
 		InstallProc = PROCEDURE (): BOOLEAN;
 		SignalProc = PROCEDURE (tcb: S.ADDRESS): BOOLEAN;
+		SuspendProc = PROCEDURE (tcb, ctx: S.ADDRESS; size: INTEGER): BOOLEAN;
 		ThreadInfo = RECORD	(* нить ОС в реестре; только целые, куча не трогается *)
 			tcb, base, sp: S.ADDRESS;	(* TCB (pthread_self; 0 — запись свободна), дно и вершина стека при остановке *)
 			cur, end: S.ADDRESS;	(* запас памяти нити: [cur, end) ещё не выдано; cur = end — запаса нет *)
@@ -308,7 +310,9 @@ MODULE Kernel;
 			stopped: INTEGER;	(* 0 идёт, 1 остановлена, 2 возобновлена *)
 			want: BOOLEAN;	(* сборщик послал ей сигнал *)
 			busy: BOOLEAN;	(* нить внутри выдачи из запаса: блок выделен, тег ещё не записан *)
-			pending: BOOLEAN	(* сигнал остановки пришёл в busy и отложен до конца выдачи *)
+			pending: BOOLEAN;	(* сигнал остановки пришёл в busy и отложен до конца выдачи *)
+			susp: BOOLEAN;	(* Windows: нить приостановлена сборщиком, регистры скопированы в regs *)
+			regs: ARRAY 160 OF LONGINT	(* Windows: копия CONTEXT остановленной нити (корни сборщика) *)
 		END;
 
 		StrPtr = POINTER TO ARRAY [untagged] OF SHORTCHAR;
@@ -416,6 +420,9 @@ MODULE Kernel;
 		hookInstall: InstallProc;
 		hookSignal: SignalProc;
 		hookYield: Command;
+		winThreads: BOOLEAN;	(* Windows: идентификатор нити — TEB, остановка через Suspend/Resume (ADR 0085) *)
+		hookResume: SignalProc;
+		hookSuspend: SuspendProc;
 		
 		(* required for FreeBSD executable for Libc when ElfLinker used *)
 		__progname*: INTEGER;
@@ -583,8 +590,17 @@ MODULE Kernel;
 
 	(* Текущая нить ОС — указатель TCB из сегментного регистра; верен только там,
 	   где платформа включила SetThreadCheck (Linux). Одна загрузка, без вызова. *)
-	PROCEDURE [code] ThreadReg (): S.ADDRESS
+	PROCEDURE [code] ThreadRegLin (): S.ADDRESS
 		064H, 048H, 08BH, 004H, 025H, 0, 0, 0, 0;	(* mov rax, fs:[0] — указатель TCB = pthread_self (glibc x86-64) *)
+
+	(* Windows x64: gs:[30h] — адрес TEB нити (ADR 0085). *)
+	PROCEDURE [code] ThreadRegWin (): S.ADDRESS
+		065H, 048H, 08BH, 004H, 025H, 030H, 0, 0, 0;	(* mov rax, gs:[30h] *)
+
+	PROCEDURE ThreadReg (): S.ADDRESS;
+	BEGIN
+		IF winThreads THEN RETURN ThreadRegWin() ELSE RETURN ThreadRegLin() END
+	END ThreadReg;
 
 	(* Атомарный обмен: [adr] := 1, результат — прежнее значение (xchg с памятью держит шину сам).
 	   Аргумент в EAX/RAX, результат в EAX; байты одинаковы на i386 и amd64. *)
@@ -1306,6 +1322,16 @@ MODULE Kernel;
 		hookInstall := install; hookSignal := signal; hookYield := yield
 	END SetThreadHooks;
 
+	PROCEDURE WinThreads* (suspend: SuspendProc; resume: SignalProc);
+	(** Платформа Windows (WinKernel при старте, до SetThreadCheck): нить опознаётся по TEB (gs:[30h]); чужую нить
+		для сборки приостанавливает suspend (снимает CONTEXT в ctx, size байт; Rsp по смещению 152; FALSE — нити нет),
+		возобновляет resume (ResumeThread). Свою нить останавливает hookSignal (SetThreadHooks): контекст на стек,
+		затем ThreadStopped. Имя стоит после Time по алфавиту: tools/test-kernel-variants.sh читает первые 20
+		сообщений компилятора о символьном файле, и «Time is no longer» не должно уйти за них (ADR 0085). *)
+	BEGIN
+		winThreads := TRUE; hookSuspend := suspend; hookResume := resume
+	END WinThreads;
+
 	PROCEDURE Yield;
 	BEGIN
 		IF hookYield # NIL THEN hookYield END
@@ -1378,7 +1404,7 @@ MODULE Kernel;
 		IF ~threadCheck OR (ThreadReg() # mainThread) OR (hookInstall = NIL) OR (hookSignal = NIL) THEN RETURN FALSE END;
 		IF ~hookInstall() THEN RETURN FALSE END;
 		thr[0].base := baseStack; thr[0].sp := 0; thr[0].cur := 0; thr[0].end := 0; thr[0].cnt := 0;
-		thr[0].stopped := 0; thr[0].want := FALSE; thr[0].busy := FALSE; thr[0].pending := FALSE;
+		thr[0].stopped := 0; thr[0].want := FALSE; thr[0].busy := FALSE; thr[0].pending := FALSE; thr[0].susp := FALSE;
 		thr[0].tcb := mainThread; nthr := 1;
 		mtOn := TRUE;
 		RETURN TRUE
@@ -1401,7 +1427,7 @@ MODULE Kernel;
 			IF i < maxThreads THEN
 				thr[i].base := cfp + frameSlack; thr[i].sp := 0;
 				thr[i].cur := 0; thr[i].end := 0; thr[i].cnt := 0;
-				thr[i].stopped := 0; thr[i].want := FALSE; thr[i].busy := FALSE; thr[i].pending := FALSE;
+				thr[i].stopped := 0; thr[i].want := FALSE; thr[i].busy := FALSE; thr[i].pending := FALSE; thr[i].susp := FALSE;
 				thr[i].tcb := me;	(* последним: запись видна остальным целиком *)
 				IF i = nthr THEN INC(nthr) END;
 				ok := TRUE
@@ -1426,7 +1452,7 @@ MODULE Kernel;
 	BEGIN
 		CloseTlab(i);
 		INC(retired, thr[i].cnt); thr[i].cnt := 0;
-		thr[i].busy := FALSE; thr[i].pending := FALSE;
+		thr[i].busy := FALSE; thr[i].pending := FALSE; thr[i].susp := FALSE;
 		thr[i].tcb := 0;
 		WHILE (nthr > 1) & (thr[nthr - 1].tcb = 0) DO DEC(nthr) END
 	END RemoveThread;
@@ -1460,6 +1486,23 @@ MODULE Kernel;
 		RETURN Time() - t0 > stopTimeout
 	END Timeout;
 
+	PROCEDURE StopThread (i: INTEGER): BOOLEAN;
+	(* Остановить нить i для сборки. Linux: сигнал, нить сама встаёт в ThreadStopped. Windows: приостановить и снять
+	   регистры в реестр; нить в выдаче из запаса (busy) возобновляется, остановка откладывается (pending): в конце
+	   выдачи она остановит себя сама (StopSelf). FALSE — нити нет. *)
+	BEGIN
+		IF ~winThreads THEN RETURN hookSignal(thr[i].tcb) END;
+		IF ~hookSuspend(thr[i].tcb, S.ADR(thr[i].regs), regsBytes) THEN RETURN FALSE END;
+		IF thr[i].busy THEN
+			thr[i].pending := TRUE;
+			IF ~hookResume(thr[i].tcb) THEN RETURN FALSE END
+		ELSE
+			S.GET(S.ADR(thr[i].regs) + 152, thr[i].sp);
+			thr[i].susp := TRUE; thr[i].stopped := 1
+		END;
+		RETURN TRUE
+	END StopThread;
+
 	PROCEDURE StopWorld;
 	(* Pre: замок взят этой нитью. Все остальные нити реестра остановлены и записали вершину стека. *)
 		VAR i, n: INTEGER; me: S.ADDRESS; t0: LONGINT;
@@ -1472,7 +1515,7 @@ MODULE Kernel;
 			thr[i].want := FALSE;
 			IF (thr[i].tcb # me) & (thr[i].tcb # 0) THEN
 				thr[i].stopped := 0;
-				IF hookSignal(thr[i].tcb) THEN thr[i].want := TRUE
+				IF StopThread(i) THEN thr[i].want := TRUE
 				ELSIF i > 0 THEN RemoveThread(i)	(* нить исчезла, не сняв себя: её запас закрывается *)
 				ELSE HALT(threadNotStopped)
 				END
@@ -1503,6 +1546,10 @@ MODULE Kernel;
 		FOR i := 0 TO nthr - 1 DO
 			IF thr[i].want THEN
 				thr[i].want := FALSE;
+				IF thr[i].susp THEN	(* Windows: нить приостановлена сборщиком — возобновить *)
+					thr[i].susp := FALSE; thr[i].stopped := 2;
+					IF ~hookResume(thr[i].tcb) THEN HALT(threadNotStopped) END
+				END;
 				n := 0;
 				WHILE thr[i].stopped = 1 DO
 					INC(n);
@@ -2942,6 +2989,7 @@ MODULE Kernel;
 		IF mtOn THEN	(* остановленные нити: от вершины, записанной обработчиком; регистры — в кадре сигнала *)
 			FOR k := 0 TO nthr - 1 DO
 				IF (thr[k].tcb # me) & (thr[k].tcb # 0) THEN
+					IF thr[k].susp THEN ScanStack(S.ADR(thr[k].regs), S.ADR(thr[k].regs) + regsBytes) END;
 					st := StackOf(thr[k].sp);
 					IF st # NIL THEN
 						IF st.signal THEN RETURN FALSE END;	(* трап главной нити во время чужой сборки: не разбираем *)

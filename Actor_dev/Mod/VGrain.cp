@@ -4,7 +4,7 @@ MODULE Actor_devVGrain;
 	соседи) и прочитать переменную среды VGRAIN_MUT: номер порчи
 	ActorVGrain.mutations на весь прогон (проверка, что тесты её ловят). *)
 
-	IMPORT SYSTEM, Kernel, Console, Strings, Services, Libc := LinLibc, ActorV, VG := ActorVGrain, UnitAssert;
+	IMPORT SYSTEM, Kernel, Console, Strings, Services, Os := ActorVOs, ActorV, VG := ActorVGrain, UnitAssert;
 
 	TYPE
 		Acc = RECORD (VG.State)
@@ -126,15 +126,11 @@ MODULE Actor_devVGrain;
 	END PutSnap;
 
 	PROCEDURE EnvMut (): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+		VAR n: LONGINT;
 	BEGIN
-		s := "VGRAIN_MUT";
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt("VGRAIN_MUT");
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Setup*;

@@ -37,7 +37,8 @@ MODULE LinPorts;
 	TYPE
 		Pixels = INTEGER;
 		Port* = POINTER TO RECORD (Ports.Port)
-			w, h: INTEGER;
+			w, h: INTEGER;	(* logical size (BlackBox pixels) *)
+			scale: INTEGER;	(* device scale of the backing surface: physical pixels per BlackBox pixel *)
 			da-: Gtk.GtkDrawingArea;
 			fixed-: Gtk.GtkFixed;
 			cr*: Cairo.cairo_t;
@@ -76,11 +77,21 @@ MODULE LinPorts;
 		IF ~p.painting THEN Gtk.gtk_widget_queue_draw(p.da) END
 	END CloseBuffer;
 
-	PROCEDURE (p: Port) SetSize* (w, h: INTEGER);
+	PROCEDURE NewSurface (w, h, scale: INTEGER): Cairo.cairo_surface_t;
+		(** an ARGB32 surface of w x h BlackBox pixels backed by scale*scale physical pixels each:
+			drawing stays in BlackBox pixels, text and lines are rasterized at the device resolution *)
+		VAR surface: Cairo.cairo_surface_t;
+	BEGIN
+		surface := Cairo.cairo_image_surface_create(Cairo.CAIRO_FORMAT_ARGB32, MAX(1,w)*scale, MAX(1,h)*scale);
+		IF scale > 1 THEN Cairo.cairo_surface_set_device_scale(surface, scale, scale) END;
+		RETURN surface
+	END NewSurface;
+
+	PROCEDURE (p: Port) Realloc (w, h: INTEGER), NEW;
 		VAR surface: Cairo.cairo_surface_t; cr: Cairo.cairo_t;
 	BEGIN
-		IF (w = p.w) & (h = p.h) & (p.surface # NIL) THEN RETURN END;
-		surface := Cairo.cairo_image_surface_create(Cairo.CAIRO_FORMAT_ARGB32, MAX(1,w), MAX(1,h));
+		IF p.scale < 1 THEN p.scale := 1 END;
+		surface := NewSurface(w, h, p.scale);
 		cr := Cairo.cairo_create(surface);
 		Cairo.cairo_set_source_rgb(cr, 1, 1, 1); Cairo.cairo_paint(cr);
 		IF p.surface # NIL THEN
@@ -89,7 +100,28 @@ MODULE LinPorts;
 		END;
 		p.surface := surface; p.cr := cr; p.w := w; p.h := h;
 		p.invalid := TRUE; p.il := 0; p.it := 0; p.ir := w; p.ib := h
+	END Realloc;
+
+	PROCEDURE (p: Port) SetSize* (w, h: INTEGER);
+	BEGIN
+		IF (w = p.w) & (h = p.h) & (p.surface # NIL) THEN RETURN END;
+		p.Realloc(w, h)
 	END SetSize;
+
+	PROCEDURE (p: Port) Scale* (): INTEGER, NEW;
+	BEGIN RETURN p.scale END Scale;
+
+	PROCEDURE (p: Port) SyncScale* (), NEW;
+		(** Follow the scale factor of the window the port is shown in (a HiDPI display, or the window
+			moved to another monitor): the backing surface is recreated at the new device resolution and
+			the whole port is invalidated. *)
+		VAR s: INTEGER;
+	BEGIN
+		IF p.da = NIL THEN RETURN END;
+		s := Gtk.gtk_widget_get_scale_factor(p.da);
+		IF s < 1 THEN s := 1 ELSIF s > 8 THEN s := 8 END;
+		IF s # p.scale THEN p.scale := s; p.Realloc(p.w, p.h) END
+	END SyncScale;
 
 	PROCEDURE (p: Port) GetSize* (OUT w, h: INTEGER);
 	BEGIN w := p.w; h := p.h END GetSize;
@@ -353,7 +385,7 @@ MODULE LinPorts;
 	END SetMouseState;
 	
 	PROCEDURE (rd: Rider) MarkRect* (l, t, r, b, s, mode: INTEGER; show: BOOLEAN);
-		VAR x, y, stride, value, bits, xl, yt, xr, yb: INTEGER; data, adr: SYSTEM.ADDRESS; mark: BOOLEAN;
+		VAR x, y, px, py, sc, stride, value, bits, xl, yt, xr, yb: INTEGER; data, adr: SYSTEM.ADDRESS; mark: BOOLEAN;
 	BEGIN
 		IF rd.port.surface = NIL THEN RETURN END;
 		xl := MAX(0, MAX(l,rd.l)); yt := MAX(0, MAX(t,rd.t));
@@ -361,7 +393,7 @@ MODULE LinPorts;
 		IF (s >= 0) & (MAX(1,s)*2 > MIN(r-l,b-t)) THEN s := Ports.fill END;
 		Cairo.cairo_surface_flush(rd.port.surface);
 		data := Cairo.cairo_image_surface_get_data(rd.port.surface);
-		stride := Cairo.cairo_image_surface_get_stride(rd.port.surface);
+		stride := Cairo.cairo_image_surface_get_stride(rd.port.surface); sc := rd.port.scale;
 		FOR y := yt TO yb-1 DO
 			FOR x := xl TO xr-1 DO
 				mark := (s <= Ports.fill) OR (x < l+MAX(1,s)) OR (x >= r-MAX(1,s)) OR (y < t+MAX(1,s)) OR (y >= b-MAX(1,s));
@@ -374,8 +406,13 @@ MODULE LinPorts;
 					mark := mark & ~ODD(ASH(bits,-((x+rd.dx) MOD 8)))
 				END;
 				IF mark THEN
-					adr := data+y*stride+x*4; SYSTEM.GET(adr,value);
-					value := SYSTEM.VAL(INTEGER, SYSTEM.VAL(SET,value) / {0..23}); SYSTEM.PUT(adr,value)
+					(* one BlackBox pixel is sc x sc device pixels *)
+					FOR py := y*sc TO y*sc+sc-1 DO
+						FOR px := x*sc TO x*sc+sc-1 DO
+							adr := data+py*stride+px*4; SYSTEM.GET(adr,value);
+							value := SYSTEM.VAL(INTEGER, SYSTEM.VAL(SET,value) / {0..23}); SYSTEM.PUT(adr,value)
+						END
+					END
 				END
 			END
 		END;
@@ -389,7 +426,7 @@ MODULE LinPorts;
 		res := 1; l := MAX(0,l); t := MAX(0,t); r := MIN(rd.port.w,r); b := MIN(rd.port.h,b);
 		IF (r <= l) OR (b <= t) THEN RETURN END;
 		IF rd.saved # NIL THEN Cairo.cairo_surface_destroy(rd.saved) END;
-		rd.saved := Cairo.cairo_image_surface_create(Cairo.CAIRO_FORMAT_ARGB32,r-l,b-t);
+		rd.saved := NewSurface(r-l,b-t,rd.port.scale);
 		cr := Cairo.cairo_create(rd.saved);
 		Cairo.cairo_set_source_surface(cr,rd.port.surface,-l,-t); Cairo.cairo_paint(cr); Cairo.cairo_destroy(cr);
 		rd.sl := l; rd.st := t; rd.sr := r; rd.sb := b;
@@ -413,7 +450,7 @@ MODULE LinPorts;
 	PROCEDURE (rd: Rider) Scroll* (dx, dy: INTEGER);
 		VAR saved: Cairo.cairo_surface_t; cr: Cairo.cairo_t;
 	BEGIN
-		saved := Cairo.cairo_image_surface_create(Cairo.CAIRO_FORMAT_ARGB32,rd.port.w,rd.port.h);
+		saved := NewSurface(rd.port.w,rd.port.h,rd.port.scale);
 		cr := Cairo.cairo_create(saved); Cairo.cairo_set_source_surface(cr,rd.port.surface,0,0); Cairo.cairo_paint(cr); Cairo.cairo_destroy(cr);
 		rd.Begin(Ports.black);
 		Cairo.cairo_rectangle(rd.port.cr,MAX(rd.l,rd.l+dx),MAX(rd.t,rd.t+dy),MAX(0,rd.r-rd.l-ABS(dx)),MAX(0,rd.b-rd.t-ABS(dy)));
