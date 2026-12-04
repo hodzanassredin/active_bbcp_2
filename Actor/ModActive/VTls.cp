@@ -550,9 +550,10 @@ MODULE ActorVTls;
 
 	PROCEDURE PeerSerial* (l: ActorVSec.Link; OUT hex: ARRAY OF CHAR);
 	(** Серийный номер сертификата второй стороны канала l, шестнадцатеричный, прописные, без ведущих нулей (как в
-		списке отозванных); "" — рукопожатие не завершено. *)
+		списке отозванных); "" — рукопожатие не завершено или канала нет (l = NIL). *)
 	BEGIN
 		hex := "";
+		IF l = NIL THEN RETURN END;
 		WITH l: Link DO IF l.verified THEN HexOf(l.serial, hex) END ELSE END
 	END PeerSerial;
 
