@@ -21,9 +21,14 @@ MODULE RaftVNodeTcp;
 	чтения — по своему тегу, которым он подменяет тег клиента (теги разных клиентов одного соединения совпадают).
 
 	Poll зовёт главный цикл процесса (не из обработчика). Обработчики (узлы, заглушки, ретрансляторы) только кладут
-	записи в буферы под замком провода; сокеты трогает Poll. *)
+	записи в буферы под замком провода; сокеты трогает Poll.
 
-	IMPORT S := SYSTEM, Os, ActorV, Core := RaftCore, VN := RaftVNode;
+	Защищённый канал (Secure, ADR 0100): каждое соединение ведёт канал ActorVSec (ActorVTls — TLS 1.3 со взаимной
+	проверкой сертификатов). Буферы провода держат открытый текст; канал шифрует его и сам пишет в сокет, записи
+	разбираются только после проверки второй стороны. Исходящее соединение к соседу id ждёт сертификата с именем,
+	заданным PeerAs; принятое — любого сертификата от корня кластера (узлы и клиенты службы). *)
+
+	IMPORT S := SYSTEM, Os, ActorV, ActorVSec, Core := RaftCore, VN := RaftVNode;
 
 	CONST
 		maxConns = 64;
@@ -48,7 +53,8 @@ MODULE RaftVNodeTcp;
 			fd, peer, gen: INTEGER;	(* peer — номер соседа исходящего соединения, -1 — входящее *)
 			in: Bytes; n: INTEGER;
 			out: Bytes; beg, end: INTEGER;
-			relay: Relay
+			relay: Relay;
+			l: ActorVSec.Link	(* канал; NIL — открытый TCP *)
 		END;
 
 		Slot = RECORD used: BOOLEAN; tag: INTEGER; to: ActorV.Ref END;
@@ -71,7 +77,9 @@ MODULE RaftVNodeTcp;
 			syncDone: BOOLEAN; syncReply: VN.Reply;
 			tmp: Bytes;
 			dead: ARRAY maxConns OF ActorV.Ref; nDead: INTEGER;
-			leader, ns: INTEGER
+			leader, ns: INTEGER;
+			sec: ActorVSec.Config;
+			name: ARRAY Core.maxNodes OF ARRAY 64 OF CHAR	(* имя в сертификате соседа (PeerAs) *)
 		END;
 
 		Fwd = RECORD (ActorV.Msg)
@@ -151,7 +159,8 @@ MODULE RaftVNodeTcp;
 		IF w.nc = maxConns THEN RETURN -1 END;
 		i := w.nc; INC(w.nc); INC(w.gens);
 		w.c[i].fd := fd; w.c[i].peer := peer; w.c[i].gen := w.gens; w.c[i].n := 0; w.c[i].beg := 0; w.c[i].end := 0;
-		w.c[i].relay := NIL;
+		w.c[i].relay := NIL; w.c[i].l := NIL;
+		IF (w.sec # NIL) & (fd >= 0) THEN w.c[i].l := w.sec.Server() END;
 		IF peer >= 0 THEN w.pc[peer] := i END;
 		RETURN i
 	END NewConn;
@@ -198,13 +207,21 @@ MODULE RaftVNodeTcp;
 			IF w.c[j].peer >= 0 THEN w.pc[w.c[j].peer] := j END;
 			IF w.c[j].relay # NIL THEN w.c[j].relay.ci := j END
 		END;
-		w.c[w.nc].relay := NIL; w.c[w.nc].fd := -1
+		w.c[w.nc].relay := NIL; w.c[w.nc].fd := -1; w.c[w.nc].l := NIL
 	END Shut;
 
 	PROCEDURE Push (w: Wire; j: INTEGER): BOOLEAN;
 	(* под w.lk: отдать сокету, что влезет; FALSE — обрыв *)
-		VAR k: INTEGER;
+		VAR k: INTEGER; l: ActorVSec.Link;
 	BEGIN
+		l := w.c[j].l;
+		IF l # NIL THEN
+			(* открытый текст — каналу, как только он проверил вторую сторону; шифрованное он пишет в сокет сам *)
+			IF (w.c[j].beg < w.c[j].end) & l.Ready() & l.Write(w.c[j].out^, w.c[j].beg, w.c[j].end - w.c[j].beg) THEN
+				w.c[j].beg := 0; w.c[j].end := 0
+			END;
+			RETURN (l.Flush(w.c[j].fd) # -2) & ~l.Failed()
+		END;
 		WHILE w.c[j].beg < w.c[j].end DO
 			k := Os.hook.NetSend(w.c[j].fd, S.ADR(w.c[j].out[w.c[j].beg]), w.c[j].end - w.c[j].beg);
 			IF k > 0 THEN INC(w.c[j].beg, k)
@@ -301,18 +318,23 @@ MODULE RaftVNodeTcp;
 	PROCEDURE Poll* (w: Wire; ms: INTEGER): INTEGER;
 	(** Ждёт сокеты до ms мс: открывает исходящие, принимает соединения, читает записи, дописывает исходящие
 		буферы. Не из обработчика. Пост: событий обработано. *)
-		VAR nf, j, r, fd, k, did, room, b0: INTEGER; map: ARRAY maxConns + 1 OF INTEGER;
+		VAR nf, j, r, fd, k, did, room, b0: INTEGER; map: ARRAY maxConns + 1 OF INTEGER; tls: BOOLEAN;
+			l: ActorVSec.Link;
 	BEGIN
-		did := 0;
+		did := 0; tls := FALSE;
 		ActorV.SpinLock(w.lk);
 		(* исходящие без сокета, но с данными — открыть; не открылся — данные теряются *)
 		j := w.nc - 1;
 		WHILE j >= 0 DO
 			IF (w.c[j].fd < 0) & (w.c[j].peer >= 0) & (w.c[j].end > w.c[j].beg) THEN
 				fd := Os.hook.NetConnect(w.ip[w.c[j].peer], w.port[w.c[j].peer]);
-				IF fd < 0 THEN INC(w.dropped); w.c[j].beg := 0; w.c[j].end := 0 ELSE w.c[j].fd := fd END
+				IF fd < 0 THEN INC(w.dropped); w.c[j].beg := 0; w.c[j].end := 0
+				ELSE
+					w.c[j].fd := fd;
+					IF w.sec # NIL THEN w.c[j].l := w.sec.Client(w.name[w.c[j].peer]) END
+				END
 			END;
-			IF (w.c[j].fd >= 0) & (w.c[j].end > w.c[j].beg) & ~Push(w, j) THEN INC(w.lost); Shut(w, j) END;
+			IF (w.c[j].fd >= 0) & ((w.c[j].end > w.c[j].beg) OR (w.c[j].l # NIL)) & ~Push(w, j) THEN INC(w.lost); Shut(w, j) END;
 			DEC(j)
 		END;
 		(* слушающий сокет — первым, если есть: у клиента без него (Windows WSAPoll не любит -1) *)
@@ -321,7 +343,10 @@ MODULE RaftVNodeTcp;
 		FOR j := 0 TO w.nc - 1 DO
 			IF w.c[j].fd >= 0 THEN
 				map[nf] := j; w.fds[nf].fd := w.c[j].fd; w.fds[nf].events := Os.evIn; w.fds[nf].revents := 0;
-				IF w.c[j].end > w.c[j].beg THEN w.fds[nf].events := Os.evIn + Os.evOut END;
+				IF (w.c[j].l = NIL) & (w.c[j].end > w.c[j].beg) OR (w.c[j].l # NIL) & (w.c[j].l.Pending() > 0) THEN
+					w.fds[nf].events := Os.evIn + Os.evOut
+				END;
+				IF (w.c[j].l # NIL) & (w.c[j].l.Buffered() OR w.c[j].l.Failed()) THEN ms := 0; tls := TRUE END;
 				INC(nf)
 			END
 		END;
@@ -329,18 +354,23 @@ MODULE RaftVNodeTcp;
 		StopDead(w);
 		IF nf = 0 THEN IF ms > 0 THEN Os.hook.SleepUs(ms * 1000) END; RETURN 0 END;
 		r := Os.hook.NetPoll(w.fds, nf, ms);
-		IF r <= 0 THEN RETURN 0 END;
+		IF (r <= 0) & ~tls THEN RETURN 0 END;
 		ActorV.SpinLock(w.lk);
 		(* с конца: Shut ставит на место закрытого последнее соединение, а оно уже пройдено *)
 		k := nf - 1;
 		WHILE k >= b0 DO
 			j := map[k];
-			IF (j < w.nc) & (w.c[j].fd = w.fds[k].fd) & (w.fds[k].revents # 0) THEN
+			l := NIL; IF j < w.nc THEN l := w.c[j].l END;
+			IF (j < w.nc) & (w.c[j].fd = w.fds[k].fd)
+				& ((w.fds[k].revents # 0) OR (l # NIL) & (l.Buffered() OR l.Failed())) THEN
 				IF (w.c[j].end > w.c[j].beg) & ~Push(w, j) THEN INC(w.lost); Shut(w, j)
 				ELSE
 					Grow(w.c[j].in, w.c[j].n, w.c[j].n + 65536);
 					room := LEN(w.c[j].in^) - w.c[j].n;
-					r := Os.hook.NetRecv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), room);
+					IF l = NIL THEN r := Os.hook.NetRecv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), room)
+					ELSE r := l.Recv(w.c[j].fd, w.c[j].in^, w.c[j].n, room);
+						IF (r = -1) & ~Push(w, j) THEN r := -2 END	(* проверка прошла — отдать накопленное *)
+					END;
 					IF r > 0 THEN
 						INC(w.c[j].n, r); INC(did);
 						IF ~Records(w, j) & (j < w.nc) THEN Shut(w, j) END
@@ -478,6 +508,20 @@ MODULE RaftVNodeTcp;
 		ActorV.SpinUnlock(w.lk)
 	END Peer;
 
+	PROCEDURE Secure* (w: Wire; c: ActorVSec.Config);
+	(** Все соединения провода — через каналы c (ActorVTls.Config); соседи — PeerAs. Пред: соединений нет — 20. *)
+	BEGIN
+		ASSERT(w.nc = 0, 20);
+		w.sec := c
+	END Secure;
+
+	PROCEDURE PeerAs* (w: Wire; id: INTEGER; IN adr, name: ARRAY OF CHAR);
+	(** Как Peer; при Secure сертификат соседа id обязан нести имя name. *)
+	BEGIN
+		Peer(w, id, adr);
+		ActorV.SpinLock(w.lk); w.name[id] := name$; ActorV.SpinUnlock(w.lk)
+	END PeerAs;
+
 	PROCEDURE AddNode* (w: Wire; c: VN.Config);
 	(** Узел этого процесса: кадры к нему — прямо, запросы клиентов — его актору. Пред: c.wire = w — 20. *)
 	BEGIN
@@ -547,7 +591,11 @@ MODULE RaftVNodeTcp;
 		VAR i, s: INTEGER;
 	BEGIN
 		ActorV.SpinLock(w.lk);
-		s := 0; FOR i := 0 TO w.nc - 1 DO INC(s, w.c[i].end - w.c[i].beg) END;
+		s := 0;
+		FOR i := 0 TO w.nc - 1 DO
+			INC(s, w.c[i].end - w.c[i].beg);
+			IF w.c[i].l # NIL THEN INC(s, w.c[i].l.Pending()) END
+		END;
 		ActorV.SpinUnlock(w.lk);
 		RETURN s
 	END Pending;

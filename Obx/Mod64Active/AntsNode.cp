@@ -2,7 +2,10 @@ MODULE ObxAntsNode;
 (** Узел кластера муравьёв ObxAnts — отдельный процесс blackbox-console (ADR 0095).
 
 	Процесс с номером IDX — узел ActorVNet "N<IDX>" по TCP (ActorVNetTcp,
-	порт PORT + IDX на машине HOST). Стада и гнездо — виды ObxAnts; их
+	порт PORT + IDX); номера 0 .. remoteFrom-1 живут на машине HOST, остальные —
+	на машине REMOTE. С --TLS=1 провод идёт по TLS 1.3 со взаимной проверкой
+	(ActorVTls, ADR 0100): корень CERTDIR/ca.pem, сертификат и ключ узла
+	CERTDIR/N<IDX>.pem и .key (tools/vtls-certs.sh); --CNSA=1 — режим CNSA. Стада и гнездо — виды ObxAnts; их
 	снимки — в файле DIR/N<IDX>.snap (ActorVJournal.FileStore), снимок
 	после каждого письма (SetSnapEvery 1), до отправки писем на провод.
 
@@ -28,22 +31,25 @@ MODULE ObxAntsNode;
 		--IDX=<номер>	номер узла, 0 .. slots-1;
 		--ANTS, --HERDS	муравьёв и стад, одни на кластер (60, как ANTS, но не больше 100);
 		--STEP=<мс>	период шага стад (300); --TICK=<мс> — ожидание сети за проход (20);
-		--HOST, --PORT	адрес (127.0.0.1, 21000);
+		--HOST, --REMOTE, --PORT	адреса (127.0.0.1, как HOST, 21000); каталог DIR и часы
+			у машин общие (сетевой каталог, NTP);
+		--TLS=1 --CERTDIR=<каталог> [--CNSA=1]	канал TLS 1.3, сертификаты из каталога;
 		--DETECT=<мс>	сколько молчит живой узел (1500); --PATIENCE=<мс> (1000);
 		--VIEW=0	не писать клетки для окна; --WATCH=1 — выйти, если файл gui не меняется 10 с;
 		--LIFE=<с>	выйти через столько секунд (0 — не выходить);
 		--MUT=<число>	порчи для тестов: биты 0 .. 7 — ObxAnts.mutations, 8 — mutNoAdopt, 9 — mutNoPatience.
 
 	Файлы каталога: N<IDX>.status — "idx= alive= joined= migrations= total= regress= ignored=
-	drives="; N<IDX>.ants — строки "стадо шаги муравьёв принесено" по стадам, которые водит
+	drives= tls= tlsfail= forged=" (tls — проверенных каналов TLS, tlsfail — отвергнутых, forged — узлов, назвавшихся не своим именем); N<IDX>.ants — строки "стадо шаги муравьёв принесено" по стадам, которые водит
 	узел; N<IDX>.dots — клетки муравьёв для окна; stop — всем узлам выйти; leave-N<IDX> —
 	узлу сохранить стада и выйти; pause — стадам стоять. *)
 
 	IMPORT S := SYSTEM, Os, Dialog, Strings, ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp,
-		VJ := ActorVJournal, ObxAnts;
+		ActorVTls, VJ := ActorVJournal, ObxAnts;
 
 	CONST
 		slots* = 8;	(** номеров узлов *)
+		remoteFrom* = 6;	(** с этого номера узлы живут на машине REMOTE *)
 		mutNoAdopt* = 8;	(** порча: снимки погибшего узла не поднимаются *)
 		mutNoPatience* = 9;	(** порча: пастух шлёт Go стаду сразу, как узел стал его владельцем *)
 		beatMs = 100; writeMs = 200; checkpointMs = 10000; lookMs = 1000; rebalanceMs = 1000; watchMs = 10000;
@@ -59,11 +65,11 @@ MODULE ObxAntsNode;
 
 	VAR
 		dir: ARRAY 512 OF CHAR;
-		host: ARRAY 64 OF CHAR;
+		host, remote: ARRAY 64 OF CHAR;
 		port, idx, stepMs, tickMs, detectMs, patienceMs, life: INTEGER;
 		view, watch: BOOLEAN;
 		mut: SET;
-		w: VT.Wire; st: VJ.FileStore; log: VJ.FileLog; lay: Layered;
+		w: VT.Wire; sec: ActorVTls.Config; st: VJ.FileStore; log: VJ.FileLog; lay: Layered;
 		member, gone: ARRAY slots OF BOOLEAN;	(* член состава по взгляду узла; выход или гибель замечены *)
 		owned, known: ARRAY ObxAnts.maxHerds OF BOOLEAN;
 		ownSince: ARRAY ObxAnts.maxHerds OF LONGINT;
@@ -224,20 +230,28 @@ MODULE ObxAntsNode;
 		IF win THEN exe := exe + ".exe" END
 	END ConsoleExe;
 
-	PROCEDURE Launch* (IN d: ARRAY OF CHAR; i: INTEGER; IN args: ARRAY OF CHAR; OUT pid: INTEGER);
-	(** Узел номер i отдельным процессом: blackbox-console с --DIR=d --IDX=i и аргументами args
-		(по одному в строке), команда ObxAntsNode.Run, вывод — в d/log-N<i>.txt.
+	PROCEDURE LaunchWith* (IN exe, d: ARRAY OF CHAR; i: INTEGER; IN args: ARRAY OF CHAR; OUT pid: INTEGER);
+	(** Узел номер i отдельным процессом программы exe ("" — blackbox-console рядом с этим процессом; иначе,
+		например, обёртка, которая запускает blackbox-console на второй машине с теми же аргументами) с --DIR=d
+		--IDX=i и аргументами args (по одному в строке), команда ObxAntsNode.Run, вывод — в d/log-N<i>.txt.
 		Пост: pid > 0 — номер процесса (гасит его Os.hook.ProcKill); иначе не запущен. *)
-		VAR exe, log: ARRAY 1024 OF CHAR; a: ARRAY 4096 OF CHAR; name: ARRAY 12 OF CHAR; s: ARRAY 12 OF CHAR;
+		VAR x, log: ARRAY 1024 OF CHAR; a: ARRAY 4096 OF CHAR; name: ARRAY 12 OF CHAR; s: ARRAY 12 OF CHAR;
 			lf: ARRAY 2 OF CHAR;
 	BEGIN
 		lf[0] := 0AX; lf[1] := 0X;
 		NodeName(i, name); Remove(d, "leave-" + name);
-		ConsoleExe(exe); Path(d, "log-" + name + ".txt", log);
+		IF exe = "" THEN ConsoleExe(x) ELSE x := exe$ END;
+		Path(d, "log-" + name + ".txt", log);
 		Strings.IntToString(i, s);
 		a := "--DIR=" + d + lf + "--IDX=" + s;
 		IF args # "" THEN a := a + lf + args END;
-		Os.hook.ProcLaunch(exe, a, "ObxAntsNode.Run" + lf, log, pid)
+		Os.hook.ProcLaunch(x, a, "ObxAntsNode.Run" + lf, log, pid)
+	END LaunchWith;
+
+	PROCEDURE Launch* (IN d: ARRAY OF CHAR; i: INTEGER; IN args: ARRAY OF CHAR; OUT pid: INTEGER);
+	(** LaunchWith(blackbox-console рядом с этим процессом, ...). *)
+	BEGIN
+		LaunchWith("", d, i, args, pid)
 	END Launch;
 
 	(* --- параметры ---------------------------------------------------------------------- *)
@@ -260,8 +274,20 @@ MODULE ObxAntsNode;
 	PROCEDURE Addr (i: INTEGER; OUT a: ARRAY OF CHAR);
 		VAR d: ARRAY 12 OF CHAR;
 	BEGIN
-		Strings.IntToString(port + i, d); a := host + ":" + d
+		Strings.IntToString(port + i, d);
+		IF i >= remoteFrom THEN a := remote + ":" + d ELSE a := host + ":" + d END
 	END Addr;
+
+	PROCEDURE Secure (IN name: ARRAY OF CHAR);
+	(* --TLS=1: канал TLS с сертификатами CERTDIR *)
+		VAR cd, root, cert, key: ARRAY 1024 OF CHAR; res: INTEGER;
+	BEGIN
+		IF ParInt("TLS", 0) = 0 THEN RETURN END;
+		GetPar("CERTDIR", cd); ASSERT(cd # "", 106);
+		Path(cd, "ca.pem", root); Path(cd, name + ".pem", cert); Path(cd, name + ".key", key);
+		ActorVTls.Load(root, cert, key, ParInt("CNSA", 0) # 0, sec, res); ASSERT(res = ActorVTls.ok, 107);
+		VT.Secure(w, sec)
+	END Secure;
 
 	(* --- состав ------------------------------------------------------------------------- *)
 
@@ -421,7 +447,12 @@ MODULE ObxAntsNode;
 		Cat(text, n, "total="); CatInt(text, n, total, " ");
 		Cat(text, n, "regress="); CatInt(text, n, regress, " ");
 		Cat(text, n, "ignored="); CatInt(text, n, ignored, " ");
-		Cat(text, n, "drives="); CatInt(text, n, drives, 0AX);
+		Cat(text, n, "drives="); CatInt(text, n, drives, " ");
+		IF sec # NIL THEN
+			Cat(text, n, "tls="); CatInt(text, n, sec.ready, " "); Cat(text, n, "tlsfail="); CatInt(text, n, sec.failed, " ")
+		ELSE Cat(text, n, "tls=0 tlsfail=0 ")
+		END;
+		Cat(text, n, "forged="); CatInt(text, n, w.forged, 0AX);
 		PutText(dir, name + ".status", text^)
 	END WriteFiles;
 
@@ -458,6 +489,7 @@ MODULE ObxAntsNode;
 		ants := ParInt("ANTS", 60); herds := ParInt("HERDS", MIN(ants, 100));
 		stepMs := ParInt("STEP", 300); tickMs := ParInt("TICK", 20);
 		GetPar("HOST", host); IF host = "" THEN host := "127.0.0.1" END;
+		GetPar("REMOTE", remote); IF remote = "" THEN remote := host$ END;
 		port := ParInt("PORT", 21000);
 		detectMs := ParInt("DETECT", 1500); patienceMs := ParInt("PATIENCE", 1000);
 		view := ParInt("VIEW", 1) # 0; watch := ParInt("WATCH", 0) # 0; life := ParInt("LIFE", 0);
@@ -479,6 +511,7 @@ MODULE ObxAntsNode;
 		VN.Declare(look, res); ASSERT(res = ActorV.ok, 102);
 		VN.Declare(food, res); ASSERT(res = ActorV.ok, 103);
 		Addr(idx, adr); VT.New(adr, w, res); ASSERT(res = 0, 104);
+		Secure(name);
 		FOR j := 0 TO slots - 1 DO
 			member[j] := FALSE; gone[j] := FALSE;
 			IF j # idx THEN NodeName(j, peer); Addr(j, adr); VT.Peer(w, peer, adr) END
