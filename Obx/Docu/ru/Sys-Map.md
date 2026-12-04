@@ -57,7 +57,7 @@
 [ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../../Mod64/Raft0.cp)		Raft: три узла в памяти, выборы, запись, чтение, гибель лидера
 [ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../../Mod64/Raft1.cp)		стойкий счётчик на журнале Raft переживает гибель своего узла
 [ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../../Mod64/Cluster.cp)		счета в кластере: виртуальные акторы, сага перевода, потеря узла
-[ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../../Mod64/Ants.cp)		муравьи в кластере: стада — виртуальные акторы, переезд между узлами, миллион муравьёв
+[ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../../Mod64Active/Ants.cp)		муравьи в кластере: стада — виртуальные акторы, переезд между узлами, миллион муравьёв
 [ObxLife](Life.md)  [docu](Life.md)/[sources](../../Mod64/Life.cp)		Particle Life: клетка поля — виртуальный актор, соседи обмениваются ореолом и перешедшими частицами письмами; окно ObxLifeView
 [ObxCity](City.md)  [docu](City.md)/[sources](../../Mod64/City.cp)		Город и эпидемия: места и жители — виртуальные акторы, распорядок — напоминания на модельных часах, суточные окна районов; окно ObxCityView
 [ObxBank0](Bank0.md)  [docu](Bank0.md)/[sources](../../Mod64/Bank0.cp)		учебник: действие и задача делают одну работу

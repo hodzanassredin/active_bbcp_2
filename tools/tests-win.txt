@@ -46,3 +46,4 @@ Obx_devTrafficCity|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV 
 Gl3d_devAudio||passed 16|Gl3dAudioSynth|
 Raft_devVNode|proc|passed 12|ActorV RaftCore RaftSm RaftStorage RaftVNode|active
 Raft_devVMembers|proc|passed 7|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers|active
+Obx_devAnts|proc|passed 9|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp ActorJournal ActorVJournal ObxAnts ObxAntsNode|active
