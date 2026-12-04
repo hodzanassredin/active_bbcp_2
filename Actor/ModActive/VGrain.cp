@@ -242,8 +242,8 @@ MODULE ActorVGrain;
 			buf: ARRAY ActorV.maxMsg OF BYTE
 		END;
 
-		Loader = RECORD (ActorV.Visitor) k: Kind; res: INTEGER END;
-		Saver = RECORD (ActorV.Visitor) k: Kind END;
+		Loader = RECORD (ActorV.Visitor) k: Kind; res, bi, len: INTEGER END;	(* снимок длины len уже в буфере bi *)
+		Saver = RECORD (ActorV.Visitor) k: Kind; bi: INTEGER END;
 		DueRec = RECORD kid, i, gen, pad: INTEGER END;
 		DE = POINTER [untagged] TO DueRec;
 		Replayer = POINTER TO RECORD (LogReader)
@@ -282,7 +282,6 @@ MODULE ActorVGrain;
 		bufs: ARRAY ActorV.maxW + 1 OF POINTER TO ARRAY OF BYTE;	(* снимок: заголовок и байты; на нить своя (BI) *)
 		tlock: ARRAY nShards * 16 OF INTEGER;	(* замки шардов таблиц: читатель (Tell) берёт один; меняют таблицу под общим замком и этим *)
 		saveBusyT: ARRAY ActorV.maxW + 1 OF BOOLEAN;	(* последний отказ снимка или выгрузки на нити — актор занят письмом (Claim): позже *)
-		fillSeq: LONGINT;	(* номер записи журнала последнего прочитанного снимка *)
 
 		(** журнал пачек *)
 		log-: Log;	(** NIL — журнала нет *)
@@ -448,17 +447,19 @@ MODULE ActorVGrain;
 		ActorV.AtomicInc(n)
 	END CntL;
 
-	PROCEDURE BufLock;
-	(* Буфер снимка этой нити — в её распоряжение до BufUnlock (внешняя нить делит буфер с такими же — под замком ext). *)
+	PROCEDURE BufLock (): INTEGER;
+	(* Буфер снимка этой нити — в её распоряжение до BufUnlock (внешняя нить делит буфер с такими же — под замком ext).
+	   Пост: номер буфера нити (BI) — его передают дальше, а не спрашивают номер нити снова (ADR 0096). *)
 		VAR i: INTEGER;
 	BEGIN
 		i := BI(); IF i = 0 THEN ext.Lock END;
-		IF (bufs[i] = NIL) OR (LEN(bufs[i]) < bufNeed) THEN NEW(bufs[i], bufNeed) END
+		IF (bufs[i] = NIL) OR (LEN(bufs[i]) < bufNeed) THEN NEW(bufs[i], bufNeed) END;
+		RETURN i
 	END BufLock;
 
-	PROCEDURE BufUnlock;
+	PROCEDURE BufUnlock (bi: INTEGER);
 	BEGIN
-		IF BI() = 0 THEN ext.Unlock END
+		IF bi = 0 THEN ext.Unlock END
 	END BufUnlock;
 
 	PROCEDURE Split (x: LONGINT; VAR l: ARRAY OF INTEGER);
@@ -476,10 +477,12 @@ MODULE ActorVGrain;
 	END Join;
 
 	PROCEDURE Hash (key: LONGINT; kind: INTEGER): INTEGER;
-		VAR l: ARRAY 4 OF INTEGER; x: INTEGER;
+	(* Части по 16 бит — из двух слов ключа сдвигами (как Split, но без деления LONGINT: горячий путь таблиц, ADR 0096);
+	   младшее слово первым на i386 и amd64. *)
+		VAR lo, hi, x: INTEGER;
 	BEGIN
-		Split(key, l);
-		x := ((l[3] * 31 + l[2]) * 65599 + l[1]) * 65599 + l[0] + kind;
+		S.GET(S.ADR(key), lo); S.GET(S.ADR(key) + 4, hi);
+		x := ((ASH(hi, -16) MOD 10000H * 31 + hi MOD 10000H) * 65599 + ASH(lo, -16) MOD 10000H) * 65599 + lo MOD 10000H + kind;
 		x := x * (-1640531535);	(* 9E3779B1H *)
 		x := ORD(BITS(x) / BITS(ASH(x, -15)));
 		x := x * (-2048144789);	(* 85EBCA6BH *)
@@ -575,23 +578,45 @@ MODULE ActorVGrain;
 		S.GET(a, key); RETURN Hash(key, EntryKind(t, a))
 	END EntryHash;
 
-	PROCEDURE (VAR t: Chunks) Find* (kind: INTEGER; key: LONGINT; OUT p: INTEGER): BOOLEAN, NEW;
-	(** Пост: TRUE — p — позиция записи (kind, key); FALSE — p — свободное место, куда она ляжет
-		(после Reserve(kind, key); у пустой таблицы p = 0). Без выделений. *)
-		VAR a: S.ADDRESS; h, base, i, u: INTEGER; ek: LONGINT;
+	PROCEDURE FindH (VAR t: Chunks; kind: INTEGER; key: LONGINT; h: INTEGER; OUT p: INTEGER): BOOLEAN;
+	(* Find с готовым хешем h = Hash(key, kind) (kind = 0 у таблицы без вида). Адрес места — шагом от начала куска, без At
+	   на каждую пробу (ADR 0096); порча mutSegEdge — через At, как раньше. *)
+		VAR a, sa: S.ADDRESS; seg, i, u, esz, uo, ko, ekd: INTEGER; ek: LONGINT;
 	BEGIN
 		p := 0;
 		IF t.nseg = 0 THEN RETURN FALSE END;
-		IF t.kindOff < 0 THEN kind := 0 END;
-		h := Hash(key, kind); base := t.dir[DirIdx(t, h)] * segCap; i := h MOD segCap;
+		seg := t.dir[DirIdx(t, h)]; i := h MOD segCap;
+		IF mutSegEdge IN mutations THEN
+			LOOP
+				a := t.At(seg * segCap + i);
+				S.GET(a + t.usedOff, u);
+				IF u = 0 THEN p := seg * segCap + i; RETURN FALSE END;
+				S.GET(a, ek);
+				IF (ek = key) & (EntryKind(t, a) = kind) THEN p := seg * segCap + i; RETURN TRUE END;
+				i := (i + 1) MOD segCap
+			END
+		END;
+		sa := t.segs[seg]; esz := t.esz; uo := t.usedOff; ko := t.kindOff;
+		a := sa + Off(i, esz);
 		LOOP
-			a := t.At(base + i);
-			S.GET(a + t.usedOff, u);
-			IF u = 0 THEN p := base + i; RETURN FALSE END;
+			S.GET(a + uo, u);
+			IF u = 0 THEN p := seg * segCap + i; RETURN FALSE END;
 			S.GET(a, ek);
-			IF (ek = key) & (EntryKind(t, a) = kind) THEN p := base + i; RETURN TRUE END;
-			i := (i + 1) MOD segCap
+			IF ek = key THEN
+				ekd := 0; IF ko >= 0 THEN S.GET(a + ko, ekd) END;
+				IF ekd = kind THEN p := seg * segCap + i; RETURN TRUE END
+			END;
+			INC(i); INC(a, esz);
+			IF i = segCap THEN i := 0; a := sa END
 		END
+	END FindH;
+
+	PROCEDURE (VAR t: Chunks) Find* (kind: INTEGER; key: LONGINT; OUT p: INTEGER): BOOLEAN, NEW;
+	(** Пост: TRUE — p — позиция записи (kind, key); FALSE — p — свободное место, куда она ляжет
+		(после Reserve(kind, key); у пустой таблицы p = 0). Без выделений. *)
+	BEGIN
+		IF t.kindOff < 0 THEN kind := 0 END;
+		RETURN FindH(t, kind, key, Hash(key, kind), p)
 	END Find;
 
 	PROCEDURE NewSeg (VAR t: Chunks; depth: INTEGER): INTEGER;
@@ -664,11 +689,9 @@ MODULE ActorVGrain;
 		RETURN res0
 	END SplitSeg;
 
-	PROCEDURE (VAR t: Chunks) Reserve* (kind: INTEGER; key: LONGINT): BOOLEAN, NEW;
-	(** Пост: TRUE — в куске ключа (kind, key) есть свободное место для записи (кусок при нужде
-		поделён: позиции записей этого куска могли смениться — Find после Reserve). FALSE — нет
-		памяти или каталог полон. *)
-		VAR h, s: INTEGER;
+	PROCEDURE ReserveH (VAR t: Chunks; h: INTEGER): BOOLEAN;
+	(* Reserve с готовым хешем ключа. *)
+		VAR s: INTEGER;
 	BEGIN
 		IF t.nseg = 0 THEN
 			NEW(t.dir, 1); t.dbits := 0;
@@ -676,13 +699,20 @@ MODULE ActorVGrain;
 			IF NewSeg(t, 0) < 0 THEN RETURN FALSE END;
 			t.dir[0] := 0
 		END;
-		IF t.kindOff < 0 THEN kind := 0 END;
-		h := Hash(key, kind);
 		LOOP
 			s := t.dir[DirIdx(t, h)];
 			IF t.segCnt[s] < segFill THEN RETURN TRUE END;
 			IF ~SplitSeg(t, s) THEN RETURN FALSE END
 		END
+	END ReserveH;
+
+	PROCEDURE (VAR t: Chunks) Reserve* (kind: INTEGER; key: LONGINT): BOOLEAN, NEW;
+	(** Пост: TRUE — в куске ключа (kind, key) есть свободное место для записи (кусок при нужде
+		поделён: позиции записей этого куска могли смениться — Find после Reserve). FALSE — нет
+		памяти или каталог полон. *)
+	BEGIN
+		IF t.kindOff < 0 THEN kind := 0 END;
+		RETURN ReserveH(t, Hash(key, kind))
 	END Reserve;
 
 	PROCEDURE (VAR t: Chunks) Added* (p: INTEGER), NEW;
@@ -721,11 +751,9 @@ MODULE ActorVGrain;
 
 	(* --- хранилище в памяти ------------------------------------------------------------ *)
 
-	PROCEDURE ShOf (kind: INTEGER; key: LONGINT): INTEGER;
-	(* Доля записи (вид, ключ): средние биты хеша — младшие берёт место в куске, старшие каталог таблицы доли. *)
-		VAR h: INTEGER;
+	PROCEDURE ShOf (h: INTEGER): INTEGER;
+	(* Доля записи с хешем h = Hash(ключ, вид): средние биты хеша — младшие берёт место в куске, старшие каталог таблицы доли. *)
 	BEGIN
-		h := Hash(key, kind);
 		RETURN ASH(h, -12) MOD memShards
 	END ShOf;
 
@@ -840,13 +868,13 @@ MODULE ActorVGrain;
 		RETURN st.nNames
 	END TypeNo;
 
-	PROCEDURE ShPut (st: MemStore; VAR sh: MemShard; kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
-	(* Под замком доли. *)
+	PROCEDURE ShPut (st: MemStore; VAR sh: MemShard; kind: INTEGER; key: LONGINT; h: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	(* Под замком доли; h = Hash(key, kind). *)
 		VAR p, cap, dc: INTEGER; e: SE; a: S.ADDRESS; dg, db: LONGINT;
 	BEGIN
-		IF ~sh.t.Reserve(kind, key) THEN RETURN FALSE END;
+		IF ~ReserveH(sh.t, h) THEN RETURN FALSE END;
 		dc := 0; dg := 0;
-		IF sh.t.Find(kind, key, p) THEN
+		IF FindH(sh.t, kind, key, h, p) THEN
 			e := StAt(sh, p);
 			IF len <= e.cap THEN
 				IF len > 0 THEN S.MOVE(S.ADR(b[0]), e.adr, len) END;
@@ -867,21 +895,21 @@ MODULE ActorVGrain;
 	END ShPut;
 
 	PROCEDURE (st: MemStore) Put* (kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
-		VAR i: INTEGER; res: BOOLEAN;
+		VAR i, h: INTEGER; res: BOOLEAN;
 	BEGIN
 		ASSERT(kind > 0, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21);
-		i := ShOf(kind, key);
-		ActorV.SpinLock(st.sh[i].lk); res := ShPut(st, st.sh[i], kind, key, b, len); ActorV.SpinUnlock(st.sh[i].lk);
+		h := Hash(key, kind); i := ShOf(h);
+		ActorV.SpinLock(st.sh[i].lk); res := ShPut(st, st.sh[i], kind, key, h, b, len); ActorV.SpinUnlock(st.sh[i].lk);
 		RETURN res
 	END Put;
 
 	PROCEDURE (st: MemStore) Get* (kind: INTEGER; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
-		VAR p, n, i: INTEGER; e: SE; res: BOOLEAN;
+		VAR p, n, i, h: INTEGER; e: SE; res: BOOLEAN;
 	BEGIN
 		len := 0; res := FALSE;
-		i := ShOf(kind, key);
+		h := Hash(key, kind); i := ShOf(h);
 		ActorV.SpinLock(st.sh[i].lk);
-		IF st.sh[i].t.Find(kind, key, p) THEN
+		IF FindH(st.sh[i].t, kind, key, h, p) THEN
 			e := StAt(st.sh[i], p); len := e.len;
 			n := MIN(len, LEN(b));
 			IF n > 0 THEN S.MOVE(e.adr, S.ADR(b[0]), n) END;
@@ -914,11 +942,11 @@ MODULE ActorVGrain;
 	END Next;
 
 	PROCEDURE (st: MemStore) Delete* (kind: INTEGER; key: LONGINT);
-		VAR p, i: INTEGER; e: SE; dg: LONGINT;
+		VAR p, i, h: INTEGER; e: SE; dg: LONGINT;
 	BEGIN
-		i := ShOf(kind, key);
+		h := Hash(key, kind); i := ShOf(h);
 		ActorV.SpinLock(st.sh[i].lk);
-		IF st.sh[i].t.Find(kind, key, p) THEN
+		IF FindH(st.sh[i].t, kind, key, h, p) THEN
 			e := StAt(st.sh[i], p); dg := StDrop(st.sh[i], e);
 			Bump(st, -1, -e.len, dg);
 			st.sh[i].t.Remove(p)
@@ -963,33 +991,39 @@ MODULE ActorVGrain;
 		e := TAt(k, p); RefOf(k, e.i, e.gen, r)
 	END EntryRef;
 
-	PROCEDURE TFind (k: Kind; key: LONGINT; OUT p: INTEGER): BOOLEAN;
+	PROCEDURE TFindH (k: Kind; key: LONGINT; h: INTEGER; OUT p: INTEGER): BOOLEAN;
+	(* h = Hash(key, 0): считается один раз на операцию (ADR 0096). *)
 		VAR sh, q: INTEGER; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key); q := 0;
-		found := k.tab[sh].Find(0, key, q);
+		found := FindH(k.tab[sh], 0, key, h, q);
 		p := sh * shardSpan + q;	(* не нашли — место для вставки *)
 		RETURN found
+	END TFindH;
+
+	PROCEDURE TFind (k: Kind; key: LONGINT; OUT p: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN TFindH(k, key, Hash(key, 0), p)
 	END TFind;
 
-	PROCEDURE TLookup (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
-	(* Без общего замка: Tell зерну, которое уже поднято. Пост: TRUE — запись есть и актор жив. *)
+	PROCEDURE TLookup (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	(* Без общего замка: Tell зерну, которое уже поднято; h = Hash(key, 0). Пост: TRUE — запись есть и актор жив. *)
 		VAR sh, q: INTEGER; e: TE; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
 		ActorV.SpinLock(tlock[sh * 16]);
-		found := k.tab[sh].Find(0, key, q);
+		found := FindH(k.tab[sh], 0, key, h, q);
 		IF found THEN e := S.VAL(TE, k.tab[sh].At(q)); RefOf(k, e.i, e.gen, r) END;
 		ActorV.SpinUnlock(tlock[sh * 16]);
 		RETURN found & ActorV.Alive(r)
 	END TLookup;
 
-	PROCEDURE TReserve (k: Kind; key: LONGINT): BOOLEAN;
-	(* Пост: TRUE — в куске ключа есть свободное место для записи. *)
+	PROCEDURE TReserve (k: Kind; key: LONGINT; h: INTEGER): BOOLEAN;
+	(* h = Hash(key, 0). Пост: TRUE — в куске ключа есть свободное место для записи. *)
 		VAR sh: INTEGER; res0: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
-		ActorV.SpinLock(tlock[sh * 16]); res0 := k.tab[sh].Reserve(0, key); ActorV.SpinUnlock(tlock[sh * 16]);
+		ActorV.SpinLock(tlock[sh * 16]); res0 := ReserveH(k.tab[sh], h); ActorV.SpinUnlock(tlock[sh * 16]);
 		RETURN res0
 	END TReserve;
 
@@ -1128,10 +1162,11 @@ MODULE ActorVGrain;
 
 	(* --- снимок ---------------------------------------------------------------------- *)
 
-	PROCEDURE HeadPut (typeNo, version, len: INTEGER; seq: LONGINT);
+	PROCEDURE HeadPut (bi, typeNo, version, len: INTEGER; seq: LONGINT);
+		VAR a: S.ADDRESS;
 	BEGIN
-		S.PUT(S.ADR(bufs[BI()][0]), typeNo); S.PUT(S.ADR(bufs[BI()][0]) + 4, version);
-		S.PUT(S.ADR(bufs[BI()][0]) + 8, len); S.PUT(S.ADR(bufs[BI()][0]) + 12, 0); S.PUT(S.ADR(bufs[BI()][0]) + 16, seq)
+		a := S.ADR(bufs[bi][0]);
+		S.PUT(a, typeNo); S.PUT(a + 4, version); S.PUT(a + 8, len); S.PUT(a + 12, 0); S.PUT(a + 16, seq)
 	END HeadPut;
 
 	PROCEDURE Journaled (k: Kind): BOOLEAN;
@@ -1241,10 +1276,10 @@ MODULE ActorVGrain;
 	BEGIN
 		k := v.k;
 		IF Journaled(k) THEN seq := lastSeq ELSE seq := 0 END;
-		HeadPut(k.typeNo, k.version, k.size, seq);
+		HeadPut(v.bi, k.typeNo, k.version, k.size, seq);
 		IF mutSaveTemp IN mutations THEN
-			S.MOVE(S.VAL(S.ADDRESS, SideOf(k, self.i)) + sideBytes, S.ADR(bufs[BI()][snapHead]), MIN(k.size, k.tsize))
-		ELSIF k.size > 0 THEN S.MOVE(S.ADR(s), S.ADR(bufs[BI()][snapHead]), k.size)
+			S.MOVE(S.VAL(S.ADDRESS, SideOf(k, self.i)) + sideBytes, S.ADR(bufs[v.bi][snapHead]), MIN(k.size, k.tsize))
+		ELSIF k.size > 0 THEN S.MOVE(S.ADR(s), S.ADR(bufs[v.bi][snapHead]), k.size)
 		END
 	END Do;
 
@@ -1289,41 +1324,41 @@ MODULE ActorVGrain;
 		RETURN ok
 	END Retire;
 
-	PROCEDURE SaveX (k: Kind; key: LONGINT; IN r: ActorV.Ref; own, stop: BOOLEAN; p: INTEGER): BOOLEAN;
+	PROCEDURE SaveX (bi: INTEGER; k: Kind; key: LONGINT; IN r: ActorV.Ref; own, stop: BOOLEAN; p: INTEGER): BOOLEAN;
 	(* Журнальный вид: сначала пачка (данные), потом снимок (состояние) с
 	   номером последней стойкой записи. Актор не должен разбирать письмо на другой нити: ячейка занята (ActorV.Claim)
 	   до конца записи; own — это его собственный обработчик (занимать нечего). stop — после записи актор выгружается
 	   (Retire: Stop и забывание записи таблицы p, до отпускания ячейки). FALSE при занятом акторе: saveBusyT. *)
 		VAR sv: Saver; sd: Side; c: INTEGER; claimed, okw: BOOLEAN;
 	BEGIN
-		SetBusy(FALSE); claimed := FALSE;
+		saveBusyT[bi] := FALSE; claimed := FALSE;
 		IF ~own THEN
 			c := ActorV.Claim(r);
-			IF c = 1 THEN SetBusy(TRUE); RETURN FALSE ELSIF c # 0 THEN RETURN FALSE END;
+			IF c = 1 THEN saveBusyT[bi] := TRUE; RETURN FALSE ELSIF c # 0 THEN RETURN FALSE END;
 			claimed := TRUE
 		END;
 		IF (k.store = NIL) OR (mutNoSave IN mutations) THEN
 			IF stop THEN okw := Retire(k, r, claimed, p) ELSE okw := Release(r, claimed, FALSE) END;
 			IF okw THEN RETURN TRUE END;
-			SetBusy(TRUE); RETURN FALSE
+			saveBusyT[bi] := TRUE; RETURN FALSE
 		END;
 		IF Journaled(k) & ~(mutSnapBeforeLog IN mutations) & ~FlushLog() THEN okw := Release(r, claimed, FALSE); RETURN FALSE END;
-		sv.k := k;
+		sv.k := k; sv.bi := bi;
 		IF ~ActorV.With(r, sv) THEN okw := Release(r, claimed, FALSE); RETURN FALSE END;
-		StLock(k); okw := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + k.size); StUnlock(k);
+		StLock(k); okw := k.store.Put(k.kindNo, key, bufs[bi]^, snapHead + k.size); StUnlock(k);
 		IF ~okw THEN lastRes := storeFailed; okw := Release(r, claimed, FALSE); RETURN FALSE END;
-		sd := SideOf(k, r.i); S.GET(S.ADR(bufs[BI()][16]), sd.snap); sd.cnt := 0;
+		sd := SideOf(k, r.i); S.GET(S.ADR(bufs[bi][16]), sd.snap); sd.cnt := 0;
 		CntL(k.saves);
 		IF stop THEN okw := Retire(k, r, claimed, p) ELSE okw := Release(r, claimed, FALSE) END;
-		IF ~okw THEN SetBusy(TRUE); RETURN FALSE END;
+		IF ~okw THEN saveBusyT[bi] := TRUE; RETURN FALSE END;
 		RETURN TRUE
 	END SaveX;
 
 	PROCEDURE Save (k: Kind; key: LONGINT; IN r: ActorV.Ref; own, stop: BOOLEAN; p: INTEGER): BOOLEAN;
 	(* SaveX с буфером снимка этой нити. *)
-		VAR res0: BOOLEAN;
+		VAR res0: BOOLEAN; bi: INTEGER;
 	BEGIN
-		BufLock; res0 := SaveX(k, key, r, own, stop, p); BufUnlock;
+		bi := BufLock(); res0 := SaveX(bi, k, key, r, own, stop, p); BufUnlock(bi);
 		RETURN res0
 	END Save;
 
@@ -1332,25 +1367,27 @@ MODULE ActorVGrain;
 		RETURN c.Convert(old, s)
 	END ConvertOld;
 
-	PROCEDURE FillFrom (k: Kind; len: INTEGER; VAR s: State): INTEGER;
+	PROCEDURE FillFrom (k: Kind; bi, len: INTEGER; VAR s: State; OUT seq: LONGINT): INTEGER;
 	(* buf — снимок длины len. Пост: ok — s поднято (копия или перевод),
-	   fillSeq — номер записи журнала снимка; alien — нет. *)
-		VAR typeNo, version, size: INTEGER; c: Conv; okc: BOOLEAN;
+	   seq — номер записи журнала снимка; alien — нет. Буфер bi; номер — параметром, не общей переменной: подъёмы идут
+	   на нескольких нитях сразу (ADR 0096). *)
+		VAR typeNo, version, size: INTEGER; c: Conv; okc: BOOLEAN; a: S.ADDRESS;
 	BEGIN
-		fillSeq := 0;
+		seq := 0;
 		IF len < snapHead THEN RETURN alien END;
-		S.GET(S.ADR(bufs[BI()][0]), typeNo); S.GET(S.ADR(bufs[BI()][0]) + 4, version); S.GET(S.ADR(bufs[BI()][0]) + 8, size);
+		a := S.ADR(bufs[bi][0]);
+		S.GET(a, typeNo); S.GET(a + 4, version); S.GET(a + 8, size);
 		IF (typeNo # k.typeNo) & ~(mutNoTypeCheck IN mutations) OR (size # len - snapHead) THEN RETURN alien END;
-		S.GET(S.ADR(bufs[BI()][0]) + 16, fillSeq);
+		S.GET(a + 16, seq);
 		IF (version = k.version) & (size = k.size) OR (mutNoVersionCheck IN mutations) & (size = k.size) THEN
-			IF size > 0 THEN S.MOVE(S.ADR(bufs[BI()][snapHead]), S.ADR(s), size) END;
+			IF size > 0 THEN S.MOVE(S.ADR(bufs[bi][snapHead]), S.ADR(s), size) END;
 			RETURN ok
 		END;
 		c := k.convs; WHILE (c # NIL) & (c.version # version) DO c := c.next END;
 		IF c = NIL THEN RETURN alien END;
 		scrl.Lock;	(* scr один на модуль; преобразователь не зовёт этот модуль *)
 		IF (c.typ.size # size) OR (size > scrBytes) THEN scrl.Unlock; RETURN alien END;
-		IF size > 0 THEN S.MOVE(S.ADR(bufs[BI()][snapHead]), scr, size) END;
+		IF size > 0 THEN S.MOVE(S.ADR(bufs[bi][snapHead]), scr, size) END;
 		Zero(S.ADR(s), k.size);
 		okc := ConvertOld(c.c, S.THISRECORD(scr, S.VAL(S.ADDRESS, c.typ)), s);
 		scrl.Unlock;
@@ -1359,26 +1396,22 @@ MODULE ActorVGrain;
 		RETURN alien
 	END FillFrom;
 
-	PROCEDURE Read (k: Kind; key: LONGINT; OUT got: BOOLEAN; OUT len: INTEGER);
+	PROCEDURE Read (k: Kind; bi: INTEGER; key: LONGINT; OUT got: BOOLEAN; OUT len: INTEGER);
 	BEGIN
 		got := FALSE; len := 0;
 		IF k.store # NIL THEN
-			StLock(k); got := k.store.Get(k.kindNo, key, bufs[BI()]^, len); StUnlock(k);
-			IF got & (len > LEN(bufs[BI()])) THEN len := LEN(bufs[BI()]) + 1 END	(* длиннее любого нашего — чужой *)
+			StLock(k); got := k.store.Get(k.kindNo, key, bufs[bi]^, len); StUnlock(k);
+			IF got & (len > LEN(bufs[bi])) THEN len := LEN(bufs[bi]) + 1 END	(* длиннее любого нашего — чужой *)
 		END
 	END Read;
 
 	PROCEDURE (VAR v: Loader) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
-		VAR len: INTEGER; got: BOOLEAN; k: Kind; sd: Side;
+	(* Снимок уже прочитан в буфер нити (Activate). *)
+		VAR k: Kind; sd: Side; seq: LONGINT;
 	BEGIN
-		k := v.k; v.res := ok; sd := SideOf(k, self.i);
-		BufLock;
-		Read(k, sd.key, got, len);
-		IF got THEN
-			v.res := FillFrom(k, len, s(State));
-			IF v.res = ok THEN CntL(k.loads); sd.snap := fillSeq END
-		END;
-		BufUnlock
+		k := v.k; sd := SideOf(k, self.i);
+		v.res := FillFrom(k, v.bi, v.len, s(State), seq);
+		IF v.res = ok THEN CntL(k.loads); sd.snap := seq END
 	END Do;
 
 	(* --- обработчик ячейки ---------------------------------------------------------- *)
@@ -1434,7 +1467,7 @@ MODULE ActorVGrain;
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. Письмо зерна без журнала разбирается без замков
 		(ADR 0079): ячейку держит одна нить ActorV, а Handle трогает только её состояние; таблицу ключей трогают Stopping
 		(под замком шарда) и отложенная выгрузка (тоже). Журнальный вид — под общим замком: пачка и журнал одни на всех. *)
-		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len: INTEGER; got, tail, g: BOOLEAN;
+		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len, bi: INTEGER; got, tail, g: BOOLEAN; seq: LONGINT;
 	BEGIN
 		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		g := Journaled(k);
@@ -1449,14 +1482,14 @@ MODULE ActorVGrain;
 		IF m IS ActorV.Started THEN
 			IF fUp IN BITS(sd.flags) THEN	(* перезапуск: ActorV обнулил состояние *)
 				Zero(ta, k.tsize);
-				BufLock; Read(k, sd.key, got, len);
+				bi := BufLock(); Read(k, bi, sd.key, got, len);
 				IF got THEN
-					IF FillFrom(k, len, s) # ok THEN CntL(k.aliens); IF ActorV.Stop(self) THEN END; got := FALSE
-					ELSE sd.snap := fillSeq
+					IF FillFrom(k, bi, len, s, seq) # ok THEN CntL(k.aliens); IF ActorV.Stop(self) THEN END; got := FALSE
+					ELSE sd.snap := seq
 					END
 				ELSE got := TRUE	(* снимка нет: хвост с начала журнала (sd.snap) *)
 				END;
-				BufUnlock;
+				BufUnlock(bi);
 				tail := got & Journaled(k) & ~replaying & ~(mutNoTail IN mutations)
 			ELSE sd.flags := ORD(BITS(sd.flags) + {fUp})
 			END
@@ -1615,43 +1648,52 @@ MODULE ActorVGrain;
 		IF ActorV.Stop(r) THEN END
 	END Abort;
 
-	PROCEDURE Activate (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
-	(* Под замком шарда ключа (а журнальный вид — и общим). Новая ячейка занята (SpawnClaimed) до конца подготовки:
+	PROCEDURE Activate (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	(* h = Hash(key, 0). Под замком шарда ключа (а журнальный вид — и общим). Новая ячейка занята (SpawnClaimed) до конца подготовки:
 		Started её нити не видят, пока состояние, боковая запись и запись таблицы не готовы. *)
-		VAR none: ActorV.Ref; sd: Side; p, len: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
+		VAR none: ActorV.Ref; sd: Side; p, len, bi: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
 	BEGIN
-		BufLock; Read(k, key, got, len); BufUnlock;	(* снимок читается до ячейки; чужой ячейку отдаёт сразу *)
-		IF ~TReserve(k, key) THEN lastRes := noMemory; RETURN FALSE END;
+		(* Снимок читается до ячейки (чужой ячейку отдаёт сразу) один раз: буфер нити держится до заполнения состояния
+		   (ADR 0096). *)
+		bi := BufLock(); Read(k, bi, key, got, len);
+		IF ~TReserve(k, key, h) THEN BufUnlock(bi); lastRes := noMemory; RETURN FALSE END;
 		ActorV.Clear(none);
-		IF ~ActorV.SpawnClaimed(k.vk, none, r) THEN lastRes := refused; RETURN FALSE END;
-		IF ~EnsureSide(k, r.i) THEN Abort(r); lastRes := noMemory; RETURN FALSE END;
+		IF ~ActorV.SpawnClaimed(k.vk, none, r) THEN BufUnlock(bi); lastRes := refused; RETURN FALSE END;
+		IF ~EnsureSide(k, r.i) THEN BufUnlock(bi); Abort(r); lastRes := noMemory; RETURN FALSE END;
 		sd := SideOf(k, r.i);
 		sd.key := key; sd.gen := r.gen; sd.last := k.clock; sd.flags := 0;
 		sd.snap := 0; sd.until := 0; sd.cnt := 0;
 		IF ~(mutNoTempZero IN mutations) THEN Zero(S.VAL(S.ADDRESS, sd) + sideBytes, k.tsize) END;
 		IF got THEN
-			ld.k := k; okl := ActorV.With(r, ld);
+			ld.k := k; ld.bi := bi; ld.len := len; okl := ActorV.With(r, ld);
 			IF ~okl OR (ld.res # ok) THEN
-				sd.gen := 0; Abort(r);
+				BufUnlock(bi); sd.gen := 0; Abort(r);
 				CntL(k.aliens); lastRes := alien; RETURN FALSE
 			END
 		END;
-		IF TFind(k, key, p) THEN END;
+		BufUnlock(bi);
+		IF TFindH(k, key, h, p) THEN END;
 		TPublish(k, p, key, r.i, r.gen);
 		CntI(k.active, 1); CntL(k.activations);
 		okq := ActorV.Unclaim(r, FALSE);
 		RETURN TRUE
 	END Activate;
 
-	PROCEDURE LocateX (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
-		VAR p: INTEGER; e: TE;
+	PROCEDURE LocateH (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	(* h = Hash(key, 0). *)
+		VAR p: INTEGER;
 	BEGIN
-		IF TFind(k, key, p) THEN
-			e := TAt(k, p); EntryRef(k, p, r);
+		IF TFindH(k, key, h, p) THEN
+			EntryRef(k, p, r);
 			IF ActorV.Alive(r) THEN RETURN TRUE END;
 			TRemove(k, p)	(* актор остановлен (Stop, надзор): поднимется новый *)
 		END;
-		RETURN Activate(k, key, r)
+		RETURN Activate(k, key, h, r)
+	END LocateH;
+
+	PROCEDURE LocateX (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
+	BEGIN
+		RETURN LocateH(k, key, Hash(key, 0), r)
 	END LocateX;
 
 	PROCEDURE Locate (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
@@ -1662,12 +1704,12 @@ MODULE ActorVGrain;
 		RETURN res0
 	END Locate;
 
-	PROCEDURE LocTell (k: Kind; key: LONGINT; IN m: ActorV.Msg): BOOLEAN;
-	(* Письмо ключу с подъёмом; поиск и письмо — под замком шарда: выгрузка не вклинится между ними. *)
+	PROCEDURE LocTell (k: Kind; key: LONGINT; h: INTEGER; IN m: ActorV.Msg): BOOLEAN;
+	(* Письмо ключу с подъёмом (h = Hash(key, 0)); поиск и письмо — под замком шарда: выгрузка не вклинится между ними. *)
 		VAR r: ActorV.Ref; sh: INTEGER; res0: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key); sl[sh].Lock;
-		res0 := LocateX(k, key, r);
+		res0 := LocateH(k, key, h, r);
 		IF res0 THEN
 			res0 := ActorV.Tell(r, m);
 			IF ~res0 THEN lastRes := refused END
@@ -1687,20 +1729,21 @@ MODULE ActorVGrain;
 		k := KindOf(to); ASSERT(k # NIL, 20);
 		IF (replaying OR ActorV.Replaying()) & ~(mutNoReplayMute IN mutations) THEN INC(muted); RETURN TRUE END;
 		IF (router # NIL) & ~router.Here(to) THEN RETURN router.Forward(to, m) END;
-		RETURN LocTell(k, to.key, m)
+		RETURN LocTell(k, to.key, Hash(to.key, 0), m)
 	END TellX;
 
 	PROCEDURE Tell* (IN to: Id; IN m: ActorV.Msg): BOOLEAN;
 	(** Как TellX (режим нитей, ADR 0079). Зерну, которое уже поднято, письмо идёт без замков: запись — под спин-замком
 		шарда ключа, письмо — в ящик ячейки. Не поднятому зерну без журнала — подъём под замком шарда ключа. Остальное
 		(журнальный вид, проигрыш, маршрутизатор) — под общим замком gl. *)
-		VAR res0: BOOLEAN; k: Kind; r: ActorV.Ref;
+		VAR res0: BOOLEAN; k: Kind; r: ActorV.Ref; h: INTEGER;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN
 			k := KindOf(to);
 			IF (k # NIL) & (router = NIL) & ~replaying & ~ActorV.Replaying() THEN
-				IF TLookup(k, to.key, r) & ActorV.Tell(r, m) THEN RETURN TRUE END;
-				IF ~Journaled(k) THEN RETURN LocTell(k, to.key, m) END
+				h := Hash(to.key, 0);
+				IF TLookup(k, to.key, h, r) & ActorV.Tell(r, m) THEN RETURN TRUE END;
+				IF ~Journaled(k) THEN RETURN LocTell(k, to.key, h, m) END
 			END
 		END;
 		gl.Lock; res0 := TellX(to, m); gl.Unlock;
@@ -2366,7 +2409,7 @@ MODULE ActorVGrain;
 		RETURN res0
 	END NextStored;
 
-	PROCEDURE TakeOutX (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
+	PROCEDURE TakeOutX (bi: INTEGER; k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
 	(** Переезд: ключ уходит с узла. Поднятый актор выгружается (снимок,
 		журнальный вид — после пачки), байты снимка (без заголовка)
 		копируются в b, запись хранилища удаляется.
@@ -2379,13 +2422,13 @@ MODULE ActorVGrain;
 		ASSERT(k # NIL, 20); ASSERT(~ActorV.Running(), 21);
 		len := 0; version := 0;
 		IF TFind(k, key, p) & ~PassivateAt(k, p, FALSE) & (k.store # NIL) THEN RETURN FALSE END;
-		Read(k, key, got, n);
+		Read(k, bi, key, got, n);
 		IF ~got THEN RETURN FALSE END;
 		IF n < snapHead THEN lastRes := alien; RETURN FALSE END;
-		S.GET(S.ADR(bufs[BI()][0]), typeNo); S.GET(S.ADR(bufs[BI()][0]) + 4, version); S.GET(S.ADR(bufs[BI()][0]) + 8, size);
+		S.GET(S.ADR(bufs[bi][0]), typeNo); S.GET(S.ADR(bufs[bi][0]) + 4, version); S.GET(S.ADR(bufs[bi][0]) + 8, size);
 		IF (typeNo # k.typeNo) OR (size # n - snapHead) THEN lastRes := alien; RETURN FALSE END;
 		IF size > LEN(b) THEN lastRes := noMemory; RETURN FALSE END;
-		IF size > 0 THEN S.MOVE(S.ADR(bufs[BI()][snapHead]), S.ADR(b[0]), size) END;
+		IF size > 0 THEN S.MOVE(S.ADR(bufs[bi][snapHead]), S.ADR(b[0]), size) END;
 		len := size;
 		IF ~(mutKeepMoved IN mutations) THEN StLock(k); k.store.Delete(k.kindNo, key); StUnlock(k) END;
 		RETURN TRUE
@@ -2393,13 +2436,13 @@ MODULE ActorVGrain;
 
 	PROCEDURE TakeOut* (k: Kind; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len, version: INTEGER): BOOLEAN;
 	(** Как TakeOutX, под замком шарда ключа (режим нитей, ADR 0079). *)
-		VAR res0, g: BOOLEAN;
+		VAR res0, g: BOOLEAN; bi: INTEGER;
 	BEGIN
-		g := KeyEnter(k, key); BufLock; res0 := TakeOutX(k, key, b, len, version); BufUnlock; KeyLeave(g, key);
+		g := KeyEnter(k, key); bi := BufLock(); res0 := TakeOutX(bi, k, key, b, len, version); BufUnlock(bi); KeyLeave(g, key);
 		RETURN res0
 	END TakeOut;
 
-	PROCEDURE PutInX (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
+	PROCEDURE PutInX (bi: INTEGER; k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
 	(** Переезд: снимок ключа, пришедший с другого узла, — в хранилище;
 		следующее письмо поднимет актора из него. Номер записи журнала в
 		заголовке — последний стойкий (lastSeq): прежние записи этого ключа в
@@ -2413,19 +2456,19 @@ MODULE ActorVGrain;
 		ASSERT(k # NIL, 20); ASSERT((len >= 0) & (len <= LEN(b)), 21); ASSERT(~ActorV.Running(), 22);
 		IF k.store = NIL THEN lastRes := storeFailed; RETURN FALSE END;
 		IF TFind(k, key, p) & ~PassivateAt(k, p, FALSE) THEN RETURN FALSE END;
-		IF snapHead + len > LEN(bufs[BI()]) THEN lastRes := alien; RETURN FALSE END;
-		HeadPut(k.typeNo, version, len, lastSeq);
-		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(bufs[BI()][snapHead]), len) END;
-		StLock(k); okp := k.store.Put(k.kindNo, key, bufs[BI()]^, snapHead + len); StUnlock(k);
+		IF snapHead + len > LEN(bufs[bi]) THEN lastRes := alien; RETURN FALSE END;
+		HeadPut(bi, k.typeNo, version, len, lastSeq);
+		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(bufs[bi][snapHead]), len) END;
+		StLock(k); okp := k.store.Put(k.kindNo, key, bufs[bi]^, snapHead + len); StUnlock(k);
 		IF ~okp THEN lastRes := storeFailed; RETURN FALSE END;
 		RETURN TRUE
 	END PutInX;
 
 	PROCEDURE PutIn* (k: Kind; key: LONGINT; IN b: ARRAY OF BYTE; len, version: INTEGER): BOOLEAN;
 	(** Как PutInX, под замком шарда ключа (режим нитей, ADR 0079). *)
-		VAR res0, g: BOOLEAN;
+		VAR res0, g: BOOLEAN; bi: INTEGER;
 	BEGIN
-		g := KeyEnter(k, key); BufLock; res0 := PutInX(k, key, b, len, version); BufUnlock; KeyLeave(g, key);
+		g := KeyEnter(k, key); bi := BufLock(); res0 := PutInX(bi, k, key, b, len, version); BufUnlock(bi); KeyLeave(g, key);
 		RETURN res0
 	END PutIn;
 
