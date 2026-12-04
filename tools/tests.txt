@@ -222,6 +222,10 @@ Web_devWsActor|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer ActorV Acto
 Web_devElm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Пример ObxWebElm: счётчик и список задач на WebElm по WebSocket.
 Obx_devWebElm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+# WebForm (ADR 0101): описание формы отдельно от вида, проверки, зависимости по индексам, условные группы, отправка, вид и JSON, 0 выделений; порчи mutations.
+Web_devForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+# Пример ObxWebForm: форма регистрации на WebElm по WebSocket.
+Obx_devWebForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.
