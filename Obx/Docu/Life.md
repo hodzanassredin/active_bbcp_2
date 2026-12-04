@@ -5,7 +5,7 @@ matrix, and cells with a membrane, chains and rotating clusters form by themselv
 cut into grid cells, each cell is a virtual actor of `ActorVGrain`, its particles lie in the actor
 state outside the heap, and neighbours exchange letters. The example belongs to section 18 of the
 guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV` and `ActorVGrain`
-are not agreed and may change.
+were approved by the owner on 03.12.2026.
 
 This is a world of 12 x 12 cells and 3456 particles of five kinds (command `tools/plife-snap.sh`,
 seed 2): at the start the particles lie as uniform noise, after 150 and 700 steps the red

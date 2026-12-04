@@ -12,4 +12,4 @@ may change (ADR 0092).
 - Zero heap allocations per request in steady state (`Kernel.AllocCount` in the tests).
 - Example: `ObxWebApp`; tests `Web_devChain`, `Web_devReply`, `Obx_devWebApp`; bench `tools/web-bench/chain.sh`.
 
-`WebWsActor` (мост WebSocket → актор ActorV): актору `ActorV` сообщение до `maxData` приходит одним `Letter`; актор-задаче `ActorVTask` (ящик 256 байт) мост `NewTask(to, maxLen)` режет длинное на `Chunk`, а сборка — `Assemble` (буфер вызывающего); см. заголовок модуля и `Actor/Docu/ru/Actors.md` §17.4.
+`WebWsActor` (мост WebSocket → актор ActorV): актору `ActorV` сообщение до `maxData` приходит одним `Letter`; актор-задаче `ActorVTask` (ящик 256 байт) мост `NewTask(to, maxLen)` режет длинное на `Chunk`, а сборка — `Assemble` (буфер вызывающего); см. заголовок модуля и `Actor/Docu/ru/Actors.md` §1.4.

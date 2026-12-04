@@ -5,8 +5,8 @@ follow a daily schedule and infect each other in places. A place and a resident 
 of `ActorVGrain`: a resident's state is a fixed-size record without pointers, the schedule is a chain
 of `ActorVRemind` reminders on a model clock, the daily statistics of the districts are
 `ActorVWindow` windows. Time is model time, one step is one hour. The example belongs to section 18
-of the guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV`,
-`ActorVGrain`, `ActorVRemind` and `ActorVWindow` are not agreed and may change.
+of the guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV`
+and `ActorVGrain` were approved by the owner on 03.12.2026; `ActorVRemind` and `ActorVWindow` are not agreed and may change.
 
 This is a city of 8 x 8 districts and 19 968 residents (command `tools/city-snap.sh`, seed 2, eight
 infected in one district, hour 13). After 20 days the outbreak spreads around the source, around day 45

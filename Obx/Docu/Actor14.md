@@ -4,8 +4,8 @@ Virtual actors without allocations (`ActorVGrain`, experimental): an account nam
 activated by the first letter, passivated into a snapshot and activated again; the transient part
 of the state is zero after activation.
 
-The example belongs to the guide `Actor/Docu/Actors.md` (section 18). The interface of
-`ActorVGrain` is not agreed and may change.
+The example belongs to the guide `Actor/Docu/Actors.md` (section 2). The interface of
+`ActorVGrain` was approved by the owner on 03.12.2026.
 
 ```
 MODULE ObxActor14;

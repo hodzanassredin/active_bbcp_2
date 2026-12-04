@@ -37,26 +37,11 @@
 [ObxStm2](Stm2.md)  [docu](Stm2.md)/[sources](../../Mod64/Stm2.cp)		OrElse: оплата с одной карты или с другой
 [ObxWork0](Work0.md)  [docu](Work0.md)/[sources](../../Mod64/Work0.cp)		блокирующий вызов в рабочей нити
 [ObxComputon](Computon.md)  [docu](Computon.md)/[sources](../../Mod64/Computon.cp)		компутон в отдельном процессе
-[ObxActor0](Actor0.md)  [docu](Actor0.md)/[sources](../../Mod64/Actor0.cp)		первый актор: Spawn, Tell, Ask, Shutdown
-[ObxActor1](Actor1.md)  [docu](Actor1.md)/[sources](../../Mod64/Actor1.cp)		надзор: трап и перезапуск теряет состояние
-[ObxActor2](Actor2.md)  [docu](Actor2.md)/[sources](../../Mod64/Actor2.cp)		банк: Resume сохраняет остатки счетов
-[ObxActor3](Actor3.md)  [docu](Actor3.md)/[sources](../../Mod64/Actor3.cp)		счёт с журналом в Kv переживает перезапуск
-[ObxActor4](Actor4.md)  [docu](Actor4.md)/[sources](../../Mod64/Actor4.cp)		снимки и история изменений (аудит)
-[ObxActor5](Actor5.md)  [docu](Actor5.md)/[sources](../../Mod64/Actor5.cp)		CQRS: отчёт «обороты по счетам» догоняет журнал
-[ObxActor6](Actor6.md)  [docu](Actor6.md)/[sources](../../Mod64/Actor6.cp)		два узла: Ask через узел, поддельный адрес, потеря узла
-[ObxActor7](Actor7.md)  [docu](Actor7.md)/[sources](../../Mod64/Actor7.cp)		сага: перевод между узлами переживает падение координатора
-[ObxActor8](Actor8.md)  [docu](Actor8.md)/[sources](../../Mod64/Actor8.cp)		виртуальный счёт: по номеру, переезд при падении узла
-[ObxActor9](Actor9.md)  [docu](Actor9.md)/[sources](../../Mod64/Actor9.cp)		групповые стратегии: все за одного и остальные за одного
-[ObxActor10](Actor10.md)  [docu](Actor10.md)/[sources](../../Mod64/Actor10.cp)		маршрутизаторы: по кругу, всем, рандеву-хеш
-[ObxActor11](Actor11.md)  [docu](Actor11.md)/[sources](../../Mod64/Actor11.cp)		поток событий: подписки, предикат, мёртвые письма
 [ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../../Mod64/Actor12.cp)		плотные акторы (опытное): муравьи в пуле вне кучи, устаревший адрес
-[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../../Mod64/Actor13.cp)		местные акторы без выделений (ActorV, опытное): письма-записи вне кучи
-[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../../Mod64/Actor14.cp)		виртуальные акторы без выделений (ActorVGrain, опытное): подъём, выгрузка снимком
+[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../../Mod64/Actor13.cp)		местные акторы без выделений (ActorV): письма-записи вне кучи
+[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../../Mod64/Actor14.cp)		виртуальные акторы без выделений (ActorVGrain): подъём, выгрузка снимком
 [ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../../Mod64/Actor15.cp)		заказ — виртуальный актор с автоматом в записи: запрос с тайм-аутом, повтор, выгрузка
 [ObxActor16](Actor16.md)  [docu](Actor16.md)/[sources](../../Mod64/Actor16.cp)		потоки: ActorSeq (pull), ActorRx (push в акторе, время), ActorFlow (спрос), ActorVStream (подписчики), ActorVWindow (окно по ключу)
-[ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../../Mod64/Raft0.cp)		Raft: три узла в памяти, выборы, запись, чтение, гибель лидера
-[ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../../Mod64/Raft1.cp)		стойкий счётчик на журнале Raft переживает гибель своего узла
-[ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../../Mod64/Cluster.cp)		счета в кластере: виртуальные акторы, сага перевода, потеря узла
 [ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../../Mod64Active/Ants.cp)		муравьи в кластере: стада — виртуальные акторы, переезд между узлами, миллион муравьёв
 [ObxLife](Life.md)  [docu](Life.md)/[sources](../../Mod64/Life.cp)		Particle Life: клетка поля — виртуальный актор, соседи обмениваются ореолом и перешедшими частицами письмами; окно ObxLifeView
 [ObxCity](City.md)  [docu](City.md)/[sources](../../Mod64/City.cp)		Город и эпидемия: места и жители — виртуальные акторы, распорядок — напоминания на модельных часах, суточные окна районов; окно ObxCityView

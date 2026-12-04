@@ -3,8 +3,8 @@
 The kernel of local actors without allocations (`ActorV`, experimental): a letter is a record,
 copied into a block outside the heap, delivered as a VAR parameter and recognised by `WITH`.
 
-The example belongs to the guide `Actor/Docu/Actors.md` (section 17). The interface of `ActorV` is
-not agreed yet and may change.
+The example belongs to the guide `Actor/Docu/Actors.md` (section 1). The interface of `ActorV` was
+approved by the owner on 03.12.2026.
 
 ```
 MODULE ObxActor13;

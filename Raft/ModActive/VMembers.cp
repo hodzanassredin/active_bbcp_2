@@ -1,5 +1,5 @@
 MODULE RaftVMembers;
-(** Состав кластера ActorVNet из Raft (ADR 0091, этап 3; опытное, интерфейс — на согласование).
+(** Состав кластера ActorVNet из Raft (ADR 0091).
 
 	Замена удалённого ActorVNet.Follow: список узлов ActorVNet живёт в журнале Raft (узлы RaftVNode), каждый узел
 	сети — участник: вступает, продлевает аренду, читает список через ReadIndex и переносит его в ActorVNet
