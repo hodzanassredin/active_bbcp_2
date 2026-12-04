@@ -59,6 +59,7 @@ MODULE Actor_devVPar;
 		Sender = RECORD (ActorV.State) sent: INTEGER END;
 		Crashy = RECORD (ActorV.State) n, id: INTEGER END;
 		Boss = RECORD (ActorV.State) pad: INTEGER END;
+		Victim = RECORD (ActorV.State) n: INTEGER END;
 		GetC = RECORD (ActorV.Visitor) c: Crashy END;
 
 		Get = RECORD (ActorV.Visitor) n: Node END;
@@ -66,9 +67,9 @@ MODULE Actor_devVPar;
 
 	VAR
 		cntL: LONGINT; cntI: INTEGER;	(* TestProcAtomicCounters *)
-		nodes, spawners, children, sinks, senders, crashies, bosses, churners: ActorV.Kind;
+		nodes, spawners, children, sinks, senders, crashies, bosses, churners, victims: ActorV.Kind;
 		placeN, placeSlot: INTEGER; placePc, placeSp, placeFp, placeNext: S.ADDRESS;	(* место трапа, снятое крючком *)
-		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss; sChurn: Churner;
+		sNode: Node; sSpawn: Spawner; sChild: Child; sSink: Sink; sSender: Sender; sCrash: Crashy; sBoss: Boss; sChurn: Churner; sVictim: Victim;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
@@ -212,6 +213,10 @@ MODULE Actor_devVPar;
 		END
 	END Receive;
 
+	PROCEDURE (VAR s: Victim) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
+	BEGIN INC(s.n)
+	END Receive;
+
 	PROCEDURE (VAR s: Boss) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 	END Receive;
@@ -245,7 +250,8 @@ MODULE Actor_devVPar;
 			ActorV.RegisterKind(sSender, senders, res); ASSERT(res = ActorV.ok, 104);
 			ActorV.RegisterKind(sCrash, crashies, res); ASSERT(res = ActorV.ok, 105);
 			ActorV.RegisterKind(sBoss, bosses, res); ASSERT(res = ActorV.ok, 106);
-			ActorV.RegisterKind(sChurn, churners, res); ASSERT(res = ActorV.ok, 107)
+			ActorV.RegisterKind(sChurn, churners, res); ASSERT(res = ActorV.ok, 107);
+			ActorV.RegisterKind(sVictim, victims, res); ASSERT(res = ActorV.ok, 108)
 		END;
 		viol := 0; childWrong := 0
 	END Setup;
@@ -253,7 +259,7 @@ MODULE Actor_devVPar;
 	PROCEDURE Teardown*;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
-		ActorV.mutations := {}; ActorV.mutations2 := {}; ActorV.testDelayUs := 0
+		ActorV.mutations := {}; ActorV.mutations2 := {}; ActorV.testDelayUs := 0; ActorV.testRequeueUs := 0
 	END Teardown;
 
 	PROCEDURE NewNodes (n: INTEGER; VAR refs: ARRAY OF ActorV.Ref);
@@ -415,6 +421,33 @@ MODULE Actor_devVPar;
 		UnitAssert.EqualInt(children.hi, ActorV.FreeCells(children), "каждая ячейка вида — в стеке свободных (ни потерянных, ни дважды)");
 		UnitAssert.EqualInt(b0, ActorV.BlocksInUse(), "блоки вернулись")
 	END ChurnFree;
+
+	PROCEDURE TestProcStopDuringRequeue*;
+	(* Нить A разобрала письмо, вышла из hold и стоит в Requeue (пауза testRequeueUs); тем временем Stop с главной нити, нить B
+	   разбирает Stopping и освобождает ячейку. Положить её в стек свободных должен ровно один (B, увидевший метку): по
+	   поколению, прочитанному A после выхода из hold, её кладут дважды (порча 25) — стек с петлёй, FreeCells > hi. *)
+		VAR r, none: ActorV.Ref; p: Ping; round, free, w: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none);
+		UnitAssert.True(ActorV.StartWorkers(4), "нити запущены");
+		ActorV.testRequeueUs := 400;
+		round := 0; free := 0;
+		WHILE (round < 400) & (free <= victims.hi) DO
+			UnitAssert.True(ActorV.Spawn(victims, none, r), "жертва создана");
+			p.target := 0; p.seq := round; ok := ActorV.Tell(r, p); ActorV.Flush;
+			Os.hook.SleepUs(50 + (round MOD 4) * 25);	(* A уже в паузе Requeue, ещё не прочитала поколение *)
+			ok := ActorV.Stop(r); ActorV.Flush;
+			UnitAssert.True(ActorV.Quiesce(10000), "тишина");
+			Os.hook.SleepUs(3 * 400);	(* Quiesce не ждёт нить, стоящую в паузе Requeue после счёта разобранного *)
+			free := ActorV.FreeCells(victims); w := 0;
+			WHILE (free < victims.hi) & (w < 100) DO Os.hook.SleepUs(200); free := ActorV.FreeCells(victims); INC(w) END;	(* ячейка ещё не вернулась — ждём, иначе следующий Spawn возьмёт новую *)
+			INC(round)
+		END;
+		ActorV.testRequeueUs := 0;
+		UnitAssert.EqualInt(0, victims.live, "все жертвы кончились");
+		UnitAssert.EqualInt(victims.hi, free, "освобождённая ячейка в стеке свободных ровно раз");
+		ActorV.StopWorkers
+	END TestProcStopDuringRequeue;
 
 	PROCEDURE TestProcChurnFree4*;
 	BEGIN ChurnFree(4, 16, 3000)
