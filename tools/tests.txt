@@ -116,6 +116,10 @@ Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb
 Raft_devVNode|proc|300|ActorV RaftCore RaftSm RaftStorage RaftVNode||active
 # Состав ActorVNet из Raft (ADR 0091): автомат аренды, участники RaftVMembers переносят список в ActorVNet, порчи.
 Raft_devVMembers|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers||active
+# Провод TCP узлов RaftVNode, клиент службы из другого «процесса», журнал пачек ActorVGrain на Raft (ADR 0096), порчи.
+Raft_devVNodeTcp|proc|600|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVNodeTcp RaftVMembers RaftVLog||active
+# Сценарии старых Raft_devNode и Raft_devMembership на RaftVNode и RaftVMembers: пять узлов, зёрна сбоев, вывод узла, ротация, уборка, мусор.
+Raft_devVPort|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers||active
 # Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
 Raft_devNode|proc|900|ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim RaftCore RaftSm RaftStorage RaftNode||active
 # Служба состава: команды журнала, аренда, снимок, смена состава через RaftNode.
