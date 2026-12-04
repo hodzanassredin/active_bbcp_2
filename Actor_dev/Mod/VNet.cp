@@ -134,7 +134,7 @@ MODULE Actor_devVNet;
 	END TestBucketSameOnBothWidths;
 
 	PROCEDURE TestWeightGolden*;
-	(* вес ActorVHash не меняется: от него зависит, где лежат ключи кластера (и у старого ActorGrain) *)
+	(* вес ActorVHash не меняется: от него зависит, где лежат ключи кластера *)
 	BEGIN
 		UnitAssert.EqualInt(12423882438687911, ActorVHash.Weight("A", "vgrain", "0"), "вес A/vgrain/0");
 		UnitAssert.EqualInt(43154935341047581, ActorVHash.Weight("node-2", "vgrain", "4095"), "вес node-2/vgrain/4095");
@@ -142,7 +142,7 @@ MODULE Actor_devVNet;
 	END TestWeightGolden;
 
 	PROCEDURE TestOwnerIsMaxWeight*;
-	(* владелец корзины — наибольший вес рандеву-хеша ActorVHash, как у ActorGrain *)
+	(* владелец корзины — наибольший вес рандеву-хеша ActorVHash *)
 		VAR b: INTEGER; key: LONGINT; o: VN.Name; s: ARRAY 12 OF CHAR; wa, wb: LONGINT; want: VN.Name; bad: INTEGER;
 	BEGIN
 		Be("A", "B"); bad := 0;

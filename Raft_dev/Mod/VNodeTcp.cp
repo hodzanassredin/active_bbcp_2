@@ -431,7 +431,7 @@ MODULE Raft_devVNodeTcp;
 	END TestGrainJournalOnRaft;
 
 	PROCEDURE TestLogNoMajorityNoConfirm*;
-	(* как Raft_devJournal.TestCutLeaderDoesNotConfirm: без большинства запись не подтверждается (FALSE за giveUp),
+	(* без большинства запись не подтверждается (FALSE за giveUp),
 		после подъёма узлов журнал дописывается дальше без дыр *)
 		VAR l: RL.Log; b: ARRAY 64 OF BYTE; seq: LONGINT; c: Collect; i, ld: INTEGER;
 	BEGIN
@@ -450,7 +450,7 @@ MODULE Raft_devVNodeTcp;
 	END TestLogNoMajorityNoConfirm;
 
 	PROCEDURE TestGrainJournalSeeds*;
-	(* как Raft_devPersist.TestSeeds: раунды «письма -> Flush -> падение случайного узла службы и подъём из его
+	(* раунды «письма -> Flush -> падение случайного узла службы и подъём из его
 		хранилища -> падение узла акторов (Abandon, Recover)»; состояние = сумме сброшенного *)
 		VAR l: RL.Log; id: VG.Id; m: Add; g: Get; r, i, res, n, k, want: INTEGER; sample: Acc; tmp: Tmp;
 	BEGIN

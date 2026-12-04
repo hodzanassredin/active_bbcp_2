@@ -1,6 +1,6 @@
 # 0091. Старое поколение акторов удаляется
 
-Статус: принято (решение владельца от 03.12.2026; ветка `vtask`). Удаление — последний этап, отдельным вливанием.
+Статус: принято (решение владельца от 03.12.2026; ветка `vtask`); выполнено 04.12.2026 (ветка `vremove`).
 
 ## Задача
 
@@ -40,9 +40,9 @@
 1. `ActorVTask` — реализация, тесты, 64/32 бита, wine.
 2. Развязка нового ядра от старого: помощники `Actor_devStress`, тип имени и `Weight` из `ActorCore`/`ActorHash`,
    `WebWsActor` на `ActorV`. Сделано 03.12.2026 (`ActorVHash`, `Actor_devVStressUtil`; `Follow` убран, Raft-состав — этап 3).
-3. Raft на новом ядре (узел-актор, состав для `ActorVNet`).
+3. Raft на новом ядре (узел-актор, состав для `ActorVNet`). Сделано (ADR 0096).
 4. Муравьи на `ActorVGrain`/`ActorVNet` (процессы узлов — `Os`, ADR 0093). Сделано 04.12.2026 (ветка `vants`, ADR 0095).
-5. Удаление: отдельное вливание, полный прогон (`build64`, `test.sh`, `test32`, `test-kernel-variants`, `test-win64`).
+5. Удаление: отдельное вливание, полный прогон (`build64`, `test.sh`, `test32`, `test-kernel-variants`, `test-win64`). Сделано 04.12.2026 (ветка `vremove`).
 
 ## Последствия
 
@@ -50,3 +50,7 @@
 - Плюс: одно ядро, один набор тестов, нет двух `Tell`.
 - Риск: `ActorJournal`, `ActorCodec`, `ActorFileJournal`, `ActorKvJournal` нужны новому (`ActorVJournal`) — остаются;
   `ActorCodec` и `ActorPersist` проверить поштучно при удалении (граф импортов, `tools/tests.txt`).
+- Итог удаления (04.12.2026): `ActorCodec` и `ActorPersist` удалены — их импортировало только удалённое;
+  `ActorJournal`, `ActorFileJournal`, `ActorKvJournal` остались. Вместе со старым поколением удалены Raft-обвязка
+  `RaftNode`, `RaftJournal`, `RaftMembership`, `RaftGrainMembership`, примеры `ObxActor0..11`, `ObxCluster`,
+  `ObxRaft0/1` и сценарий `tools/test-cluster.sh`; Raft на новом ядре — ADR 0096.

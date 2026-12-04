@@ -5,7 +5,7 @@ matrix, and cells with a membrane, chains and rotating clusters form by themselv
 cut into grid cells, each cell is a virtual actor of `ActorVGrain`, its particles lie in the actor
 state outside the heap, and neighbours exchange letters. The example belongs to section 18 of the
 guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV` and `ActorVGrain`
-are not agreed and may change.
+were approved by the owner on 03.12.2026.
 
 This is a world of 12 x 12 cells and 3456 particles of five kinds (command `tools/plife-snap.sh`,
 seed 2): at the start the particles lie as uniform noise, after 150 and 700 steps the red
@@ -701,7 +701,7 @@ or in the console:
 echo 'ObxLife.Do' | tools/run64.sh
 ```
 
-The window with a live picture is module `ObxLifeView` ([source](../Mod64/LifeView.cp)): command
+The window with a live picture is module `ObxLifeView` ([source](../Mod64Active/LifeView.cp)): command
 `ObxLifeView.Start` opens a world of 12 x 12 cells, once per frame the window draws a snapshot of
 the positions in the colours of the kinds, `ObxLifeView.NextSeed` takes the next seed,
 `ObxLifeView.Stop` stops the computation. Without a screen `tools/plife-snap.sh` writes frames (PPM
