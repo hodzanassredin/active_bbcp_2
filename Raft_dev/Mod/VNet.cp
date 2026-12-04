@@ -10,10 +10,14 @@ MODULE Raft_devVNet;
 	- P<i> — участник состава "n<i>": пишет ROLE.list (число записей и живых) при каждом новом списке, ROLE.purges.
 	- J<i> — клиент журнала: J0 по файлу phase1 и phase2 дописывает по BATCHES пачек (ROLE.done1, ROLE.done2 — номер
 		последней); любой J по файлу read читает журнал и пишет ROLE.read: число пачек и сверку содержимого (1 — всё сошлось).
-	Время участников — общие часы ОС (NowMs / 128). *)
+	Время участников — общие часы ОС (NowMs / 128).
+
+	--TLS=1 --CERTDIR=<каталог> [--CNSA=1]: провод по TLS 1.3 (ActorVTls, ADR 0099); корень CERTDIR/ca.pem, сертификат и
+	ключ процесса — CERTDIR/ROLE.pem и .key; узлы службы ждут от соседей сертификатов M<i> и L<i>. При выходе процесс
+	пишет ROLE.tls: проверенных и отвергнутых каналов. *)
 
 	IMPORT SYSTEM, Dialog, Strings, Services, Os, ActorV, VG := ActorVGrain, Core := RaftCore, RaftSm, RaftStorage,
-		VN := RaftVNode, T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog;
+		VN := RaftVNode, T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog, ActorVTls;
 
 	TYPE
 		Check = POINTER TO RECORD (VG.LogReader) n, bad: INTEGER END;
@@ -22,6 +26,7 @@ MODULE Raft_devVNet;
 		dir, role: ARRAY 256 OF CHAR;
 		idx, n, base, lbase, batches: INTEGER;
 		w: T.Wire;
+		sec: ActorVTls.Config;
 
 	PROCEDURE GetPar (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR);
 		VAR res: INTEGER;
@@ -73,9 +78,20 @@ MODULE Raft_devVNet;
 	END Now;
 
 	PROCEDURE Peers (pbase: INTEGER);
-		VAR i: INTEGER; a: ARRAY 32 OF CHAR;
+	(* соседи службы: порты pbase + i, имена в сертификатах M<i> (служба состава) или L<i> (журнал) *)
+		VAR i: INTEGER; a: ARRAY 32 OF CHAR; nm: ARRAY 8 OF CHAR;
 	BEGIN
-		FOR i := 0 TO n - 1 DO Adr(pbase + i, a); T.Peer(w, i, a) END
+		IF GetInt("TLS", 0) # 0 THEN
+			GetPar("CERTDIR", a);
+			ActorVTls.Load(a + "/ca.pem", a + "/" + role + ".pem", a + "/" + role + ".key", GetInt("CNSA", 0) # 0, sec, i);
+			ASSERT(i = ActorVTls.ok, 102);
+			T.Secure(w, sec)
+		END;
+		FOR i := 0 TO n - 1 DO
+			Adr(pbase + i, a); Strings.IntToString(i, nm);
+			IF pbase = base THEN nm := "M" + nm ELSE nm := "L" + nm END;
+			T.PeerAs(w, i, a, nm)
+		END
 	END Peers;
 
 	(* --- узел службы ---------------------------------------------------------------- *)
@@ -183,6 +199,7 @@ MODULE Raft_devVNet;
 		ELSIF role[0] = "P" THEN Member
 		ELSIF role[0] = "J" THEN Journal
 		END;
+		IF sec # NIL THEN PutInts(role + ".tls", sec.ready, sec.failed) END;
 		Put(role + ".done", "1");
 		IF w # NIL THEN T.Shutdown(w) END
 	END Run;
