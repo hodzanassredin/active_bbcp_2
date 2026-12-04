@@ -701,7 +701,7 @@ or in the console:
 echo 'ObxLife.Do' | tools/run64.sh
 ```
 
-The window with a live picture is module `ObxLifeView` ([source](../Mod64/LifeView.cp)): command
+The window with a live picture is module `ObxLifeView` ([source](../Mod64Active/LifeView.cp)): command
 `ObxLifeView.Start` opens a world of 12 x 12 cells, once per frame the window draws a snapshot of
 the positions in the colours of the kinds, `ObxLifeView.NextSeed` takes the next seed,
 `ObxLifeView.Stop` stops the computation. Without a screen `tools/plife-snap.sh` writes frames (PPM

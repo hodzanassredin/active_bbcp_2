@@ -78,53 +78,53 @@ Examples used in the Tutorial
 ObxViews10, ObxViews11, ObxViews12, ObxViews13, ObxViews14.
 
 Tasks with a pass and monitor objects
-[ObxBufCtx](BufCtx.md)  [docu](BufCtx.md)/[sources](../Mod64/BufCtx.cp)		a buffer on the monitor object: pass, operation, flags and a condition
-[ObxBankCtx](BankCtx.md)  [docu](BankCtx.md)/[sources](../Mod64/BankCtx.cp)		a transfer by a repeated entry into a monitor and with two monitors in hand
-[ObxDownCtx](DownCtx.md)  [docu](DownCtx.md)/[sources](../Mod64/DownCtx.cp)		a parent, children and a deadline on the monitor object
-[ObxDownChan](DownChan.md)  [docu](DownChan.md)/[sources](../Mod64/DownChan.cp)		the same download on a channel with a pass
-[ObxPipeCtx](PipeCtx.md)  [docu](PipeCtx.md)/[sources](../Mod64/PipeCtx.cp)		a pipeline of three stages on channels with a pass
-[ObxRestart](Restart.md)  [docu](Restart.md)/[sources](../Mod64/Restart.cp)		one task started many times, without allocations
+[ObxBufCtx](BufCtx.md)  [docu](BufCtx.md)/[sources](../Mod64Active/BufCtx.cp)		a buffer on the monitor object: pass, operation, flags and a condition
+[ObxBankCtx](BankCtx.md)  [docu](BankCtx.md)/[sources](../Mod64Active/BankCtx.cp)		a transfer by a repeated entry into a monitor and with two monitors in hand
+[ObxDownCtx](DownCtx.md)  [docu](DownCtx.md)/[sources](../Mod64Active/DownCtx.cp)		a parent, children and a deadline on the monitor object
+[ObxDownChan](DownChan.md)  [docu](DownChan.md)/[sources](../Mod64Active/DownChan.cp)		the same download on a channel with a pass
+[ObxPipeCtx](PipeCtx.md)  [docu](PipeCtx.md)/[sources](../Mod64Active/PipeCtx.cp)		a pipeline of three stages on channels with a pass
+[ObxRestart](Restart.md)  [docu](Restart.md)/[sources](../Mod64Active/Restart.cp)		one task started many times, without allocations
 
 Tasks, monitors and channels
-[ObxTasks0](Tasks0.md)  [docu](Tasks0.md)/[sources](../Mod64/Tasks0.cp)		two tasks share a counter without a monitor
-[ObxTasks1](Tasks1.md)  [docu](Tasks1.md)/[sources](../Mod64/Tasks1.cp)		waiting: Park and Unpark, Sleep, Join
-[ObxTasks2](Tasks2.md)  [docu](Tasks2.md)/[sources](../Mod64/Tasks2.cp)		a server and one hundred clients on a module monitor
-[ObxTasks3](Tasks3.md)  [docu](Tasks3.md)/[sources](../Mod64/Tasks3.cp)		a task group: a child's failure cancels the others
-[ObxTasks4](Tasks4.md)  [docu](Tasks4.md)/[sources](../Mod64/Tasks4.cp)		deadlock: the scheduler prints who waits for what
-[ObxChan0](Chan0.md)  [docu](Chan0.md)/[sources](../Mod64/Chan0.cp)		rendezvous: a channel without message storage
-[ObxChan1](Chan1.md)  [docu](Chan1.md)/[sources](../Mod64/Chan1.cp)		a bounded buffer lets the producer run ahead
-[ObxChan2](Chan2.md)  [docu](Chan2.md)/[sources](../Mod64/Chan2.cp)		mailbox: sending does not wait
-[ObxSelect0](Select0.md)  [docu](Select0.md)/[sources](../Mod64/Select0.cp)		selection with a timeout
+[ObxTasks0](Tasks0.md)  [docu](Tasks0.md)/[sources](../Mod64Active/Tasks0.cp)		two tasks share a counter without a monitor
+[ObxTasks1](Tasks1.md)  [docu](Tasks1.md)/[sources](../Mod64Active/Tasks1.cp)		waiting: Park and Unpark, Sleep, Join
+[ObxTasks2](Tasks2.md)  [docu](Tasks2.md)/[sources](../Mod64Active/Tasks2.cp)		a server and one hundred clients on a module monitor
+[ObxTasks3](Tasks3.md)  [docu](Tasks3.md)/[sources](../Mod64Active/Tasks3.cp)		a task group: a child's failure cancels the others
+[ObxTasks4](Tasks4.md)  [docu](Tasks4.md)/[sources](../Mod64Active/Tasks4.cp)		deadlock: the scheduler prints who waits for what
+[ObxChan0](Chan0.md)  [docu](Chan0.md)/[sources](../Mod64Active/Chan0.cp)		rendezvous: a channel without message storage
+[ObxChan1](Chan1.md)  [docu](Chan1.md)/[sources](../Mod64Active/Chan1.cp)		a bounded buffer lets the producer run ahead
+[ObxChan2](Chan2.md)  [docu](Chan2.md)/[sources](../Mod64Active/Chan2.cp)		mailbox: sending does not wait
+[ObxSelect0](Select0.md)  [docu](Select0.md)/[sources](../Mod64Active/Select0.cp)		selection with a timeout
 
 Events
-[ObxEvent0](Event0.md)  [docu](Event0.md)/[sources](../Mod64/Event0.cp)		a swap channel: two tasks exchange values in one synchronization
-[ObxEvent1](Event1.md)  [docu](Event1.md)/[sources](../Mod64/Event1.cp)		a buffered channel built from meetings by a server
-[ObxEvent2](Event2.md)  [docu](Event2.md)/[sources](../Mod64/Event2.cp)		a server and client cancellation through withNack
-[ObxEvent3](Event3.md)  [docu](Event3.md)/[sources](../Mod64/Event3.cp)		multicast: a choice picks the first receiver, the action the second
-[ObxEvent4](Event4.md)  [docu](Event4.md)/[sources](../Mod64/Event4.cp)		a deadline built at synchronization time by Guard
-[ObxEvent5](Event5.md)  [docu](Event5.md)/[sources](../Mod64/Event5.cp)		dining philosophers: a waiter grants two forks by a choice
-[ObxProto0](Proto0.md)  [docu](Proto0.md)/[sources](../Mod64/Proto0.cp)		dialogue protocol, a check on every send
-[ObxOnce](Once.md)  [docu](Once.md)/[sources](../Mod64/Once.cp)		a once variable
-[ObxStm0](Stm0.md)  [docu](Stm0.md)/[sources](../Mod64/Stm0.cp)		transaction: a trap in a transfer loses no money
-[ObxStm1](Stm1.md)  [docu](Stm1.md)/[sources](../Mod64/Stm1.cp)		Retry: waiting for a condition over two variables
-[ObxStm2](Stm2.md)  [docu](Stm2.md)/[sources](../Mod64/Stm2.cp)		OrElse: payment from one card or the other
-[ObxWork0](Work0.md)  [docu](Work0.md)/[sources](../Mod64/Work0.cp)		a blocking call in a worker thread
-[ObxComputon](Computon.md)  [docu](Computon.md)/[sources](../Mod64/Computon.cp)		a computon in a separate process
-[ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../Mod64/Actor12.cp)		dense actors (experimental): ants in a pool outside the heap, a stale address
-[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../Mod64/Actor13.cp)		local actors without allocations (ActorV): letters as records outside the heap
-[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../Mod64/Actor14.cp)		virtual actors without allocations (ActorVGrain): activation, passivation into a snapshot
-[ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../Mod64/Actor15.cp)		an order as a virtual actor with a state machine in a record: request with timeout, retry, passivation
-[ObxActor16](Actor16.md)  [docu](Actor16.md)/[sources](../Mod64/Actor16.cp)		streams: ActorSeq (pull), ActorRx (push in an actor, time), ActorFlow (demand), ActorVStream (subscribers), ActorVWindow (window by key)
+[ObxEvent0](Event0.md)  [docu](Event0.md)/[sources](../Mod64Active/Event0.cp)		a swap channel: two tasks exchange values in one synchronization
+[ObxEvent1](Event1.md)  [docu](Event1.md)/[sources](../Mod64Active/Event1.cp)		a buffered channel built from meetings by a server
+[ObxEvent2](Event2.md)  [docu](Event2.md)/[sources](../Mod64Active/Event2.cp)		a server and client cancellation through withNack
+[ObxEvent3](Event3.md)  [docu](Event3.md)/[sources](../Mod64Active/Event3.cp)		multicast: a choice picks the first receiver, the action the second
+[ObxEvent4](Event4.md)  [docu](Event4.md)/[sources](../Mod64Active/Event4.cp)		a deadline built at synchronization time by Guard
+[ObxEvent5](Event5.md)  [docu](Event5.md)/[sources](../Mod64Active/Event5.cp)		dining philosophers: a waiter grants two forks by a choice
+[ObxProto0](Proto0.md)  [docu](Proto0.md)/[sources](../Mod64Active/Proto0.cp)		dialogue protocol, a check on every send
+[ObxOnce](Once.md)  [docu](Once.md)/[sources](../Mod64Active/Once.cp)		a once variable
+[ObxStm0](Stm0.md)  [docu](Stm0.md)/[sources](../Mod64Active/Stm0.cp)		transaction: a trap in a transfer loses no money
+[ObxStm1](Stm1.md)  [docu](Stm1.md)/[sources](../Mod64Active/Stm1.cp)		Retry: waiting for a condition over two variables
+[ObxStm2](Stm2.md)  [docu](Stm2.md)/[sources](../Mod64Active/Stm2.cp)		OrElse: payment from one card or the other
+[ObxWork0](Work0.md)  [docu](Work0.md)/[sources](../Mod64Active/Work0.cp)		a blocking call in a worker thread
+[ObxComputon](Computon.md)  [docu](Computon.md)/[sources](../Mod64Active/Computon.cp)		a computon in a separate process
+[ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../Mod64Active/Actor12.cp)		dense actors (experimental): ants in a pool outside the heap, a stale address
+[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../Mod64Active/Actor13.cp)		local actors without allocations (ActorV): letters as records outside the heap
+[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../Mod64Active/Actor14.cp)		virtual actors without allocations (ActorVGrain): activation, passivation into a snapshot
+[ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../Mod64Active/Actor15.cp)		an order as a virtual actor with a state machine in a record: request with timeout, retry, passivation
+[ObxActor16](Actor16.md)  [docu](Actor16.md)/[sources](../Mod64Active/Actor16.cp)		streams: ActorSeq (pull), ActorRx (push in an actor, time), ActorFlow (demand), ActorVStream (subscribers), ActorVWindow (window by key)
 [ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../Mod64Active/Ants.cp)		ants in a cluster: herds as ActorVGrain virtual actors, moves between ActorVNet nodes, a million ants
-[ObxLife](Life.md)  [docu](Life.md)/[sources](../Mod64/Life.cp)		Particle Life: a field cell is a virtual actor, neighbours exchange the halo and passed particles by letters; window ObxLifeView
-[ObxCity](City.md)  [docu](City.md)/[sources](../Mod64/City.cp)		City and epidemic: places and residents are virtual actors, the schedule is reminders on a model clock, daily district windows; window ObxCityView
-[ObxBank0](Bank0.md)  [docu](Bank0.md)/[sources](../Mod64/Bank0.cp)		tutorial: an action and a task do one job
-[ObxBank1](Bank1.md)  [docu](Bank1.md)/[sources](../Mod64/Bank1.cp)		tutorial: cashiers, Join, Sleep, cancellation, group
-[ObxBank2](Bank2.md)  [docu](Bank2.md)/[sources](../Mod64/Bank2.cp)		tutorial: waiting for money without a monitor and with a monitor object
-[ObxBank3](Bank3.md)  [docu](Bank3.md)/[sources](../Mod64/Bank3.cp)		tutorial: deadlock on the monitors of two accounts
-[ObxBank4](Bank4.md)  [docu](Bank4.md)/[sources](../Mod64/Bank4.cp)		tutorial: transfers as transactions, Retry, OrElse
-[ObxBank5](Bank5.md)  [docu](Bank5.md)/[sources](../Mod64/Bank5.cp)		tutorial: a cashier owns the accounts, requests through a mailbox
-[ObxBank6](Bank6.md)  [docu](Bank6.md)/[sources](../Mod64/Bank6.cp)		tutorial: selection from a request, a closure and a timeout; a promise
+[ObxLife](Life.md)  [docu](Life.md)/[sources](../Mod64Active/Life.cp)		Particle Life: a field cell is a virtual actor, neighbours exchange the halo and passed particles by letters; window ObxLifeView
+[ObxCity](City.md)  [docu](City.md)/[sources](../Mod64Active/City.cp)		City and epidemic: places and residents are virtual actors, the schedule is reminders on a model clock, daily district windows; window ObxCityView
+[ObxBank0](Bank0.md)  [docu](Bank0.md)/[sources](../Mod64Active/Bank0.cp)		tutorial: an action and a task do one job
+[ObxBank1](Bank1.md)  [docu](Bank1.md)/[sources](../Mod64Active/Bank1.cp)		tutorial: cashiers, Join, Sleep, cancellation, group
+[ObxBank2](Bank2.md)  [docu](Bank2.md)/[sources](../Mod64Active/Bank2.cp)		tutorial: waiting for money without a monitor and with a monitor object
+[ObxBank3](Bank3.md)  [docu](Bank3.md)/[sources](../Mod64Active/Bank3.cp)		tutorial: deadlock on the monitors of two accounts
+[ObxBank4](Bank4.md)  [docu](Bank4.md)/[sources](../Mod64Active/Bank4.cp)		tutorial: transfers as transactions, Retry, OrElse
+[ObxBank5](Bank5.md)  [docu](Bank5.md)/[sources](../Mod64Active/Bank5.cp)		tutorial: a cashier owns the accounts, requests through a mailbox
+[ObxBank6](Bank6.md)  [docu](Bank6.md)/[sources](../Mod64Active/Bank6.cp)		tutorial: selection from a request, a closure and a timeout; a promise
 
 Storage by content
 [ObxCas0](Cas0.md)  [docu](Cas0.md)/[sources](../Mod/Cas0.cp)		a block is named by its hash: deduplication
@@ -132,9 +132,9 @@ Storage by content
 [ObxCas2](Cas2.md)  [docu](Cas2.md)/[sources](../Mod/Cas2.cp)		two authors publish change sets, one moves its own
 
 Key-value storage
-[ObxKv0](Kv0.md)  [docu](Kv0.md)/[sources](../Mod64/Kv0.cp)		the Kv store: open, write, read, walk a range
-[ObxKv1](Kv1.md)  [docu](Kv1.md)/[sources](../Mod64/Kv1.cp)		event journal: append, tail, reader snapshot
-[ObxKv2](Kv2.md)  [docu](Kv2.md)/[sources](../Mod64/Kv2.cp)		a transfer between accounts in one transaction and the Abort refusal
+[ObxKv0](Kv0.md)  [docu](Kv0.md)/[sources](../Mod64Active/Kv0.cp)		the Kv store: open, write, read, walk a range
+[ObxKv1](Kv1.md)  [docu](Kv1.md)/[sources](../Mod64Active/Kv1.cp)		event journal: append, tail, reader snapshot
+[ObxKv2](Kv2.md)  [docu](Kv2.md)/[sources](../Mod64Active/Kv2.cp)		a transfer between accounts in one transaction and the Abort refusal
 
 Map of the Demo subsystem examples
 Demo  subsystem  map		translations of well-known concurrency examples onto tasks and channels (Demo/Docu/Sys-Map)

@@ -700,7 +700,7 @@ END ObxLife.
 echo 'ObxLife.Do' | tools/run64.sh
 ```
 
-Окно с живой картинкой — модуль `ObxLifeView` ([исходник](../../Mod64/LifeView.cp)): команда
+Окно с живой картинкой — модуль `ObxLifeView` ([исходник](../../Mod64Active/LifeView.cp)): команда
 `ObxLifeView.Start` открывает мир из 12 x 12 клеток, раз в кадр окно рисует снимок положений цветами
 видов, `ObxLifeView.NextSeed` берёт следующее зерно, `ObxLifeView.Stop` останавливает счёт. Без экрана
 кадры пишет `tools/plife-snap.sh` (PPM и PNG).
