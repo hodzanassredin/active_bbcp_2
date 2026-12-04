@@ -16,7 +16,8 @@ MODULE Raft_devVNet;
 	CERTDIR/ca.pem, сертификат и ключ процесса — CERTDIR/ROLE.pem и .key; узлы службы ждут от соседей сертификатов
 	M<i> и L<i>. Список отозванных номеров — CERTDIR/revoked.txt; файл DIR/signal (сменилось содержимое) заставляет
 	перечитать сертификат и ключ процесса и список отозванных (ActorVTls.Signal, ADR 0102). При выходе процесс
-	пишет ROLE.tls: проверенных и отвергнутых каналов, отвергнутых отзывом, смен сертификата. *)
+	пишет ROLE.tls: проверенных и отвергнутых каналов, и ROLE.tls2: отвергнутых отзывом и смен сертификата;
+	по файлу DIR/dump счётчики пишутся, пока он есть. *)
 
 	IMPORT SYSTEM, Dialog, Strings, Services, Os, ActorV, VG := ActorVGrain, Core := RaftCore, RaftSm, RaftStorage,
 		VN := RaftVNode, T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog, ActorVTls;
@@ -25,7 +26,7 @@ MODULE Raft_devVNet;
 		Check = POINTER TO RECORD (VG.LogReader) n, bad: INTEGER END;
 
 	VAR
-		dir, role: ARRAY 256 OF CHAR; a1, a2: ARRAY 32 OF CHAR;
+		dir, role: ARRAY 256 OF CHAR; a1, a2: ARRAY 32 OF CHAR; dumpAt: LONGINT;
 		idx, n, base, lbase, batches: INTEGER;
 		w: T.Wire;
 		sec: ActorVTls.Config;
@@ -68,11 +69,22 @@ MODULE Raft_devVNet;
 		Strings.IntToString(a, s); Strings.IntToString(b, t); Put(name, s + " " + t)
 	END PutInts;
 
+	PROCEDURE Dump;
+	(* по файлу DIR/dump (не чаще 100 мс) — текущие счётчики канала в ROLE.tls и ROLE.tls2 *)
+		VAR now: LONGINT;
+	BEGIN
+		now := Os.hook.NowMs();
+		IF (now - dumpAt < 100) OR ~Exists("dump") THEN RETURN END;
+		dumpAt := now;
+		Strings.IntToString(sec.revoked, a1); Strings.IntToString(sec.rotations, a2);
+		PutInts(role + ".tls", sec.ready, sec.failed); Put(role + ".tls2", a1 + " " + a2)
+	END Dump;
+
 	PROCEDURE Signal;
 	(* файл DIR/signal переменился — Rotate и Rescan (не чаще 100 мс) *)
 		VAR acted: BOOLEAN;
 	BEGIN
-		IF sec # NIL THEN ActorVTls.Signal(sec, dir + "/signal", acted) END
+		IF sec # NIL THEN ActorVTls.Signal(sec, dir + "/signal", acted); Dump END
 	END Signal;
 
 	PROCEDURE Adr (port: INTEGER; OUT s: ARRAY OF CHAR);
