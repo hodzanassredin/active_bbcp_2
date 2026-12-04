@@ -140,3 +140,12 @@ tab.Print(rFile, a, url, res);    (* /files/x%20y/7 *)
 `Web_devReply`, `Web_devChain`, `Obx_devWebApp` (в `tools/tests.txt`, на Windows — `tools/tests-win.txt`). `WebChain.mutations` и
 `WebReply.mutations` — порчи для тестов (`mutSkipAnyGroup`, `mutLitPrefix`, `mutTextRaw` …); тест `TestMut…` включает порчу, строит таблицу заново и
 проверяет, что сценарий краснеет. Замер: `tools/web-bench/chain.sh`, цифры — `docs/web-bench.md`.
+
+## 8. WebElm: сессия в стиле Elm (ADR 0099)
+
+Сессия браузера — актор `ActorV`; модель — запись без указателей, расширение `WebElm.Model`. Три метода: `Start` (init), `Update(self, m): BOOLEAN`
+(`m` — `WebElm.Event`, `WebElm.Due` или письмо другого актора; TRUE — перерисовать) и `View(h)` (разметка `WebReply.Html`). Приложение:
+`app := WebElm.NewApp(sample, "Название"); WebElm.Mount(srv, "/elm/", app)`; исполнитель ActorV — последовательный (`ActorV.Attach`).
+Транспорт — WebSocket, `?t=sse` — SSE + POST. Слияние видов по умолчанию, `app.SetCredit(n)` — кредит, `Debounce`/`Throttle` — таймер актора,
+`app.Broadcast(m)` — письмо всем сессиям. Пример `ObxWebElm` (`ObxWebElm.Run`, http://127.0.0.1:8080/elm/); тесты `Web_devElm` (порчи
+`WebElm.mutations`), `Obx_devWebElm`. Описание форм отдельно от вида (`WebForm`) — следующий слой.
