@@ -17,7 +17,7 @@
 #   tools/test-ants.sh --tls               # провод узлов — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
 #   tools/test-ants.sh --tls --cnsa        # TLS в режиме CNSA (сертификаты P-384)
 #   tools/test-ants.sh --remote            # вторая «машина»: N6 вступает из второго сетевого пространства
-#   tools/test-ants.sh --rotate            # смена сертификата и ключа N0 без перезапуска, затем отзыв старого (включает --tls; ADR 0102)
+#   tools/test-ants.sh --rotate            # смена сертификата и ключа N0 без перезапуска, затем отзыв старого (включает --tls; ADR 0103)
 #   tools/test-ants.sh --revoke            # отзыв сертификата N2: остальные узлы рвут с ним связь (включает --tls)
 #   tools/test-ants.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
 #   tools/test-ants.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)

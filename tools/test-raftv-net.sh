@@ -7,7 +7,7 @@
 #   tools/test-raftv-net.sh --tls           # провод — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
 #   tools/test-raftv-net.sh --tls --cnsa    # то же в режиме CNSA (сертификаты P-384)
 #   tools/test-raftv-net.sh --tls --mut certswap|stolenkey   # порча: у L1 сертификат L0 / чужой ключ (ожидается FAIL)
-#   tools/test-raftv-net.sh --rotate         # смена сертификатов и ключей всех процессов без перезапуска, затем отзыв старых (ADR 0102)
+#   tools/test-raftv-net.sh --rotate         # смена сертификатов и ключей всех процессов без перезапуска, затем отзыв старых (ADR 0103)
 #   tools/test-raftv-net.sh --revoke         # отзыв сертификата P1: остальные рвут с ним связь, P0 убирает его запись
 #   tools/test-raftv-net.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
 #   tools/test-raftv-net.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)
