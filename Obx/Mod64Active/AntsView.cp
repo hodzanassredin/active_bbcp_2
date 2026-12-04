@@ -1,51 +1,47 @@
 MODULE ObxAntsView;
-(** Окно кластера муравьёв ObxAnts: поле, узлы и переезды.
+(** Окно кластера муравьёв ObxAnts: поле, узлы и переезды (ADR 0095).
 
 	Команды запускают узлы ObxAntsNode дочерними процессами
-	blackbox-console (AsyncComputon.Launch) и показывают, что с ними
-	происходит. Слева — поле: гнездо в середине, места с едой по краям,
-	муравьи цвета узла, который их сейчас водит. Справа — ящики узлов:
-	значок в ящике — стадо (актор), подпись — сколько у узла муравьёв и
-	стад. Когда состав кластера меняется, стадо за полсекунды перелетает
-	из ящика прежнего узла в ящик нового, а его муравьи на поле на то же
-	время обведены чёрным и меняют цвет; ящик убитого узла сереет, и его
-	стада разлетаются по живым.
+	blackbox-console (Os.hook.ProcLaunch, ObxAntsNode.Launch) и показывают,
+	что с ними происходит. Слева — поле: гнездо в середине, места с едой
+	по краям, муравьи цвета узла, который их сейчас водит. Справа — ящики
+	узлов: значок в ящике — стадо (актор), подпись — сколько у узла
+	муравьёв и стад. Когда состав кластера меняется, стадо за полсекунды
+	перелетает из ящика прежнего узла в ящик нового, а его муравьи на поле
+	на то же время обведены чёрным и меняют цвет; ящик убитого узла
+	сереет, и его стада разлетаются по живым.
 
-	Картину собирает наблюдатель — актор "V" на своём узле ActorNet в
-	процессе окна: пастухи узлов шлют ему сводки ObxAnts.Report
-	несколько раз в секунду. В сводке — все стада узла и клетки первых
-	муравьёв каждого стада, всего не больше ObxAnts.maxDots на кластер:
-	когда муравьёв больше, поле показывает выборку, и строка состояния
-	говорит, сколько муравьёв за одной точкой. Наблюдатель верит сводке
-	с большим счётчиком шагов: запоздавшая сводка прежнего владельца
-	стадо назад не вернёт.
+	Картину окно читает из файлов каталога прогона, которые узлы
+	обновляют несколько раз в секунду: N<i>.status, N<i>.dots (стада узла
+	и клетки первых муравьёв каждого стада, всего не больше
+	ObxAnts.maxDots на кластер: когда муравьёв больше, поле показывает
+	выборку). Окно верит сводке с большим счётчиком шагов: запоздавший
+	файл прежнего владельца стадо назад не вернёт.
 
 	Команды:
 		ObxAntsView.Start	кластер из трёх узлов и окно: 60 муравьёв, каждый — актор;
 		ObxAntsView.Start1k	1000 муравьёв в 100 стадах;
 		ObxAntsView.Start100k	100 000 муравьёв в 100 стадах;
-		ObxAntsView.Start1m	1 000 000 муравьёв в 100 стадах;
+		ObxAntsView.Start1m	1 000 000 муравьёв в 1000 стадах;
 		ObxAntsView.AddNode	ещё один узел;
-		ObxAntsView.RemoveNode	последний узел выходит из состава и завершается;
-		ObxAntsView.KillNode	последний узел убит (kill -9);
+		ObxAntsView.RemoveNode	последний узел сохраняет стада и выходит;
+		ObxAntsView.KillNode	последний узел убит (Os.hook.ProcKill);
 		ObxAntsView.Stop	остановить все узлы.
 
-	Параметры командной строки BlackBox: --STEP, --HOST, --REMOTE, --PORT,
-	--TLS и --CERTDIR — те же, что у ObxAntsNode, они передаются узлам;
-	--ANTS и --HERDS задают числа для команды Start. *)
+	Параметры командной строки BlackBox: --STEP, --HOST, --PORT — те же, что
+	у ObxAntsNode, они передаются узлам; --ANTS и --HERDS задают числа для
+	команды Start. *)
 
-	IMPORT S := SYSTEM, Libc := LinLibc, LinNative, Utf, Services, Dialog, Strings, StdLog,
-		Views, Ports, Properties, Fonts,
-		AsyncIO, AsyncComputon, ActorCore, ActorRun, ActorNet, ObxAnts, ObxAntsNode;
+	IMPORT Os, Services, Dialog, Strings, StdLog, Views, Ports, Properties, Fonts, ObxAnts, ObxAntsNode;
 
 	CONST
 		slots = ObxAntsNode.slots;
 		maxHerds = ObxAnts.maxHerds; maxDots = ObxAnts.maxDots;
 		flyMs = 500;	(* перелёт стада между ящиками *)
 		walkMs = 250;	(* переход муравья в соседнюю клетку *)
-		silentMs = 2500;	(* без сводок дольше — узел не на связи *)
-		redrawMs = 50;
-		minNodes = 2;	(* из трёх узлов журнала живы хотя бы два *)
+		silentMs = 2500;	(* файл узла не менялся дольше — узел не на связи *)
+		redrawMs = 50; readMs = 150;
+		minNodes = 2;
 		fewDots = 600;	(* точек не больше — муравьи крупные, ноша видна *)
 		(* состояние ящика *)
 		none = 0; starting = 1; alive = 2; silent = 3;
@@ -53,23 +49,21 @@ MODULE ObxAntsView;
 	TYPE
 		View = POINTER TO RECORD (Views.View) END;
 
-		Observer = POINTER TO RECORD (ActorCore.Actor) END;
-
 		Timer = POINTER TO RECORD (Services.Action) END;
 
 	VAR
 		view: View; timer: Timer; timerOn: BOOLEAN;
 		running: BOOLEAN;
-		dir: ARRAY 256 OF CHAR;
+		dir: ARRAY 512 OF CHAR;
 		ants-, herds-: INTEGER;	(** муравьёв и стад в запущенном кластере *)
 		per, stepMs: INTEGER;	(* per — мест на стадо в x, y *)
-		vNet: ObxAntsNode.Net; vNd: ActorNet.Node; observer: ActorCore.Ref;
-		pool: ActorCore.Dispatcher;
-		beat: INTEGER; beatAt, stopAt: LONGINT;
+		beat: INTEGER; beatAt, stopAt, readAt: LONGINT;
+		text: ObxAntsNode.Text;
 		(* узлы *)
 		pid: ARRAY slots OF INTEGER;	(* дочерний процесс; 0 — нет *)
-		seenAt: ARRAY slots OF LONGINT;	(* время последней сводки; 0 — не было *)
-		reports-: INTEGER;	(** сводок получено *)
+		seenAt: ARRAY slots OF LONGINT;	(* когда файл узла менялся; 0 — не было *)
+		lastStatus: ARRAY slots OF ARRAY 256 OF CHAR;
+		reports-: INTEGER;	(** сводок прочитано *)
 		moves-: INTEGER;	(** переездов стад между узлами показано *)
 		food-: INTEGER;	(** еды в гнезде *)
 		frames-: INTEGER;	(** кадров нарисовано *)
@@ -84,59 +78,69 @@ MODULE ObxAntsView;
 		jx, jy: ARRAY maxDots OF BYTE;	(* сдвиг точки в клетке, восьмые доли *)
 		color: ARRAY slots OF Ports.Color;
 
-	(* --- наблюдатель ----------------------------------------------------------- *)
+	(* --- сводки узлов ---------------------------------------------------------- *)
 
-	PROCEDURE Take (m: ObxAnts.Report);
-		VAR i, j, a, s, k, n, at: INTEGER; now: LONGINT; fresh: BOOLEAN;
+	PROCEDURE Take (s: INTEGER; now: LONGINT);
+	(* файл N<s>.dots: строки "стадо шаги k x y c ..." *)
+		VAR pos, a, st, k, j, at, cx, cy, cc: INTEGER; fresh: BOOLEAN;
+
+		PROCEDURE Int (): INTEGER;
+			VAR v: INTEGER;
+		BEGIN
+			WHILE (text[pos] = " ") OR (text[pos] = 0AX) DO INC(pos) END;
+			IF (text[pos] < "0") OR (text[pos] > "9") THEN RETURN -1 END;
+			v := 0;
+			WHILE (text[pos] >= "0") & (text[pos] <= "9") DO v := v * 10 + ORD(text[pos]) - ORD("0"); INC(pos) END;
+			RETURN v
+		END Int;
+
 	BEGIN
-		s := m.slot;
-		IF (s < 0) OR (s >= slots) OR (per = 0) THEN RETURN END;
-		now := Services.Ticks();
-		seenAt[s] := now; INC(reports);
-		IF m.total > food THEN food := m.total END;
-		k := 0;
-		FOR i := 0 TO m.n - 1 DO
-			a := m.herd[i]; n := m.dots[i];
-			IF (a >= 0) & (a < herds) & (~known[a] OR (m.steps[i] >= steps[a])) THEN
+		pos := 0;
+		LOOP
+			a := Int(); IF a < 0 THEN EXIT END;
+			st := Int(); k := Int(); IF (st < 0) OR (k < 0) THEN EXIT END;
+			IF (a < herds) & (~known[a] OR (st >= steps[a])) THEN
 				fresh := ~known[a];
-				IF fresh THEN
-					known[a] := TRUE; owner[a] := s; prev[a] := -1
-				ELSIF owner[a] # s THEN
-					prev[a] := owner[a]; owner[a] := s; movedAt[a] := now; INC(moves)
+				IF fresh THEN known[a] := TRUE; owner[a] := s; prev[a] := -1
+				ELSIF owner[a] # s THEN prev[a] := owner[a]; owner[a] := s; movedAt[a] := now; INC(moves)
 				END;
-				IF n > per THEN n := per END;
 				at := a * per;
-				IF fresh OR (m.steps[i] > steps[a]) THEN
-					FOR j := 0 TO n - 1 DO
-						IF fresh OR (j >= dots[a]) THEN fromX[at + j] := m.x[k + j]; fromY[at + j] := m.y[k + j]
-						ELSE fromX[at + j] := x[at + j]; fromY[at + j] := y[at + j]
+				FOR j := 0 TO k - 1 DO
+					cx := Int(); cy := Int(); cc := Int();
+					IF j < per THEN
+						IF fresh OR (j >= dots[a]) THEN fromX[at + j] := SHORT(SHORT(cx)); fromY[at + j] := SHORT(SHORT(cy))
+						ELSIF st > steps[a] THEN fromX[at + j] := x[at + j]; fromY[at + j] := y[at + j]
 						END;
-						x[at + j] := m.x[k + j]; y[at + j] := m.y[k + j]; carry[at + j] := m.carry[k + j]
-					END;
-					stepAt[a] := now; dots[a] := n
+						x[at + j] := SHORT(SHORT(cx)); y[at + j] := SHORT(SHORT(cy)); carry[at + j] := cc = 1
+					END
 				END;
-				steps[a] := m.steps[i]; size[a] := m.size[i]
-			END;
-			INC(k, m.dots[i])
+				IF fresh OR (st > steps[a]) THEN stepAt[a] := now END;
+				IF k > per THEN dots[a] := per ELSE dots[a] := k END;
+				steps[a] := st; size[a] := ObxAnts.Size(a)
+			ELSE
+				FOR j := 0 TO 3 * k - 1 DO cx := Int() END
+			END
 		END
 	END Take;
 
-	PROCEDURE (o: Observer) Receive (c: ActorCore.Context; m: ActorCore.Msg);
+	PROCEDURE Read (now: LONGINT);
+		VAR s, t: INTEGER; name: ARRAY 12 OF CHAR;
 	BEGIN
-		WITH m: ObxAnts.Report DO Take(m) ELSE END
-	END Receive;
-
-	PROCEDURE NewObserver (): ActorCore.Actor;
-		VAR o: Observer;
-	BEGIN
-		NEW(o); RETURN o
-	END NewObserver;
-
-	(* --- состояние узлов ------------------------------------------------------- *)
+		FOR s := 0 TO slots - 1 DO
+			ObxAntsNode.NodeName(s, name);
+			IF ObxAntsNode.GetText(dir, name + ".status", text^) THEN
+				IF text^ # lastStatus[s] THEN
+					lastStatus[s] := text^$; seenAt[s] := now; INC(reports);
+					t := ObxAntsNode.Field(text^, "total"); IF t > food THEN food := t END;
+					IF ObxAntsNode.GetText(dir, name + ".dots", text^) THEN Take(s, now) END
+				END
+			END
+		END
+	END Read;
 
 	PROCEDURE Alive (p: INTEGER): BOOLEAN;
 	BEGIN
-		RETURN (p > 0) & (LinNative.kill(p, 0) = 0)
+		RETURN (p > 0) & Os.hook.ProcAlive(p)
 	END Alive;
 
 	PROCEDURE State (s: INTEGER): INTEGER;
@@ -174,7 +178,7 @@ MODULE ObxAntsView;
 	END Herds;
 
 	PROCEDURE Nodes* (): INTEGER;
-	(** Пост: сколько узлов сейчас шлют сводки. *)
+	(** Пост: сколько узлов сейчас обновляют свои файлы. *)
 		VAR s, n: INTEGER;
 	BEGIN
 		n := 0;
@@ -222,11 +226,11 @@ MODULE ObxAntsView;
 	(* Пост: t — подпись ящика узла s, sub — вторая строка: сколько у узла стад. *)
 		VAR d: ARRAY 32 OF CHAR;
 	BEGIN
-		ObxAntsNode.NodeName("N", s, t); sub := "";
+		ObxAntsNode.NodeName(s, t); sub := "";
 		Group(Count(s), d);
 		CASE State(s) OF
 		| starting: t := t + ": starting"
-		| silent: t := t + ": no reports, ants " + d
+		| silent: t := t + ": silent, ants " + d
 		| alive: t := t + ": ants " + d
 		ELSE
 		END;
@@ -376,68 +380,29 @@ MODULE ObxAntsView;
 		IF res # 0 THEN val := "" END
 	END GetPar;
 
-	PROCEDURE ParInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
-		VAR s: ARRAY 32 OF CHAR; v, res: INTEGER;
+	PROCEDURE Say (IN t: ARRAY OF CHAR; s: INTEGER; IN tail: ARRAY OF CHAR);
+		VAR name: ARRAY 12 OF CHAR;
 	BEGIN
-		GetPar(key, s);
-		IF s = "" THEN RETURN def END;
-		Strings.StringToInt(s, v, res);
-		IF res # 0 THEN RETURN def END;
-		RETURN v
-	END ParInt;
-
-	PROCEDURE MakeDir (IN path: ARRAY OF CHAR);
-		VAR p: ARRAY 512 OF SHORTCHAR; res: INTEGER;
-	BEGIN
-		Utf.StringToUtf8(path, p, res);
-		IF res = 0 THEN res := Libc.mkdir(p, {0, 2, 3, 5 .. 8}) END	(* 0755; каталог уже есть — не ошибка *)
-	END MakeDir;
-
-	PROCEDURE Console (OUT exe: ARRAY OF CHAR);
-	(* blackbox-console лежит рядом с исполняемым файлом окна. *)
-		VAR self: ARRAY 16 OF SHORTCHAR; buf: ARRAY 512 OF SHORTCHAR; n, i: INTEGER;
-	BEGIN
-		self := "/proc/self/exe";
-		n := SHORT(Libc.readlink(self, buf, LEN(buf) - 1));
-		IF n < 0 THEN n := 0 END;
-		buf[n] := 0X;
-		i := n; WHILE (i > 0) & (buf[i - 1] # "/") DO DEC(i) END;
-		n := 0; WHILE n < i DO exe[n] := buf[n]; INC(n) END;
-		exe[n] := 0X; exe := exe + "blackbox-console"
-	END Console;
-
-	PROCEDURE Say (IN text: ARRAY OF CHAR; s: INTEGER; IN tail: ARRAY OF CHAR);
-		VAR name: ARRAY 8 OF CHAR;
-	BEGIN
-		StdLog.String("ObxAnts: "); StdLog.String(text);
-		IF s >= 0 THEN ObxAntsNode.NodeName("N", s, name); StdLog.String(name) END;
+		StdLog.String("ObxAnts: "); StdLog.String(t);
+		IF s >= 0 THEN ObxAntsNode.NodeName(s, name); StdLog.String(name) END;
 		StdLog.String(tail); StdLog.Ln
 	END Say;
 
 	PROCEDURE Launch (s: INTEGER);
-		VAR exe, log: ARRAY 512 OF CHAR; args: ARRAY 2048 OF CHAR; name: ARRAY 8 OF CHAR;
-			par: ARRAY 256 OF CHAR; d: ARRAY 16 OF CHAR; lf: ARRAY 2 OF CHAR; p: INTEGER;
+		VAR args: ARRAY 1024 OF CHAR; par: ARRAY 256 OF CHAR; d: ARRAY 16 OF CHAR; lf: ARRAY 2 OF CHAR; p: INTEGER;
 	BEGIN
 		lf[0] := 0AX; lf[1] := 0X;
-		ObxAntsNode.NodeName("N", s, name);
-		ObxAntsNode.Delete("leave-" + name);	(* прежний выход этого номера *)
-		Console(exe); log := dir + "/log-" + name + ".txt";
-		Strings.IntToString(s, d); args := "--DIR=" + dir + lf + "--IDX=" + d;
-		Strings.IntToString(ants, d); args := args + lf + "--ANTS=" + d;
+		Strings.IntToString(ants, d); args := "--ANTS=" + d;
 		Strings.IntToString(herds, d); args := args + lf + "--HERDS=" + d;
 		Strings.IntToString(stepMs, d); args := args + lf + "--STEP=" + d;
 		args := args + lf + "--WATCH=1";
 		GetPar("HOST", par); IF par # "" THEN args := args + lf + "--HOST=" + par END;
-		GetPar("REMOTE", par); IF par # "" THEN args := args + lf + "--REMOTE=" + par END;
 		GetPar("PORT", par); IF par # "" THEN args := args + lf + "--PORT=" + par END;
-		IF ParInt("TLS", 0) # 0 THEN
-			GetPar("CERTDIR", par); args := args + lf + "--TLS=1" + lf + "--CERTDIR=" + par
-		END;
-		AsyncComputon.Launch(exe, args, "ObxAntsNode.Run" + lf, log, p);
+		ObxAntsNode.Launch(dir, s, args, p);
 		IF p > 0 THEN
 			pid[s] := p; seenAt[s] := 0;
 			Strings.IntToString(p, d); Say("node ", s, " started, pid " + d)
-		ELSE Say("node ", s, " did not start: " + exe)
+		ELSE Say("node ", s, " did not start")
 		END
 	END Launch;
 
@@ -462,14 +427,12 @@ MODULE ObxAntsView;
 
 	PROCEDURE Halt;
 	(* Узлы, не вышедшие по файлу stop, гасятся по номеру процесса. *)
-		VAR s, res: INTEGER;
+		VAR s: INTEGER;
 	BEGIN
 		FOR s := 0 TO slots - 1 DO
-			IF Alive(pid[s]) THEN res := LinNative.kill(pid[s], 9) END;
+			IF Alive(pid[s]) THEN Os.hook.ProcKill(pid[s]) END;
 			pid[s] := 0
 		END;
-		ObxAntsNode.Close(vNet); vNet := NIL;
-		IF observer # NIL THEN ActorCore.StopActor(observer); observer := NIL END;
 		stopAt := 0
 	END Halt;
 
@@ -477,10 +440,10 @@ MODULE ObxAntsView;
 		VAR s: INTEGER; d: ARRAY 16 OF CHAR; now: LONGINT;
 	BEGIN
 		now := Services.Ticks();
-		AsyncIO.Poll(0);	(* сеть наблюдателя: главный цикл окна дескрипторы не опрашивает *)
+		IF running & (now - readAt >= readMs) THEN readAt := now; Read(now) END;
 		IF running & (now - beatAt >= 1000) THEN
 			(* узлы следят за файлом gui: закрытое окно не оставит процессов *)
-			beatAt := now; INC(beat); Strings.IntToString(beat, d); ObxAntsNode.PutText("gui", d);
+			beatAt := now; INC(beat); Strings.IntToString(beat, d); ObxAntsNode.PutText(dir, "gui", d);
 			FOR s := 0 TO slots - 1 DO
 				IF (pid[s] > 0) & ~Alive(pid[s]) THEN pid[s] := 0 END
 			END
@@ -512,45 +475,32 @@ MODULE ObxAntsView;
 	END Open;
 
 	PROCEDURE StartWith (nAnts, nHerds: INTEGER);
-	(* Кластер из трёх узлов: каталог прогона /tmp/ObxAnts/run-<время>,
-		наблюдатель, процессы N0 .. N2, окно. Работающий кластер не трогает. *)
-		VAR a, j, s: INTEGER; d: ARRAY 32 OF CHAR; host, remote, certs: ARRAY 256 OF CHAR;
+	(* Кластер из трёх узлов: каталог прогона <временный каталог ОС>/ObxAnts/run-<время>,
+		процессы N0 .. N2, окно. Работающий кластер не трогает. *)
+		VAR a, j, s: INTEGER; d: ARRAY 32 OF CHAR; tmp: ARRAY 512 OF CHAR;
 	BEGIN
 		IF running THEN Say("the cluster is running: ObxAntsView.Stop first", -1, ""); Open; RETURN END;
 		IF stopAt > 0 THEN Halt END;
-		IF ActorCore.dir.Lookup(ActorCore.node, "V") # NIL THEN
-			Say("the previous observer is still stopping, repeat the command", -1, ""); RETURN
-		END;
 		IF nAnts < 1 THEN nAnts := 60 END;
 		IF (nHerds < 1) OR (nHerds > maxHerds) OR (nHerds > nAnts) THEN nHerds := MIN(nAnts, 100) END;
-		ants := nAnts; herds := nHerds; per := maxDots DIV herds;
-		stepMs := ParInt("STEP", 300);
-		MakeDir("/tmp/ObxAnts");
-		Strings.IntToString(ObxAntsNode.Now(), d);
-		dir := "/tmp/ObxAnts/run-" + d; MakeDir(dir);
-		GetPar("HOST", host); GetPar("REMOTE", remote);
-		IF ParInt("TLS", 0) # 0 THEN GetPar("CERTDIR", certs) ELSE certs := "" END;
-		ObxAntsNode.Setup(dir, host, remote, certs, ParInt("PORT", 21000));
+		IF (nAnts + nHerds - 1) DIV nHerds > ObxAnts.maxPer THEN nHerds := (nAnts + ObxAnts.maxPer - 1) DIV ObxAnts.maxPer END;
+		ants := nAnts; herds := nHerds;
+		ObxAnts.Configure(ants, herds); per := ObxAnts.PerHerd();
+		stepMs := ObxAntsNode.ParInt("STEP", 300);
+		Os.hook.TempDir(tmp); tmp := tmp + "/ObxAnts"; Os.hook.MakeDir(tmp);
+		Strings.IntToString(Os.hook.NowMs(), d);
+		dir := tmp + "/run-" + d; Os.hook.MakeDir(dir);
+		IF text = NIL THEN NEW(text, ObxAntsNode.maxText) END;
 		FOR a := 0 TO maxHerds - 1 DO known[a] := FALSE; steps[a] := 0; size[a] := 0; prev[a] := -1; dots[a] := 0 END;
 		FOR j := 0 TO maxDots - 1 DO
 			jx[j] := SHORT(SHORT(ObxAnts.Rand(j, 1, 5) MOD 9)); jy[j] := SHORT(SHORT(ObxAnts.Rand(j, 2, 6) DIV 16 MOD 9))
 		END;
-		FOR s := 0 TO slots - 1 DO pid[s] := 0; seenAt[s] := 0 END;
-		reports := 0; moves := 0; food := 0; beat := 0; beatAt := 0; frames := 0; drawMs := 0;
-		(* исполнитель акторов окна: короткие прогоны (ObxAnts.Do) ставят свой *)
-		IF (pool = NIL) OR (ActorCore.dispatcher # pool) THEN
-			ActorRun.Stop; ActorRun.Start(2); pool := ActorCore.dispatcher
-		END;
-		ObxAntsNode.OpenNode("V", vNet, vNd);
-		IF vNet = NIL THEN
-			Say("the observer port is busy: another cluster is running on this machine", -1, ""); RETURN
-		END;
-		ObxAntsNode.PeerAll(vNet, "V");
-		observer := ActorCore.Spawn(NIL, ActorCore.NewProps(NewObserver), "V");
-		ObxAntsNode.PutText("gui", "0");
+		FOR s := 0 TO slots - 1 DO pid[s] := 0; seenAt[s] := 0; lastStatus[s] := "" END;
+		reports := 0; moves := 0; food := 0; beat := 0; beatAt := 0; readAt := 0; frames := 0; drawMs := 0;
+		ObxAntsNode.PutText(dir, "gui", "0");
 		running := TRUE;
 		Say("run directory " + dir, -1, "");
-		FOR s := 0 TO ObxAntsNode.voters - 1 DO Launch(s) END;
+		FOR s := 0 TO 2 DO Launch(s) END;
 		Open
 	END StartWith;
 
@@ -559,7 +509,7 @@ MODULE ObxAntsView;
 		актор; параметры --ANTS и --HERDS задают другие числа. *)
 		VAR n: INTEGER;
 	BEGIN
-		n := ParInt("ANTS", 60); StartWith(n, ParInt("HERDS", MIN(n, 100)))
+		n := ObxAntsNode.ParInt("ANTS", 60); StartWith(n, ObxAntsNode.ParInt("HERDS", MIN(n, 100)))
 	END Start;
 
 	PROCEDURE Start1k*;
@@ -575,44 +525,43 @@ MODULE ObxAntsView;
 	END Start100k;
 
 	PROCEDURE Start1m*;
-	(** 1 000 000 муравьёв в 100 стадах: актор — стадо из десяти тысяч муравьёв. *)
+	(** 1 000 000 муравьёв в 1000 стадах по тысяче. *)
 	BEGIN
-		StartWith(1000000, 100)
+		StartWith(1000000, 1000)
 	END Start1m;
 
 	PROCEDURE AddNode*;
-	(** Ещё один узел: младший свободный номер на этой машине. *)
+	(** Ещё один узел: младший свободный номер. *)
 		VAR s: INTEGER;
 	BEGIN
 		IF ~running THEN Say("no cluster: ObxAntsView.Start first", -1, ""); RETURN END;
 		s := 0;
-		WHILE (s < ObxAntsNode.remoteFrom) & (Alive(pid[s]) OR (State(s) = alive)) DO INC(s) END;
-		IF s < ObxAntsNode.remoteFrom THEN Launch(s)
-		ELSE Say("all node numbers of this machine are in use", -1, "")
+		WHILE (s < slots) & (Alive(pid[s]) OR (State(s) = alive)) DO INC(s) END;
+		IF s < slots THEN Launch(s)
+		ELSE Say("all node numbers are in use", -1, "")
 		END
 	END AddNode;
 
 	PROCEDURE RemoveNode*;
-	(** Последний узел выходит из состава службы и завершается; его
-		стада забирают остальные. *)
-		VAR s: INTEGER; name: ARRAY 8 OF CHAR;
+	(** Последний узел сохраняет стада и выходит; их забирают остальные. *)
+		VAR s: INTEGER; name: ARRAY 12 OF CHAR;
 	BEGIN
 		IF ~running THEN Say("no cluster: ObxAntsView.Start first", -1, ""); RETURN END;
 		s := Last();
-		IF (s < 0) OR (Live() <= minNodes) THEN Say("two nodes must stay: the journal needs a majority", -1, ""); RETURN END;
-		ObxAntsNode.NodeName("N", s, name);
-		ObxAntsNode.PutText("leave-" + name, "1");
+		IF (s < 0) OR (Live() <= minNodes) THEN Say("two nodes must stay", -1, ""); RETURN END;
+		ObxAntsNode.NodeName(s, name);
+		ObxAntsNode.PutText(dir, "leave-" + name, "1");
 		Say("node ", s, " leaves")
 	END RemoveNode;
 
 	PROCEDURE KillNode*;
-	(** Последний узел убит (kill -9): его стада поднимаются у остальных. *)
-		VAR s, res: INTEGER;
+	(** Последний узел убит: его стада поднимаются у остальных из его файла снимков. *)
+		VAR s: INTEGER;
 	BEGIN
 		IF ~running THEN Say("no cluster: ObxAntsView.Start first", -1, ""); RETURN END;
 		s := Last();
-		IF (s < 0) OR (Live() <= minNodes) THEN Say("two nodes must stay: the journal needs a majority", -1, ""); RETURN END;
-		res := LinNative.kill(pid[s], 9); pid[s] := 0;
+		IF (s < 0) OR (Live() <= minNodes) THEN Say("two nodes must stay", -1, ""); RETURN END;
+		Os.hook.ProcKill(pid[s]); pid[s] := 0;
 		Say("node ", s, " killed")
 	END KillNode;
 
@@ -620,7 +569,7 @@ MODULE ObxAntsView;
 	(** Остановить узлы: файл stop, через 0.8 с оставшиеся процессы гасятся. *)
 	BEGIN
 		IF ~running THEN RETURN END;
-		ObxAntsNode.PutText("stop", "1");
+		ObxAntsNode.PutText(dir, "stop", "1");
 		running := FALSE; stopAt := Services.Ticks();
 		Clock;
 		Say("stopping the nodes", -1, "")

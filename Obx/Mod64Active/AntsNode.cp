@@ -1,552 +1,520 @@
 MODULE ObxAntsNode;
-(** Узел кластера муравьёв ObxAnts — отдельный процесс blackbox-console.
+(** Узел кластера муравьёв ObxAnts — отдельный процесс blackbox-console (ADR 0095).
 
-	Процесс с номером IDX держит узел виртуальных акторов N<IDX> с
-	пастухом ObxAnts и узел K<IDX> для клиентов общего журнала и службы
-	состава. Первые voters процессов (номера 0 .. 2) держат ещё узлы
-	Raft: J<IDX> — журнал RaftJournal, M<IDX> — служба состава
-	RaftMembership. Узел вступает в состав (RaftGrainMembership) и водит
-	стада, ключами которых владеет; вступление и выход других узлов
-	меняют владельцев, и стада переезжают.
+	Процесс с номером IDX — узел ActorVNet "N<IDX>" по TCP (ActorVNetTcp,
+	порт PORT + IDX на машине HOST). Стада и гнездо — виды ObxAnts; их
+	снимки — в файле DIR/N<IDX>.snap (ActorVJournal.FileStore), снимок
+	после каждого письма (SetSnapEvery 1), до отправки писем на провод.
 
-	Адреса не раздаются файлами: порт узла — PORT + 10 * номер + вид
-	(N — 0, J — 1, M — 2, K — 3), наблюдатель V — PORT + 90; номера
-	0 .. 5 живут на машине HOST, номера 6 и 7 — на машине REMOTE. Секрет
-	узла ActorNet выводится из его имени, поэтому пропуск любого узла
-	кластера считается по имени (Cap) и второй машине нужны только
-	параметры запуска.
+	Состав — по файлам каталога, без Raft: узел раз в 100 мс пишет в
+	DIR/N<IDX>.beat настенное время, мс. Член жив, пока его время свежее
+	DETECT мс; -1 — узел вышел. Смена состава — ActorVNet.SetAlive и
+	Rebalance: снимки ушедших ключей уходят новым владельцам.
+
+	Погибший или вышедший узел усыновляет младший живой (по своему
+	взгляду): открывает его файл снимков вторым слоем хранилища (Layered),
+	Rebalance отдаёт чужие ключи слоя владельцам, свои он переписывает в
+	свой слой; файл adopted-N<номер> — усыновление сделано. Часы узлов
+	должны идти вместе (одна машина или NTP).
+
+	Пастух — обход стад раз в STEP мс: стаду, ключом которого узел владеет
+	не меньше PATIENCE мс, — Go с последним увиденным счётчиком (снимок
+	от прежнего владельца успевает прийти раньше первого письма); стада,
+	которых ещё нет в памяти, поднимает Look. Пауза (файл pause) — вместо
+	Go раз в секунду Look: гнездо догоняет счёт.
 
 	Параметры командной строки:
-		--DIR=<каталог>	хранилища Raft, счётчики запусков, файлы состояния;
-		--IDX=<номер>	номер узла, 0 .. 7;
-		--ANTS=<число>	муравьёв, одно на весь кластер (60);
-		--HERDS=<число>	стад, одно на весь кластер (как ANTS, но не больше 100);
-		--STEP=<мс>	период шага стад (300);
-		--HOST, --REMOTE, --PORT	адреса (127.0.0.1, как HOST, 21000);
-		--TLS=1 --CERTDIR=<каталог>	канал TLS, сертификаты tools/cluster-certs.sh;
-		--VIEW=0	не слать сводки наблюдателю;
-		--WATCH=1	выйти, если файл gui каталога не меняется 10 с (узел запущен окном).
+		--DIR=<каталог>	файлы узлов (обязателен);
+		--IDX=<номер>	номер узла, 0 .. slots-1;
+		--ANTS, --HERDS	муравьёв и стад, одни на кластер (60, как ANTS, но не больше 100);
+		--STEP=<мс>	период шага стад (300); --TICK=<мс> — ожидание сети за проход (20);
+		--HOST, --PORT	адрес (127.0.0.1, 21000);
+		--DETECT=<мс>	сколько молчит живой узел (1500); --PATIENCE=<мс> (1000);
+		--VIEW=0	не писать клетки для окна; --WATCH=1 — выйти, если файл gui не меняется 10 с;
+		--LIFE=<с>	выйти через столько секунд (0 — не выходить);
+		--MUT=<число>	порчи для тестов: биты 0 .. 7 — ObxAnts.mutations, 8 — mutNoAdopt, 9 — mutNoPatience.
 
-	Файлы каталога: N<IDX>.status и N<IDX>.ants — состояние узла и его
-	стада; stop — всем узлам выйти; leave-N<IDX> — узлу выйти из состава
-	и завершиться; pause — стадам стоять. *)
+	Файлы каталога: N<IDX>.status — "idx= alive= joined= migrations= total= regress= ignored=
+	drives="; N<IDX>.ants — строки "стадо шаги муравьёв принесено" по стадам, которые водит
+	узел; N<IDX>.dots — клетки муравьёв для окна; stop — всем узлам выйти; leave-N<IDX> —
+	узлу сохранить стада и выйти; pause — стадам стоять. *)
 
-	IMPORT S := SYSTEM, Utf, Os, F := ObxFile, Services, Files, Dialog, Strings, CommStreams,
-		AsyncIO, ActorCore, ActorRun, ActorNet, ActorNetTcp, ActorNetTls, ActorGrain,
-		KvLin, KvStore, KvDb, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
-		RaftMembership, RaftGrainMembership, ObxAnts;
+	IMPORT S := SYSTEM, Os, Dialog, Strings, ActorV, VG := ActorVGrain, VN := ActorVNet, VT := ActorVNetTcp,
+		VJ := ActorVJournal, ObxAnts;
 
 	CONST
 		slots* = 8;	(** номеров узлов *)
-		voters* = 3;	(** узлов с журналом и службой состава: номера 0 .. voters-1 *)
-		remoteFrom* = 6;	(** с этого номера узлы живут на машине REMOTE *)
-		maxText = 65536;
-		maxRoster = 64;
+		mutNoAdopt* = 8;	(** порча: снимки погибшего узла не поднимаются *)
+		mutNoPatience* = 9;	(** порча: пастух шлёт Go стаду сразу, как узел стал его владельцем *)
+		beatMs = 100; writeMs = 200; checkpointMs = 10000; lookMs = 1000; rebalanceMs = 1000; watchMs = 10000;
+		maxText* = 400000;
+		extBase = 40000000H;
 
 	TYPE
-		Name = ActorCore.Name;
+		(** Хранилище из двух слоёв: свой файл снимков и (на время усыновления) файл погибшего.
+			Запись — в свой слой; чтение — сначала свой, потом чужой. *)
+		Layered = POINTER TO RECORD (VG.Store) own, ext: VG.Store END;
 
-		(** Канал узла: TCP или TLS с сертификатами из каталога. *)
-		Net* = POINTER TO RECORD
-			tcp: ActorNetTcp.Net;
-			tls: ActorNetTls.Net;
-			secure: BOOLEAN
-		END;
-
-		FakeRef = POINTER TO RECORD (ActorCore.Ref) END;	(* имя актора для расчёта пропуска *)
+		Text* = POINTER TO ARRAY OF CHAR;
 
 	VAR
-		dir: ARRAY 1024 OF CHAR;
-		host, remote: ARRAY 64 OF CHAR;
-		port: INTEGER;
-		secure: BOOLEAN; certDir: ARRAY 1024 OF CHAR;
+		dir: ARRAY 512 OF CHAR;
+		host: ARRAY 64 OF CHAR;
+		port, idx, stepMs, tickMs, detectMs, patienceMs, life: INTEGER;
+		view, watch: BOOLEAN;
+		mut: SET;
+		w: VT.Wire; st: VJ.FileStore; log: VJ.FileLog; lay: Layered;
+		member, gone: ARRAY slots OF BOOLEAN;	(* член состава по взгляду узла; выход или гибель замечены *)
+		owned, known: ARRAY ObxAnts.maxHerds OF BOOLEAN;
+		ownSince: ARRAY ObxAnts.maxHerds OF LONGINT;
+		lastSteps, curSteps, curN, curBrought: ARRAY ObxAnts.maxHerds OF INTEGER;
+		regress, drives, ignored: INTEGER;
+		paused: BOOLEAN;
+		startMs: LONGINT;
+		text: Text; sbuf: POINTER TO ARRAY OF SHORTCHAR;
+		snap: POINTER TO ARRAY OF BYTE;
 
-	(* --- время и параметры ---------------------------------------------------- *)
+	(* --- хранилище из двух слоёв ------------------------------------------------------ *)
 
-	PROCEDURE Now* (): LONGINT;
-	(** Пост: время машины в миллисекундах (CLOCK_REALTIME): общее время
-		аренды для узлов на разных машинах. *)
+	PROCEDURE (s: Layered) TypeNo* (IN name: ARRAY OF CHAR): INTEGER;
 	BEGIN
-		RETURN Os.hook.NowMs()
-	END Now;
+		RETURN s.own.TypeNo(name)
+	END TypeNo;
+
+	PROCEDURE (s: Layered) Put* (kind: INTEGER; key: LONGINT; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN s.own.Put(kind, key, b, len)
+	END Put;
+
+	PROCEDURE (s: Layered) Get* (kind: INTEGER; key: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER): BOOLEAN;
+	BEGIN
+		IF s.own.Get(kind, key, b, len) THEN RETURN TRUE END;
+		RETURN (s.ext # NIL) & s.ext.Get(kind, key, b, len)
+	END Get;
+
+	PROCEDURE (s: Layered) Delete* (kind: INTEGER; key: LONGINT);
+	BEGIN
+		s.own.Delete(kind, key);
+		IF s.ext # NIL THEN s.ext.Delete(kind, key) END
+	END Delete;
+
+	PROCEDURE (s: Layered) Next* (kind: INTEGER; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
+		VAR p: INTEGER; r: BOOLEAN;
+	BEGIN
+		key := 0;
+		IF pos < extBase THEN
+			IF s.own.Next(kind, pos, key) THEN RETURN TRUE END;
+			pos := extBase
+		END;
+		IF s.ext = NIL THEN RETURN FALSE END;
+		p := pos - extBase; r := s.ext.Next(kind, p, key); pos := extBase + p;
+		RETURN r
+	END Next;
+
+	PROCEDURE (s: Layered) Sync* (): BOOLEAN;
+	BEGIN
+		RETURN s.own.Sync()
+	END Sync;
+
+	PROCEDURE (s: Layered) Compact* (): BOOLEAN;
+	BEGIN
+		RETURN s.own.Compact()
+	END Compact;
+
+	(* --- имена, файлы, процессы (их же зовут окно и тест) ------------------------------- *)
+
+	PROCEDURE NodeName* (i: INTEGER; OUT name: ARRAY OF CHAR);
+	(** Пост: имя узла номер i — "N<i>". *)
+		VAR d: ARRAY 12 OF CHAR;
+	BEGIN
+		Strings.IntToString(i, d); name := "N" + d
+	END NodeName;
+
+	PROCEDURE Path (IN d, name: ARRAY OF CHAR; OUT p: ARRAY OF CHAR);
+	BEGIN
+		p := d + "/" + name
+	END Path;
+
+	PROCEDURE Exists* (IN d, name: ARRAY OF CHAR): BOOLEAN;
+	(** Пост: файл d/name есть. *)
+		VAR p: ARRAY 1024 OF CHAR; fd: INTEGER;
+	BEGIN
+		Path(d, name, p); fd := Os.hook.FOpenRead(p);
+		IF fd < 0 THEN RETURN FALSE END;
+		Os.hook.FClose(fd); RETURN TRUE
+	END Exists;
+
+	PROCEDURE Remove* (IN d, name: ARRAY OF CHAR);
+		VAR p: ARRAY 1024 OF CHAR;
+	BEGIN
+		Path(d, name, p); Os.hook.FRemove(p)
+	END Remove;
+
+	PROCEDURE PutText* (IN d, name, t: ARRAY OF CHAR);
+	(** Файл d/name с текстом t (знаки до 7FX), целиком: запись во временный файл и переименование. *)
+		VAR p, q: ARRAY 1024 OF CHAR; fd, n: INTEGER; b: POINTER TO ARRAY OF SHORTCHAR; ok: BOOLEAN;
+	BEGIN
+		n := LEN(t$); NEW(b, n + 1);
+		FOR fd := 0 TO n - 1 DO b[fd] := SHORT(t[fd]) END;
+		Path(d, name, p); q := p + ".tmp";
+		fd := Os.hook.FOpen(q, TRUE);
+		IF fd >= 0 THEN
+			ok := (n = 0) OR Os.hook.FWriteAt(fd, 0, S.ADR(b[0]), n);
+			Os.hook.FClose(fd);
+			IF ok THEN ok := Os.hook.FRename(q, p) END
+		END
+	END PutText;
+
+	PROCEDURE GetText* (IN d, name: ARRAY OF CHAR; VAR t: ARRAY OF CHAR): BOOLEAN;
+	(** Пост: TRUE — t — текст файла d/name (обрезан по LEN(t) - 1); FALSE — файла нет, t = "". *)
+		VAR p: ARRAY 1024 OF CHAR; fd, n, i: INTEGER; len: LONGINT; b: POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		t[0] := 0X;
+		Path(d, name, p); fd := Os.hook.FOpenRead(p);
+		IF fd < 0 THEN RETURN FALSE END;
+		len := Os.hook.FLength(fd); IF len > LEN(t) - 1 THEN len := LEN(t) - 1 END;
+		n := SHORT(len);
+		IF (sbuf = NIL) OR (LEN(sbuf^) < n + 1) THEN NEW(b, n + 1) ELSE b := sbuf END;
+		IF n > 0 THEN n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), n) END;
+		Os.hook.FClose(fd);
+		IF n < 0 THEN n := 0 END;
+		FOR i := 0 TO n - 1 DO t[i] := b[i] END;
+		t[n] := 0X;
+		RETURN TRUE
+	END GetText;
+
+	PROCEDURE GetLong (IN d, name: ARRAY OF CHAR; OUT x: LONGINT): BOOLEAN;
+		VAR p: ARRAY 1024 OF CHAR; fd, n: INTEGER;
+	BEGIN
+		x := 0; Path(d, name, p); fd := Os.hook.FOpenRead(p);
+		IF fd < 0 THEN RETURN FALSE END;
+		n := Os.hook.FReadAt(fd, 0, S.ADR(x), 8); Os.hook.FClose(fd);
+		RETURN n = 8
+	END GetLong;
+
+	PROCEDURE Field* (IN t, key: ARRAY OF CHAR): INTEGER;
+	(** Пост: число после "key=" в тексте t; -1 — нет такого. *)
+		VAR i, j, v: INTEGER; neg: BOOLEAN;
+	BEGIN
+		i := 0;
+		WHILE t[i] # 0X DO
+			IF (i = 0) OR (t[i - 1] = " ") OR (t[i - 1] = 0AX) THEN
+				j := 0; WHILE (key[j] # 0X) & (t[i + j] = key[j]) DO INC(j) END;
+				IF (key[j] = 0X) & (t[i + j] = "=") THEN
+					i := i + j + 1; neg := t[i] = "-"; IF neg THEN INC(i) END;
+					v := 0; WHILE (t[i] >= "0") & (t[i] <= "9") DO v := v * 10 + ORD(t[i]) - ORD("0"); INC(i) END;
+					IF neg THEN v := -v END;
+					RETURN v
+				END
+			END;
+			INC(i)
+		END;
+		RETURN -1
+	END Field;
+
+	PROCEDURE ConsoleExe* (OUT exe: ARRAY OF CHAR);
+	(** Пост: blackbox-console (на Windows — blackbox-console.exe) рядом с исполняемым файлом процесса. *)
+		VAR self: ARRAY 1024 OF CHAR; i, n: INTEGER; win: BOOLEAN;
+	BEGIN
+		Os.hook.SelfExe(self);
+		n := LEN(self$); i := n;
+		WHILE (i > 0) & (self[i - 1] # "/") & (self[i - 1] # "\") DO DEC(i) END;
+		win := (n > 4) & (self[n - 4] = ".") & (CAP(self[n - 3]) = "E") & (CAP(self[n - 2]) = "X") & (CAP(self[n - 1]) = "E");
+		self[i] := 0X; exe := self + "blackbox-console";
+		IF win THEN exe := exe + ".exe" END
+	END ConsoleExe;
+
+	PROCEDURE Launch* (IN d: ARRAY OF CHAR; i: INTEGER; IN args: ARRAY OF CHAR; OUT pid: INTEGER);
+	(** Узел номер i отдельным процессом: blackbox-console с --DIR=d --IDX=i и аргументами args
+		(по одному в строке), команда ObxAntsNode.Run, вывод — в d/log-N<i>.txt.
+		Пост: pid > 0 — номер процесса (гасит его Os.hook.ProcKill); иначе не запущен. *)
+		VAR exe, log: ARRAY 1024 OF CHAR; a: ARRAY 4096 OF CHAR; name: ARRAY 12 OF CHAR; s: ARRAY 12 OF CHAR;
+			lf: ARRAY 2 OF CHAR;
+	BEGIN
+		lf[0] := 0AX; lf[1] := 0X;
+		NodeName(i, name); Remove(d, "leave-" + name);
+		ConsoleExe(exe); Path(d, "log-" + name + ".txt", log);
+		Strings.IntToString(i, s);
+		a := "--DIR=" + d + lf + "--IDX=" + s;
+		IF args # "" THEN a := a + lf + args END;
+		Os.hook.ProcLaunch(exe, a, "ObxAntsNode.Run" + lf, log, pid)
+	END Launch;
+
+	(* --- параметры ---------------------------------------------------------------------- *)
 
 	PROCEDURE GetPar (IN key: ARRAY OF CHAR; OUT val: ARRAY OF CHAR);
 		VAR res: INTEGER;
 	BEGIN
-		Dialog.GetPar(key, val, res);
-		IF res # 0 THEN val := "" END
+		Dialog.GetPar(key, val, res); IF res # 0 THEN val := "" END
 	END GetPar;
 
-	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
-		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
+	PROCEDURE ParInt* (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
+	(** Пост: параметр командной строки --key=<число>; def — нет или не число. *)
+		VAR s: ARRAY 32 OF CHAR; v, res: INTEGER;
 	BEGIN
-		GetPar(key, s);
-		IF s = "" THEN RETURN def END;
-		Strings.StringToInt(s, x, res);
-		IF res # 0 THEN RETURN def END;
-		RETURN x
-	END GetInt;
+		GetPar(key, s); IF s = "" THEN RETURN def END;
+		Strings.StringToInt(s, v, res); IF res # 0 THEN RETURN def END;
+		RETURN v
+	END ParInt;
 
-	PROCEDURE Setup* (IN runDir, mainHost, remoteHost, certs: ARRAY OF CHAR; basePort: INTEGER);
-	(** Устройство кластера для этого процесса. Пред: runDir # "" — 20;
-		basePort > 0 — 21. Пост: каталог прогона runDir; узлы 0 .. remoteFrom-1
-		и наблюдатель — на mainHost ("" — 127.0.0.1), остальные — на
-		remoteHost ("" — там же); certs # "" — канал TLS с сертификатами
-		из этого каталога. *)
+	PROCEDURE Addr (i: INTEGER; OUT a: ARRAY OF CHAR);
+		VAR d: ARRAY 12 OF CHAR;
 	BEGIN
-		ASSERT(runDir # "", 20); ASSERT(basePort > 0, 21);
-		dir := runDir$;
-		IF mainHost = "" THEN host := "127.0.0.1" ELSE host := mainHost$ END;
-		IF remoteHost = "" THEN remote := host$ ELSE remote := remoteHost$ END;
-		port := basePort;
-		certDir := certs$; secure := certs # ""
-	END Setup;
-
-	PROCEDURE SetupFromPars*;
-	(** Setup по параметрам командной строки DIR, HOST, REMOTE, PORT, TLS и
-		CERTDIR. Пред: DIR задан — 20; при TLS=1 задан CERTDIR — 21. *)
-		VAR d, h, r, c: ARRAY 1024 OF CHAR;
-	BEGIN
-		GetPar("DIR", d); GetPar("HOST", h); GetPar("REMOTE", r); GetPar("CERTDIR", c);
-		ASSERT(d # "", 20);
-		IF GetInt("TLS", 0) = 0 THEN c := "" ELSE ASSERT(c # "", 21) END;
-		Setup(d, h, r, c, GetInt("PORT", 21000))
-	END SetupFromPars;
-
-	(* --- имена, адреса, пропуски ---------------------------------------------- *)
-
-	PROCEDURE NodeName* (kind: CHAR; slot: INTEGER; OUT name: ARRAY OF CHAR);
-	(** Пост: имя узла вида kind ("N", "J", "M", "K") с номером slot. *)
-		VAR d: ARRAY 8 OF CHAR;
-	BEGIN
-		Strings.IntToString(slot, d); name := " " + d; name[0] := kind
-	END NodeName;
-
-	PROCEDURE Addr* (IN name: ARRAY OF CHAR; OUT adr: ARRAY OF CHAR);
-	(** Пост: адрес "машина:порт" узла name; "" — имя не из кластера. *)
-		VAR slot, k, res: INTEGER; d, p: ARRAY 16 OF CHAR;
-	BEGIN
-		adr := "";
-		IF name = "V" THEN
-			Strings.IntToString(port + 90, p); adr := host + ":" + p
-		ELSE
-			CASE name[0] OF
-			| "N": k := 0
-			| "J": k := 1
-			| "M": k := 2
-			| "K": k := 3
-			ELSE RETURN
-			END;
-			Strings.Extract(name, 1, 8, d); Strings.StringToInt(d, slot, res);
-			IF (res # 0) OR (slot < 0) OR (slot >= slots) THEN RETURN END;
-			Strings.IntToString(port + 10 * slot + k, p);
-			IF slot >= remoteFrom THEN adr := remote + ":" + p ELSE adr := host + ":" + p END
-		END
+		Strings.IntToString(port + i, d); a := host + ":" + d
 	END Addr;
 
-	PROCEDURE SecretOf (IN node: ARRAY OF CHAR): LONGINT;
-	(* Секрет узла — функция имени: пропуск узла считается на любой машине
-		и переживает перезапуск процесса. *)
-		VAR i: INTEGER; h: LONGINT;
+	(* --- состав ------------------------------------------------------------------------- *)
+
+	PROCEDURE Beat (v: LONGINT);
+		VAR p: ARRAY 1024 OF CHAR; name: ARRAY 12 OF CHAR; fd: INTEGER; ok: BOOLEAN;
 	BEGIN
-		h := 17; i := 0;
-		WHILE node[i] # 0X DO h := (h * 131 + ORD(node[i])) MOD 1000000007; INC(i) END;
-		RETURN h + 1
-	END SecretOf;
+		NodeName(idx, name); Path(dir, name + ".beat", p);
+		fd := Os.hook.FOpen(p, FALSE);
+		IF fd >= 0 THEN ok := Os.hook.FWriteAt(fd, 0, S.ADR(v), 8); Os.hook.FClose(fd) END
+	END Beat;
 
-	PROCEDURE (r: FakeRef) Post (m: ActorCore.Msg; sender: ActorCore.Ref);
-	END Post;
-
-	PROCEDURE (r: FakeRef) AddWatcher (w: ActorCore.Ref);
-	END AddWatcher;
-
-	PROCEDURE (r: FakeRef) RemoveWatcher (w: ActorCore.Ref);
-	END RemoveWatcher;
-
-	PROCEDURE (r: FakeRef) Stop;
-	END Stop;
-
-	PROCEDURE Cap* (t: Net; IN node: ARRAY OF CHAR; OUT cap: ARRAY OF CHAR);
-	(** Пропуск корневого актора узла node (его имя — имя узла): хозяина
-		N<i>, узла Raft J<i> и M<i>, наблюдателя V. Пред: t — открытый канал
-		этого процесса — 20. Пост: тот же текст, что дал бы ActorNet.Export
-		на самом узле: метка зависит только от секрета и имени. *)
-		VAR n: ActorNet.Node; r: FakeRef;
+	PROCEDURE Members (): INTEGER;
+		VAR j, n: INTEGER;
 	BEGIN
-		ASSERT(t # NIL, 20);
-		IF t.secure THEN n := ActorNet.New(node, t.tls, SecretOf(node))
-		ELSE n := ActorNet.New(node, t.tcp, SecretOf(node))
+		n := 1; FOR j := 0 TO slots - 1 DO IF (j # idx) & member[j] THEN INC(n) END END;
+		RETURN n
+	END Members;
+
+	PROCEDURE Adopter (): INTEGER;
+	(* младший живой номер по взгляду этого узла *)
+		VAR j: INTEGER;
+	BEGIN
+		j := 0; WHILE (j < idx) & ~member[j] DO INC(j) END;
+		RETURN j
+	END Adopter;
+
+	PROCEDURE Rehome (k: VG.Kind; ext: VJ.FileStore; kno: INTEGER): INTEGER;
+	(* ключи слоя погибшего, которыми владеет этот узел, — в свой слой *)
+		VAR pos, len, ver, c, i: INTEGER; key: LONGINT; keys: POINTER TO ARRAY OF LONGINT;
+	BEGIN
+		NEW(keys, 2 * ObxAnts.maxHerds); c := 0; pos := 0;
+		WHILE ext.Next(kno, pos, key) & (c < LEN(keys)) DO keys[c] := key; INC(c) END;
+		FOR i := 0 TO c - 1 DO
+			IF VN.Here(keys[i]) & VG.TakeOut(k, keys[i], snap^, len, ver) & VG.PutIn(k, keys[i], snap^, len, ver) THEN END
 		END;
-		NEW(r); ActorCore.InitRef(r, "", node);
-		ActorNet.Export(n, r, cap)
-	END Cap;
+		RETURN c
+	END Rehome;
 
-	(* --- файлы каталога прогона ------------------------------------------------ *)
-
-	PROCEDURE CopyName (IN s, suf: ARRAY OF CHAR; OUT nm: Files.Name);
-		VAR i, k: INTEGER;
+	PROCEDURE Adopt (j: INTEGER);
+	(* снимки погибшего j — слоем хранилища; Rebalance отдаёт чужие ключи, свои — себе *)
+		VAR name: ARRAY 12 OF CHAR; p: ARRAY 1024 OF CHAR; ext: VJ.FileStore; res, moved, c: INTEGER;
 	BEGIN
-		i := 0;
-		WHILE (i < LEN(nm) - 1) & (i < LEN(s)) & (s[i] # 0X) DO nm[i] := s[i]; INC(i) END;
-		k := 0;
-		WHILE (i < LEN(nm) - 1) & (k < LEN(suf)) & (suf[k] # 0X) DO nm[i] := suf[k]; INC(i); INC(k) END;
-		nm[i] := 0X
-	END CopyName;
+		NodeName(j, name);
+		IF Exists(dir, "adopted-" + name) THEN RETURN END;
+		Path(dir, name + ".snap", p);
+		IF (mutNoAdopt IN mut) OR ~Exists(dir, name + ".snap") THEN PutText(dir, "adopted-" + name, "0"); RETURN END;
+		ext := VJ.OpenStore(p, res);
+		IF res # VJ.ok THEN PutText(dir, "adopted-" + name, "-1"); RETURN END;
+		ASSERT((ext.TypeNo("herd") = st.TypeNo("herd")) & (ext.TypeNo("nest") = st.TypeNo("nest")), 120);
+		lay.ext := ext;
+		moved := VN.Rebalance();
+		c := Rehome(ObxAnts.herdKind, ext, st.TypeNo("herd")) + Rehome(ObxAnts.nestKind, ext, st.TypeNo("nest"));
+		lay.ext := NIL; ext.Close;
+		Strings.IntToString(moved + c, p); PutText(dir, "adopted-" + name, p)
+	END Adopt;
 
-	PROCEDURE PutText* (IN name, text: ARRAY OF CHAR);
-	(** Пост: файл name каталога прогона содержит text. Файл появляется
-		целиком: текст пишется в <имя>.tmp и переименовывается. *)
-		VAR loc: Files.Locator; f: Files.File; w: Files.Writer; i, len, res: INTEGER; nm, tmp: Files.Name;
+	PROCEDURE Survey (now: LONGINT): BOOLEAN;
+	(* состав по файлам сердцебиения; TRUE — изменился *)
+		VAR j: INTEGER; v: LONGINT; name: ARRAY 12 OF CHAR; live, ch, c: BOOLEAN;
 	BEGIN
-		loc := Files.dir.This(dir);
-		IF loc = NIL THEN RETURN END;
-		CopyName(name, "", nm); CopyName(name, ".tmp", tmp);
-		Files.dir.Delete(loc, tmp);
-		f := Files.dir.New(loc, Files.dontAsk);
-		IF f = NIL THEN RETURN END;
-		w := f.NewWriter(NIL);
-		len := LEN(text$);
-		FOR i := 0 TO len - 1 DO w.WriteByte(SHORT(SHORT(ORD(text[i]) MOD 256))) END;
-		f.Register(tmp, "", Files.dontAsk, res);
-		Files.dir.Delete(loc, nm);
-		Files.dir.Rename(loc, tmp, nm, Files.dontAsk)
-	END PutText;
-
-	PROCEDURE Delete* (IN name: ARRAY OF CHAR);
-	(** Пост: файла name в каталоге прогона нет. *)
-		VAR loc: Files.Locator; nm: Files.Name;
-	BEGIN
-		loc := Files.dir.This(dir);
-		IF loc # NIL THEN CopyName(name, "", nm); Files.dir.Delete(loc, nm) END
-	END Delete;
-
-	PROCEDURE ReadPath (IN path: ARRAY OF CHAR; OUT text: ARRAY OF CHAR): BOOLEAN;
-	(* Чтение прямо через ОС (ObxFile): сосед подменяет файл переименованием. *)
-		VAR buf: ARRAY maxText OF BYTE; fd: F.File; n, i: INTEGER;
-	BEGIN
-		text := "";
-		fd := F.OpenRead(path);
-		IF fd = NIL THEN RETURN FALSE END;
-		n := F.Read(fd, buf, LEN(buf) - 1);
-		IF n > LEN(text) - 1 THEN n := LEN(text) - 1 END;
-		IF n > 0 THEN
-			FOR i := 0 TO n - 1 DO text[i] := CHR(buf[i] MOD 256) END;
-			text[n] := 0X
-		END;
-		F.Close(fd);
-		RETURN TRUE
-	END ReadPath;
-
-	PROCEDURE GetText* (IN name: ARRAY OF CHAR; OUT text: ARRAY OF CHAR);
-	(** Пост: text — содержимое файла name каталога прогона; "" — файла нет. *)
-	BEGIN
-		IF ReadPath(dir + "/" + name, text) THEN END
-	END GetText;
-
-	PROCEDURE Exists* (IN name: ARRAY OF CHAR): BOOLEAN;
-	(** Пост: в каталоге прогона есть файл name. *)
-		VAR fd: F.File; path: ARRAY 1100 OF CHAR;
-	BEGIN
-		path := dir + "/" + name;
-		fd := F.OpenRead(path);
-		IF fd = NIL THEN RETURN FALSE END;
-		F.Close(fd);
-		RETURN TRUE
-	END Exists;
-
-	PROCEDURE NextInc (IN node: ARRAY OF CHAR): INTEGER;
-	(* Счётчик запусков процесса узла node: окно повторов соседей помнит
-		номера кадров прежнего процесса (ActorNet.SetIncarnation). *)
-		VAR s: ARRAY 64 OF CHAR; inc, res: INTEGER;
-	BEGIN
-		GetText(node + ".inc", s);
-		Strings.StringToInt(s, inc, res);
-		IF (s = "") OR (res # 0) THEN inc := 0 END;
-		INC(inc);
-		Strings.IntToString(inc, s); PutText(node + ".inc", s);
-		RETURN inc
-	END NextInc;
-
-	(* --- канал ----------------------------------------------------------------- *)
-
-	PROCEDURE HexNibble (c: CHAR): INTEGER;
-	BEGIN
-		IF (c >= "0") & (c <= "9") THEN RETURN ORD(c) - ORD("0")
-		ELSIF (c >= "a") & (c <= "f") THEN RETURN ORD(c) - ORD("a") + 10
-		ELSIF (c >= "A") & (c <= "F") THEN RETURN ORD(c) - ORD("A") + 10
-		ELSE RETURN -1
-		END
-	END HexNibble;
-
-	PROCEDURE LoadRoster (t: ActorNetTls.Net);
-	(* Допущенные узлы — строки "<узел> <hex SHA-256>" файла roster каталога
-		сертификатов: его пишет tools/cluster-certs.sh. *)
-		VAR text: ARRAY maxText OF CHAR; m: ARRAY maxRoster OF ActorNetTls.Member;
-			n, i, j, k, hi, lo: INTEGER; ok: BOOLEAN; name: Name;
-	BEGIN
-		ok := ReadPath(certDir + "/roster", text); ASSERT(ok, 100);
-		n := 0; i := 0;
-		WHILE (text[i] # 0X) & (n < maxRoster) DO
-			j := 0;
-			WHILE (text[i] # 0X) & (text[i] > " ") DO
-				IF j < LEN(name) - 1 THEN name[j] := text[i]; INC(j) END;
-				INC(i)
-			END;
-			name[j] := 0X;
-			WHILE text[i] = " " DO INC(i) END;
-			ok := j > 0; k := 0;
-			WHILE ok & (k < LEN(m[n].fp)) DO
-				hi := HexNibble(text[i]);
-				IF hi >= 0 THEN lo := HexNibble(text[i + 1]) ELSE lo := -1 END;
-				IF lo < 0 THEN ok := FALSE
-				ELSE m[n].fp[k] := SHORT(SHORT(16 * hi + lo)); INC(i, 2); INC(k)
+		ch := FALSE;
+		FOR j := 0 TO slots - 1 DO
+			IF j # idx THEN
+				NodeName(j, name);
+				live := GetLong(dir, name + ".beat", v) & (v > 0) & (now - v < detectMs);
+				IF live & ~member[j] THEN
+					member[j] := TRUE; gone[j] := FALSE; c := VN.SetAlive(name, TRUE); ch := TRUE
+				ELSIF ~live & member[j] THEN
+					member[j] := FALSE; gone[j] := TRUE; c := VN.SetAlive(name, FALSE); ch := TRUE
 				END
-			END;
-			IF ok THEN m[n].name := name$; INC(n) END;
-			WHILE (text[i] # 0X) & (text[i] # 0AX) DO INC(i) END;
-			WHILE (text[i] = 0AX) OR (text[i] = 0DX) DO INC(i) END
+			END
 		END;
-		t.SetMembers(m, n)
-	END LoadRoster;
-
-	PROCEDURE OpenNode* (IN name: ARRAY OF CHAR; OUT t: Net; OUT nd: ActorNet.Node);
-	(** Узел name на своём адресе (Addr). Пред: Setup; адрес свободен — 101;
-		при TLS сертификат <name>.pem и ключ <name>.key читаются — 102.
-		Пост: узел слушает адрес; номер воплощения взят из счётчика запусков
-		в каталоге прогона; t = NIL и nd = NIL — адрес занят или имя не из
-		кластера. *)
-		VAR adr: ARRAY 80 OF CHAR; res, inc: INTEGER;
-	BEGIN
-		t := NIL; nd := NIL;
-		Addr(name, adr);
-		IF adr = "" THEN RETURN END;
-		NEW(t); t.secure := secure;
-		IF secure THEN
-			ActorNetTls.New(adr, t.tls, res);
-			IF res # CommStreams.done THEN t := NIL; RETURN END;
-			t.tls.Configure(certDir + "/ca.pem", certDir + "/" + name + ".pem", certDir + "/" + name + ".key", res);
-			ASSERT(res = 0, 102);
-			nd := ActorNet.New(name, t.tls, SecretOf(name));
-			ActorNetTls.Attach(t.tls, nd);
-			LoadRoster(t.tls)
-		ELSE
-			ActorNetTcp.New(adr, t.tcp, res);
-			IF res # CommStreams.done THEN t := NIL; RETURN END;
-			nd := ActorNet.New(name, t.tcp, SecretOf(name));
-			ActorNetTcp.Attach(t.tcp, nd)
+		IF ch THEN
+			FOR j := 0 TO slots - 1 DO
+				IF gone[j] & (Adopter() = idx) THEN Adopt(j); gone[j] := FALSE END
+			END
 		END;
-		inc := NextInc(name);
-		IF inc > 1 THEN ActorNet.SetIncarnation(nd, inc) END
-	END OpenNode;
+		RETURN ch
+	END Survey;
 
-	PROCEDURE Peer (t: Net; IN name: ARRAY OF CHAR);
-		VAR adr: ARRAY 80 OF CHAR;
+	(* --- пастух -------------------------------------------------------------------------- *)
+
+	PROCEDURE Drive (now: LONGINT; look: BOOLEAN);
+		VAR h: INTEGER; id: VG.Id; v: ObxAnts.HerdView; g: ObxAnts.Go; l: ObxAnts.Look; here: BOOLEAN;
 	BEGIN
-		Addr(name, adr);
-		IF t.secure THEN ActorNetTls.Peer(t.tls, name, adr) ELSE ActorNetTcp.Peer(t.tcp, name, adr) END
-	END Peer;
-
-	PROCEDURE PeerAll* (t: Net; IN self: ARRAY OF CHAR);
-	(** Пост: каналу t известны адреса всех узлов кластера, кроме self. *)
-		VAR i: INTEGER; name: Name;
-	BEGIN
-		FOR i := 0 TO slots - 1 DO
-			NodeName("N", i, name); IF name # self THEN Peer(t, name) END;
-			NodeName("K", i, name); IF name # self THEN Peer(t, name) END
-		END;
-		FOR i := 0 TO voters - 1 DO
-			NodeName("J", i, name); IF name # self THEN Peer(t, name) END;
-			NodeName("M", i, name); IF name # self THEN Peer(t, name) END
-		END;
-		IF self # "V" THEN Peer(t, "V") END
-	END PeerAll;
-
-	PROCEDURE Close* (t: Net);
-	(** Пост: канал закрыт; соседи увидят обрыв. *)
-	BEGIN
-		IF t = NIL THEN RETURN END;
-		IF t.secure THEN ActorNetTls.Close(t.tls) ELSE ActorNetTcp.Close(t.tcp) END
-	END Close;
-
-	(* --- узел ------------------------------------------------------------------ *)
-
-	PROCEDURE OpenStorage (IN node: ARRAY OF CHAR; OUT store: RaftStorage.Storage);
-		VAR st: KvStore.Store; db: KvDb.Db; res: INTEGER;
-	BEGIN
-		KvLin.Open(dir + "/" + node + ".kv", st, res); ASSERT((res = KvStore.ok) & (st # NIL), 111);
-		KvDb.Open(st, db, res); ASSERT(res = KvDb.ok, 112);
-		store := RaftKvStorage.New(db)
-	END OpenStorage;
-
-	PROCEDURE StartRaft (kind: CHAR; idx, tickMs, seed: INTEGER;
-		newSm: PROCEDURE (): RaftSm.StateMachine; OUT t: Net; OUT cfg: RaftNode.Config);
-	(* Узел Raft вида kind с номером idx: хранилище в каталоге прогона,
-		соседи — по пропускам, посчитанным из имён. *)
-		VAR name, peer: Name; nd: ActorNet.Node; store: RaftStorage.Storage; i: INTEGER;
-			cap: ARRAY RaftNode.capLen OF CHAR;
-	BEGIN
-		NodeName(kind, idx, name);
-		OpenNode(name, t, nd); ASSERT(t # NIL, 101); PeerAll(t, name);
-		OpenStorage(name, store);
-		cfg := RaftNode.NewConfig(idx, voters, nd, store, newSm);
-		cfg.electionTicks := 10; cfg.seed := seed + idx * 37; cfg.tickMs := tickMs;
-		ASSERT(RaftNode.Start(cfg) # NIL, 120);
-		FOR i := 0 TO voters - 1 DO
-			IF i # idx THEN NodeName(kind, i, peer); Cap(t, peer, cap); RaftNode.SetPeer(cfg, i, cap) END
+		INC(drives); ignored := 0;
+		FOR h := 0 TO ObxAnts.herds - 1 DO
+			ObxAnts.HerdId(h, id); here := VN.Here(id.key);
+			IF ~here THEN owned[h] := FALSE; known[h] := FALSE
+			ELSE
+				IF ~owned[h] THEN owned[h] := TRUE; known[h] := FALSE; ownSince[h] := now END;
+				IF (now - ownSince[h] >= patienceMs) OR (mutNoPatience IN mut) THEN
+					IF VG.Active(id) & VG.With(id, v) THEN
+						IF known[h] & (v.h.steps < lastSteps[h]) THEN INC(regress) END;
+						known[h] := TRUE; lastSteps[h] := v.h.steps;
+						curSteps[h] := v.h.steps; curN[h] := v.h.n; curBrought[h] := v.h.brought; INC(ignored, v.h.ignored);
+						IF look THEN IF VG.Tell(id, l) THEN END
+						ELSIF ~paused THEN g.round := v.h.steps; IF VG.Tell(id, g) THEN END
+						END
+					ELSIF VG.Tell(id, l) THEN	(* поднять: из снимка или новое стадо *)
+					END
+				END
+			END
 		END
-	END StartRaft;
+	END Drive;
 
-	PROCEDURE Add (VAR s: ARRAY OF CHAR; VAR n: INTEGER; IN x: ARRAY OF CHAR);
+	(* --- файлы состояния ----------------------------------------------------------------- *)
+
+	PROCEDURE Cat (VAR t: ARRAY OF CHAR; VAR n: INTEGER; IN s: ARRAY OF CHAR);
 		VAR i: INTEGER;
 	BEGIN
-		i := 0;
-		WHILE (x[i] # 0X) & (n < LEN(s) - 1) DO s[n] := x[i]; INC(n); INC(i) END;
-		s[n] := 0X
-	END Add;
+		i := 0; WHILE (s[i] # 0X) & (n < LEN(t) - 1) DO t[n] := s[i]; INC(n); INC(i) END;
+		t[n] := 0X
+	END Cat;
 
-	PROCEDURE AddInt (VAR s: ARRAY OF CHAR; VAR n: INTEGER; IN key: ARRAY OF CHAR; x: LONGINT);
-		VAR d: ARRAY 24 OF CHAR;
+	PROCEDURE CatInt (VAR t: ARRAY OF CHAR; VAR n: INTEGER; x: LONGINT; sep: CHAR);
+		VAR d: ARRAY 24 OF CHAR; s: ARRAY 2 OF CHAR;
 	BEGIN
-		Strings.IntToString(x, d); Add(s, n, key); Add(s, n, d)
-	END AddInt;
+		Strings.IntToString(x, d); Cat(t, n, d); s[0] := sep; s[1] := 0X; Cat(t, n, s)
+	END CatInt;
 
-	PROCEDURE WriteStatus (IN name: ARRAY OF CHAR; cl: ActorGrain.Cluster; cfg: RaftGrainMembership.Config;
-		herd: ObxAnts.Shepherd);
-	(* N<i>.ants — стада, которые водит узел: "номер шаги муравьёв принесено
-		пропуски"; N<i>.status — счётчики узла. Сначала стада: читатель
-		берёт счётчики, когда список уже записан. *)
-		VAR s: POINTER TO ARRAY OF CHAR; n, i, owned, ants, steps, gaps, now, members, lists: INTEGER;
-			joined: BOOLEAN;
+	PROCEDURE WriteFiles (now: LONGINT);
+		VAR name: ARRAY 12 OF CHAR; n, h, i, k, x, y, total: INTEGER; id: VG.Id; v: ObxAnts.HerdView; c: BOOLEAN;
 	BEGIN
-		NEW(s, maxText);
-		n := 0; owned := 0; ants := 0; steps := 0; gaps := 0;
-		FOR i := 0 TO herd.n - 1 DO
-			IF herd.Owns(i) & herd.known[i] THEN
-				INC(owned); INC(ants, herd.size[i]); INC(steps, herd.steps[i]); INC(gaps, herd.gaps[i]);
-				AddInt(s, n, "", i); AddInt(s, n, " ", herd.steps[i]);
-				AddInt(s, n, " ", herd.size[i]);
-				AddInt(s, n, " ", herd.brought[i]); AddInt(s, n, " ", herd.gaps[i]);
-				Add(s, n, 0AX)
+		NodeName(idx, name);
+		n := 0;
+		FOR h := 0 TO ObxAnts.herds - 1 DO
+			IF owned[h] & known[h] THEN
+				CatInt(text, n, h, " "); CatInt(text, n, curSteps[h], " "); CatInt(text, n, curN[h], " ");
+				CatInt(text, n, curBrought[h], 0AX)
 			END
 		END;
-		PutText(name + ".ants", s);
-		RaftGrainMembership.Status(cfg, joined, now, members, lists);
-		n := 0; s[0] := 0X;
-		AddInt(s, n, "alive=", ActorGrain.AliveCount(cl));
-		AddInt(s, n, " members=", members);
-		AddInt(s, n, " lists=", lists);
-		IF joined THEN Add(s, n, " joined=1") ELSE Add(s, n, " joined=0") END;
-		AddInt(s, n, " owned=", owned);
-		AddInt(s, n, " ants=", ants);
-		AddInt(s, n, " steps=", steps);
-		AddInt(s, n, " gaps=", gaps);
-		AddInt(s, n, " regress=", herd.regress);
-		AddInt(s, n, " total=", herd.total);
-		AddInt(s, n, " drives=", herd.drives);
-		AddInt(s, n, " active=", cl.active);
-		AddInt(s, n, " activations=", cl.activations);
-		AddInt(s, n, " migrations=", cl.migrations);
-		PutText(name + ".status", s)
-	END WriteStatus;
-
-	PROCEDURE Run*;
-	(** Процесс-узел: параметры — в описании модуля. Работает, пока в
-		каталоге прогона нет файла stop или своего leave-N<IDX> и не дольше
-		LIFE секунд (3600). *)
-		VAR nT, kT, jT, mT: Net; nNd, kNd: ActorNet.Node; jCfg, mCfg: RaftNode.Config;
-			jcaps, mcaps: RaftNode.Caps; journal: RaftJournal.Client; mem: RaftMembership.Client;
-			cl: ActorGrain.Cluster; cfg: RaftGrainMembership.Config;
-			herd: ObxAnts.Shepherd; herdRef: ActorCore.Ref;
-			nName, kName, name: Name; cap, own: ARRAY ActorGrain.capLen OF CHAR;
-			key: ARRAY 2 OF BYTE; s, gui: ARRAY 64 OF CHAR; watch: BOOLEAN; guiAt: LONGINT;
-			idx, ants, herds, stepMs, tickMs, raftTick, lease, every, inc, res, i, ticks: INTEGER;
-			now, members, lists: INTEGER; joined, stop, leaving, paused: BOOLEAN;
-			t0, lifeMs, lastTick, lastStep, leaveAt: LONGINT;
-	BEGIN
-		SetupFromPars;
-		idx := GetInt("IDX", 0); ASSERT((idx >= 0) & (idx < slots), 22);
-		ants := GetInt("ANTS", 60); ASSERT(ants > 0, 23);
-		herds := GetInt("HERDS", MIN(ants, 100));
-		ASSERT((herds > 0) & (herds <= ObxAnts.maxHerds) & (herds <= ants), 24);
-		ObxAnts.Configure(ants, herds);
-		stepMs := GetInt("STEP", 300); tickMs := GetInt("TICK", 20);
-		lifeMs := LONG(GetInt("LIFE", 3600)) * 1000;
-		t0 := Services.Ticks();
-		ActorRun.Start(4);
-		NodeName("N", idx, nName); NodeName("K", idx, kName);
-		OpenNode(nName, nT, nNd); ASSERT(nT # NIL, 101); PeerAll(nT, nName);
-		(* Клиенты журнала и службы — на своём узле вне обоих кластеров Raft:
-		   запрос лидеру, оказавшемуся своим же узлом, иначе не ушёл бы. *)
-		OpenNode(kName, kT, kNd); ASSERT(kT # NIL, 101); PeerAll(kT, kName);
-		IF idx < voters THEN
-			raftTick := tickMs; IF secure THEN raftTick := 2 * tickMs END;	(* TLS: сердцебиения реже *)
-			StartRaft("J", idx, raftTick, 9000, RaftJournal.NewMachine, jT, jCfg);
-			StartRaft("M", idx, raftTick, 11000, RaftMembership.NewMachine, mT, mCfg)
-		END;
-		FOR i := 0 TO voters - 1 DO
-			NodeName("J", i, name); Cap(kT, name, jcaps[i]);
-			NodeName("M", i, name); Cap(kT, name, mcaps[i])
-		END;
-		GetText(nName + ".inc", s); Strings.StringToInt(s, inc, res);
-		IF (res # 0) OR (inc < 1) THEN inc := 1 END;
-		journal := RaftJournal.New(kNd, jcaps, voters, (idx + 1) * 100000 + inc);
-		mem := RaftMembership.New(kNd, mcaps, voters, (idx + 10) * 100000 + inc);
-		cl := ActorGrain.New(nNd, journal); ObxAnts.Register(cl);
-		ActorGrain.HostCap(cl, own); Cap(nT, nName, cap);
-		ASSERT(own = cap, 121);	(* пропуск по имени — тот же, что выдаёт сам узел *)
-		key[0] := SHORT(SHORT(idx + 1)); key[1] := 3;
-		IF secure THEN lease := 10000; every := 25 ELSE lease := 3000; every := 10 END;
-		lease := GetInt("LEASE", lease);
-		cfg := RaftGrainMembership.NewConfig(idx, cl, mem, key, 2, lease, every, every, 0);
-		RaftGrainMembership.time := Now();
-		ASSERT(RaftGrainMembership.Start(cfg) # NIL, 123);
-		herdRef := ObxAnts.SpawnShepherd(cl, idx, herd);
-		(* Новый владелец ждёт два периода чтения состава: за это время прежний
-		   узнаёт о вступлении и отдаёт воплощение, и две копии стада не
-		   спорят за запись шага. *)
-		herd.patience := 2 * every * tickMs DIV stepMs + 1;
-		IF GetInt("VIEW", 1) # 0 THEN
-			Cap(nT, "V", cap); ObxAnts.SetSink(ActorNet.Import(nNd, cap))
-		END;
-		PutText(nName + ".ready", "1");
-		watch := GetInt("WATCH", 0) # 0; gui := ""; guiAt := Services.Ticks();
-		stop := FALSE; leaving := FALSE; paused := FALSE; ticks := 0;
-		lastTick := 0; lastStep := 0; leaveAt := 0;
-		WHILE ~stop & (Services.Ticks() - t0 < lifeMs) DO
-			Services.actionHook.Step; AsyncIO.Poll(2);
-			IF Services.Ticks() - lastTick >= tickMs THEN
-				lastTick := Services.Ticks(); INC(ticks);
-				RaftGrainMembership.time := Now();	(* время аренды: одно на все машины *)
-				RaftGrainMembership.Tick(cfg);
-				ActorGrain.Tick(cl);	(* воплощения, поднятые не у владельца, уходят *)
-				IF ticks MOD 10 = 0 THEN
-					stop := Exists("stop");
-					paused := Exists("pause");
-					IF watch THEN	(* окно пишет в файл gui раз в секунду; замолчало — узлу незачем жить *)
-						GetText("gui", s);
-						IF s # gui THEN gui := s$; guiAt := Services.Ticks()
-						ELSIF Services.Ticks() - guiAt > 10000 THEN stop := TRUE
-						END
+		PutText(dir, name + ".ants", text^);
+		IF view THEN
+			n := 0;
+			FOR h := 0 TO ObxAnts.herds - 1 DO
+				ObxAnts.HerdId(h, id);
+				IF owned[h] & known[h] & VG.Active(id) & VG.With(id, v) THEN
+					k := MIN(v.h.n, ObxAnts.PerHerd());
+					CatInt(text, n, h, " "); CatInt(text, n, v.h.steps, " "); CatInt(text, n, k, " ");
+					FOR i := 0 TO k - 1 DO
+						v.h.Ant(i, x, y, c); CatInt(text, n, x, " "); CatInt(text, n, y, " ");
+						IF c THEN Cat(text, n, "1 ") ELSE Cat(text, n, "0 ") END
 					END;
-					IF ~leaving & Exists("leave-" + nName) THEN
-						leaving := TRUE; leaveAt := Services.Ticks(); RaftGrainMembership.Leave(cfg)
-					END;
-					WriteStatus(nName, cl, cfg, herd)
+					Cat(text, n, 0AX)
 				END
 			END;
-			IF leaving THEN
-				(* вышедший узел стад не водит: соседи забирают их по списку состава *)
-				IF Services.Ticks() - leaveAt >= 1500 THEN stop := TRUE END
-			ELSIF Services.Ticks() - lastStep >= stepMs THEN
-				lastStep := Services.Ticks();
-				RaftGrainMembership.Status(cfg, joined, now, members, lists);
-				(* До второго списка состава узел видит только себя и повёл бы все стада. *)
-				IF joined & (lists >= 2) THEN ObxAnts.Walk(herdRef, ~paused) END
-			END
+			PutText(dir, name + ".dots", text^)
 		END;
-		journal.Close; RaftMembership.Close(mem);
-		ActorRun.Shutdown;
-		Close(nT); Close(kT); Close(jT); Close(mT)
+		total := ObxAnts.Total(); IF total < 0 THEN total := 0 END;
+		n := 0;
+		Cat(text, n, "idx="); CatInt(text, n, idx, " ");
+		Cat(text, n, "alive="); CatInt(text, n, Members(), " ");
+		Cat(text, n, "joined=");
+		IF now - startMs >= patienceMs THEN Cat(text, n, "1 ") ELSE Cat(text, n, "0 ") END;
+		Cat(text, n, "migrations="); CatInt(text, n, VN.movedOut, " ");
+		Cat(text, n, "total="); CatInt(text, n, total, " ");
+		Cat(text, n, "regress="); CatInt(text, n, regress, " ");
+		Cat(text, n, "ignored="); CatInt(text, n, ignored, " ");
+		Cat(text, n, "drives="); CatInt(text, n, drives, 0AX);
+		PutText(dir, name + ".status", text^)
+	END WriteFiles;
+
+	(* --- главный цикл -------------------------------------------------------------------- *)
+
+	PROCEDURE Pass;
+		VAR k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		k := VT.Poll(w, tickMs);
+		k := ActorV.Run(-1);
+		ok := VG.Flush();	(* снимки — до писем на провод *)
+		k := VN.Flush()
+	END Pass;
+
+	PROCEDURE Leave;
+	(* сохранить стада и гнездо, объявить выход *)
+		VAR i, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		FOR i := 1 TO 5 DO Pass END;
+		k := VG.SaveAll(ObxAnts.herdKind); k := VG.SaveAll(ObxAnts.nestKind);
+		ok := VG.Flush(); ok := lay.Sync();
+		Beat(-1)
+	END Leave;
+
+	PROCEDURE Run*;
+	(** Узел кластера; параметры — в описании модуля. Возвращает управление по файлам stop и
+		leave-N<IDX>, по LIFE и WATCH. *)
+		VAR name, peer: ARRAY 12 OF CHAR; adr: ARRAY 64 OF CHAR; p: ARRAY 1024 OF CHAR; gui, guiWas: ARRAY 32 OF CHAR;
+			res, j, ants, herds: INTEGER; now, lastBeat, lastWrite, lastDrive, lastLook, lastReb, lastCp, guiAt: LONGINT;
+			ch, ok: BOOLEAN; go: ObxAnts.Go; look: ObxAnts.Look; food: ObxAnts.Food;
+	BEGIN
+		GetPar("DIR", dir); ASSERT(dir # "", 20);
+		idx := ParInt("IDX", 0); ASSERT((idx >= 0) & (idx < slots), 21);
+		ants := ParInt("ANTS", 60); herds := ParInt("HERDS", MIN(ants, 100));
+		stepMs := ParInt("STEP", 300); tickMs := ParInt("TICK", 20);
+		GetPar("HOST", host); IF host = "" THEN host := "127.0.0.1" END;
+		port := ParInt("PORT", 21000);
+		detectMs := ParInt("DETECT", 1500); patienceMs := ParInt("PATIENCE", 1000);
+		view := ParInt("VIEW", 1) # 0; watch := ParInt("WATCH", 0) # 0; life := ParInt("LIFE", 0);
+		mut := BITS(ParInt("MUT", 0));
+		ObxAnts.mutations := mut * {0 .. 7};
+		ObxAnts.Configure(ants, herds);
+		NEW(text, maxText); NEW(sbuf, maxText); NEW(snap, 65536);
+		Os.hook.MakeDir(dir);
+		NodeName(idx, name);
+		Path(dir, name + ".snap", p); Os.hook.FRemove(p);	(* номер узла начинает с пустого хранилища *)
+		Remove(dir, "adopted-" + name);
+		st := VJ.OpenStore(p, res); ASSERT(res = VJ.ok, 100);
+		Path(dir, name + ".log", p); Os.hook.FRemove(p);
+		log := VJ.OpenLog(p, res); ASSERT(res = VJ.ok, 105); VG.SetLog(log);	(* снимок на каждое письмо — только у журнального вида *)
+		NEW(lay); lay.own := st;
+		ObxAnts.Register(lay, lay);
+		VG.SetSnapEvery(ObxAnts.herdKind, 1); VG.SetSnapEvery(ObxAnts.nestKind, 1);
+		VN.Declare(go, res); ASSERT(res = ActorV.ok, 101);
+		VN.Declare(look, res); ASSERT(res = ActorV.ok, 102);
+		VN.Declare(food, res); ASSERT(res = ActorV.ok, 103);
+		Addr(idx, adr); VT.New(adr, w, res); ASSERT(res = 0, 104);
+		FOR j := 0 TO slots - 1 DO
+			member[j] := FALSE; gone[j] := FALSE;
+			IF j # idx THEN NodeName(j, peer); Addr(j, adr); VT.Peer(w, peer, adr) END
+		END;
+		VN.Join(name, w);
+		FOR j := 0 TO ObxAnts.maxHerds - 1 DO owned[j] := FALSE; known[j] := FALSE; lastSteps[j] := 0 END;
+		regress := 0; drives := 0; ignored := 0; paused := FALSE;
+		startMs := Os.hook.NowMs(); now := startMs;
+		Beat(now); lastBeat := now; lastWrite := 0; lastDrive := 0; lastLook := now; lastReb := now; lastCp := now;
+		ok := GetText(dir, "gui", guiWas); guiAt := now;
+		LOOP
+			Pass;
+			now := Os.hook.NowMs();
+			IF now - lastBeat >= beatMs THEN
+				Beat(now); lastBeat := now;
+				ch := Survey(now);
+				IF ch OR (now - lastReb >= rebalanceMs) THEN j := VN.Rebalance(); lastReb := now END;
+				IF Exists(dir, "stop") THEN EXIT END;
+				IF Exists(dir, "leave-" + name) THEN Leave; EXIT END;
+				paused := Exists(dir, "pause");
+				IF (life > 0) & (now - startMs > LONG(life) * 1000) THEN EXIT END;
+				IF watch THEN
+					ok := GetText(dir, "gui", gui);
+					IF gui # guiWas THEN guiWas := gui; guiAt := now ELSIF now - guiAt > watchMs THEN EXIT END
+				END
+			END;
+			IF now - lastDrive >= stepMs THEN
+				lastDrive := now;
+				Drive(now, paused & (now - lastLook >= lookMs));
+				IF paused & (now - lastLook >= lookMs) THEN lastLook := now END
+			END;
+			IF now - lastWrite >= writeMs THEN lastWrite := now; WriteFiles(now) END;
+			IF now - lastCp >= checkpointMs THEN lastCp := now; ok := VG.Checkpoint() END	(* журнал узла короткий *)
+		END;
+		VT.Shutdown(w); VN.Leave;
+		log.Close; st.Close
 	END Run;
 
 END ObxAntsNode.
