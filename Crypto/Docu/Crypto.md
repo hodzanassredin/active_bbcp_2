@@ -306,7 +306,7 @@ fallback `CryptoArch.MontCorePas`), as are modular add/subtract (`CryptoMontAsm.
   to that name (virtual hosts, up to 16, ASCII case-insensitive). Checked against openssl `s_client`
   and curl by `tools/test-crypto-tls-web.sh`.
 - Not done: a non-blocking TLS mode other than the task transport (`CryptoAosCommStreams.onWait` makes
-  the reading task sleep on the descriptor, as `ActorNetTls` does); an HTTPS listener inside
+  the reading task sleep on the descriptor); an HTTPS listener inside
   `WebServer` and `wss://` in `WebWsClient` need a TLS stream adapter over the automaton connection.
 
 ## Build

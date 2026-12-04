@@ -1,6 +1,5 @@
 MODULE RaftVLog;
-(** Журнал пачек ActorVGrain на Raft (ADR 0096; опытное, интерфейс — на согласование владельцу после переноса старых
-	сценариев). Замена RaftJournal для ActorVJournal: журнальный вид ActorVGrain пишет пачки в RaftVLog.Log
+(** Журнал пачек ActorVGrain на Raft (ADR 0096). Журнальный вид ActorVGrain пишет пачки в RaftVLog.Log
 	(ActorVGrain.SetLog), запись стойкая, когда большинство узлов службы зафиксировало её.
 
 	Автомат (Machine) на узлах RaftVNode держит записи журнала: основание base (срезано по него) и записи base+1 ..

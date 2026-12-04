@@ -1,9 +1,10 @@
 # 0096. Raft на ядре ActorV: провод TCP, клиент службы из другого процесса, журнал пачек, сетевой сценарий
 
-Статус: принято (решения исполнителя по поручению владельца от 04.12.2026; ветка `raft2`). Продолжает ADR 0091, этап 3.
-Интерфейс новых модулей (`RaftVNodeTcp`, `RaftVLog`, поля `RaftVMembers.Participant`) утверждает владелец после
-переноса старых сценариев; до утверждения модули — опытные, старая обвязка (`RaftNode`, `RaftMembership`,
-`RaftJournal`, `RaftGrainMembership`, `Raft_dev*` на них, `tools/test-cluster.sh`) не удаляется.
+Статус: принято (решения исполнителя по поручению владельца от 04.12.2026; ветка `raft2`); интерфейс `RaftVNodeTcp`,
+`RaftVLog`, `RaftVMembers.Participant` утверждён владельцем; старая обвязка (`RaftNode`, `RaftMembership`, `RaftJournal`,
+`RaftGrainMembership`, их тесты, `tools/test-cluster.sh`) удалена 04.12.2026 (этап 5 ADR 0091). Непереносимое —
+`ActorPersist`-сценарии, прогоны `ActorSim` «функция зерна», мосты `ActorGrain` — удалено вместе со старым поколением.
+Продолжает ADR 0091, этап 3.
 
 ## Задача
 

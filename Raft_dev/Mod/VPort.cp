@@ -1,10 +1,9 @@
 MODULE Raft_devVPort;
-(** Сценарии старых тестов обвязки Raft (Raft_devNode, Raft_devMembership), перенесённые на узел RaftVNode и автомат
-	RaftVMembers (ADR 0096). Провод — в памяти с разрывами, часы — владельца.
-	- Raft_devNode: пять узлов; прогоны по зёрнам со сбоями (разрыв, падение и подъём из хранилища): подтверждённая
+(** Узлы RaftVNode и автомат RaftVMembers в памяти (ADR 0096). Провод — в памяти с разрывами, часы — владельца.
+	- Узлы: пять узлов; прогоны по зёрнам со сбоями (разрыв, падение и подъём из хранилища): подтверждённая
 		команда применена ровно один раз на каждой копии, копии сходятся; порча mutSendFirst при той же нагрузке не
-		ломает безопасность в памяти (как TestSendFirstSafeAtSameRate).
-	- Raft_devMembership: впятеро больше maxMembers вступлений и выходов (TestChurn), уборка не раньше grace
+		ломает безопасность в памяти.
+	- Состав: впятеро больше maxMembers вступлений и выходов (TestChurn), уборка не раньше grace
 		(TestPurge), испорченные команды (TestCorrupt), вывод узла из состава (TestAddRemoveServer). *)
 
 	IMPORT ActorV, Core := RaftCore, RaftSm, RaftStorage, VN := RaftVNode, VM := RaftVMembers, UnitAssert;
@@ -180,7 +179,7 @@ MODULE Raft_devVPort;
 		RETURN n
 	END Traps;
 
-	(* --- Raft_devNode ------------------------------------------------------------ *)
+	(* --- узлы ------------------------------------------------------------------ *)
 
 	PROCEDURE TestFiveNodes*;
 		VAR i: INTEGER;
@@ -289,7 +288,7 @@ MODULE Raft_devVPort;
 		UnitAssert.True(applied > 0, "лидер применяет")
 	END TestRemoveServer;
 
-	(* --- Raft_devMembership ------------------------------------------------------- *)
+	(* --- состав --------------------------------------------------------------- *)
 
 	PROCEDURE Cmd (m: RaftSm.StateMachine; IN b: ARRAY OF BYTE; len: INTEGER): INTEGER;
 		VAR r: RaftSm.Bytes;

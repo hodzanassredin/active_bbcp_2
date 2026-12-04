@@ -40,7 +40,7 @@ MODULE Actor_devZeroProbe;
 			rd, wr, used: INTEGER
 		END;
 
-		(* то же письмо объектом кучи: нынешний путь ActorCore *)
+		(* то же письмо объектом кучи: для сравнения *)
 		PMsg = POINTER TO ABSTRACT RECORD END;
 		PPing = POINTER TO RECORD (PMsg) n: INTEGER; x: LONGINT END;
 

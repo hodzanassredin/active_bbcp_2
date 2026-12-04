@@ -43,7 +43,7 @@ MODULE System_devInt64;
 
 	PROCEDURE TestVectors*;
 	BEGIN
-		(* Шаг LCG Кнута из ActorNetMem/RaftCore: x * a + c по модулю 2^64. *)
+		(* Шаг LCG Кнута из RaftCore: x * a + c по модулю 2^64. *)
 		UnitAssert.EqualInt(Make(5851F42DH, 4C957F2DH), Int64.Mul(1, 6364136223846793005), "a*1");
 		UnitAssert.EqualInt(Make(6C576FACH, 43FD007CH) - 1442695040888963407,
 			Int64.Mul(-1, -6364136223846793005), "-1*-a");
