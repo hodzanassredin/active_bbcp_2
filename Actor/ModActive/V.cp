@@ -336,6 +336,7 @@ MODULE ActorV;
 		mutations*: SET;	(** порчи для тестов *)
 		mutations2*: SET;	(** порчи для тестов с номерами 32 и выше (mut2...) *)
 		testDelayUs*: INTEGER;	(** тест: пауза отправителя между проверкой поколения и записью письма (расширяет окно гонки); 0 — нет *)
+		testRequeueUs*: INTEGER;	(** тест: пауза Requeue после выхода из hold (расширяет окно, в котором другая нить останавливает актор); 0 — нет *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
 		slabs-: INTEGER;	(** участков по 1 МБ взято *)
 
@@ -3062,6 +3063,7 @@ MODULE ActorV;
 		END;
 		w.curKid := 0; w.curBlk := 0;
 		x := Xadd(S.ADR(c.hold), -1);
+		IF testRequeueUs > 0 THEN Os.hook.SleepUs(testRequeueUs) END;
 		IF mutParFreeGen IN mutations THEN
 			IF (x MOD freedBit = 1) & ~ODD(c.gen) THEN PushFree(k, i) END
 		ELSIF x = freedBit + 1 THEN PushFree(k, i)
