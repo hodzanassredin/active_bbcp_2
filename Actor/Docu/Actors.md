@@ -2828,6 +2828,14 @@ waiting and timers, and the hot path creates no heap object.
   id)`, cancelled by `Cancel(id)`.
 - The *executor* is `Run(max)` (at most `quantum` letters to one actor in a row) or a `Services`
   action after `Attach`.
+- The *main-thread batch* (worker-thread mode `StartWorkers`, ADR 0079 and 0094). Between `BeginBatch`
+  and `EndBatch` letters from the main thread go into mailboxes at once, while the actors they make ready
+  wait in the batch and enter the worker queues in one pass. Therefore cell cache lines do not move
+  between cores on every letter. The batch is published by the outermost `EndBatch`, by `Flush`, by a
+  full batch (4096 actors) and by a wait of the main thread: `Quiesce`, `Drain`, `Claim` of a busy actor,
+  `Yield`, a busy lock. Before publication `Tell` has already returned `TRUE` and the letter is in flight
+  (`InFlight`) but not processed; `Batched` is the number of actors in the batch. Outside worker mode
+  and off the main thread the calls do nothing.
 
 ```
 MODULE ObxActor13;

@@ -146,6 +146,8 @@ Async_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent||active
 Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5||active
 # Счёт и координатор ObxCluster: границы Fits, снимок 128 номеров, повтор операции.
 Obx_devCluster||180|ObxCluster ActorCore||active
+# Муравьи ObxAnts на ActorVGrain (ADR 0095): шаг муравья, стада, Go с чужим счётчиком не шагает, гнездо считает повтор один раз, выгрузка и переезд снимка не меняют путь (Replay); порчи mutNoFence, mutNestAdds, mutNoFood. Кластер в процессах — tools/test-ants.sh.
+Obx_devAnts|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp ActorJournal ActorVJournal ObxAnts ObxAntsNode||active
 # Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; выгрузка клеток в MemStore (в покое и посреди счёта) не меняет итог; порчи LIFE_MUT.
 Obx_devLife|proc|300|ActorV ActorVGrain ObxLife||active
 # Клетки ObxLife в FileStore: выгрузка и подъём каждые 3 шага, хеш равен золотому (без выгрузки).

@@ -1,7 +1,7 @@
 MODULE Actor_devStressNode;
 (** Стресс-тест акторов в нескольких процессах: узел — процесс blackbox-console.
 
-	Устройство узлов, адреса и пропуски — как у примера ObxAntsNode: порт
+	Устройство узлов, адреса и пропуски — как у Actor_devStressNet (прежний ObxAntsNode): порт
 	узла считается из номера, пропуск — из имени, поэтому процессам нужны
 	только параметры запуска. Каталог прогона (--DIR) держит файлы, которыми
 	сценарий tools/stress-actors.sh управляет узлами и читает их состояние.
@@ -34,7 +34,7 @@ MODULE Actor_devStressNode;
 	IMPORT Kernel, Services, Tasks, Console, Strings, Dialog, Stores, CommStreams, AsyncIO,
 		ActorCore, ActorRun, ActorNet, ActorPersist, ActorGrain,
 		KvLin, KvStore, KvDb, RaftSm, RaftStorage, RaftKvStorage, RaftNode, RaftJournal,
-		RaftMembership, RaftGrainMembership, Node := ObxAntsNode, Stress := Actor_devStress;
+		RaftMembership, RaftGrainMembership, Node := Actor_devStressNet, Stress := Actor_devStress;
 
 	CONST
 		idle = 0; sweep = 1; quiet = 2; write = 3;

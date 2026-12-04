@@ -89,7 +89,7 @@ if [ "$INNER" = 0 ]; then
 	pass=0
 	while [ "$pass" -lt 3 ]; do
 		pass=$((pass + 1))
-		if "$BB/tools/go64.sh" UnitAssert Actor_devStress Actor_devGrain ObxAnts ObxAntsNode Actor_devStressNode \
+		if "$BB/tools/go64.sh" UnitAssert Actor_devStress Actor_devGrain Actor_devStressNet Actor_devStressNode \
 				>"$WORK/compile.log" 2>&1; then break; fi
 		if [ "$pass" -eq 3 ]; then
 			echo "stress-actors: компиляция не удалась:" >&2; tail -40 "$WORK/compile.log" >&2; exit 1
