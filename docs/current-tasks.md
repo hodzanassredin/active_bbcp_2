@@ -677,7 +677,20 @@
 
 - `CryptoSLHDSA` (Crypto/Mod/SLHDSA.cp): все 12 наборов FIPS 205, чистая подпись, HashSLH-DSA, внутренний интерфейс; векторы ACVP (KeyGen на 12 наборов, подпись на 12, HashSLH-DSA, внутренняя, additionalRandomness, негодные) — `Crypto_devSLHDSA`, данные `Crypto_devSLHDSAData` (make-slhdsa.py); ct-scan по `Prf`, `Chain`, `WotsPkGen`, `WotsSign`, `ForsSign`.
 - `CryptoLMS` (Crypto/Mod/LMS.cp): проверка LMS и HSS на SHA-256/n=32 по тестовым примерам RFC 8554 — `Crypto_devLMS` (make-lms.py).
-- Не сделано: подпись LMS (состояние вне процесса), XMSS (нет векторов; эталон не собран), наборы SP 800-208 с n = 24 и SHAKE, профили X.509 и TLS для SLH-DSA.
+- Не сделано: наборы SP 800-208 с n = 24 и SHAKE, профили X.509 и TLS для SLH-DSA.
+
+## Постквантовый блок: подпись с состоянием — LMS/HSS и XMSS/XMSS^MT (04.12.2026, ветка xmss, ADR 0102)
+
+- `CryptoSigState` (Crypto/Mod/SigState.cp): хранилище счётчика листьев — `MemStore`, `FileStore` (временное имя и
+  переименование), блоб запечатан SHA-256 и видом ключа; потерянное, испорченное и чужое состояние — отказ подписывать.
+- `CryptoLMS`: подпись LMS и HSS. Ключи нижних уровней и C выводятся из родителя по Приложению A RFC 8554; подпись
+  примера 2 RFC 8554 воспроизводится байт в байт. Счётчик сохраняется до вычисления подписи; сбой после записи лист не
+  возвращает. Тесты `Crypto_devLMS` — 10 (включая границу дерева, исчерпание, сбой записи, перезапуск).
+- `CryptoXMSS` (Crypto/Mod/XMSS.cp): проверка и подпись XMSS h = 10/16/20 и XMSS^MT 20/2 … 60/12 (SHA2-256, w = 16).
+  Набор задаётся явно, OID в ключе сверяется (реестры XMSS и XMSS^MT пересекаются). Векторы — Botan `xmss_sig.vec`,
+  сертификаты RFC 9802, подписи независимой реализации `xmssref.py` (индексы до 2^59). Тесты `Crypto_devXMSS` — 12.
+- Инвентарь `Crypto/Docu/Algorithms.md` поправлен: SLH-DSA в CNSA 2.0 не входит; HSS и XMSS^MT в NSS не разрешены.
+- Не сделано: наборы SP 800-208 SHA-256/192 и SHAKE; fsync в `FileStore` (в этой среде непереносим).
 ## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
 
 - 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.

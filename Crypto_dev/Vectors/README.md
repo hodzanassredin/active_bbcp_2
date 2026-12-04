@@ -25,6 +25,11 @@ Component Pascal. Те же значения зашиты в модулях `Cry
 | `x509/modern/` | сертификаты ECDSA P-256/P-384, RSA-PSS, Ed25519 и смешанная цепочка; `make-modern.py` и `make-modern-data.py` пересоздают `Crypto_devX509ModernData`; ключи удалены | CC0 / public domain |
 | `x509/` | сертификаты сгенерированы для этого репозитория (CA, лист, просроченный); ключи удалены | CC0 / public domain |
 | `x509/chains/` | цепочки для проверки пути: промежуточные CA, `CA:FALSE`-издатель, `pathLen`, `keyUsage`, критичное расширение, цикл; `generate-chains.sh` пересоздаёт их, `make-data.py` собирает `Crypto_devX509Data` | CC0 / public domain |
+| `lms-rfc8554.txt` | RFC 8554, приложение F: тестовые примеры 1 и 2 (открытые ключи, сообщения, подписи, закрытый ключ примера 2); `make-lms.py` пересоздаёт `Crypto_devLMSData` | IETF Trust |
+| `lmsref.py` | независимая реализация LMS/HSS на Python (сверена с примером 2 RFC 8554); `make-lms.py` | CC0 / public domain |
+| `xmss-botan.vec` | Botan `src/tests/data/pubkey/xmss_sig.vec` — векторы, сгенерированные эталонной реализацией авторов XMSS; `make-xmss.py` пересоздаёт `Crypto_devXMSSData` | BSD-2-Clause (Botan) |
+| `xmss-rfc9802-cert1.der`, `xmss-rfc9802-cert2.der` | RFC 9802, приложения B и C: сертификаты XMSS_SHA2_10_256 и XMSSMT_SHA2_20/2_256 | IETF Trust |
+| `xmssref.py` | независимая реализация XMSS/XMSS^MT на Python (сверена с векторами Botan и сертификатами RFC 9802); `make-xmss.py` | CC0 / public domain |
 
 `tls13-rfc8448.txt` сверяет `Crypto_devTLS13` (ключевое расписание и `Finished`), а не
 `check.py`: значения RFC 8448 проверяются побайтно в модульном тесте.
