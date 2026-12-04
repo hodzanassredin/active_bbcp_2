@@ -2118,6 +2118,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.requireClientCert := require
 	END RequireClientCertificate;
 
+	PROCEDURE (SELF: Context) AllowOutdated* (on : BOOLEAN), NEW;
+	(** Не проверять сроки (notBefore, notAfter) сертификатов второй стороны: для узлов без часов и для порчи в тестах.
+		По умолчанию срок проверяется при рукопожатии (CryptoX509.VerifyChain). *)
+	BEGIN
+		IF on THEN INCL(SELF.verifyFlags, X509.AllowOutdated) ELSE EXCL(SELF.verifyFlags, X509.AllowOutdated) END
+	END AllowOutdated;
+
 	PROCEDURE (SELF: Context) VerifyPeer* (leaf, chain : X509.Certificate; IN host : ARRAY OF SHORTCHAR; VAR err : AO.SIGNED32): BOOLEAN, NEW;
 	BEGIN
 		RETURN X509.VerifyChain(leaf, chain, SELF.trustedRoots, host, SELF.verifyFlags, err)
