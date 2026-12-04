@@ -15,7 +15,7 @@ MODULE Obx_devAntsGui;
 	node-added-moving.xwd; --HOLD=<мс> — выдержка перед снимком. Мышь не
 	эмулируется. *)
 
-	IMPORT Kernel, Services, Dialog, Console, Strings, AsyncComputon, ObxAntsView;
+	IMPORT Kernel, Os, Services, Dialog, Console, Strings, ObxAntsView;
 
 	CONST
 		stepLimit = 60000;	(* мс на один шаг сценария *)
@@ -67,7 +67,7 @@ MODULE Obx_devAntsGui;
 	BEGIN
 		IF shots = "" THEN RETURN END;
 		lf[0] := 0AX; lf[1] := 0X;
-		AsyncComputon.Launch("/usr/bin/xwd", "-root" + lf + "-silent" + lf + "-out" + lf + shots + "/" + name + ".xwd",
+		Os.hook.ProcLaunch("/usr/bin/xwd", "-root" + lf + "-silent" + lf + "-out" + lf + shots + "/" + name + ".xwd",
 			"", "", pid)
 	END Shot;
 

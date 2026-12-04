@@ -235,7 +235,7 @@ tools/check-links.py          # relative links in .md
 tools/check-reject.sh         # negative checks of ordinary language rules on Tasks
 tools/test-mpi.sh             # computon MPI transport, optional
 tools/test-cluster.sh         # ActorNet and Raft in separate processes, TCP
-tools/test-ants.sh            # ObxAnts: herds of ants move between node processes (--million, --tls)
+tools/test-ants.sh            # ObxAnts on ActorVGrain/ActorVNet: herds move between node processes (Obx_devAnts.Cluster via Os; --million, --mut)
 tools/test-ants-gui.sh        # ObxAntsView window commands on gtk4-broadwayd
 tools/stress-actors.sh        # how many actors fit: ladders under a memory limit (--quick, --mode)
 tools/stress-dense.sh         # dense actors (ActorDense, experimental): 1, 10, 100 million (--quick, --ladder)
