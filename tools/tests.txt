@@ -76,6 +76,10 @@ Actor_devVSup|proc|300|ActorV||active
 Actor_devVGrain|proc|300|ActorV ActorVGrain||active
 # Журнал пачками виртуальных акторов: подъём из журнала, файловые хранилище и журнал, порчи VGRAIN_MUT/VJ_MUT.
 Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal||active
+# Персистентный актор ActorVPersist (ADR 0105): события и снимки, восстановление, конфликт, трапы вокруг записи, повтор команды, читатель, свежесть, журнал с ответом позже, файл и Kv; порчи PERSIST_MUT=0..3.
+Actor_devVPersist|proc|300|ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal||active
+# Шаговый исполнитель ActorVSim (ADR 0105): шаг — одно письмо, след прогона по зерну, генератор.
+Actor_devVSim|proc|300|ActorV ActorVSim||active
 # Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
 Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet||active
 # Напоминания виртуальных акторов (шаг 6, ADR 0050): корзины времени, подъём, «хотя бы раз», переезд; таймер After выгруженному; порчи VREMIND_MUT, VGRAIN_MUT=21, VNET_MUT=10.
