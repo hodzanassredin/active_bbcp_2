@@ -471,6 +471,14 @@ MODULE WebServer;
 		IF ~c.inHandler THEN c.Pump END
 	END PutRaw;
 
+	PROCEDURE (c: Conn) Pending* (): INTEGER, NEW;
+		(** Байт ответа в буфере вывода, ещё не записанных в сокет (0 — всё ушло или соединение закрыто): мера
+			отставания медленного клиента для обратного давления потока или сессии. *)
+	BEGIN
+		IF (c.state = sClosed) OR (c.w = NIL) THEN RETURN 0 END;
+		RETURN c.w.outLen - c.w.outSent
+	END Pending;
+
 	PROCEDURE (c: Conn) Flush (): BOOLEAN, NEW;
 		(* сбросить вывод; TRUE — всё записано (и источник исчерпан), FALSE — упёрлись в сокет
 		   (ждём Out) или соединение закрыто *)

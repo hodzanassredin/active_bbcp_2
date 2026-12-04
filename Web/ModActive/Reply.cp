@@ -154,6 +154,14 @@ MODULE WebReply;
 		RETURN b.b[i] MOD 256
 	END Byte;
 
+	PROCEDURE (b: Body) CopyTo* (VAR x: ARRAY OF BYTE; at: INTEGER), NEW;
+		(** Тело целиком в x[at, at + n). Пред: at + n <= LEN(x) — 20. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT(at + b.n <= LEN(x), 20);
+		FOR i := 0 TO b.n - 1 DO x[at + i] := b.b[i] END
+	END CopyTo;
+
 	PROCEDURE (b: Body) Is* (IN s: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
 		(** Тело равно строке s. *)
 		VAR i: INTEGER;
