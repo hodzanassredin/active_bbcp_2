@@ -14,7 +14,7 @@
 #   tools/test-ants.sh --mut certswap      # порча: у N2 сертификат и ключ N0 — подмена сертификата (FAIL; включает --tls)
 #   tools/test-ants.sh --mut stolenkey     # порча: у N2 чужой ключ к своему сертификату (FAIL; включает --tls)
 #   tools/test-ants.sh --keep              # не удалять каталог прогона
-#   tools/test-ants.sh --tls               # провод узлов — TLS 1.3 (ActorVTls, ADR 0099; сертификаты tools/vtls-certs.sh)
+#   tools/test-ants.sh --tls               # провод узлов — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
 #   tools/test-ants.sh --tls --cnsa        # TLS в режиме CNSA (сертификаты P-384)
 #   tools/test-ants.sh --remote            # вторая «машина»: N6 вступает из второго сетевого пространства
 #

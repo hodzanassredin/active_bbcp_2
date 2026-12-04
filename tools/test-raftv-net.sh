@@ -4,7 +4,7 @@
 #
 #   tools/test-raftv-net.sh                 # 3 узла службы состава, 3 журнала, 2 участника, 2 клиента журнала
 #   tools/test-raftv-net.sh --batches 20 --keep
-#   tools/test-raftv-net.sh --tls           # провод — TLS 1.3 (ActorVTls, ADR 0099; сертификаты tools/vtls-certs.sh)
+#   tools/test-raftv-net.sh --tls           # провод — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
 #   tools/test-raftv-net.sh --tls --cnsa    # то же в режиме CNSA (сертификаты P-384)
 #   tools/test-raftv-net.sh --tls --mut certswap|stolenkey   # порча: у L1 сертификат L0 / чужой ключ (ожидается FAIL)
 #
