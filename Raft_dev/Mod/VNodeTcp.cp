@@ -2,10 +2,11 @@ MODULE Raft_devVNodeTcp;
 (** Тесты провода TCP узлов RaftVNode, клиента службы и журнала пачек на Raft (RaftVNodeTcp, RaftVLog, ADR 0096).
 	«Процессы» — провода на 127.0.0.1 в одном процессе: у каждого свой слушающий порт и свой узел, кадры и
 	запросы идут через сокеты. Часы — владельца (Steps: тик узлов, ActorV.Run, Poll всех проводов). Падение
-	процесса — VN.Stop и Shutdown провода. Настоящие процессы — tools/test-raftv-net.sh. *)
+	процесса — VN.Stop и Shutdown провода. Настоящие процессы — tools/test-raftv-net.sh. Тесты TestTls* — те же
+	провода с каналом ActorVTls (TLS 1.3, ADR 0099): узлы a, b, c (Actor_devVTlsData), клиент — с сертификатом a. *)
 
 	IMPORT SYSTEM, Services, Os, ActorV, VG := ActorVGrain, Core := RaftCore, RaftSm, RaftStorage, VN := RaftVNode,
-		T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog, UnitAssert;
+		T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog, ActorVTls, D := Actor_devVTlsData, UnitAssert;
 
 	CONST maxN = 3;
 
@@ -26,6 +27,9 @@ MODULE Raft_devVNodeTcp;
 		newSm: PROCEDURE (): RaftSm.StateMachine;
 		store: ARRAY maxN OF RaftStorage.Storage;
 		jk: VG.Kind; mem: VG.MemStore;
+		tls: INTEGER;	(* 0 — открытый TCP, 1 — TLS (гибрид), 2 — TLS CNSA *)
+		sec: ARRAY maxN OF ActorVTls.Config; csec: ActorVTls.Config;	(* каналы узлов и клиента *)
+		cname: ARRAY maxN OF ARRAY 4 OF CHAR;	(* имена, которых клиент ждёт от узлов *)
 
 	(* --- автомат: сумма ------------------------------------------------------- *)
 
@@ -123,11 +127,38 @@ MODULE Raft_devVNodeTcp;
 		Adr(i, a); T.New(a, wire[i], res); RETURN res = 0
 	END Listen;
 
+	PROCEDURE Name (i: INTEGER; OUT n: ARRAY OF CHAR);
+	BEGIN
+		n := "a"; n[0] := CHR(ORD("a") + i)
+	END Name;
+
+	PROCEDURE Sec (i: INTEGER): ActorVTls.Config;
+	(* канал узла i (a, b, c) в режиме tls *)
+		VAR c: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		IF tls = 2 THEN
+			CASE i OF
+			| 0: ActorVTls.LoadPem(D.Root384, D.ACert384, D.AKey384, TRUE, c, res)
+			| 1: ActorVTls.LoadPem(D.Root384, D.BCert384, D.BKey384, TRUE, c, res)
+			| 2: ActorVTls.LoadPem(D.Root384, D.CCert384, D.CKey384, TRUE, c, res)
+			END
+		ELSE
+			CASE i OF
+			| 0: ActorVTls.LoadPem(D.Root, D.ACert, D.AKey, FALSE, c, res)
+			| 1: ActorVTls.LoadPem(D.Root, D.BCert, D.BKey, FALSE, c, res)
+			| 2: ActorVTls.LoadPem(D.Root, D.CCert, D.CKey, FALSE, c, res)
+			END
+		END;
+		ASSERT(res = ActorVTls.ok, 104);
+		RETURN c
+	END Sec;
+
 	PROCEDURE StartNode (i: INTEGER);
-		VAR res: INTEGER; a: ARRAY 32 OF CHAR; j: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
+		VAR res: INTEGER; a: ARRAY 32 OF CHAR; n: ARRAY 4 OF CHAR; j: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		IF wire[i] = NIL THEN Adr(i, a); T.New(a, wire[i], res); ASSERT(res = 0, 100) END;
-		FOR j := 0 TO maxN - 1 DO IF j # i THEN Adr(j, a); T.Peer(wire[i], j, a) END END;
+		IF tls > 0 THEN sec[i] := Sec(i); T.Secure(wire[i], sec[i]) END;
+		FOR j := 0 TO maxN - 1 DO IF j # i THEN Adr(j, a); Name(j, n); T.PeerAs(wire[i], j, a, n) END END;
 		cfg[i] := VN.NewConfig(i, maxN, wire[i], store[i], newSm);
 		cfg[i].seed := 31 + i; T.AddNode(wire[i], cfg[i]);
 		ActorV.Clear(none); ok := VN.Start(cfg[i], none); ASSERT(ok, 101)
@@ -165,7 +196,15 @@ MODULE Raft_devVNodeTcp;
 		END;
 		FOR i := 0 TO maxN - 1 DO store[i] := RaftStorage.NewMem(); StartNode(i) END;
 		T.New("", cw, res); ASSERT(res = 0, 102);
-		FOR i := 0 TO maxN - 1 DO Adr(i, a); T.Peer(cw, i, a) END;
+		IF tls > 0 THEN
+			IF csec = NIL THEN csec := Sec(0) END;
+			T.Secure(cw, csec)
+		END;
+		FOR i := 0 TO maxN - 1 DO
+			Adr(i, a);
+			IF cname[i] = "" THEN Name(i, cname[i]) END;
+			T.PeerAs(cw, i, a, cname[i])
+		END;
 		cw.pump := Pump; cw.giveUpMs := 20000
 	END Setup;
 
@@ -481,8 +520,79 @@ MODULE Raft_devVNodeTcp;
 		END;
 		IF cw # NIL THEN T.Shutdown(cw); cw := NIL END;
 		i := ActorV.Run(-1);
-		VN.mutations := {}; T.mutations := {}; RL.mutations := {}; VM.mutations := {}
+		VN.mutations := {}; T.mutations := {}; RL.mutations := {}; VM.mutations := {};
+		tls := 0; csec := NIL; FOR i := 0 TO maxN - 1 DO cname[i] := ""; sec[i] := NIL END
 	END Teardown;
+
+	(* --- TLS ------------------------------------------------------------------------- *)
+
+	PROCEDURE Secured (mode: INTEGER; IN what: ARRAY OF CHAR);
+		VAR v, i: INTEGER; ready: LONGINT;
+	BEGIN
+		tls := mode;
+		Setup(NewCounter);
+		UnitAssert.True(WaitLeader() >= 0, what + ": лидер выбран по TLS");
+		FOR i := 1 TO 10 DO UnitAssert.True(Call(TRUE, 7, i, i, v), what + ": команда принята") END;
+		UnitAssert.EqualInt(55, v, what + ": сумма у лидера");
+		UnitAssert.True(Call(FALSE, 0, 100, 0, v), what + ": чтение");
+		UnitAssert.EqualInt(55, v, what + ": чтение видит все команды");
+		Steps(20);
+		ready := 0;
+		FOR i := 0 TO maxN - 1 DO
+			UnitAssert.EqualInt(55, cfg[i].sm.sm(Counter).sum, what + ": копия узла");
+			INC(ready, sec[i].ready); UnitAssert.EqualInt(0, SHORT(sec[i].failed), what + ": каналы узла не отвергнуты")
+		END;
+		UnitAssert.True(ready >= 2 * (maxN - 1), what + ": соединения узлов — по TLS");
+		UnitAssert.True(csec.ready > 0, what + ": клиент — по TLS");
+		UnitAssert.EqualInt(0, Traps(), what + ": без трапов")
+	END Secured;
+
+	PROCEDURE TestTlsHybrid*;
+	BEGIN
+		Secured(1, "гибрид")
+	END TestTlsHybrid;
+
+	PROCEDURE TestTlsCnsa*;
+	BEGIN
+		Secured(2, "CNSA")
+	END TestTlsCnsa;
+
+	PROCEDURE ClientRefused (IN what: ARRAY OF CHAR);
+		VAR v: INTEGER; b: ARRAY 4 OF BYTE; r: VN.Reply;
+	BEGIN
+		tls := 1;
+		Setup(NewCounter);
+		UnitAssert.True(WaitLeader() >= 0, what + ": лидер выбран");
+		cw.giveUpMs := 1500; PutInt(b, 5);
+		UnitAssert.True(~T.Call(cw, TRUE, 7, 1, b, 4, r), what + ": команда не прошла");
+		UnitAssert.True(csec.failed + sec[0].failed + sec[1].failed + sec[2].failed > 0, what + ": канал отвергнут");
+		Steps(20);
+		v := cfg[0].sm.sm(Counter).sum;
+		UnitAssert.EqualInt(0, v, what + ": автомат не тронут")
+	END ClientRefused;
+
+	PROCEDURE TestTlsForeignClient*;
+	(* клиент с сертификатом чужого корня *)
+		VAR res: INTEGER;
+	BEGIN
+		ActorVTls.LoadPem(D.Root, D.ForeignACert, D.ForeignAKey, FALSE, csec, res);
+		ClientRefused("чужой корень")
+	END TestTlsForeignClient;
+
+	PROCEDURE TestTlsStolenKey*;
+	(* сертификат a с чужим ключом *)
+		VAR res: INTEGER;
+	BEGIN
+		ActorVTls.LoadPem(D.Root, D.ACert, D.StolenAKey, FALSE, csec, res);
+		ClientRefused("чужой ключ")
+	END TestTlsStolenKey;
+
+	PROCEDURE TestTlsWrongServerName*;
+	(* клиент ждёт от узлов чужих имён: по адресу a — c и т. д. *)
+	BEGIN
+		cname[0] := "c"; cname[1] := "a"; cname[2] := "b";
+		ClientRefused("подмена сервера")
+	END TestTlsWrongServerName;
 
 	PROCEDURE Init;
 		VAR res: INTEGER; a: Add;
