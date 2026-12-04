@@ -11,6 +11,7 @@ MODULE CryptoCnsa;
 	CONST
 		MaxSeen = 64;
 		NameLen = 48;
+		WarnLen = 96;
 		(** Биты причин «не CNSA» у согласованного соединения TLS. *)
 		ReasonVersion* = 0; ReasonSuite* = 1; ReasonGroup* = 2; ReasonScheme* = 3; ReasonCert* = 4;
 		Tls13* = 304H;
@@ -32,6 +33,8 @@ MODULE CryptoCnsa;
 		nSeen, total: INTEGER;
 		hook: WarnProc;
 		strict: BOOLEAN;
+		warned: ARRAY MaxSeen OF ARRAY WarnLen OF SHORTCHAR;
+		nWarned: INTEGER;
 
 	PROCEDURE SetWarnHook* (h: WarnProc);
 	(** h = NIL возвращает вывод по умолчанию (StdLog, строка «WARNING non-CNSA: ...»). *)
@@ -59,7 +62,22 @@ MODULE CryptoCnsa;
 
 	PROCEDURE Reset*;
 	(** Для тестов: забыть замеченное и обнулить счётчик. *)
-	BEGIN nSeen := 0; total := 0 END Reset;
+	BEGIN nSeen := 0; total := 0; nWarned := 0 END Reset;
+
+	PROCEDURE Warn* (IN text: ARRAY OF SHORTCHAR);
+	(** Предупреждение не о не-CNSA алгоритме (подпись с состоянием в ПО, состояние только в памяти): одна строка
+		на текст за процесс, в StdLog. Счётчик Note не трогает. *)
+		VAR i: INTEGER; wide: ARRAY WarnLen OF CHAR;
+	BEGIN
+		i := 0;
+		WHILE (i < nWarned) & (warned[i] # text$) DO INC(i) END;
+		IF i < nWarned THEN RETURN END;
+		IF nWarned < MaxSeen THEN warned[nWarned] := text$; INC(nWarned) END;
+		i := 0;
+		WHILE (i < WarnLen - 1) & (text[i] # 0X) DO wide[i] := text[i]; INC(i) END;
+		wide[i] := 0X;
+		StdLog.String("WARNING: "); StdLog.String(wide); StdLog.Ln
+	END Warn;
 
 	PROCEDURE Note* (IN alg: ARRAY OF SHORTCHAR);
 	(** Алгоритм не из списка CNSA применён или согласован. Первый раз за процесс — строка в журнал (или в WarnHook). *)
