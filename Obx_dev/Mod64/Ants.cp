@@ -13,7 +13,15 @@ MODULE Obx_devAnts;
 	N1 убит, N3 выходит, пауза, сверка пути (с --REMOTE после N4 вступает
 	N6 на второй машине, его запускает программа --REMOTEEXEC); печатает «ObxAntsCluster: ok»
 	или «ObxAntsCluster: FAIL …». Его зовёт tools/test-ants.sh. Check —
-	сверка файла check.txt по Replay (для ручного разбора каталога). *)
+	сверка файла check.txt по Replay (для ручного разбора каталога).
+
+	С --TLS=1 и --ROTATE=1 (ADR 0102): у N0 на место сертификата и ключа кладутся вторые (CERTDIR/N0-next.pem,
+	N0-next.key), сигнал DIR/signal заставляет узлы перечитать свои файлы; открытые соединения доживают со старым
+	сертификатом. Затем старый номер N0 попадает в список отозванных (CERTDIR/revoke-old-N0.txt → revoked.txt):
+	живые соединения со старым сертификатом рвутся, узлы соединяются заново — с новым. Дальше сценарий идёт
+	обычным порядком. С --TLS=1 и --REVOKE=1: в список отозванных попадает сертификат N2
+	(CERTDIR/revoke-N2.txt → revoked.txt) — N0 и N1 рвут соединения с N2 и не принимают новых; на этом сценарий
+	кончается. --TLSMUT=<число> передаётся узлам (порчи ActorVTls). *)
 
 	IMPORT Os, Dialog, Console, Strings, UnitAssert, ActorV, VG := ActorVGrain, ObxAnts, ObxAntsNode;
 
@@ -254,6 +262,9 @@ MODULE Obx_devAnts;
 	PROCEDURE Status (i: INTEGER; IN key: ARRAY OF CHAR): INTEGER;
 		VAR name: ARRAY 12 OF CHAR;
 	BEGIN
+		IF i < 0 THEN	(* сумма по N0..N2 *)
+			RETURN Status(0, key) + Status(1, key) + Status(2, key)
+		END;
 		ObxAntsNode.NodeName(i, name);
 		IF ~ObxAntsNode.GetText(dir, name + ".status", text^) THEN RETURN -1 END;
 		RETURN ObxAntsNode.Field(text^, key)
@@ -437,6 +448,85 @@ MODULE Obx_devAnts;
 		RETURN ok
 	END Channels;
 
+	PROCEDURE WaitField (i: INTEGER; IN key: ARRAY OF CHAR; atLeast, sec: INTEGER): BOOLEAN;
+	(* поле key файла состояния узла i не меньше atLeast — в течение sec секунд; i < 0 — сумма по N0..N2 *)
+		VAR n: INTEGER;
+	BEGIN
+		n := sec * 10;
+		WHILE (n > 0) & (Status(i, key) < atLeast) DO Sleep(100); DEC(n) END;
+		RETURN Status(i, key) >= atLeast
+	END WaitField;
+
+	PROCEDURE SumField (IN key: ARRAY OF CHAR): INTEGER;
+	BEGIN
+		RETURN Status(-1, key)
+	END SumField;
+
+	PROCEDURE WaitSum (IN key: ARRAY OF CHAR; atLeast, sec: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN WaitField(-1, key, atLeast, sec)
+	END WaitSum;
+
+	PROCEDURE WaitQuiet (IN key: ARRAY OF CHAR; sec: INTEGER): BOOLEAN;
+	(* сумма поля key узлов N0..N2 не растёт sec секунд подряд *)
+		VAR n, last, now, still: INTEGER;
+	BEGIN
+		n := 600; still := 0; last := SumField(key);
+		WHILE (n > 0) & (still < sec * 10) DO
+			Sleep(100); DEC(n);
+			now := SumField(key);
+			IF now = last THEN INC(still) ELSE still := 0; last := now END
+		END;
+		RETURN still >= sec * 10
+	END WaitQuiet;
+
+	PROCEDURE RevokeNode (IN tag: ARRAY OF CHAR): BOOLEAN;
+	(* список отозванных: CERTDIR/revoke-<tag>.txt на место CERTDIR/revoked.txt, сигнал узлам *)
+		VAR cd: ARRAY 1024 OF CHAR; res: INTEGER;
+	BEGIN
+		Dialog.GetPar("CERTDIR", cd, res);
+		IF (res # 0) OR ~Os.hook.FRename(cd + "/revoke-" + tag + ".txt", cd + "/revoked.txt") THEN
+			Fail("revocation list for " + tag + " not prepared"); RETURN FALSE
+		END;
+		ObxAntsNode.PutText(dir, "signal", tag);
+		RETURN TRUE
+	END RevokeNode;
+
+	PROCEDURE RotateNode (live: SET; j: INTEGER): BOOLEAN;
+	(* смена сертификата и ключа узла j без перезапуска, затем отзыв старого номера *)
+		VAR cd: ARRAY 1024 OF CHAR; name: ARRAY 12 OF CHAR; res: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Dialog.GetPar("CERTDIR", cd, res);
+		IF res # 0 THEN Fail("rotate: no CERTDIR"); RETURN FALSE END;
+		ObxAntsNode.NodeName(j, name);
+		ok := Os.hook.FRename(cd + "/" + name + "-next.pem", cd + "/" + name + ".pem") & Os.hook.FRename(cd + "/" + name + "-next.key", cd + "/" + name + ".key");
+		IF ~ok THEN Fail("rotate: next certificate of " + name + " not prepared"); RETURN FALSE END;
+		ObxAntsNode.PutText(dir, "signal", "1");
+		IF ~WaitField(j, "rotations", 1, 20) THEN Fail("rotate: " + name + " did not reload its certificate"); RETURN FALSE END;
+		IF ~WaitSteps(live, MinSteps() + 3, 30) THEN Fail("rotate: open connections did not survive"); RETURN FALSE END;
+		Say(name + " certificate rotated, open connections alive");
+		IF ~RevokeNode("old-" + name) THEN RETURN FALSE END;
+		IF ~WaitSum("revoked", 1, 20) THEN Fail("rotate: old certificate not revoked by the other nodes"); RETURN FALSE END;
+		(* Отказы прекращаются, только если узел соединился заново с новым сертификатом: со старым его бы отвергали снова и снова. *)
+		IF ~WaitQuiet("revoked", 3) THEN Fail("rotate: " + name + " keeps being refused (old certificate still in use)"); RETURN FALSE END;
+		IF ~WaitSettled(live, 90) THEN Fail("rotate: cluster did not settle on the new certificate"); RETURN FALSE END;
+		Say("old certificate revoked, cluster reconnected with the new one");
+		RETURN TRUE
+	END RotateNode;
+
+	PROCEDURE RevokeOnly (live: SET; j: INTEGER): BOOLEAN;
+	(* отзыв сертификата узла j: остальные рвут соединения с ним и не принимают новых *)
+		VAR name: ARRAY 12 OF CHAR;
+	BEGIN
+		ObxAntsNode.NodeName(j, name);
+		IF ~RevokeNode(name) THEN RETURN FALSE END;
+		IF ~WaitSum("revoked", 1, 20) THEN Fail("revoke: certificate of " + name + " not revoked by the other nodes"); RETURN FALSE END;
+		IF ~WaitField(j, "tlsfail", 1, 20) THEN Fail("revoke: " + name + " was not refused"); RETURN FALSE END;
+		IF HasTrap() THEN Fail("trap in a node log"); RETURN FALSE END;
+		Say("certificate of " + name + " revoked, node cut off");
+		RETURN TRUE
+	END RevokeOnly;
+
 	PROCEDURE Scenario;
 		VAR live: SET; i, h, lost, k, sum, total, bad, regress: INTEGER; t0: LONGINT; name: ARRAY 12 OF CHAR;
 	BEGIN
@@ -445,6 +535,13 @@ MODULE Obx_devAnts;
 		IF ~WaitSettled(live, 90) THEN Fail("three nodes did not settle"); RETURN END;
 		Say("three nodes settled");
 		IF secure & ~Channels(live) THEN RETURN END;
+		IF secure & (ObxAntsNode.ParInt("REVOKE", 0) # 0) THEN
+			IF RevokeOnly(live, 2) THEN END;
+			RETURN
+		END;
+		IF secure & (ObxAntsNode.ParInt("ROTATE", 0) # 0) THEN
+			IF ~RotateNode(live, 0) THEN RETURN END
+		END;
 		IF ~AddNode(3, live) THEN RETURN END; INCL(live, 3); Say("N3 joined");
 		IF ~AddNode(4, live) THEN RETURN END; INCL(live, 4); Say("N4 joined");
 		IF remoteExec # "" THEN
@@ -540,7 +637,8 @@ MODULE Obx_devAnts;
 		IF secure THEN
 			Dialog.GetPar("CERTDIR", v, res); IF res # 0 THEN v := "" END;
 			args := args + lf + "--TLS=1" + lf + "--CERTDIR=" + v;
-			IF ObxAntsNode.ParInt("CNSA", 0) # 0 THEN args := args + lf + "--CNSA=1" END
+			IF ObxAntsNode.ParInt("CNSA", 0) # 0 THEN args := args + lf + "--CNSA=1" END;
+			Strings.IntToString(ObxAntsNode.ParInt("TLSMUT", 0), d); args := args + lf + "--TLSMUT=" + d
 		END;
 		Dialog.GetPar("REMOTEEXEC", remoteExec, res); IF res # 0 THEN remoteExec := "" END;
 		FOR i := 0 TO slots - 1 DO pid[i] := 0 END;
