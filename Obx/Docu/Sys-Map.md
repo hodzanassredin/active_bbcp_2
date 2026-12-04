@@ -110,26 +110,11 @@ Events
 [ObxStm2](Stm2.md)  [docu](Stm2.md)/[sources](../Mod64/Stm2.cp)		OrElse: payment from one card or the other
 [ObxWork0](Work0.md)  [docu](Work0.md)/[sources](../Mod64/Work0.cp)		a blocking call in a worker thread
 [ObxComputon](Computon.md)  [docu](Computon.md)/[sources](../Mod64/Computon.cp)		a computon in a separate process
-[ObxActor0](Actor0.md)  [docu](Actor0.md)/[sources](../Mod64/Actor0.cp)		first actor: Spawn, Tell, Ask, Shutdown
-[ObxActor1](Actor1.md)  [docu](Actor1.md)/[sources](../Mod64/Actor1.cp)		supervision: a trap and a restart lose state
-[ObxActor2](Actor2.md)  [docu](Actor2.md)/[sources](../Mod64/Actor2.cp)		bank: Resume keeps account balances
-[ObxActor3](Actor3.md)  [docu](Actor3.md)/[sources](../Mod64/Actor3.cp)		an account with a Kv journal survives a restart
-[ObxActor4](Actor4.md)  [docu](Actor4.md)/[sources](../Mod64/Actor4.cp)		snapshots and change history (audit)
-[ObxActor5](Actor5.md)  [docu](Actor5.md)/[sources](../Mod64/Actor5.cp)		CQRS: the turnover report catches up with the journal
-[ObxActor6](Actor6.md)  [docu](Actor6.md)/[sources](../Mod64/Actor6.cp)		two nodes: Ask through a node, a forged address, loss of a node
-[ObxActor7](Actor7.md)  [docu](Actor7.md)/[sources](../Mod64/Actor7.cp)		saga: a transfer between nodes survives the coordinator's crash
-[ObxActor8](Actor8.md)  [docu](Actor8.md)/[sources](../Mod64/Actor8.cp)		virtual account: by number, migration on node failure
-[ObxActor9](Actor9.md)  [docu](Actor9.md)/[sources](../Mod64/Actor9.cp)		group strategies: all-for-one and rest-for-one
-[ObxActor10](Actor10.md)  [docu](Actor10.md)/[sources](../Mod64/Actor10.cp)		routers: round-robin, broadcast, consistent hash
-[ObxActor11](Actor11.md)  [docu](Actor11.md)/[sources](../Mod64/Actor11.cp)		event stream: subscriptions, a filter, dead letters
 [ObxActor12](Actor12.md)  [docu](Actor12.md)/[sources](../Mod64/Actor12.cp)		dense actors (experimental): ants in a pool outside the heap, a stale address
-[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../Mod64/Actor13.cp)		local actors without allocations (ActorV, experimental): letters as records outside the heap
-[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../Mod64/Actor14.cp)		virtual actors without allocations (ActorVGrain, experimental): activation, passivation into a snapshot
+[ObxActor13](Actor13.md)  [docu](Actor13.md)/[sources](../Mod64/Actor13.cp)		local actors without allocations (ActorV): letters as records outside the heap
+[ObxActor14](Actor14.md)  [docu](Actor14.md)/[sources](../Mod64/Actor14.cp)		virtual actors without allocations (ActorVGrain): activation, passivation into a snapshot
 [ObxActor15](Actor15.md)  [docu](Actor15.md)/[sources](../Mod64/Actor15.cp)		an order as a virtual actor with a state machine in a record: request with timeout, retry, passivation
 [ObxActor16](Actor16.md)  [docu](Actor16.md)/[sources](../Mod64/Actor16.cp)		streams: ActorSeq (pull), ActorRx (push in an actor, time), ActorFlow (demand), ActorVStream (subscribers), ActorVWindow (window by key)
-[ObxRaft0](Raft0.md)  [docu](Raft0.md)/[sources](../Mod64/Raft0.cp)		Raft: three in-memory nodes, elections, write, read, leader failure
-[ObxRaft1](Raft1.md)  [docu](Raft1.md)/[sources](../Mod64/Raft1.cp)		a durable counter on the Raft journal survives its node's failure
-[ObxCluster](Cluster.md)  [docu](Cluster.md)/[sources](../Mod64/Cluster.cp)		accounts in a cluster: virtual actors, a transfer saga, a lost node
 [ObxAnts](Ants.md)  [docu](Ants.md)/[sources](../Mod64Active/Ants.cp)		ants in a cluster: herds as ActorVGrain virtual actors, moves between ActorVNet nodes, a million ants
 [ObxLife](Life.md)  [docu](Life.md)/[sources](../Mod64/Life.cp)		Particle Life: a field cell is a virtual actor, neighbours exchange the halo and passed particles by letters; window ObxLifeView
 [ObxCity](City.md)  [docu](City.md)/[sources](../Mod64/City.cp)		City and epidemic: places and residents are virtual actors, the schedule is reminders on a model clock, daily district windows; window ObxCityView

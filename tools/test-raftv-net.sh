@@ -1,6 +1,6 @@
 #!/bin/bash
 # Сетевой сценарий Raft на ядре ActorV (ADR 0096): узлы и клиенты — отдельные процессы blackbox-console
-# (Raft_devVNet) в своём сетевом пространстве, провод — RaftVNodeTcp. Замена tools/test-cluster.sh для нового ядра.
+# (Raft_devVNet) в своём сетевом пространстве, провод — RaftVNodeTcp.
 #
 #   tools/test-raftv-net.sh                 # 3 узла службы состава, 3 журнала, 2 участника, 2 клиента журнала
 #   tools/test-raftv-net.sh --batches 20 --keep

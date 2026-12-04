@@ -1062,7 +1062,7 @@ MODULE ActorV;
 
 	PROCEDURE SetWindow* (k: Kind; withinMs: INTEGER);
 	(** Окно отказов детей акторов вида k: предел maxFailures считается по
-		отказам за последние withinMs мс (как ActorCore.Stats.since); 0 — за
+		отказам за последние withinMs мс; 0 — за
 		всю жизнь актора. Отказ позже окна начинает счёт заново.
 		Пред: k # NIL — 20; withinMs >= 0 — 21. *)
 	BEGIN

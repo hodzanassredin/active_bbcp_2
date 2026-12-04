@@ -22,9 +22,8 @@ MODULE ActorVJournal;
 	плохой записи отбрасывается переписью файла.
 
 	JournalLog — журнал пачек поверх ActorJournal.Journal: один поток,
-	пачка — событие. Так пачки пишутся в ActorFileJournal, ActorKvJournal
-	(фиксация с Sync) и RaftJournal.Client (запись после фиксации
-	большинством; Append с ожиданием — только из задачи). Trim — снимок
+	пачка — событие. Так пачки пишутся в ActorFileJournal и ActorKvJournal
+	(фиксация с Sync); журнал пачек на Raft — RaftVLog. Trim — снимок
 	потока с пустыми байтами: Read начинает после его номера.
 
 	Ввод-вывод — через Os (Linux: open, lseek64, read, write, fsync; Windows: CreateFileW, WriteFile, FlushFileBuffers):

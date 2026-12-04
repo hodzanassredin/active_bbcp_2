@@ -5,8 +5,8 @@ experimental). States `new → awaitPay → paid → shipped` and `cancelled`; e
 `Place`, `PayOk`, `PayFail`, `Ship`, `Cancel` and `ActorV.Timeout`. Payment is a request to another
 virtual actor (a payment service) with a timeout and up to three tries.
 
-The example belongs to the guide `Actor/Docu/Actors.md` (section 18). The interface of
-`ActorVGrain` is not agreed and may change.
+The example belongs to the guide `Actor/Docu/Actors.md` (section 2). The interface of
+`ActorVGrain` was approved by the owner on 03.12.2026.
 
 ```
 MODULE ObxActor15;
