@@ -714,6 +714,21 @@
 
 - Схемы mldsa44/65/87 (0x0904-0x0906) в signature_algorithms, CertificateRequest и CertificateVerify у клиента и сервера; закрытый ключ PKCS#8 (seed, расширенный, обе формы) — `CryptoX509.ReadPemMlDsaPrivateKey`, `Context.LoadMlDsaPrivateKeyPem/File`, `LoadClientMlDsaPrivateKeyPem/File`; режим CNSA — только mldsa87.
 - Тесты: `Crypto_devTlsMlDsa` (в памяти, данные `Crypto_devTlsMlDsaData`), `tools/test-crypto-mldsa-tls.sh` (openssl 3.5.4 в обе стороны, нужен `OPENSSL=…` и `LD_LIBRARY_PATH`). Нужен пересобранный active-каталог после слияния main-obx (старая установка давала ложные провалы CNSA в `Crypto_devTlsPush`).
+## Хвосты TLS: срок сертификата, CRL, отзыв в Raft, английское описание (04.12.2026, ветка tlstail, ADR 0104)
+
+Задача: пункты долга ADR 0103. Сделано: срок сертификата при рукопожатии (проверял и раньше `CryptoX509.VerifyChain`,
+теперь есть тесты и порча), CRL (`CryptoX509.ReadCrl/ReadPemCrl/CheckCrl/CrlRevokes`, `ActorVTls.RevokeCrl/RevokeCrlFile`),
+тесты отзыва в `Raft_devVNodeTcp`, раздел 2.3 «TLS between nodes» в `Actor/Docu/Actors.md`.
+
+**Решения (04.12, решил сам по правилу владельца «решай сам»):**
+- Срок проверяет `CryptoTLS`/`VerifyChain`, второй проверки в `ActorVTls.Check` нет; в `CryptoTLS.Context` открыт `AllowOutdated(on)` (для порчи `mutNoExpiry`).
+- `Rotate`/`RotatePem` не принимают сертификат вне срока (`badCertificate`); `Load` не проверяет (старые тесты ждут отказа на рукопожатии).
+- CRL — отдельная часть списка (`crl`, заменяется целиком), `rev` (файл, `Revoke`) не трогается; общие счётчик `revoked` и поколение `gen`. Коды `badCrl`, `crlUntrusted`, `crlStale`; счётчики `crlListed`, `crlUpdates`, `crlFailed`.
+- CRL проверяется корнями `Config` (издатель, CA с `cRLSign`, подпись, `thisUpdate`/`nextUpdate`); поддельный, чужой, просроченный отвергается, прежний остаётся. Порча `mutNoCrlCheck`.
+- Дельта-CRL, indirect CRL, OCSP не делались; критичное неизвестное расширение отвергает список.
+- В `Certificate` добавлено поле `crlSign`, в `ErrNoCA` — случай «корень без cRLSign».
+- Тестовые данные: `tools/vtls-certs.sh` выдаёт `*-expired`, `*-future`, `crl-*` (через `openssl ca`); `make-vtls-data.py` кладёт их в `Actor_devVTlsData` (P-256); `Actor_devVTlsData` пересгенерирован целиком.
+
 ## Потом (владелец 02.12): веб после HTTP/1.1
 - ALPN в CryptoTLS (клиент и сервер), SNI-выбор сертификата.
 - HTTP/2: HPACK, мультиплексирование потоков, управление потоком, приоритеты; h2 через ALPN, h2c — по желанию.

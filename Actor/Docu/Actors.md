@@ -310,6 +310,50 @@ END
 
 Checked over TCP by `tools/test-vcluster.sh` (`--mixed` runs one node on i386).
 
+### 2.3. TLS between nodes
+
+`ActorVTls` (ADR 0100, 0103, 0104) runs the wires of `ActorVNetTcp` and `RaftVNodeTcp` over TLS 1.3 with mutual
+certificate checks. A node has a certificate issued by the cluster root; its name is a DNS name in the SAN.
+Certificates and keys for a test cluster come from `tools/vtls-certs.sh` (it needs `openssl` to issue, not to run).
+
+```
+ActorVTls.Load("ca.pem", "a.pem", "a.key", FALSE, cfg, res);	(* res = ActorVTls.ok *)
+ActorVNetTcp.Secure(w, cfg);	(* every connection of the wire now goes through ActorVSec *)
+ActorVNetTcp.Peer(w, "B", "10.0.0.2:7100")	(* the server must show a certificate named B *)
+```
+
+- **Handshake and names.** Both sides present a certificate and check the chain up to the cluster root; the server
+  requires the client certificate. An outgoing connection to node `X` is accepted only when the server certificate
+  names `X` (the name goes into SNI and is checked again). For an accepted connection the name in the certificate must
+  equal the name the peer announces in the wire handshake, otherwise the connection is closed (`forged`). The default
+  key exchange is the hybrid X25519MLKEM768; `cnsa` selects CNSA mode (`TLS_AES_256_GCM_SHA384`, SecP384r1MLKEM1024,
+  P-384 certificates). In steady state (`Write`, `Flush`, `Recv`) the channel allocates nothing.
+- **Validity period.** The handshake checks `notBefore` and `notAfter` of the peer's certificate chain against the
+  host clock: an expired certificate and a certificate that is not yet valid end the handshake (`cfg.failed`), the
+  channel never opens. The check runs at the handshake only; a connection opened before the expiry lives on.
+- **Rotation without restart.** `ActorVTls.Rotate(cfg, res)` rereads the root, certificate and key from the files
+  `Load` remembered and swaps in a new context: new connections use the new certificate, open ones keep the old one.
+  The change is checked before the swap: the key must belong to the new certificate and the certificate must be
+  inside its validity period; otherwise `res` is `badKey`, `badRoot`, `badCertificate` or `noFiles` and the previous
+  context stays. `RotatePem` does the same with PEM texts, `Signal(cfg, file, acted)` rotates when the content of a
+  signal file changes.
+- **Revocation.** A revoked certificate is refused at the handshake and an open connection with it is closed at the
+  next access of the wire (`cfg.revoked` counts both). The list has three sources: serial numbers added with
+  `Revoke(cfg, hex)`, a file of serial numbers (`RevokeFile`, one hex number per line, `#` starts a comment) and a CRL.
+- **CRL.** `RevokeCrl(cfg, pem, res)` and `RevokeCrlFile(cfg, path, res)` accept a certificate revocation list of the
+  cluster root (PEM, RFC 5280). The list must name the root as its issuer, the root must be a CA allowed to sign
+  lists (`cRLSign`), the signature and the period (`thisUpdate`, `nextUpdate`) must be valid, and an unknown critical
+  extension rejects the list. A new CRL replaces the previous one; a rejected one (`badCrl`, `crlUntrusted`,
+  `crlStale`) leaves the previous one in place. `Rescan` and `Signal` reread the CRL file too. Delta CRLs, indirect
+  CRLs and OCSP are not supported: a cluster has one root and a full list.
+- **Raft.** The same channel protects `RaftVNodeTcp` (`Secure`, `PeerAs`). A node whose certificate is revoked,
+  expired or revoked by a CRL does not join: the other two nodes of a three-node service elect a leader and commit
+  commands, the excluded node applies nothing and never leads (`Raft_devVNodeTcp`, `TestTls*Excluded`,
+  `TestTlsRevokedLive`).
+
+Checked by `Actor_devVTls` and `Raft_devVNodeTcp` in one process, and on live processes by
+`tools/test-ants.sh --rotate|--revoke` and `tools/test-raftv-net.sh --rotate|--revoke`.
+
 ## 3. Dense actors
 
 Module `ActorDense` is experimental: its interface is not agreed and may change.

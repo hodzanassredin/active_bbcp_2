@@ -11,7 +11,14 @@
 #   foreign-<узел>.pem/.key     — тот же узел, подписанный чужим корнем;
 #   stolen-<узел>.key           — чужой ключ к сертификату узла (порча «чужой ключ»);
 #   <узел>-next.pem, <узел>-next.key — второй сертификат узла (новый ключ, то же имя, тот же корень):
-#                                 им заменяют <узел>.pem/.key при смене сертификата без перезапуска.
+#                                 им заменяют <узел>.pem/.key при смене сертификата без перезапуска;
+#   <узел>-expired.pem/.key     — сертификат узла с истёкшим сроком (2020-01-01 .. 2021-01-01), тот же корень;
+#   <узел>-future.pem/.key      — сертификат узла, срок которого ещё не начался (2099 .. 2100);
+#   crl-<узел>.pem              — CRL корня кластера с отозванным <узел>.pem;
+#   crl-empty.pem               — CRL корня без отозванных;
+#   crl-expired.pem             — CRL корня с истёкшим nextUpdate (отзывает первый узел);
+#   crl-foreign.pem             — CRL чужого корня (другой издатель) с первым узлом;
+#   crl-forged.pem              — CRL с именем издателя корня кластера, но подписью другого ключа.
 # Серийный номер сертификата для списка отозванных: openssl x509 -in <узел>.pem -noout -serial
 # Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA.
 # openssl нужен только для выдачи, не для работы.
@@ -51,5 +58,56 @@ for n in "$@"; do
 	node "$n" "$DIR/foreign-$n.key" "$DIR/foreign-$n.pem" "$DIR/foreign-ca.pem" "$DIR/foreign-ca.key"
 	key "$DIR/stolen-$n.key"
 done
-rm -f "$DIR"/*.srl
+# --- сертификаты с несвоевременным сроком и CRL: openssl ca ----------------------------------------
+CA=$DIR/.ca.$$; mkdir -p "$CA"
+cat > "$CA/ca.cnf" <<EOF
+[ca]
+default_ca = CA_default
+[CA_default]
+database = $CA/index
+serial = $CA/serial
+crlnumber = $CA/crlnumber
+new_certs_dir = $CA
+default_md = $MD
+default_crl_days = 36500
+policy = pol
+unique_subject = no
+[pol]
+commonName = supplied
+EOF
+: > "$CA/index"; echo 01 > "$CA/crlnumber"; "$OPENSSL" rand -hex 16 > "$CA/serial"
+dated() {	# san key pem start end
+	ext=$DIR/.ext.$$
+	key "$2"
+	"$OPENSSL" req -new -key "$2" -subj "/CN=$1" -out "$DIR/.csr.$$"
+	printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+		"extendedKeyUsage=serverAuth,clientAuth" "subjectAltName=DNS:$1" > "$ext"
+	"$OPENSSL" ca -batch -config "$CA/ca.cnf" -cert "$DIR/ca.pem" -keyfile "$DIR/ca.key" -in "$DIR/.csr.$$" \
+		-startdate "$4" -enddate "$5" -extfile "$ext" -notext -out "$3" 2>/dev/null
+	rm -f "$ext" "$DIR/.csr.$$"
+}
+index_of() {	# сертификат -> запись index об отозванном
+	ser=$("$OPENSSL" x509 -in "$1" -noout -serial | cut -d= -f2)
+	printf 'R\t991231235959Z\t261204000000Z\t%s\tunknown\t/CN=x\n' "$ser"
+}
+crl() {	# out ca cakey начало конец сертификат...
+	out=$1; cacert=$2; cakey=$3; from=$4; to=$5; shift 5
+	: > "$CA/index"
+	for c in "$@"; do index_of "$c" >> "$CA/index"; done
+	"$OPENSSL" ca -config "$CA/ca.cnf" -cert "$cacert" -keyfile "$cakey" -gencrl -crl_lastupdate "$from" \
+		-crl_nextupdate "$to" -out "$out" 2>/dev/null
+}
+for n in "$@"; do
+	dated "$n" "$DIR/$n-expired.key" "$DIR/$n-expired.pem" 20200101000000Z 20210101000000Z
+	dated "$n" "$DIR/$n-future.key" "$DIR/$n-future.pem" 20990101000000Z 21000101000000Z
+done
+NOW=$(date -u -d "1 day ago" +%Y%m%d%H%M%SZ)
+for n in "$@"; do crl "$DIR/crl-$n.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z "$DIR/$n.pem"; done
+crl "$DIR/crl-empty.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z
+crl "$DIR/crl-expired.pem" "$DIR/ca.pem" "$DIR/ca.key" 20200101000000Z 20210101000000Z "$DIR/$1.pem"
+crl "$DIR/crl-foreign.pem" "$DIR/foreign-ca.pem" "$DIR/foreign-ca.key" "$NOW" 21261101000000Z "$DIR/$1.pem"
+root "$CA/forger.key" "$CA/forger.pem" "ActorV cluster root"
+crl "$DIR/crl-forged.pem" "$CA/forger.pem" "$CA/forger.key" "$NOW" 21261101000000Z "$DIR/$1.pem"
+rm -rf "${CA:?}"
+rm -f "${DIR:?}"/*.srl
 echo "vtls-certs: $DIR, узлов $#"

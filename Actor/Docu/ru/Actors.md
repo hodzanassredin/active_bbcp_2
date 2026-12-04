@@ -423,6 +423,15 @@ END
   Узлы муравьёв и процессы сетевого сценария Raft читают `CERTDIR/revoked.txt` и сигнал `DIR/signal`; проверка —
   `tools/test-ants.sh --rotate`, `tools/test-ants.sh --revoke`, `tools/test-raftv-net.sh --rotate`,
   `tools/test-raftv-net.sh --revoke`.
+- **Срок сертификата и CRL (ADR 0104).** `CryptoTLS` сверяет `notBefore` и `notAfter` сертификата второй стороны при
+  рукопожатии: истёкший и ещё не начавшийся сертификат обрывает его (`failed`). `Rotate` и `RotatePem` не принимают
+  сертификат вне срока (`badCertificate`). CRL корня кластера (PEM, RFC 5280) принимают `RevokeCrl(c, pem, res)` и
+  `RevokeCrlFile(c, путь, res)`: издатель — корень из `Config`, подпись и срок списка (`thisUpdate`, `nextUpdate`)
+  проверяются, номера отозванных идут в тот же отбор, что и список `Revoke` (при рукопожатии и на живом соединении);
+  новый CRL заменяет прежний. Отказ — `badCrl` (не CRL), `crlUntrusted` (чужой издатель, поддельная подпись),
+  `crlStale` (срок списка вышел); прежний CRL остаётся. Счётчики: `crlListed`, `crlUpdates`, `crlFailed`. `Rescan` и
+  `Signal` перечитывают и файл CRL. Узел Raft с отозванным или просроченным сертификатом в кластер не входит
+  (`Raft_devVNodeTcp`, `TestTls*Excluded`).
 
 Проверка по TCP: `tools/test-vcluster.sh` (`--mixed` — узел i386).
 
