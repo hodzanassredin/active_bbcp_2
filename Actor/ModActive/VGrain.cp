@@ -449,7 +449,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE BufLock (): INTEGER;
 	(* Буфер снимка этой нити — в её распоряжение до BufUnlock (внешняя нить делит буфер с такими же — под замком ext).
-	   Пост: номер буфера нити (BI) — его передают дальше, а не спрашивают номер нити снова (ADR 0096). *)
+	   Пост: номер буфера нити (BI) — его передают дальше, а не спрашивают номер нити снова (ADR 0097). *)
 		VAR i: INTEGER;
 	BEGIN
 		i := BI(); IF i = 0 THEN ext.Lock END;
@@ -477,7 +477,7 @@ MODULE ActorVGrain;
 	END Join;
 
 	PROCEDURE Hash (key: LONGINT; kind: INTEGER): INTEGER;
-	(* Части по 16 бит — из двух слов ключа сдвигами (как Split, но без деления LONGINT: горячий путь таблиц, ADR 0096);
+	(* Части по 16 бит — из двух слов ключа сдвигами (как Split, но без деления LONGINT: горячий путь таблиц, ADR 0097);
 	   младшее слово первым на i386 и amd64. *)
 		VAR lo, hi, x: INTEGER;
 	BEGIN
@@ -580,7 +580,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE FindH (VAR t: Chunks; kind: INTEGER; key: LONGINT; h: INTEGER; OUT p: INTEGER): BOOLEAN;
 	(* Find с готовым хешем h = Hash(key, kind) (kind = 0 у таблицы без вида). Адрес места — шагом от начала куска, без At
-	   на каждую пробу (ADR 0096); порча mutSegEdge — через At, как раньше. *)
+	   на каждую пробу (ADR 0097); порча mutSegEdge — через At, как раньше. *)
 		VAR a, sa: S.ADDRESS; seg, i, u, esz, uo, ko, ekd: INTEGER; ek: LONGINT;
 	BEGIN
 		p := 0;
@@ -992,7 +992,7 @@ MODULE ActorVGrain;
 	END EntryRef;
 
 	PROCEDURE TFindH (k: Kind; key: LONGINT; h: INTEGER; OUT p: INTEGER): BOOLEAN;
-	(* h = Hash(key, 0): считается один раз на операцию (ADR 0096). *)
+	(* h = Hash(key, 0): считается один раз на операцию (ADR 0097). *)
 		VAR sh, q: INTEGER; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key); q := 0;
@@ -1370,7 +1370,7 @@ MODULE ActorVGrain;
 	PROCEDURE FillFrom (k: Kind; bi, len: INTEGER; VAR s: State; OUT seq: LONGINT): INTEGER;
 	(* buf — снимок длины len. Пост: ok — s поднято (копия или перевод),
 	   seq — номер записи журнала снимка; alien — нет. Буфер bi; номер — параметром, не общей переменной: подъёмы идут
-	   на нескольких нитях сразу (ADR 0096). *)
+	   на нескольких нитях сразу (ADR 0097). *)
 		VAR typeNo, version, size: INTEGER; c: Conv; okc: BOOLEAN; a: S.ADDRESS;
 	BEGIN
 		seq := 0;
@@ -1654,7 +1654,7 @@ MODULE ActorVGrain;
 		VAR none: ActorV.Ref; sd: Side; p, len, bi: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
 	BEGIN
 		(* Снимок читается до ячейки (чужой ячейку отдаёт сразу) один раз: буфер нити держится до заполнения состояния
-		   (ADR 0096). *)
+		   (ADR 0097). *)
 		bi := BufLock(); Read(k, bi, key, got, len);
 		IF ~TReserve(k, key, h) THEN BufUnlock(bi); lastRes := noMemory; RETURN FALSE END;
 		ActorV.Clear(none);
