@@ -237,6 +237,25 @@ MODULE Actor_devVGrain;
 		UnitAssert.True(VG.KeyOf("") = -3750763034362895579, "пустая строка — начальное значение FNV-1a")
 	END TestKeyOfIsStable;
 
+	PROCEDURE TestStoreKeepsKindsApart*;
+	(* MemStore: те же ключи двух видов — разные записи. Ключей много: таблицы долей плотные, и поиск ключа одного вида
+	   проходит по цепочкам мимо записей того же ключа другого вида (ADR 0097: сверка вида в поиске таблицы). *)
+		CONST n = 50000;
+		VAR s: VG.MemStore; b: ARRAY 8 OF BYTE; i, len, wrong: INTEGER;
+	BEGIN
+		s := VG.NewMemStore(); wrong := 0;
+		FOR i := 0 TO n - 1 DO b[0] := 1; UnitAssert.True(s.Put(1, i, b, 1), "записан вид 1") END;
+		FOR i := 0 TO n - 1 DO IF s.Get(2, i, b, len) THEN INC(wrong) END END;
+		UnitAssert.EqualInt(0, wrong, "ключей вида 2 нет");
+		FOR i := 0 TO n - 1 DO b[0] := 2; UnitAssert.True(s.Put(2, i, b, 1), "записан вид 2") END;
+		FOR i := 0 TO n - 1 DO
+			b[0] := 0; IF ~s.Get(1, i, b, len) OR (b[0] # 1) THEN INC(wrong) END;
+			b[0] := 0; IF ~s.Get(2, i, b, len) OR (b[0] # 2) THEN INC(wrong) END
+		END;
+		UnitAssert.EqualInt(0, wrong, "у каждого вида своя запись");
+		UnitAssert.EqualInt(2 * n, s.count, "записей вдвое больше ключей")
+	END TestStoreKeepsKindsApart;
+
 	(* --- выгрузка и снимок ---------------------------------------------------------- *)
 
 	PROCEDURE TestIdlePassivatesAndLetterReloads*;

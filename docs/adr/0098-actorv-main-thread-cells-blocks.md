@@ -4,7 +4,7 @@
 
 ## Задача
 
-После ADR 0096 серия «выгрузка и подъём» (`Actor_devVGrainPar.BenchCycle`) на восьми нитях упиралась в главную нить, и
+После ADR 0097 серия «выгрузка и подъём» (`Actor_devVGrainPar.BenchCycle`) на восьми нитях упиралась в главную нить, и
 72 % её времени уходило в `ActorV`: рождение ячейки (`SpawnClaimed`: `NewCell`, блок `Started`), остановка (`StopQuiet`,
 блок `Stopping`), `Claim`/`Unclaim`/`With`. Ограничения: без выделений из кучи, контракт прежний — обработчик видит
 `Started` на каждый подъём и `Stopping` на каждую выгрузку. Профиль `tools/profile.sh` (выборки стеков с `BenchCycle`,
@@ -51,7 +51,7 @@
 
 - Замер (`measurements.md` 44.2, «Рождение и остановка ячейки с главной нити»; сборки вперемешку, медианы, load
   10–15): без пачки выгрузка с подъёмом на N=8 429 -> 483 тыс./с со старым `ActorVGrain` и 489 -> 581 с `ActorVGrain`
-  ADR 0096; письма с главной нити на N=8 1373 -> 1932. Пачкой на N=8 — 533 -> 574 с новым `ActorVGrain`, со старым без
+  ADR 0097; письма с главной нити на N=8 1373 -> 1932. Пачкой на N=8 — 533 -> 574 с новым `ActorVGrain`, со старым без
   изменений (462 -> 465): в пачке рабочие нити стоят, и делёж строк с ними на неё почти не влияет. `Run` и бенчи
   `Actor_devVPar` — в пределах разброса.
 - Порчи 32 (`mut2MainDupBlock`: номера из обменного массива не снимаются, блок выдаётся дважды; тест виснет и
@@ -64,6 +64,6 @@
 
 ## Источники
 
-- ADR 0079, 0094, 0096; `docs/measurements.md` 44.2.
+- ADR 0079, 0094, 0097; `docs/measurements.md` 44.2.
 - Профиль: `tools/profile.sh --kernel active -u 200 -d 40 -l 'UnitRunner Actor_devVGrainPar' 'UnitRunner.Run Actor_devVGrainPar proc slow noquit'`,
-  стеки с `BenchCycle`, на сборке с `ActorVGrain` ветки `vgrainfast` (ADR 0096).
+  стеки с `BenchCycle`, на сборке с `ActorVGrain` ADR 0097.
