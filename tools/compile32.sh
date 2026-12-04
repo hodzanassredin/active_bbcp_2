@@ -1,14 +1,14 @@
 #!/bin/sh
 # Компиляция модулей в i386-установку (build/BB32LIN) — для сценариев,
-# которые гоняют тестовые модули на 32-битной сборке (test-cluster.sh
-# --world 32, test-crypto-tls.sh --world 32). Мир собирает build32.sh.
+# которые гоняют тестовые модули на 32-битной сборке (test-crypto-tls.sh
+# --world 32, test-robust.sh --world 32, test-vcluster.sh). Мир собирает build32.sh.
 #
 #   tools/compile32.sh A B C                 # CompileThis по порядку, фильтр Mod
 #   tools/compile32.sh --mod64 "X Y" A B     # X и Y — после, с фильтром Mod64
 #
 # Фильтр Mod64 меняет только выбор исходника (<Sub>/Mod64/<Name>.cp, иначе
 # Mod); компилятор и установка остаются i386. Им собираются переносимые
-# примеры из Obx/Mod64 (ObxCluster), которые build32.sh не берёт.
+# примеры и тесты из Mod64, которые build32.sh не берёт.
 # Код возврата 0 — без ошибок компиляции; журнал при ошибке — в stderr.
 set -u
 . "$(dirname "$0")/env.sh"

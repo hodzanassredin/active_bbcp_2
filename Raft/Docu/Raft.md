@@ -5,8 +5,8 @@
 An account lives in an event journal, and the journal lives on one machine. The machine dies and the
 account is gone. Put the journal on three machines and write to all three. Now the network splits: two
 machines see each other, the third sees nobody, and its client writes too. When the network heals, one
-position of the journal has two different values. This is exactly the limit of the actors
-(`ActorGrain`): under a partition a key gets two incarnations, and nothing tells which one is right.
+position of the journal has two different values. Without agreement, under a partition a key gets two
+incarnations, and nothing tells which one is right.
 
 Raft solves it this way: at any moment only the leader writes, and an entry counts as done (committed)
 when a majority of the nodes has stored it. Two majorities of three (or five) always intersect, so two
@@ -114,7 +114,7 @@ answers a retry with the same result. A client sends one operation at a time.
 
 Sessions do not live forever. A session also remembers the term of the last entry it applied. Before
 applying an entry of term `t`, `Sessions` removes every session whose term is more than `expiry` terms
-below `t` (`Sessions.SetExpiry`; 0 disables expiry). `RaftNode.Config.sessionExpiry` sets the term for the
+below `t` (`Sessions.SetExpiry`; 0 disables expiry). `RaftVNode.Config.sessionExpiry` sets the term for the
 driver and is 1000 by default. The rule is the one of §6.3 of the dissertation with the term as the clock:
 the cluster cannot tell whether a silent client is gone, so it forgets it after a long silence. A client
 that returns after its session was removed may have an old operation applied a second time; a new client
@@ -178,154 +178,125 @@ whole.
 
 ### Node actor
 
-`RaftNode` drives the state machine on top of actors: a Raft node is the root actor of an `ActorNet` node
-(`RaftNode.Start(cfg)`) with its own executor task. The `Config` gives the node number and the cluster
-size, the `ActorNet` node, the storage, the state-machine factory and the peers' capabilities
-(`ActorNet.Export`, the array `peers` by number). Raft messages between nodes are `ActorNet` frames: term,
-indexes, entries and the snapshot are encoded in the frame body.
+The core writes nothing and sends nothing; someone has to execute its `Ready`. `RaftVNode` is that driver
+on top of the `ActorV` actor kernel. A Raft node is an actor of a kind with pointers: its state holds the
+Raft core, the state machine and the waiting clients, and its inputs arrive as messages without pointers.
+The `Config` (`RaftVNode.NewConfig(id, n, wire, storage, newSm)`) gives the node number, the initial
+number of voters, the wire, the storage and the state-machine factory; `Start(c, parent)` brings the
+actor up, with the state taken from the storage.
 
-The actor's inputs are a tick (`RaftNode.Tick`; with `tickMs > 0` its own main-loop clock sends it,
-otherwise the owner does), a peer's message, a `Propose` command and a `Query` read. After every input
-the driver executes `Ready` in the order "save (`RaftStorage.Save`) → send → apply (`RaftSm.Sessions`) →
-`Advance`". The client receives a `Reply`:
+After every input the driver executes `Ready` in the order "save (`RaftStorage.Save`) → send → apply
+(`RaftSm.Sessions`) → answer clients → `Advance`". A node that gave its vote before saving and crashed
+does not remember the promise after restart and may vote again in the same term. There are three
+inputs:
 
-- to `Propose` — after the entry is committed and applied on this node: `res = ok`, the result of the
-  state machine and the entry index;
-- to `Query` — after ReadIndex is confirmed: the answer of `StateMachine.Query` (by default the snapshot);
+- a tick: with `tickMs > 0` the timer `ActorV.After` sends it, with 0 the owner calls `Tick`;
+- a peer's frame: the wire calls `Deliver`, the frame is copied into the node's queue under a lock and
+  the actor is woken by a message, so `Deliver` may be called from any thread;
+- a `Propose` command (a `RaftSm` session: `client > 0`, `seq > 0`) or a `Query` read — a client's
+  message sent from its `Receive`.
+
+The client receives a `Reply`:
+
+- `ok` to `Propose` — the entry is committed and applied on this node, the state machine's result in
+  `data`, the entry index in `index`; `ok` to `Query` — ReadIndex is confirmed, `data` holds the answer
+  of `StateMachine.Query`;
 - `notLeader` with the leader's number in `leader` — the node is not the leader, ask the one named;
 - `lost` — another entry ended up at the command's index (the leader changed): repeat the same operation
-  with the same number, the session will not apply it twice. A lost answer is cured by the same retry.
+  with the same number, the session will not apply it twice. A lost answer is cured by the same retry;
+- `tooBig` — the answer is longer than `bodyCap` = 3968 bytes.
 
-A storage failure breaks the node: it stops answering and stops itself; it is brought back by a new
-`Start` after `ActorNet.Up`, with the state from the storage. Example: `ObxRaft0`.
+The node hands a frame to the wire `Config.wire` by `Wire.Send(from, to, b, len)`. The wire is an abstract
+type: in tests it is a queue in memory, between processes it is `RaftVNodeTcp`. The node rejects a corrupt
+or foreign frame (wrong `to`, a kind outside Raft, truncated, length 0) and counts it in `badFrames`.
 
-`RaftNode.Status` gives the owner what an outside driver needs: the role, term, leader hint, the last
-index and its term, the commit and applied indexes, and the storage-failure flag. The driver of a
-process reads it to follow an election. A cluster of three or five `blackbox-console` processes on
-`ActorNetTcp` is the scenario `tools/test-cluster.sh`: elections, writes, `kill -9` of the leader,
-re-election, restart of the node with the same `RaftKvStorage`, agreement of the logs. A separate
-client process sends `Propose` one operation at a time; the script stops it after a fixed number of
-confirmed commands, kills the leader, and the client continues from the new leader with the same
-operation number. Over loopback TCP with storage in memory the client confirms about 930 commands per
-second; the numbers are in `docs/measurements.md`.
+A storage failure stops the node (`broken`): it stops answering, and `Start` brings it back from the same
+storage. `Stop` drops the node the way a process dies: the core's memory is lost, the storage stays.
+The leader executes `AddServer` and `RemoveServer`. `Status` gives the role, term, leader hint, and the
+commit and applied indexes; a process driver reads it to follow an election.
 
-### Node on the ActorV kernel (experimental)
+### TCP wire and a client in another process
 
-ADR 0091, stage 3: the Raft actor layer moves to the new actor kernel; `RaftNode` and everything on
-`ActorCore`/`ActorNet` stay until the new layer covers their tests. The interface of the new modules awaits
-the owner's approval.
+The nodes of one service live in different processes, and so do its clients. `RaftVNodeTcp.Wire` is the
+process wire, one per process. The nodes of this process (`AddNode`) receive peers' frames directly via
+`RaftVNode.Deliver`; nodes of other processes (`Peer`: number and address `"a.b.c.d:port"`) receive them
+over TCP. Each peer has one outgoing connection; `Poll` opens it when there is something to send to that
+peer. Connections are two-way: client requests and answers travel over them too. A record on the wire is
+a 28-byte header (length, kind, five numbers) and the bytes; the kinds are a Raft frame, `Propose`,
+`Query` and an answer. A record whose length or kind is out of range closes the connection and is
+counted in `bad`.
 
-`RaftVNode` runs the same `Ready` loop (save → send → apply → `Advance`); the node is an `ActorV` actor of a
-kind with pointers, inputs are pointer-free letters. Raft messages between nodes are byte frames: the node
-hands a frame to `Config.wire` (`Wire.Send(from, to, b, len)`), the wire delivers it with `Deliver` (copied
-into the node queue under a lock, the actor is woken by a letter; callable from any thread). A broken or
-foreign frame is rejected and counted in `badFrames`. Clients send `Propose` or `Query` from their `Receive`
-and get `Reply` (`ok`, `notLeader`, `lost`, `tooBig` above `bodyCap` = 3968 bytes). Clock: `tickMs > 0`
-(`ActorV.After`) or the owner's `Tick`. Tests: `Raft_devVNode`.
+The wire delivers a record at most once. A full buffer, a silent peer, a broken connection — records are
+lost, and Raft and the clients repeat them. Handlers of nodes and clients only put records into buffers
+under the wire's spin lock; only `Poll`, called by the process main loop, touches the sockets. The node
+wire is separate from `ActorVNetTcp`: that one delivers messages to grains by key, while a Raft frame is
+addressed to a node number (ADR 0096).
 
-`RaftVMembers` gives `ActorVNet` its membership from Raft and replaces the removed `ActorVNet.Follow`: a
-lease state machine (`Join`, `Leave`, `Purge`, list read with `now`), a participant actor that renews its
-lease and reads the list via ReadIndex, and `Sync`, which moves the list into `ActorVNet.SetAlive` (absent
-members are dead; keys move on `ActorVNet.Rebalance`). Participants and the service are in one process for
-now; processes and a network scenario are the next step. Tests: `Raft_devVMembers`.
+A service client in another process comes in two kinds. A stub (`StubRef(w, id)`) is an actor per
+service node: `Propose` and `Query` messages sent to it go to node `id`, and the `Reply` comes back to the
+sender. So a client actor does not know which process the service is in. The synchronous `Call` serves
+code outside a handler: it sends a command or a read to the node it believes is the leader, spins `Poll`
+and the owner's `pump` procedure until the answer, follows the leader hint, retries after `timeoutMs`
+with the same number and gives up after `giveUpMs` (300 and 10 000 ms by default).
 
-### Journal of persistent actors
-
-`RaftJournal` turns Raft into an `ActorJournal.Journal`. The state machine `RaftJournal.Machine` keeps a
-copy of the journal (`ActorJournal.NewMem`) on every node; the commands "append an event" and "save a
-snapshot" go through the Raft log, and the check of the expected number (`expected`) runs when the
-command is applied — one check for the whole cluster. `RaftJournal.Client` goes into
-`ActorPersist.Actor.journal`. Behind the client is an agent actor on node `net` (named
-`$journal<id>`): it sends `Propose` commands to the leader, looks for the leader, retries on timeout and
-answers the journal request by a message. A persistent actor uses the asynchronous methods (`Submit`,
-`SubmitSnapshot`, `Replay`, ADR 0026): `Persist` does not wait; the event is applied and `Persisted` is
-called when a majority has committed the entry, and messages are stashed until then. `Replay` is one
-`Query` read: the snapshot and the events after it. The synchronous `Append`, `Last`, `Read`,
-`SaveSnapshot`, `LoadSnapshot` remain for code outside an actor: they wait for the agent's answer in
-`AsyncChan.Select`.
-
-The agent's clock: `tickMs > 0` (default 10) is its own clock with timeouts `timeoutMs` and `giveUpMs`;
-`tickMs = 0` means the owner sends ticks by calling `RaftJournal.Tick(c)`, with timeouts `timeoutTicks`
-and `giveUpTicks` in ticks. So the journal works under `ActorSim` too: the driver ticks the client
-together with the nodes, and a run is a function of the seed. The journal client number is new for every
-`Client` incarnation. `failed` from a write means "unknown" (no answer within `giveUp`): `ActorPersist`
-traps, and the actor's restart re-reads the journal. `Close` stops the agent. Example: `ObxRaft1`.
+On the service side the requests of one connection reach the node through a relay actor. Two clients of
+one connection may use the same command numbers, so the relay recognises a command's answer by session
+and number (`Reply.client` and `tag`), and replaces a read's tag with its own. Matching the tag alone
+would hand one client's answer to another.
 
 ### Membership service
 
-A cluster needs one list of who is in it. A node that joins must be found by the others, a node that
-leaves or dies must lose its keys, and a node that returns must be taken back. The list also carries
-the address of each node and its open key, so a node does not need every other address in advance.
+An `ActorVNet` cluster needs one list of its nodes. A joining node must be found by the others; a node
+that left or crashed must lose its keys; a node that came back must be accepted again.
 
-`RaftMembership` keeps that list in a separate Raft cluster of three or five nodes. Its state machine
-holds one record per member: the node number, the capability of the member's grain host
-(`ActorNet.Export`), the open key, the moment of joining and the end of the lease. Join, Leave and
-Renew are log commands; List is a query and therefore goes through `RaftNode.Query`, that is, through
-ReadIndex: a read sees a state that a majority has confirmed. The machine is deterministic: the time
-`now` comes in the command and in the query rather than from a clock, so replicas apply the same bytes
-and answer with the same list. All participants use one clock: in processes it is `Services.Ticks`, in
-the model the driver's counter (`RaftGrainMembership.time`).
+`RaftVMembers` keeps this list in a separate Raft cluster of `RaftVNode` nodes. The state machine
+(`RaftVMembers.Machine`) holds a record per member: the `ActorVNet` node name, the incarnation number
+`inc` and the end of the lease `leaseUntil`. Joining and renewing (`Join`), leaving (`Leave`) and cleanup
+(`Purge`) are log commands; the list is read by a query through ReadIndex and so sees the state confirmed
+by a majority. The state machine is deterministic: the time `now` comes in the command and in the query,
+not from a clock, so all copies apply the same bytes and answer with the same list.
 
-Liveness is a lease. A member is alive while `leaseUntil > now`; each participant renews its lease
-every few ticks. A node that stops renewing becomes dead for the others after the lease, and its keys
-are placed among the living. A snapshot carries the records, the leases and the join counter; a
-restarted service node restores them.
+Liveness is a lease. A member is alive while `leaseUntil > now`. A node that stops renewing dies for the
+others when the lease runs out, and its keys move to the living. The list does not grow: `Leave` removes
+the record of a member that left, and `Purge(now, grace)` removes records whose lease ended at least
+`grace` ago. The list holds at most `maxMembers` (32) records at once, and any number of joins and
+leaves over the service's life.
 
-The list does not grow. The `Leave` command deletes the record of the leaving member. The record of
-a member that stopped renewing its lease is deleted by the command `Purge(now, grace)`: every record
-with `leaseUntil <= now - grace`. Both are log commands, so the list shrinks identically on every
-replica. `Purge` is sent by the bridge `RaftGrainMembership`: after each applied list the live member
-with the lowest number checks whether some record's lease ended `purgeAfter` ago (`Config.purgeAfter`,
-the lease length by default; a negative value turns the cleanup off). One member sends it, not all;
-if that member is lost, the next list names another. The list holds at most `maxMembers` (32) records
-at a time, while the number of joins and leaves over the life of the service is not limited.
+A record carries the incarnation number `inc` — the value of the service's join counter when the record
+was created. Renewal and a repeated `Join` of a live record keep the number. A member whose record was
+removed joins again and gets a number greater than all before it: the number shows that this is another
+join of the same node. The counter is part of the snapshot.
 
-A record carries an incarnation number `inc`: the value of the service's join counter at the moment
-the record was created. Renewal and a repeated `Join` of a live record keep the number. A member whose
-record was deleted gets `notFound` on renewal, joins again and receives a new number, greater than
-all earlier ones: the number shows that this is another joining of the same node. The counter is part
-of the snapshot.
+A member (`RaftVMembers.Participant`) is an `ActorV` actor driven by the owner's ticks (`Tick(p, now)`,
+time in the same units as the lease). It runs one operation at a time: renews the lease (by default a
+lease of 30, renewed every 5 ticks), reads the list every tick, follows the leader hint and retries after
+a timeout with the same number, so the Raft session applies a retry once. `SetService` gives the service
+nodes: a local `RaftVNode` address or a stub `RaftVNodeTcp.StubRef`. The live member with the smallest
+name, seeing a dead record in the list, sends `Purge(now, purgeAfter)` (30 by default, a negative value
+disables cleanup). An early command is harmless: the state machine removes only records whose lease
+ended `purgeAfter` ago.
 
-`RaftMembership.Client` is the actor-side agent. It sends `Propose` and `Query` to the node it believes
-is the leader, follows the leader hint, repeats on a timeout and lowers the answer into a `Result` in
-the requester's mailbox. One client executes one operation at a time, so the Raft session makes a
-repeated command idempotent.
+Outside a handler the owner calls `Sync`: the fresh list goes into `ActorVNet.SetAlive` (alive and dead
+by lease, whoever is missing from the list is dead), and when the membership changed the owner calls
+`ActorVNet.Rebalance` so that the keys move.
 
-`RaftGrainMembership` is the bridge to `ActorGrain`. It joins with the host's capability, renews the
-lease, reads the list and calls `ActorGrain.ApplyMembers`; that call adds new members, revives the
-returning ones and marks those absent from the list dead; when no slot is free, a new member takes the
-slot of a dead member that is no longer in the list. Placement of keys is computed from the live
-members on every send, so it changes with the list. The key is stored and handed to `ActorGrain`;
-signature and certificate checks are not done.
+### Batch log on Raft
 
-The node driver accepts the configuration commands: `SetPeer` writes the capability of a new node,
-`AddServer` and `RemoveServer` post commands to the core (only the leader acts, the others ignore the
-letter), and `ConfStatus` reports the effective voters and learners. A new node starts as a learner,
-catches up and becomes a voter after the leader sees its `match` reach `commit`.
+The journal kind of `ActorVGrain` writes message batches into an `ActorVGrain.Log`. `RaftVLog.Log` is
+such a log on a Raft service: a batch is durable once a majority of the service nodes has committed it.
+The owner installs it with `ActorVGrain.SetLog`.
 
-`Raft_devMembership` checks the machine directly, the client against three service nodes (join, list,
-`kill -9` of the leader, renew, leave, purge), the driver's configuration commands, seven state-machine
-mutations and three mutations of the driver's configuration path. Five times `maxMembers` joins and
-leaves in a row pass without a refusal (`TestChurn`; the mutation `mutKeepLeft` keeps the records and
-the list overflows); four fillings of the list with members that stopped renewing pass because the
-cleanup frees the slots, and not before the `grace` term (`TestPurge`, mutation `mutNoPurge`); a
-returning member receives a new incarnation number, and the number does not repeat after a snapshot
-(`TestRejoinIncarnation`, mutation `mutSameInc`).
-`Raft_devGrain` runs two grains whose members come from the service: a key moves on leave and on node
-loss, and twelve seeds cover a partition of the service minority, a lost owner and a leaving owner; each
-operation is applied once. A participant whose lease expired is not alive for the others and does not
-keep its keys: the deposit goes to a live owner (`TestExpiredLease`), and the bridge mutation
-`mutAllAlive` — every entry of the list is taken as alive — makes the deposit wait for the dead owner
-(`TestMutAllAlive`); the service mutation `mutNoExpire`, which ignores the lease, leaves the dead
-owner alive (`TestMutNoExpire`). A participant cut off from the service for longer than the lease and
-the cleanup term disappears from the list, and after the heal it joins again with a new incarnation and
-holds keys again (`TestPurgeRejoin`; the bridge mutation `mutNoPurge` keeps the record, the service
-mutation `mutSameInc` keeps the old number). Three times `maxMembers` members pass through one
-`ActorGrain` node (`TestApplyChurn`, mutation `mutNoReuse`). The process scenario `tools/test-cluster.sh --only membership` starts five
-service processes, brings two of them into the voters, starts a fourth participant, removes and kills a member, kills the
-service leader and checks that deposits are applied once; when the key of the driver's own node remains
-the driver's after the leave, the driver takes a key owned by another participant and rebuilds the
-address for it, so the killed owner is the owner of the address that the later deposits use.
+The state machine `RaftVLog.Machine` holds the base `base` and the records `base+1 .. last`. A Raft
+command body is at most `bodyCap` bytes, and a batch can be larger, so the client sends it in pieces.
+`Frag` (session, offset, bytes) accumulates the batch at the session, `Commit` (session, length) turns it
+into the next record and answers with its number. The `RaftSm` session cuts off a repeated piece with the
+same command number, the state machine itself cuts off a repeated offset. `Trim(upto)` cuts records up to
+`upto`; `Read` reads record after record in pieces through ReadIndex. The state machine's snapshot is the
+base, the records and the unfinished batches.
+
+The `Log` client is synchronous: it works through `RaftVNodeTcp.Call`, so `ActorVGrain` calls `Append`,
+`Read` and `Trim` outside handlers. The session number is new for each incarnation of the client.
+`Append = FALSE` means "not written or unknown", and `ActorVGrain` treats it as a log failure.
 
 ## Testing
 
@@ -395,60 +366,41 @@ every fifth message under skewed clocks, with no crashes and no partitions: the 
 entries (100 seeds on 3 nodes, 50 on 5). The twins `TestMutReturnNoPreVote` and
 `TestMutCutNoCheckQuorum` fail on the first seed.
 
-`Raft_devNode` tests the driver: `RaftNode` nodes on `ActorNetMem` with lost, duplicated, delayed and
-reordered frames, network cuts (islands and one-way), node crashes (the leader more often) and storage
-failures in the middle of a `Ready`; clients are actors on a separate node and retry and read. The
-executor is `ActorSim`, so a run is a function of the seed. The invariants are those of `Raft_devSim`
-plus one more: a command the client got "yes" for is among the committed entries. The regular run is
-200 seeds on 3 nodes and 60 on 5, 3000 moves each; the long one is `Raft_devNode.Long` (1000 + 300 seeds
-and a mutation search). The driver mutations `RaftNode.mutations` are caught: sending before saving
-(`mutSendFirst`) — "a new leader without a committed entry", answering the client before commit
-(`mutEarlyReply`) — "a confirmed command is lost".
+`Raft_devVNode` tests the driver on a wire in memory: elections, writes and reads; a command repeated with
+the same number is applied once; the leader crashes and comes back from storage; a new node joins the
+cluster; a storage failure stops the node; the node's own clock; corrupt frames are rejected; on a leader
+change the client receives `lost`; without a majority a command is not confirmed. The driver mutations
+`RaftVNode.mutations` are caught: answering the client before commit (`mutEarlyReply`), reading the
+local copy without ReadIndex (`mutLocalQuery`), a frame without the check of recipient and kind
+(`mutFrameNoCheck`).
 
-`Raft_devPersist` tests persistent actors on `RaftJournal` under `ActorSim` by seed: 3 Raft nodes on
-`ActorNetMem` with frame loss, duplicates and delays, node crashes and network partitions; persistent
-counters write, die with their node and recover on another one, sometimes two incarnations write to one
-stream. Invariants: a confirmed event is in the journal; the stream numbers go without gaps; each event
-was written from the state right before it (no interleaving of two incarnations); after recovery the
-actor's state equals the fold of the journal. The normal run is 300 seeds of 1500 steps (about 2 s); the
-long one is `Raft_devPersist.Long` (2000 seeds of 3000 steps and the mutation search). Mutations are
-caught: `RaftJournal.mutNoWait` on seed 1, `ActorPersist.mutNoStash` on seed 1,
-`RaftJournal.mutNoExpected` on seed 10.
+`Raft_devVPort` runs five nodes on a wire in memory over seeds with faults: a partition, a crash and a
+restart from storage, a write to a cut-off leader. What was confirmed is applied exactly once, the copies
+agree. The `mutEarlyReply` mutation is caught by the seeds, and `mutSendFirst` is safe with storage in
+memory, which the test confirms. The membership service is there too: five times `maxMembers` joins and
+leaves in a row (`TestChurn`), a full list and cleanup no earlier than `grace` (`TestPurgeGraceAndFull`),
+garbage commands (`TestCorrupt`: a command with a huge `now` or term is rejected and does not overflow
+`LONGINT`), removal of a node from the cluster (`TestRemoveServer`).
 
-`Raft_devGrainJournal` joins the two: virtual actors on `RaftJournal` under `ActorSim` with the
-membership service. Three journal nodes and three service nodes share one `ActorNetMem`; three
-participants take the list from the service and write through their own `RaftJournal.Client`. Each
-key has a writer (operations in order; an unconfirmed operation is repeated with the same number) and
-a reader (the answer is compared with the last confirmed write). The reference is the same journal
-machine applied to the decided Raft entries in index order. Invariants at every step and at the end:
-each operation is recorded once; the confirmed writes of a key form one chain (`prev` is the previous
-number); no answer is older than the last confirmed write — an activation asks the journal for the
-last number (`SubmitLast`) and catches up before writing or answering; the balance of a key is the
-sum of its events. The faults are frame loss, duplicates and delay, crashes of journal, service and
-participants, a minority partition of the journal or the service, the owner cut off from the service,
-a participant joining and leaving; the seed run is followed by a repair and the operations finish.
-The normal run is 100 seeds (about 24 s), the long one is `Raft_devGrainJournal.Long` (2000 seeds).
-Mutations caught: `RaftJournal.mutNoWait` (an answer before the majority), `RaftJournal.mutNoExpected`
-(a write without the number check), `ActorPersist.mutKeepOnConflict` (a conflicting write confirmed
-and applied), `RaftNode.mutLocalQuery` (a read from a follower without `ReadIndex`),
-`ActorPersist.mutNoFresh` (no freshness check before a letter) and `ActorPersist.mutNoCatchUp`
-(the stream is seen ahead, but the activation does not read it). The first one is caught in the seed
-run, the others in the scripted `SplitBody`, `StaleBody` and `BehindBody` scenarios.
+`Raft_devVMembers` tests the membership state machine and members on service nodes in one process:
+joining and leaving, death by lease, a crash of the service leader, transfer of the list to `ActorVNet`.
+The mutations `mutNoExpire`, `mutSameInc` and `mutKeepAbsent` are caught.
 
-`Raft_devJournal` tests `RaftJournal` on the `ActorRun` pool in real time: a persistent counter writes and
-recovers from the Raft journal, the leader's death loses nothing confirmed, and a leader cut off from the
-majority does not confirm a write (Append returns through the new leader once the entry is on a
-majority). The mutation `RaftJournal.mutNoWait` (answering "written" without waiting) is caught by this
-scenario.
+`Raft_devVNodeTcp` brings nodes up on `RaftVNodeTcp` in one process over loopback TCP: elections, commands
+and reads over the wire, a retry with the same number applied once, the client follows the new leader
+after the old one dies, a corrupt record closes the connection (mutation `mutNoRecCheck`), a member works
+with the service through stubs (mutation `mutNoPurge`). The `RaftVLog` log: append, read and trim;
+surviving the leader's death; without a majority a write is not confirmed; mutations `mutNoOffCheck` and
+`mutTrimKeep`. The journal kind of `ActorVGrain` on `RaftVLog` (`TestGrainJournalOnRaft`,
+`TestGrainJournalSeeds`) crashes the actor node and the service nodes in rounds: every message is
+applied once.
 
-`tools/test-cluster.sh` runs the cluster in separate processes: three and five nodes on `ActorNetTcp`
-inside one network namespace, addresses and capabilities distributed by files of the run directory.
-The script checks that the client's confirmed commands are applied (the state machine returns their
-count), kills the leader, measures the time until the next leader writes its status, restarts the node
-with the same storage, and waits until every node reports the same last index, term and commit index.
-The same scenario runs with two network namespaces joined by a veth pair (`--veth`), which stands for
-two machines.
-
+`tools/test-raftv-net.sh` runs the services in separate `blackbox-console` processes (module
+`Raft_devVNet`) in their own network namespace: three nodes of the membership service, three nodes of the
+log service, two members and two log clients. The services elect leaders; members from different
+processes see each other; the client appends batches larger than a command body; `kill -9` of both
+services' leaders, appending goes on; `kill -9` of a member, and the live one's `Purge` removes its
+record; a new client reads all batches and compares the bytes.
 ## Cost
 
 `Raft_devBench.Run` was measured on 26.11.2026: 3 nodes in one process, a FIFO network without faults,
@@ -471,23 +423,20 @@ measured.
 
 ## What is missing
 
-- The `RaftNode` actor runs on `ActorNetTcp` between processes in `tools/test-cluster.sh` (elections,
-  `kill -9` of the leader, restart with the same storage, addition and removal of servers, `kill -9`
-  of a member and of the leader). A process run does not partition the network; partitions are checked
-  in the model.
-- The `RaftJournal` journal under `ActorSim` is tested only on `ActorNetMem`. `ActorGrain` runs on it
-  under `ActorSim` with partitions and crashes (`Raft_devGrainJournal`) and in the process scenario of
-  `tools/test-cluster.sh`. The journal state machine's snapshot is all accepted commands in a row;
-  there is no separate truncation for it.
-- The driver accepts membership commands and peer capabilities. `Config.n` is the initial number of
-  voters; peers up to `RaftCore.maxNodes` can be given. The list of application members with addresses
-  and open keys is a state machine of a separate Raft cluster, not Raft's own configuration. The key is
-  stored but not checked; signatures, certificates and the protected channel are not checked.
+- A process run (`tools/test-raftv-net.sh`) does not partition the network: its faults are `kill -9`.
+  Partitions are checked in the model (`Raft_devSim`) and on a wire in memory (`Raft_devVPort`).
+- The snapshot of the `RaftVLog` state machine travels as one wire record of at most `recCap` = 4 MB, so
+  the log must be trimmed: `ActorVGrain` calls `Trim` at snapshots.
+- `Config.n` is the initial number of voters; node numbers go up to `RaftCore.maxNodes`. The list of
+  `ActorVNet` members is a state machine of a separate Raft cluster, not Raft's own configuration. The
+  wire neither encrypts nor authenticates the peer.
+- A process holds two TCP wires: `ActorVNetTcp` for grain messages and `RaftVNodeTcp` for Raft; they share
+  only address parsing and the buffer scheme.
 - No joint consensus: only one server changes at a time, and a change is not batched with another.
 - A configuration entry takes effect when it is committed, not when it is appended as in the
   dissertation. The 2015 barrier is kept. The model shows no loss with this order; the exact choice is
   in ADR 0032.
-- Session expiry counts Raft terms, not wall-clock time. `RaftNode.Config.sessionExpiry` is 1000 terms by
+- Session expiry counts Raft terms, not wall-clock time. `RaftVNode.Config.sessionExpiry` is 1000 terms by
   default; a client that returns after its session expired may have an old operation applied twice
   (§6.3 accepts this risk).
 - The cost of elections and writes was measured on a fixed cluster; membership changes were not.
@@ -503,24 +452,334 @@ fields `id`, `n`, `term`, `vote`, `role`, `leader`, `last`, `commit`, `applied`,
 `RaftSm`: `StateMachine` (`Apply`, `Snapshot`, `Restore`), `Sessions` (`Apply`, `Snapshot`, `Restore`,
 `SetExpiry`, `Count`, `Has`), `New`, `Encode`, `Decode`.
 `RaftStorage`: `Storage` (`Save`, `Compact`, `Load`), `NewMem`. `RaftKvStorage`: `New(db)`.
-`RaftNode`: `NewConfig`, `Start`, `Config` (`ref`, `peers`, `tickMs`, `electionTicks`,
-`sessionExpiry`, `compactEvery`, `seed`, `actor`), `Status`, `SetPeer`, `AddServer`, `RemoveServer`,
-`ConfStatus`, messages `Tick`, `Conf`, `Propose`, `Query`, `Reply` (`ok`, `notLeader`, `lost`), `Caps`.
-`RaftMembership`: `NewMachine`, `Machine` (`Apply`, `Snapshot`, `Restore`, `Query`), `JoinCmd`,
-`LeaveCmd`, `RenewCmd`, `PurgeCmd`, `ListQuery`, `DecodeList`, `Member` (with the incarnation number
-`inc`), `Members`, `New(net, caps, n, id)` →
-`Client` (`Submit`, `Tick`, `SetPeer`, `Close`, `Stats`, `Trace`), mutations `mutNoLeave`,
-`mutNoExpire`, `mutNoJoin`, `mutNoRenew`, `mutNoPurge`, `mutKeepLeft`, `mutSameInc`.
-`RaftGrainMembership`: `NewConfig`, `Config.purgeAfter`, `Start`, `Tick`, `Leave`, `Status`, `Purges`,
-`Errors`, `time`, mutations `mutIgnoreList`, `mutAllAlive`, `mutNoJoin`, `mutNoRenew`, `mutNoPurge`.
-`RaftJournal`: `NewMachine`, `New(net, caps, n, id)` → `Client` (`tickMs`, `timeoutMs`, `giveUpMs`,
-`timeoutTicks`, `giveUpTicks`, `SubmitLast`, `Close`), `Tick(c)`, mutations `mutNoWait`,
-`mutNoExpected`, and `RaftNode.mutLocalQuery` answers a query from a follower without `ReadIndex`.
-`RaftNode.Config.tracer` is the per-node observer of applied entries (`RaftNode.tracer` stays the
-common one).
-`RaftSm.StateMachine.Query` is the read for `RaftNode.Query`.
+`RaftSm.StateMachine.Query` is the read for `RaftVNode.Query`.
 
-`RaftNode.Status(cfg; OUT role, term, leader, last, lastTerm, commit, applied: INTEGER; OUT broken: BOOLEAN)`
-reports the role (`RaftCore.follower`, `candidate`, `leader`; `none` before the storage is read), the
-term, the leader hint, the last index and its term, the commit and applied indexes and the
-storage-failure flag. It changes nothing; a driver calls it between switch points.
+```
+DEFINITION RaftVNode;
+
+	IMPORT ActorV, RaftCore, RaftSm, RaftStorage;
+
+	CONST
+		ok = 0; notLeader = 1; lost = 2; tooBig = 3;
+		bodyCap = 3968;
+		mutSendFirst = 0; mutEarlyReply = 1; mutLocalQuery = 2; mutFrameNoCheck = 3;
+
+	TYPE
+		Bytes = RaftCore.Bytes;
+		Wire = POINTER TO ABSTRACT RECORD
+			(w: Wire) Send (from, to: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER), NEW, ABSTRACT
+		END;
+		Tracer = POINTER TO ABSTRACT RECORD
+			(t: Tracer) Applied (id, index: INTEGER; IN e: RaftCore.Entry), NEW, ABSTRACT
+		END;
+		Config = POINTER TO ConfigDesc;
+		ConfigDesc = RECORD
+			ref-: ActorV.Ref;
+			id-, n-: INTEGER;
+			wire: Wire;
+			storage: RaftStorage.Storage;
+			newSm: PROCEDURE (): RaftSm.StateMachine;
+			electionTicks, tickMs, sessionExpiry, compactEvery: INTEGER;
+			seed: LONGINT;
+			tracer: Tracer;
+			nd-: RaftCore.Node;
+			sm-: RaftSm.Sessions;
+			broken-, running-: BOOLEAN;
+			starts-, frames-, badFrames-: INTEGER
+		END;
+		Propose = RECORD (ActorV.Msg)
+			client, seq, len: INTEGER;
+			body: ARRAY bodyCap OF BYTE;
+			(IN m: Propose) Used (): INTEGER
+		END;
+		Query = RECORD (ActorV.Msg)
+			tag, len: INTEGER;
+			body: ARRAY bodyCap OF BYTE;
+			(IN m: Query) Used (): INTEGER
+		END;
+		Reply = RECORD (ActorV.Msg)
+			res, tag, leader, index, len, client: INTEGER;
+			data: ARRAY bodyCap OF BYTE;
+			(IN m: Reply) Used (): INTEGER
+		END;
+
+	VAR
+		mutations: SET;
+		tracer: Tracer;
+
+	PROCEDURE NewConfig (id, n: INTEGER; wire: Wire; storage: RaftStorage.Storage;
+		newSm: PROCEDURE (): RaftSm.StateMachine): Config;
+	PROCEDURE Start (c: Config; IN parent: ActorV.Ref): BOOLEAN;
+	PROCEDURE Stop (c: Config);
+	PROCEDURE Deliver (c: Config; IN b: ARRAY OF BYTE; len: INTEGER);
+	PROCEDURE Tick (c: Config);
+	PROCEDURE AddServer (c: Config; id: INTEGER);
+	PROCEDURE RemoveServer (c: Config; id: INTEGER);
+	PROCEDURE Status (c: Config; OUT role, term, leader, commit, applied: INTEGER);
+
+END RaftVNode.
+```
+
+`Wire.Send` hands frame `b[0 .. len-1]` from node `from` to node `to`; the wire may lose it.
+`Tracer.Applied` learns of every applied entry; `Config.tracer` observes one node, `RaftVNode.tracer` is
+shared. A message's `Used` is the number of bytes in use; the actor kernel copies the message by it.
+`Reply.tag` is `Propose.seq` or `Query.tag`; `Reply.client` is `Propose.client`, 0 for a read. The
+`mutations` switches are for tests only.
+
+`NewConfig` builds a node's configuration: ten ticks to an election, sessions for 1000 terms, no own clock
+and no snapshots.
+
+    Pre: 0 <= id < RaftCore.maxNodes, 0 < n <= RaftCore.maxNodes — 20
+    Pre: storage # NIL, newSm # NIL — 21
+
+`Start` brings the node up as an actor — a child of `parent`, or a root when `parent` is empty. The state
+comes from `c.storage`.
+
+    Pre: c # NIL — 20
+    Pre: the node is not running — 21
+    Post: TRUE — the actor is created, its address in c.ref
+
+`Stop` stops the node the way a process dies: the core's memory is lost, the storage stays.
+
+    Pre: c # NIL — 20
+
+`Deliver` hands the node a frame from the wire. The frame is copied, the actor is woken by a message; it
+may be called from any thread.
+
+    Pre: c # NIL — 20
+    Pre: 0 <= len <= LEN(b) — 21
+
+`Tick` is the owner's clock tick when `tickMs = 0`.
+
+    Pre: c # NIL — 20
+
+`AddServer` brings node `id` into the cluster (as a learner, then a voter), `RemoveServer` takes it out.
+The leader executes the command, other nodes skip it.
+
+    Pre: c # NIL — 20
+
+`Status` gives the role (`RaftCore.none` — the node is not up), term, leader hint, and the commit and
+applied indexes. Read it while the executor is quiet, between calls of `ActorV.Run`.
+
+    Pre: c # NIL — 20
+
+```
+DEFINITION RaftVNodeTcp;
+
+	IMPORT ActorV, RaftVNode;
+
+	CONST
+		recCap = 400000H;
+		mutNoRecCheck = 0;
+
+	TYPE
+		Wire = POINTER TO LIMITED RECORD (RaftVNode.Wire)
+			sent-, received-, dropped-, bad-, accepted-, lost-: LONGINT;
+			calls-, retries-, gaveUp-: LONGINT;
+			timeoutMs, giveUpMs: INTEGER;
+			pump: PROCEDURE
+		END;
+
+	VAR
+		mutations: SET;
+
+	PROCEDURE ParseAdr (IN s: ARRAY OF CHAR; OUT ip, port: INTEGER): BOOLEAN;
+	PROCEDURE New (IN listen: ARRAY OF CHAR; OUT w: Wire; OUT res: INTEGER);
+	PROCEDURE Peer (w: Wire; id: INTEGER; IN adr: ARRAY OF CHAR);
+	PROCEDURE AddNode (w: Wire; c: RaftVNode.Config);
+	PROCEDURE StubRef (w: Wire; id: INTEGER; OUT r: ActorV.Ref);
+	PROCEDURE Poll (w: Wire; ms: INTEGER): INTEGER;
+	PROCEDURE Call (w: Wire; write: BOOLEAN; client, seq: INTEGER; IN body: ARRAY OF BYTE; len: INTEGER;
+		VAR r: RaftVNode.Reply): BOOLEAN;
+	PROCEDURE Pending (w: Wire): INTEGER;
+	PROCEDURE Shutdown (w: Wire);
+
+END RaftVNodeTcp.
+```
+
+Wire counters: records sent (`sent`), received (`received`), lost (`dropped`), bad (`bad`), connections
+accepted (`accepted`), breaks (`lost`); synchronous calls (`calls`), retries (`retries`), give-ups
+(`gaveUp`). `timeoutMs` and `giveUpMs` are the retry and give-up times of `Call`, 300 and 10 000 ms by
+default; `pump` is what else to spin while waiting for an answer (for example `ActorV.Run`), `NIL` —
+nothing. `recCap` is the largest record in bytes. `mutNoRecCheck` is for tests only: the record kind is
+not checked.
+
+`ParseAdr` parses `"a.b.c.d:port"`: the four address bytes in network order (the first is the lowest) and
+the port.
+
+`New` creates the process wire listening on `listen`; an empty `listen` means outgoing connections only
+(a client).
+
+    Post: res = 0 — w is ready; otherwise w = NIL: 1 — address, 2 — socket, 3 — bind or listen
+
+`Peer` sets the address of the process of node `id`.
+
+    Pre: 0 <= id < RaftCore.maxNodes — 20
+    Pre: the address parses — 21
+
+`AddNode` declares a node of this process: frames to it go directly, client requests go to its actor.
+
+    Pre: c.wire = w — 20
+
+`StubRef` returns the address of the stub of service node `id`; the stub is created on the first call.
+
+    Pre: the node's address is set (Peer) — 20
+
+`Poll` waits on the sockets up to `ms` ms: opens outgoing connections, accepts incoming ones, reads
+records and writes out the outgoing buffers. Not from a handler.
+
+    Post: the number of events handled
+
+`Call` synchronously sends a command (`write`: session `client`, number `seq`) or a read (tag `seq`) to the
+node it believes is the leader and waits for the answer, spinning `Poll` and `pump`. On `notLeader` it
+goes to the hint or to the next node, on `lost` it repeats with the same number. Not from a handler.
+
+    Pre: 0 <= len <= RaftVNode.bodyCap — 20
+    Pre: the nodes are set (Peer) — 21
+    Post: TRUE — r.res = ok; FALSE — no answer within giveUpMs or r.res = tooBig
+
+`Pending` returns the number of bytes in the outgoing buffers. `Shutdown` closes all sockets; to the peers
+it looks like a process crash.
+
+```
+DEFINITION RaftVMembers;
+
+	IMPORT ActorV, ActorVNet, RaftSm;
+
+	CONST
+		maxMembers = 32;
+		mutNoExpire = 0; mutKeepAbsent = 1; mutSameInc = 2; mutNoPurge = 3;
+
+	TYPE
+		Name = ActorVNet.Name;
+		Member = RECORD
+			name: Name;
+			alive: BOOLEAN;
+			inc: LONGINT;
+			leaseUntil: LONGINT
+		END;
+		List = RECORD
+			n: INTEGER;
+			m: ARRAY maxMembers OF Member
+		END;
+		Machine = POINTER TO RECORD (RaftSm.StateMachine) END;
+		Participant = POINTER TO RECORD
+			name-: Name;
+			ref-: ActorV.Ref;
+			list-: List;
+			lists-, writes-: INTEGER;
+			left-: BOOLEAN;
+			lease, renewEvery, listEvery: INTEGER;
+			purgeAfter: INTEGER;
+			purges-: INTEGER
+		END;
+
+	VAR
+		mutations: SET;
+
+	PROCEDURE JoinCmd (IN name: ARRAY OF CHAR; now, lease: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	PROCEDURE LeaveCmd (IN name: ARRAY OF CHAR; VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	PROCEDURE PurgeCmd (now, grace: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	PROCEDURE ListQuery (now: LONGINT; VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	PROCEDURE NewMachine (): RaftSm.StateMachine;
+	PROCEDURE DecodeList (IN b: ARRAY OF BYTE; len: INTEGER; OUT l: List): BOOLEAN;
+	PROCEDURE Apply (IN l: List): BOOLEAN;
+	PROCEDURE NewParticipant (IN name: ARRAY OF CHAR; client: INTEGER): Participant;
+	PROCEDURE SetService (p: Participant; id: INTEGER; IN node: ActorV.Ref);
+	PROCEDURE Start (p: Participant; IN parent: ActorV.Ref): BOOLEAN;
+	PROCEDURE Tick (p: Participant; now: LONGINT);
+	PROCEDURE Leave (p: Participant);
+	PROCEDURE Sync (p: Participant): BOOLEAN;
+
+END RaftVMembers.
+```
+
+`Member.alive` means the lease has not expired at the read's `now`. A member's `list` is the last list
+read, `lists` and `writes` count lists read and confirmed writes, `purges` counts confirmed `Purge`
+commands; `lease`, `renewEvery`, `listEvery` and `purgeAfter` are in units of `now` and in ticks. The
+`mutations` switches are for tests only: liveness without the lease (`mutNoExpire`), a node missing from
+the list is not considered dead (`mutKeepAbsent`), a repeated join keeps the old number (`mutSameInc`),
+the member does not send `Purge` (`mutNoPurge`).
+
+`JoinCmd` encodes a join or a lease renewal up to `now + lease`, `LeaveCmd` a leave, `PurgeCmd` the
+cleanup of records whose lease ended `grace` ago, `ListQuery` a read of the list at `now`.
+
+    Pre (JoinCmd, LeaveCmd): the name is Latin, shorter than ActorVNet.nameLen — 20
+
+`NewMachine` creates an empty membership state machine. `DecodeList` parses the answer of `ListQuery`.
+
+    Post: FALSE — the answer is corrupt
+
+`Apply` carries the list into the `ActorVNet` membership: alive and dead by the list, whoever is missing
+from it is dead; `ActorVNet` keeps itself alive. Keys move on `ActorVNet.Rebalance`, outside a handler.
+
+    Pre: the node is in the network (ActorVNet.Join) — 20
+    Post: TRUE — the membership changed
+
+`NewParticipant` creates member `name` with the Raft session number `client`, new for each incarnation:
+lease 30, renewal every 5 ticks, a read every tick, `purgeAfter` = 30.
+
+    Pre: the name is Latin, shorter than ActorVNet.nameLen — 20
+    Pre: client > 0 — 21
+
+`SetService` sets service node number `id`: a local `RaftVNode` address or a stub
+`RaftVNodeTcp.StubRef`.
+
+    Pre: 0 <= id < RaftCore.maxNodes — 20
+
+`Start` creates the member's actor.
+
+    Pre: the service is set — 20
+    Post: TRUE — the actor is created
+
+`Tick` is the owner's tick with the shared time `now`. `Leave` makes leaving the next operation; once it
+is confirmed `left = TRUE` and the member falls silent. The owner calls `Sync` outside a handler: the
+fresh list goes into `ActorVNet` through `Apply`.
+
+    Post (Sync): TRUE — the membership changed, time for ActorVNet.Rebalance
+
+```
+DEFINITION RaftVLog;
+
+	IMPORT RaftSm, RaftVNodeTcp, ActorVGrain;
+
+	CONST
+		mutNoOffCheck = 0; mutTrimKeep = 1;
+
+	TYPE
+		Machine = POINTER TO RECORD (RaftSm.StateMachine)
+			base-, last-: LONGINT
+		END;
+		Log = POINTER TO LIMITED RECORD (ActorVGrain.Log)
+			w-: RaftVNodeTcp.Wire;
+			client-: INTEGER;
+			appended-, failed-: LONGINT;
+			(l: Log) Append (IN b: ARRAY OF BYTE; len: INTEGER; OUT seq: LONGINT): BOOLEAN;
+			(l: Log) Read (rd: ActorVGrain.LogReader): BOOLEAN;
+			(l: Log) Trim (upto: LONGINT): BOOLEAN
+		END;
+
+	VAR
+		mutations: SET;
+
+	PROCEDURE NewMachine (): RaftSm.StateMachine;
+	PROCEDURE New (w: RaftVNodeTcp.Wire; client: INTEGER): Log;
+
+END RaftVLog.
+```
+
+`Machine.base` is the base (cut up to it), `last` the number of the last record. The client's `appended`
+and `failed` count batches written and not written. The `mutations` switches are for tests only: `Frag`
+does not check the offset (`mutNoOffCheck`), `Trim` does not move the base (`mutTrimKeep`).
+
+`NewMachine` creates an empty log state machine. `New` creates a log client on the service behind wire
+`w` (nodes set by `RaftVNodeTcp.Peer`); `client` is the Raft session number, new for each incarnation.
+
+    Pre: w # NIL — 20
+    Pre: client > 0 — 21
+
+`Append` writes a batch in pieces and returns its number; `FALSE` — not written or unknown. `Read` hands
+the records to the reader in order; `Trim` cuts records up to `upto`.
+
+    Pre (Append): 0 < len <= LEN(b) — 20
+    Pre (Read): rd # NIL — 20

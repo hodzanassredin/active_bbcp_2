@@ -5,7 +5,7 @@ goes stale.
 
 An ant is a record of two numbers without pointers. All ants lie in memory taken from the system,
 and the garbage collector does not see them; the example module does not import `SYSTEM`. The
-example belongs to the guide `Actor/Docu/Actors.md` (section 16). Module `ActorDense` is
+example belongs to the guide `Actor/Docu/Actors.md` (section 3). Module `ActorDense` is
 experimental.
 
 ```

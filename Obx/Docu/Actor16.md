@@ -2,7 +2,7 @@
 
 Five kinds of streams, one after another. Elements and letters are pointer-free records, there
 are no allocations on the hot path, and there are no generics or closures: conditions and mappers
-are records with methods. The example belongs to the guide `Actor/Docu/ru/Actors.md` (section 19,
+are records with methods. The example belongs to the guide `Actor/Docu/ru/Actors.md` (section 3,
 Russian only for now). The interfaces of `ActorSeq`, `ActorRx`, `ActorFlow`, `ActorVStream` and
 `ActorVWindow` are not agreed and may change.
 

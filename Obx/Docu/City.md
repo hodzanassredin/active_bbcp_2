@@ -5,8 +5,8 @@ follow a daily schedule and infect each other in places. A place and a resident 
 of `ActorVGrain`: a resident's state is a fixed-size record without pointers, the schedule is a chain
 of `ActorVRemind` reminders on a model clock, the daily statistics of the districts are
 `ActorVWindow` windows. Time is model time, one step is one hour. The example belongs to section 18
-of the guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV`,
-`ActorVGrain`, `ActorVRemind` and `ActorVWindow` are not agreed and may change.
+of the guide `Actor/Docu/ru/Actors.md` (Russian only for now). The interfaces of `ActorV`
+and `ActorVGrain` were approved by the owner on 03.12.2026; `ActorVRemind` and `ActorVWindow` are not agreed and may change.
 
 This is a city of 8 x 8 districts and 19 968 residents (command `tools/city-snap.sh`, seed 2, eight
 infected in one district, hour 13). After 20 days the outbreak spreads around the source, around day 45
@@ -121,7 +121,7 @@ MODULE ObxCity;
 
 	TYPE
 		Person = RECORD (VG.State)
-			born, cls, day, leg, st, since, loc, pad: INTEGER
+			born, cls, day, leg, st, since, loc, dest: INTEGER	(* dest: место назначения в пути + 1, 0 — не в пути (Travel) *)
 		END;
 
 		Place = RECORD (VG.State)
@@ -144,7 +144,13 @@ MODULE ObxCity;
 		Leave = RECORD (ActorV.Msg) who, pad: INTEGER END;
 		Change = RECORD (ActorV.Msg) who, st: INTEGER END;
 		Hour = RECORD (ActorV.Msg) t, pad: INTEGER END;
+		Done = RECORD (ActorV.Msg) a, b: INTEGER END;	(* жителю: поездка кончилась, прийти в место назначения *)
 		Trans = RECORD (ActorV.Msg) from, to, t, pad: INTEGER END;
+
+		(** Поездка жителя: звать при уходе на ногу распорядка между разными местами (код места откуда и куда, час).
+			TRUE — поездку берёт внешний мир (ObxTrafficCity): житель остаётся на прежнем месте, пока ему не придёт Arrived;
+			FALSE — житель приходит сразу, как всегда. **)
+		Travel* = PROCEDURE (who, from, to, hour: INTEGER): BOOLEAN;
 
 		Hours = POINTER TO RECORD (VR.Clock) t: LONGINT END;
 
@@ -164,10 +170,12 @@ MODULE ObxCity;
 	VAR
 		persons-, places-, districts-, reports-: VG.Kind;
 		mutations*: SET;
+		travel*: Travel;	(** NIL — жители приходят в место сразу (по умолчанию) **)
 		closed-: SET;	(** закрытые виды мест: kWork, kSchool *)
 		pendClosed: SET; hasPend: BOOLEAN;	(* Close во время Launch: вступает на границе часа *)
 		conductors: ActorV.Kind; conductor: ActorV.Ref;
 		conducting: BOOLEAN; launchLimit: INTEGER;
+		stopPhase: INTEGER;	(* -1 — дирижёр идёт до launchLimit; иначе встаёт, дойдя до этой фазы часа (StartHour: середина часа, FinishHour: конец) *)
 		cPhase, cI, cN: INTEGER;	(* фаза часа дирижёра, место в рассылке, мест с заразными *)
 		runGen, postedGen: INTEGER;	(* поколение мира; поколение, для которого поставлена работа Post *)
 		store: VG.Store; remStore: VG.MemStore;
@@ -453,12 +461,16 @@ MODULE ObxCity;
 	END GoTo;
 
 	PROCEDURE Move (VAR s: Person; IN self: VG.Id; t: INTEGER);
-		VAR who, h, k: INTEGER;
+		VAR who, h, k, loc: INTEGER;
 	BEGIN
 		who := SHORT(self.key MOD base);
+		IF s.dest > 0 THEN GoTo(s, who, s.dest - 1); s.dest := 0 END;	(* прежняя поездка не кончилась к новой ноге: считать приехавшим *)
 		IF Leg(s.cls, who, s.day, s.leg, h, k) THEN
 			IF (k # kHome) & (k IN closed) THEN k := kHome END;
-			GoTo(s, who, PlaceCode(who, k));
+			loc := PlaceCode(who, k);
+			IF (loc # s.loc) & (travel # NIL) & travel(who, s.loc, loc, t) THEN s.dest := loc + 1
+			ELSE GoTo(s, who, loc)
+			END;
 			INC(s.leg)
 		END;
 		Schedule(s, self, who, t)
@@ -507,6 +519,8 @@ MODULE ObxCity;
 			END
 		| m: Infect DO
 			Infected(s, self, m.t)
+		| m: Done DO
+			IF s.dest > 0 THEN GoTo(s, SHORT(self.key MOD base), s.dest - 1); s.dest := 0 END
 		ELSE
 		END
 	END Handle;
@@ -691,10 +705,13 @@ MODULE ObxCity;
 		END
 	END Tidy;
 
-	PROCEDURE Hour1 (t: INTEGER);
-	(* Один модельный час. *)
-		VAR i, n: INTEGER; b: Begin; s, e, ii, r: INTEGER;
+	PROCEDURE BeginHour* (t: INTEGER);
+	(** Первая половина часа t (Hour1 без итога): часы на t, в час 0 жители получают Begin, ActorVRemind.Fire будит
+		жителей, чьи ноги и сроки болезни настали, письма разобраны. Между BeginHour и EndHour внешний мир (ObxTrafficCity)
+		ведёт поездки: Travel, затем Arrived. Пред: t = now + 1; блокирующий режим (Launch не идёт). **)
+		VAR i, n: INTEGER; b: Begin;
 	BEGIN
+		ASSERT(~conducting, 20);
 		clock.t := t; now := t;
 		IF t = 0 THEN
 			b.a := 0; b.b := 0;
@@ -703,12 +720,38 @@ MODULE ObxCity;
 				IF i MOD 4096 = 4095 THEN INC(delivered, Settle()) END
 			END
 		END;
-		n := VR.Fire(-1); INC(delivered, Settle());
+		n := VR.Fire(-1); INC(delivered, Settle())
+	END BeginHour;
+
+	PROCEDURE Arrived* (who: INTEGER);
+	(** Поездка жителя who кончилась: ему идёт Done, он приходит в место назначения. Разобрать — Deliver. **)
+		VAR d: Done;
+	BEGIN
+		d.a := 0; d.b := 0; Send(persons, who, d)
+	END Arrived;
+
+	PROCEDURE Deliver* (): INTEGER;
+	(** Разобрать все письма. Возвращает число разобранных. **)
+		VAR n: INTEGER;
+	BEGIN
+		n := Settle(); INC(delivered, n); RETURN n
+	END Deliver;
+
+	PROCEDURE EndHour* (t: INTEGER);
+	(** Вторая половина часа t: заражения в местах, выгрузка простоявших жителей, счётчики и ряды. **)
+		VAR n, s, e, ii, r: INTEGER;
+	BEGIN
 		Exposure(t); INC(delivered, Settle());
 		IF idle > 0 THEN n := VG.Tick(persons, -1) END;
 		Counts(s, e, ii, r);
 		serS[t] := s; serE[t] := e; serI[t] := ii; serR[t] := r;
 		IF t MOD 24 = 23 THEN Tidy END
+	END EndHour;
+
+	PROCEDURE Hour1 (t: INTEGER);
+	(* Один модельный час. *)
+	BEGIN
+		BeginHour(t); EndHour(t)
 	END Hour1;
 
 
@@ -780,6 +823,7 @@ MODULE ObxCity;
 		WITH m: Beat DO
 			(* Остальные акторы с письмами идут раньше дирижёра: он снова в хвосте очереди, пока мир не затих. *)
 			IF ActorV.Ready() > 0 THEN ok := ActorV.Tell(self, m)
+			ELSIF cPhase = stopPhase THEN conducting := FALSE
 			ELSE
 				p := Piece();
 				IF p = more THEN ok := ActorV.Tell(self, m)
@@ -790,7 +834,7 @@ MODULE ObxCity;
 		END
 	END Receive;
 
-	PROCEDURE Launch* (limit: INTEGER);
+	PROCEDURE LaunchStop (limit, stop: INTEGER);
 	(** Как Run, но часы идут письмами дирижёра в исполнителе ActorV (Attach или Run вызывающего), без
 		вложенного ActorV.Run: можно звать из Receive и из окна, где разбор писем делает главный цикл.
 		Возвращает сразу; Idle — когда мир дошёл до часа limit. Повторный вызов поднимает limit.
@@ -800,6 +844,7 @@ MODULE ObxCity;
 		VAR b: Beat; c: Conductor; r: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		ASSERT((now >= -1) & (clock # NIL), 20); ASSERT(limit < days * 24, 21);
+		stopPhase := stop;
 		IF limit > launchLimit THEN launchLimit := limit END;
 		IF ~conducting THEN
 			IF conductors = NIL THEN
@@ -808,7 +853,41 @@ MODULE ObxCity;
 			IF ~ActorV.Alive(conductor) THEN ActorV.Clear(none); ok := ActorV.Spawn(conductors, none, conductor); ASSERT(ok, 22) END;
 			conducting := TRUE; b.pad := 0; b.pad2 := 0; ok := ActorV.Tell(conductor, b)
 		END
+	END LaunchStop;
+
+	PROCEDURE Launch* (limit: INTEGER);
+	(** Как Run, но часы идут письмами дирижёра в исполнителе ActorV (Attach или Run вызывающего), без
+		вложенного ActorV.Run: можно звать из Receive и из окна, где разбор писем делает главный цикл.
+		Возвращает сразу; Idle — когда мир дошёл до часа limit. Повторный вызов поднимает limit.
+		Fire и Tick напоминаний и выгрузки звать нельзя из обработчика: эти куски идут работой Services.Post
+		(главный цикл, вне Run). Пред: мир создан Init — 20; limit < days * 24 — 21; блокирующий Run не звать,
+		пока не Idle — 22. *)
+	BEGIN
+		LaunchStop(limit, -1)
 	END Launch;
+
+	PROCEDURE StartHour* (t: INTEGER);
+	(** Первая половина часа t письмами (BeginHour без вложенного ActorV.Run: из обработчика и из окна): часы на t, Fire будит жителей,
+		дирижёр встаёт в середине часа (Busy = FALSE) — дальше внешний мир ведёт поездки, затем FinishHour. Пред: t = now + 1; Busy = FALSE. **)
+	BEGIN
+		ASSERT(~conducting, 20); ASSERT(t = now + 1, 21);
+		LaunchStop(t, 3)
+	END StartHour;
+
+	PROCEDURE FinishHour*;
+	(** Вторая половина часа письмами (EndHour: заражения в местах, выгрузка простоявших, счётчики, ряды). Пред: StartHour дошёл до середины
+		часа или блокирующий BeginHour, Busy = FALSE — 20. **)
+	BEGIN
+		ASSERT(~conducting & (now >= 0), 20);
+		cPhase := 3;	(* середина часа: после StartHour или блокирующего BeginHour *)
+		LaunchStop(now, 0)
+	END FinishHour;
+
+	PROCEDURE Busy* (): BOOLEAN;
+	(** Пост: дирижёр ещё работает над StartHour, FinishHour или Launch. *)
+	BEGIN
+		RETURN conducting
+	END Busy;
 
 	PROCEDURE Idle* (): BOOLEAN;
 	(** Пост: Launch не идёт (мир стоит на границе часа). *)
@@ -857,12 +936,12 @@ MODULE ObxCity;
 
 	PROCEDURE Open (caseCount, idleTicks, dayCount: INTEGER; OUT res: INTEGER);
 	(* Общая часть Init и InitMap: массивы мира, виды акторов, часы и хранилище напоминаний. *)
-		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; r: INTEGER; ok0: BOOLEAN;
+		VAR m: Begin; n: Nop; inf: Infect; ar: Arrive; lv: Leave; ch: Change; hr: Hour; tr: Trans; dn: Done; r: INTEGER; ok0: BOOLEAN;
 	BEGIN
 		res := VG.ok;
 		INC(gen);
 		cases := caseCount; idle := idleTicks; days := dayCount; now := -1;
-		closed := {}; hasPend := FALSE; conducting := FALSE; launchLimit := -1; cPhase := 0; INC(runGen);
+		closed := {}; hasPend := FALSE; conducting := FALSE; launchLimit := -1; cPhase := 0; stopPhase := -1; INC(runGen);
 		IF ActorV.Alive(conductor) THEN ok0 := ActorV.Stop(conductor) END;	(* дирижёр прежнего мира *)
 		NEW(hotA, nplaces + hotSlack); NEW(hotB, nplaces + hotSlack);
 		hotCur := hotA; hotNext := hotB; hotN := 0;
@@ -883,7 +962,7 @@ MODULE ObxCity;
 			IF res # VG.ok THEN RETURN END;
 			ActorV.RegisterMsg(m, r); ActorV.RegisterMsg(n, r); ActorV.RegisterMsg(inf, r);
 			ActorV.RegisterMsg(ar, r); ActorV.RegisterMsg(lv, r); ActorV.RegisterMsg(ch, r);
-			ActorV.RegisterMsg(hr, r); ActorV.RegisterMsg(tr, r)
+			ActorV.RegisterMsg(hr, r); ActorV.RegisterMsg(tr, r); ActorV.RegisterMsg(dn, r)
 		END;
 		VG.SetIdle(persons, idleTicks);
 		IF clock = NIL THEN NEW(clock) END;
@@ -1143,7 +1222,7 @@ or in the console:
 echo 'ObxCity.Do' | tools/run64.sh
 ```
 
-The window with a live picture is the module `ObxCityView` ([source](../Mod64/CityView.cp)):
+The window with a live picture is the module `ObxCityView` ([source](../Mod64Active/CityView.cp)):
 `ObxCityView.Start` opens a city of 8 x 8 districts, once per frame the window draws the map and the
 curve; `ObxCityView.CloseSchools` and `ObxCityView.CloseWork` close schools and workplaces
 (residents stay at home), `ObxCityView.OpenAll` opens everything, `ObxCityView.Stop` stops the
