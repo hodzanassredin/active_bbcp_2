@@ -33,14 +33,18 @@ MODULE ObxAntsNode;
 		--STEP=<мс>	период шага стад (300); --TICK=<мс> — ожидание сети за проход (20);
 		--HOST, --REMOTE, --PORT	адреса (127.0.0.1, как HOST, 21000); каталог DIR и часы
 			у машин общие (сетевой каталог, NTP);
-		--TLS=1 --CERTDIR=<каталог> [--CNSA=1]	канал TLS 1.3, сертификаты из каталога;
+		--TLS=1 --CERTDIR=<каталог> [--CNSA=1]	канал TLS 1.3, сертификаты из каталога; список отозванных
+			номеров — CERTDIR/revoked.txt; файл DIR/signal (сменилось содержимое) — перечитать сертификат и ключ
+			узла и список отозванных (ActorVTls.Signal, ADR 0102); --TLSMUT=<число> — порчи ActorVTls (биты 2 .. 4);
 		--DETECT=<мс>	сколько молчит живой узел (1500); --PATIENCE=<мс> (1000);
 		--VIEW=0	не писать клетки для окна; --WATCH=1 — выйти, если файл gui не меняется 10 с;
 		--LIFE=<с>	выйти через столько секунд (0 — не выходить);
 		--MUT=<число>	порчи для тестов: биты 0 .. 7 — ObxAnts.mutations, 8 — mutNoAdopt, 9 — mutNoPatience.
 
 	Файлы каталога: N<IDX>.status — "idx= alive= joined= migrations= total= regress= ignored=
-	drives= tls= tlsfail= forged=" (tls — проверенных каналов TLS, tlsfail — отвергнутых, forged — узлов, назвавшихся не своим именем); N<IDX>.ants — строки "стадо шаги муравьёв принесено" по стадам, которые водит
+	drives= tls= tlsfail= forged= rotations= rotatefail= revoked= listed=" (tls — проверенных каналов TLS, tlsfail —
+	отвергнутых, forged — узлов, назвавшихся не своим именем, rotations и rotatefail — смен сертификата удачных и
+	неудачных, revoked — каналов, отвергнутых отзывом, listed — номеров в списке отозванных); N<IDX>.ants — строки "стадо шаги муравьёв принесено" по стадам, которые водит
 	узел; N<IDX>.dots — клетки муравьёв для окна; stop — всем узлам выйти; leave-N<IDX> —
 	узлу сохранить стада и выйти; pause — стадам стоять. *)
 
@@ -285,7 +289,9 @@ MODULE ObxAntsNode;
 		IF ParInt("TLS", 0) = 0 THEN RETURN END;
 		GetPar("CERTDIR", cd); ASSERT(cd # "", 106);
 		Path(cd, "ca.pem", root); Path(cd, name + ".pem", cert); Path(cd, name + ".key", key);
+		ActorVTls.mutations := BITS(ParInt("TLSMUT", 0));
 		ActorVTls.Load(root, cert, key, ParInt("CNSA", 0) # 0, sec, res); ASSERT(res = ActorVTls.ok, 107);
+		ActorVTls.RevokeFile(sec, cd + "/revoked.txt", res);	(* файла нет — список пуст; перечитывает Signal *)
 		VT.Secure(w, sec)
 	END Secure;
 
@@ -411,6 +417,7 @@ MODULE ObxAntsNode;
 
 	PROCEDURE WriteFiles (now: LONGINT);
 		VAR name: ARRAY 12 OF CHAR; n, h, i, k, x, y, total: INTEGER; id: VG.Id; v: ObxAnts.HerdView; c: BOOLEAN;
+			lf: ARRAY 2 OF CHAR;
 	BEGIN
 		NodeName(idx, name);
 		n := 0;
@@ -452,7 +459,12 @@ MODULE ObxAntsNode;
 			Cat(text, n, "tls="); CatInt(text, n, sec.ready, " "); Cat(text, n, "tlsfail="); CatInt(text, n, sec.failed, " ")
 		ELSE Cat(text, n, "tls=0 tlsfail=0 ")
 		END;
-		Cat(text, n, "forged="); CatInt(text, n, w.forged, 0AX);
+		Cat(text, n, "forged="); CatInt(text, n, w.forged, " ");
+		IF sec # NIL THEN
+			Cat(text, n, "rotations="); CatInt(text, n, sec.rotations, " "); Cat(text, n, "rotatefail="); CatInt(text, n, sec.rotateFailed, " ");
+			Cat(text, n, "revoked="); CatInt(text, n, sec.revoked, " "); Cat(text, n, "listed="); CatInt(text, n, sec.listed, 0AX)
+		ELSE lf[0] := 0AX; lf[1] := 0X; Cat(text, n, "rotations=0 rotatefail=0 revoked=0 listed=0" + lf)
+		END;
 		PutText(dir, name + ".status", text^)
 	END WriteFiles;
 
@@ -527,6 +539,7 @@ MODULE ObxAntsNode;
 			now := Os.hook.NowMs();
 			IF now - lastBeat >= beatMs THEN
 				Beat(now); lastBeat := now;
+				IF sec # NIL THEN ActorVTls.Signal(sec, dir + "/signal", ok) END;	(* сменился сигнал — Rotate и Rescan *)
 				ch := Survey(now);
 				IF ch OR (now - lastReb >= rebalanceMs) THEN j := VN.Rebalance(); lastReb := now END;
 				IF Exists(dir, "stop") THEN EXIT END;
