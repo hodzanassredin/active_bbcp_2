@@ -17,6 +17,11 @@
 #   tools/test-ants.sh --tls               # провод узлов — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
 #   tools/test-ants.sh --tls --cnsa        # TLS в режиме CNSA (сертификаты P-384)
 #   tools/test-ants.sh --remote            # вторая «машина»: N6 вступает из второго сетевого пространства
+#   tools/test-ants.sh --rotate            # смена сертификата и ключа N0 без перезапуска, затем отзыв старого (включает --tls; ADR 0103)
+#   tools/test-ants.sh --revoke            # отзыв сертификата N2: остальные узлы рвут с ним связь (включает --tls)
+#   tools/test-ants.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
+#   tools/test-ants.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)
+#   tools/test-ants.sh --revoke --mut noliverevoke # порча: живое соединение отозванного не рвётся (FAIL)
 #
 # Сценарий (Obx_devAnts.Cluster): три узла N0..N2 — каждое стадо водит ровно один узел, муравьёв
 # сколько задано; вступают N3 и N4 — новому узлу уходит его доля стад, прочие на месте, счётчик
@@ -36,6 +41,7 @@ BB_KERNEL_DEFAULT=active
 need_active
 
 RUNS=1; ANTS=100000; HERDS=""; STEP=150; TICK=20; MUT=0; MUTNAME=""; KEEP=0; TLS=0; CNSA=0; REMOTE=0
+ROTATE=0; REVOKE=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--runs) RUNS="$2"; shift 2;;
@@ -48,6 +54,8 @@ while [ $# -gt 0 ]; do
 		--tls) TLS=1; shift;;
 		--cnsa) CNSA=1; shift;;
 		--remote) REMOTE=1; shift;;
+		--rotate) ROTATE=1; TLS=1; shift;;
+		--revoke) REVOKE=1; TLS=1; shift;;
 		--mut)
 			MUTNAME="$2"
 			case "$2" in
@@ -55,7 +63,10 @@ while [ $# -gt 0 ]; do
 				food) MUT=2;;	# ObxAnts.mutNoFood = 1
 				nestadds) MUT=4;;	# ObxAnts.mutNestAdds = 2
 				certswap|stolenkey) TLS=1;;	# порча сертификатов, не кода
-				*) echo "test-ants: --mut adopt|food|nestadds|certswap|stolenkey" >&2; exit 2;;
+				noswap) TLSMUT=4;;		# ActorVTls.mutNoSwap = 2
+				norevoke) TLSMUT=8;;		# ActorVTls.mutNoRevoke = 3
+				noliverevoke) TLSMUT=16;;	# ActorVTls.mutNoLiveRevoke = 4
+				*) echo "test-ants: --mut adopt|food|nestadds|certswap|stolenkey|noswap|norevoke|noliverevoke" >&2; exit 2;;
 			esac; shift 2;;
 		-h|--help) sed -n '2,32p' "$0"; exit 0;;
 		*) echo "test-ants: неизвестный ключ $1" >&2; exit 2;;
@@ -63,6 +74,9 @@ while [ $# -gt 0 ]; do
 done
 if [ -z "$HERDS" ]; then HERDS=$ANTS; [ "$HERDS" -gt 100 ] && HERDS=100; fi
 [ "$CNSA" = 1 ] && [ "$TLS" = 0 ] && { echo "test-ants: --cnsa — только с --tls" >&2; exit 2; }
+if [ "$TLSMUT" != 0 ] && [ "$ROTATE$REVOKE" = 00 ]; then
+	echo "test-ants: --mut noswap|norevoke|noliverevoke — только с --rotate или --revoke" >&2; exit 2
+fi
 
 [ -x "$INTERP" ] || { echo "test-ants: нет $INTERP — соберите tools/build64.sh --kernel active" >&2; exit 2; }
 probe=$(unshare -rn true 2>&1) || { echo "SKIP test-ants: unshare -rn недоступен: $probe"; exit 0; }
@@ -78,17 +92,30 @@ while [ "$pass" -lt 3 ]; do
 	if [ "$pass" -eq 3 ]; then echo "test-ants: компиляция не удалась:" >&2; tail -40 "$work/compile.log" >&2; exit 1; fi
 done
 
-EXTRA=""
-if [ "$TLS" = 1 ]; then
-	c=""; [ "$CNSA" = 1 ] && c=--cnsa
-	sh "$BB/tools/vtls-certs.sh" $c "$work/certs" N0 N1 N2 N3 N4 N5 N6 N7 >"$work/certs.log" 2>&1 \
-		|| { echo "test-ants: сертификаты не выданы:" >&2; cat "$work/certs.log" >&2; exit 1; }
+# Сертификаты каждого прогона — свои: --rotate заменяет N0.pem и N0.key вторыми.
+certs() {
+	local c=""
+	[ "$CNSA" = 1 ] && c=--cnsa
+	rm -rf "$work/certs"
+	sh "$BB/tools/vtls-certs.sh" $c "$work/certs" N0 N1 N2 N3 N4 N5 N6 N7 >"$work/certs.log" 2>&1 		|| { echo "test-ants: сертификаты не выданы:" >&2; cat "$work/certs.log" >&2; exit 1; }
 	EXTRA="--TLS=1 --CERTDIR=$work/certs"; [ "$CNSA" = 1 ] && EXTRA="$EXTRA --CNSA=1"
 	case "$MUTNAME" in
 		certswap) cp "$work/certs/N0.pem" "$work/certs/N2.pem"; cp "$work/certs/N0.key" "$work/certs/N2.key";;
 		stolenkey) cp "$work/certs/stolen-N2.key" "$work/certs/N2.key";;
 	esac
-fi
+	# Списки отозванных: их узлы читают только по сигналу, до него файла revoked.txt нет.
+	if [ "$ROTATE" = 1 ]; then
+		"$OPENSSL" x509 -in "$work/certs/N0.pem" -noout -serial | cut -d= -f2 > "$work/certs/revoke-old-N0.txt" 			|| { echo "test-ants: не прочитать номер N0.pem" >&2; exit 1; }
+		EXTRA="$EXTRA --ROTATE=1"
+	fi
+	if [ "$REVOKE" = 1 ]; then
+		"$OPENSSL" x509 -in "$work/certs/N2.pem" -noout -serial | cut -d= -f2 > "$work/certs/revoke-N2.txt" 			|| { echo "test-ants: не прочитать номер N2.pem" >&2; exit 1; }
+		EXTRA="$EXTRA --REVOKE=1"
+	fi
+	[ "$TLSMUT" != 0 ] && EXTRA="$EXTRA --TLSMUT=$TLSMUT"
+	return 0
+}
+
 # Внутренняя часть — в сетевом пространстве: lo, при --remote — второе пространство и veth, затем сценарий.
 cat > "$work/inner.sh" <<'INNER'
 #!/bin/sh
@@ -113,11 +140,12 @@ fi
 exec "$@"
 INNER
 
-echo "ants: прогонов $RUNS, муравьёв $ANTS, стад $HERDS, шаг $STEP мс${MUTNAME:+, порча $MUTNAME}$([ "$TLS" = 1 ] && echo ", TLS")$([ "$CNSA" = 1 ] && echo " CNSA")$([ "$REMOTE" = 1 ] && echo ", вторая машина")"
+echo "ants: прогонов $RUNS, муравьёв $ANTS, стад $HERDS, шаг $STEP мс${MUTNAME:+, порча $MUTNAME}$([ "$TLS" = 1 ] && echo ", TLS")$([ "$CNSA" = 1 ] && echo " CNSA")$([ "$REMOTE" = 1 ] && echo ", вторая машина")$([ "$ROTATE" = 1 ] && echo ", смена сертификата N0")$([ "$REVOKE" = 1 ] && echo ", отзыв N2")"
 rc=0; run=0
 while [ "$run" -lt "$RUNS" ]; do
 	run=$((run + 1))
 	d="$work/run-$run"; mkdir -p "$d"
+	[ "$TLS" = 1 ] && certs
 	echo 'Obx_devAnts.Cluster' > "$work/cmd"
 	out=$(cd "$INSTALL" && unshare -rn sh "$work/inner.sh" "$work" "$REMOTE" \
 		env LD_LIBRARY_PATH="$INSTALL" timeout -s KILL 900 ./blackbox-console --DIR="$d" --ANTS="$ANTS" --HERDS="$HERDS" \

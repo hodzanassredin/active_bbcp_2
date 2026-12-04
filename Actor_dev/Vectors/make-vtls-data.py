@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Собрать Actor_dev/Mod/VTlsData.cp: корень и узлы a, b, c для тестов ActorVTls — ECDSA P-256 и P-384 (CNSA),
-имя узла в SAN; чужой корень с узлом a; чужой ключ к сертификату a. Выдаёт tools/vtls-certs.sh.
+имя узла в SAN; чужой корень с узлом a; чужой ключ к сертификату a; вторые сертификаты a и b (ANext, BNext) для
+смены сертификата без перезапуска. Выдаёт tools/vtls-certs.sh.
 
     python3 -I Actor_dev/Vectors/make-vtls-data.py
 
@@ -15,7 +16,8 @@ ROOT = HERE.parent.parent
 OUT = HERE.parent / "Mod" / "VTlsData.cp"
 FILES = [("Root", "ca.pem"), ("ACert", "a.pem"), ("AKey", "a.key"), ("BCert", "b.pem"), ("BKey", "b.key"), ("CCert", "c.pem"), ("CKey", "c.key"),
          ("ForeignRoot", "foreign-ca.pem"), ("ForeignACert", "foreign-a.pem"), ("ForeignAKey", "foreign-a.key"),
-         ("StolenAKey", "stolen-a.key")]
+         ("StolenAKey", "stolen-a.key"),
+         ("ANextCert", "a-next.pem"), ("ANextKey", "a-next.key"), ("BNextCert", "b-next.pem"), ("BNextKey", "b-next.key")]
 
 
 def consts(d, suffix):
@@ -34,7 +36,8 @@ def consts(d, suffix):
 def main():
     out = ["MODULE Actor_devVTlsData;",
            "(** Корень и узлы a, b, c для тестов ActorVTls: ECDSA P-256 (без суффикса) и P-384 для CNSA (суффикс 384), имя в SAN;",
-           "\tчужой корень и узел a от него (ForeignA); чужой ключ к сертификату a (StolenAKey). Сгенерировано",
+           "\tчужой корень и узел a от него (ForeignA); чужой ключ к сертификату a (StolenAKey); вторые сертификаты a и b (ANext, BNext)",
+           "\tдля смены сертификата без перезапуска. Сгенерировано",
            "\tActor_dev/Vectors/make-vtls-data.py (tools/vtls-certs.sh); ключи тестовые. *)",
            "", "\tCONST"]
     with tempfile.TemporaryDirectory() as t:

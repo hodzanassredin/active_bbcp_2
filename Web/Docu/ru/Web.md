@@ -148,4 +148,14 @@ tab.Print(rFile, a, url, res);    (* /files/x%20y/7 *)
 `app := WebElm.NewApp(sample, "Название"); WebElm.Mount(srv, "/elm/", app)`; исполнитель ActorV — последовательный (`ActorV.Attach`).
 Транспорт — WebSocket, `?t=sse` — SSE + POST. Слияние видов по умолчанию, `app.SetCredit(n)` — кредит, `Debounce`/`Throttle` — таймер актора,
 `app.Broadcast(m)` — письмо всем сессиям. Пример `ObxWebElm` (`ObxWebElm.Run`, http://127.0.0.1:8080/elm/); тесты `Web_devElm` (порчи
-`WebElm.mutations`), `Obx_devWebElm`. Описание форм отдельно от вида (`WebForm`) — следующий слой.
+`WebElm.mutations`), `Obx_devWebElm`. Описание форм отдельно от вида — `WebForm` (§9).
+
+## 9. WebForm: формы поверх WebElm (ADR 0101)
+
+Форма — две части. `WebForm.Form` — описание (поля `Add`, правила `Required`, `MinLen`, `MaxLen`, `Range`, `Email`, `Same`, `MustCheck`,
+варианты списка `Option`, условия видимости `ShowWhen`/`Group`): строится один раз при старте, читается всеми сессиями. `WebForm.State` — состояние формы
+одной сессии, запись без указателей: поле модели `WebElm.Model`. В `Update` — `case s.Handle(form, m) OF hEdit, hSubmit` (форма занимает коды
+`base .. base + 32`: `base + i` — ввод в поле i, `base + 32` — отправка); в `View` — `s.Render(form, h)` и `s.WriteJson(form, j)`. Ошибки — по полям
+(`s.err[i]`, видны, если поле трогали или форму отправляли), зависимость «проверка поля i читает поле j» (`Same`) перепроверяет i при вводе в j,
+скрытое поле не рисуется, не проверяется и не пишется в JSON. Ошибку, которую знает только актор, ставит `s.SetError`. Пример `ObxWebForm`
+(`ObxWebForm.Run`, http://127.0.0.1:8080/reg/); тесты `Web_devForm` (порчи `WebForm.mutations`), `Obx_devWebForm`.
