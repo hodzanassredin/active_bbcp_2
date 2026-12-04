@@ -10,7 +10,8 @@ MODULE Obx_devAnts;
 
 	Cluster — кластер в процессах через Os (ProcLaunch, ProcAlive,
 	ProcKill; Linux и Windows): три узла ObxAntsNode, вступают N3 и N4,
-	N1 убит, N3 выходит, пауза, сверка пути; печатает «ObxAntsCluster: ok»
+	N1 убит, N3 выходит, пауза, сверка пути (с --REMOTE после N4 вступает
+	N6 на второй машине, его запускает программа --REMOTEEXEC); печатает «ObxAntsCluster: ok»
 	или «ObxAntsCluster: FAIL …». Его зовёт tools/test-ants.sh. Check —
 	сверка файла check.txt по Replay (для ручного разбора каталога). *)
 
@@ -23,7 +24,9 @@ MODULE Obx_devAnts;
 		store: VG.MemStore;
 		(* кластер *)
 		dir: ARRAY 512 OF CHAR;
-		args: ARRAY 1024 OF CHAR;
+		args: ARRAY 4096 OF CHAR;
+		remoteExec: ARRAY 1024 OF CHAR;
+		secure: BOOLEAN;	(* "" — второй машины нет *)
 		pid: ARRAY slots OF INTEGER;
 		text: ObxAntsNode.Text;
 		cNode, cSteps, cN, cBrought, cCount: ARRAY ObxAnts.maxHerds OF INTEGER;
@@ -379,7 +382,9 @@ MODULE Obx_devAnts;
 		IF ~WaitSteps(live, 5, 30) THEN Fail("before join: herds do not walk"); RETURN FALSE END;
 		Shot(before, bNode); migr := Migrations(live);
 		t0 := Os.hook.NowMs();
-		ObxAntsNode.Launch(dir, i, args, pid[i]);
+		IF i >= ObxAntsNode.remoteFrom THEN ObxAntsNode.LaunchWith(remoteExec, dir, i, args, pid[i])
+		ELSE ObxAntsNode.Launch(dir, i, args, pid[i])
+		END;
 		IF pid[i] <= 0 THEN Fail("node did not start"); RETURN FALSE END;
 		INCL(live, i);
 		IF ~WaitSettled(live, 60) THEN Fail("join: membership did not settle"); RETURN FALSE END;
@@ -411,6 +416,27 @@ MODULE Obx_devAnts;
 		RETURN FALSE
 	END HasTrap;
 
+	PROCEDURE Channels (live: SET): BOOLEAN;
+	(* TLS: у каждого живого узла есть проверенные каналы, отвергнутых и подменённых имён нет *)
+		VAR i, n, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		k := 100; ok := FALSE;
+		WHILE ~ok & (k > 0) DO
+			ok := TRUE;
+			FOR i := 0 TO slots - 1 DO
+				IF i IN live THEN
+					IF (Status(i, "forged") # 0) OR (Status(i, "tlsfail") # 0) THEN
+						Fail("TLS: a channel refused (certificate, key or name)"); RETURN FALSE
+					END;
+					IF Status(i, "tls") <= 0 THEN ok := FALSE END
+				END
+			END;
+			IF ~ok THEN Sleep(100); DEC(k) END
+		END;
+		IF ~ok THEN Fail("TLS: channels between nodes not verified") ELSE Say("TLS channels verified") END;
+		RETURN ok
+	END Channels;
+
 	PROCEDURE Scenario;
 		VAR live: SET; i, h, lost, k, sum, total, bad, regress: INTEGER; t0: LONGINT; name: ARRAY 12 OF CHAR;
 	BEGIN
@@ -418,8 +444,13 @@ MODULE Obx_devAnts;
 		FOR i := 0 TO 2 DO ObxAntsNode.Launch(dir, i, args, pid[i]); IF pid[i] <= 0 THEN Fail("node did not start"); RETURN END END;
 		IF ~WaitSettled(live, 90) THEN Fail("three nodes did not settle"); RETURN END;
 		Say("three nodes settled");
+		IF secure & ~Channels(live) THEN RETURN END;
 		IF ~AddNode(3, live) THEN RETURN END; INCL(live, 3); Say("N3 joined");
 		IF ~AddNode(4, live) THEN RETURN END; INCL(live, 4); Say("N4 joined");
+		IF remoteExec # "" THEN
+			IF ~AddNode(ObxAntsNode.remoteFrom, live) THEN RETURN END;
+			INCL(live, ObxAntsNode.remoteFrom); Say("N6 joined from the second machine")
+		END;
 		(* N1 убит *)
 		k := Census(live);
 		IF ~WaitSteps(live, MinSteps() + 3, 30) THEN Fail("before kill: herds do not walk"); RETURN END;
@@ -462,6 +493,12 @@ MODULE Obx_devAnts;
 		regress := 0; FOR i := 0 TO slots - 1 DO IF i IN live THEN INC(regress, Status(i, "regress")) END END;
 		IF regress # 0 THEN Fail("a shepherd saw steps go back"); RETURN END;
 		IF HasTrap() THEN Fail("trap in a node log"); RETURN END;
+		FOR i := 0 TO slots - 1 DO
+			IF i IN live THEN
+				IF Status(i, "forged") # 0 THEN Fail("a node named itself not as in its certificate"); RETURN END;
+				IF secure & (Status(i, "tls") <= 0) THEN Fail("TLS: a node has no verified channels"); RETURN END
+			END
+		END;
 		bad := 0; FOR h := 0 TO ObxAnts.herds - 1 DO IF ObxAnts.Replay(h, cSteps[h]) # cBrought[h] THEN INC(bad) END END;
 		IF bad # 0 THEN Fail("herd state differs from the path without moves"); RETURN END;
 		Note("food", sum, -1); Note("minsteps", MinSteps(), -1)
@@ -476,8 +513,11 @@ MODULE Obx_devAnts;
 	PROCEDURE Cluster*;
 	(** Кластер в процессах (Os.hook.ProcLaunch). Параметры командной строки: --ANTS (60),
 		--HERDS (как ANTS, не больше 100), --STEP (150), --TICK (20), --PORT (21000), --MUT (0),
-		--DIR (иначе <временный каталог ОС>/ObxAntsCluster-<мс>); каталог не чистится. *)
+		--DIR (иначе <временный каталог ОС>/ObxAntsCluster-<мс>); каталог не чистится. Узлам уходят и
+		--HOST, --REMOTE, --TLS, --CERTDIR, --CNSA (ObxAntsNode); --REMOTEEXEC=<программа> — узел N6 вступает с
+		машины REMOTE: программа получает аргументы blackbox-console и запускает его там (каталог DIR общий). *)
 		VAR ants, herds, i: INTEGER; d: ARRAY 24 OF CHAR; lf: ARRAY 2 OF CHAR; tmp: ARRAY 512 OF CHAR; res: INTEGER;
+			v: ARRAY 1024 OF CHAR;
 	BEGIN
 		lf[0] := 0AX; lf[1] := 0X;
 		ants := ObxAntsNode.ParInt("ANTS", 60); herds := ObxAntsNode.ParInt("HERDS", MIN(ants, 100));
@@ -494,6 +534,15 @@ MODULE Obx_devAnts;
 		Strings.IntToString(ObxAntsNode.ParInt("PORT", 21000), d); args := args + lf + "--PORT=" + d;
 		Strings.IntToString(ObxAntsNode.ParInt("MUT", 0), d); args := args + lf + "--MUT=" + d;
 		args := args + lf + "--VIEW=0" + lf + "--LIFE=900";
+		Dialog.GetPar("HOST", v, res); IF (res = 0) & (v # "") THEN args := args + lf + "--HOST=" + v END;
+		Dialog.GetPar("REMOTE", v, res); IF (res = 0) & (v # "") THEN args := args + lf + "--REMOTE=" + v END;
+		secure := ObxAntsNode.ParInt("TLS", 0) # 0;
+		IF secure THEN
+			Dialog.GetPar("CERTDIR", v, res); IF res # 0 THEN v := "" END;
+			args := args + lf + "--TLS=1" + lf + "--CERTDIR=" + v;
+			IF ObxAntsNode.ParInt("CNSA", 0) # 0 THEN args := args + lf + "--CNSA=1" END
+		END;
+		Dialog.GetPar("REMOTEEXEC", remoteExec, res); IF res # 0 THEN remoteExec := "" END;
 		FOR i := 0 TO slots - 1 DO pid[i] := 0 END;
 		failed := FALSE; why := ""; meas := "";
 		Say("dir " + dir);

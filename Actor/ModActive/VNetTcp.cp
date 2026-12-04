@@ -12,14 +12,22 @@ MODULE ActorVNetTcp;
 	кладёт кадр в буфер и пробует отдать сокету без ожидания (MSG_DONTWAIT);
 	остаток уходит в Poll. Буфер полон — кадр теряется (сколько — dropped).
 	Обрыв — соединение закрывается, следующий кадр откроет новое; доставка
-	«не более одного раза». Poll зовёт главный цикл узла. Сокеты — через Os (Linux: poll, Windows: WSAPoll; ADR 0085, 0093). *)
+	«не более одного раза». Poll зовёт главный цикл узла. Сокеты — через Os (Linux: poll, Windows: WSAPoll; ADR 0085, 0093).
 
-	IMPORT S := SYSTEM, Os, ActorVNet;
+	Защищённый канал (Secure, ADR 0100): каждое соединение ведёт канал ActorVSec (ActorVTls — TLS 1.3 со взаимной
+	проверкой); буферы провода держат открытый текст, канал шифрует его и сам пишет в сокет. Исходящее соединение
+	к узлу X ждёт сертификата с именем X; принятое — сверяет имя из ActorVNet.Accept с именем сертификата второй
+	стороны (другое — соединение закрывается, forged). Исходящие соединения тогда читаются тоже: по ним идёт
+	рукопожатие. *)
+
+	IMPORT S := SYSTEM, Os, ActorVNet, ActorVSec;
 
 	CONST
 		maxConns = 64;
 		outCap = 8 * ActorVNet.frameCap;
 		inCap = ActorVNet.frameCap + 8;
+		(** порчи для тестов *)
+		mutNoCertName* = 0;	(** имя из рукопожатия провода не сверяется с именем сертификата *)
 
 	TYPE
 		Bytes = POINTER TO ARRAY OF BYTE;
@@ -28,7 +36,9 @@ MODULE ActorVNetTcp;
 			name: ActorVNet.Name;
 			ip, port: INTEGER;
 			fd: INTEGER;
-			out: Bytes; beg, end: INTEGER
+			out: Bytes; beg, end: INTEGER;
+			l: ActorVSec.Link;	(* канал соединения; NIL — открытый TCP *)
+			at: INTEGER	(* номер в w.fds последнего Poll; -1 — не ждали *)
 		END;
 
 		Conn = RECORD
@@ -36,18 +46,25 @@ MODULE ActorVNetTcp;
 			in: Bytes; n: INTEGER;
 			hello: BOOLEAN;
 			peer: ActorVNet.Name;
-			width: INTEGER
+			width: INTEGER;
+			l: ActorVSec.Link
 		END;
 
 		Wire* = POINTER TO LIMITED RECORD (ActorVNet.Wire)
 			dropped-, lost-, accepted-, refused-: LONGINT;	(** кадров потеряно (буфер полон, нет связи); обрывов; соединений принято; отвергнуто *)
+			forged-: LONGINT;	(** принятых соединений, где узел назвался не тем именем, что в его сертификате *)
+			sec: ActorVSec.Config;
 			widths-: SET;	(** ширины адреса принятых узлов: 4 — i386, 8 — amd64 *)
 			ls: INTEGER;
 			p: ARRAY ActorVNet.maxNodes OF PeerRec; np: INTEGER;
 			c: ARRAY maxConns OF Conn; nc: INTEGER;
 			fds: ARRAY maxConns + ActorVNet.maxNodes + 1 OF Os.PollItem;
-			hello: ARRAY 256 OF BYTE
+			hello: ARRAY 256 OF BYTE;
+			sink: ARRAY 256 OF BYTE	(* открытый текст, пришедший по исходящему соединению, — не нужен *)
 		END;
+
+	VAR
+		mutations*: SET;
 
 	PROCEDURE Close (fd: INTEGER);
 	BEGIN
@@ -88,25 +105,40 @@ MODULE ActorVNetTcp;
 		res := 0
 	END New;
 
+	PROCEDURE Secure* (w: Wire; c: ActorVSec.Config);
+	(** Все соединения провода — через каналы c (ActorVTls.Config). Пред: соединений ещё нет — 20. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT(w.nc = 0, 20);
+		FOR i := 0 TO w.np - 1 DO ASSERT(w.p[i].fd < 0, 20) END;
+		w.sec := c
+	END Secure;
+
 	PROCEDURE Peer* (w: Wire; IN name, adr: ARRAY OF CHAR);
 	(** Адрес узла name. Пред: адрес разбирается — 20; узлов не больше maxNodes — 21. *)
 		VAR i: INTEGER;
 	BEGIN
 		i := 0; WHILE (i < w.np) & (w.p[i].name # name) DO INC(i) END;
-		IF i = w.np THEN ASSERT(w.np < ActorVNet.maxNodes, 21); INC(w.np); w.p[i].fd := -1; w.p[i].out := NIL END;
+		IF i = w.np THEN ASSERT(w.np < ActorVNet.maxNodes, 21); INC(w.np); w.p[i].fd := -1; w.p[i].out := NIL; w.p[i].l := NIL END;
 		w.p[i].name := name$;
 		ASSERT(ParseAdr(adr, w.p[i].ip, w.p[i].port), 20)
 	END Peer;
 
 	PROCEDURE Drop (w: Wire; VAR p: PeerRec);
 	BEGIN
-		Close(p.fd); p.fd := -1; p.beg := 0; p.end := 0; INC(w.lost)
+		Close(p.fd); p.fd := -1; p.beg := 0; p.end := 0; p.l := NIL; INC(w.lost)
 	END Drop;
 
 	PROCEDURE Push (w: Wire; VAR p: PeerRec);
 	(* отдать сокету, что влезет, без ожидания *)
 		VAR k: INTEGER;
 	BEGIN
+		IF (p.fd >= 0) & (p.l # NIL) THEN
+			(* открытый текст — каналу, как только он проверил сервер; шифрованное он пишет в сокет сам *)
+			IF (p.beg < p.end) & p.l.Ready() & p.l.Write(p.out^, p.beg, p.end - p.beg) THEN p.beg := 0; p.end := 0 END;
+			IF (p.l.Flush(p.fd) = -2) OR p.l.Failed() THEN Drop(w, p) END;
+			RETURN
+		END;
 		WHILE (p.fd >= 0) & (p.beg < p.end) DO
 			k := Os.hook.NetSend(p.fd, S.ADR(p.out[p.beg]), p.end - p.beg);
 			IF k > 0 THEN INC(p.beg, k)
@@ -135,6 +167,7 @@ MODULE ActorVNetTcp;
 		IF p.fd < 0 THEN p.fd := -1; RETURN FALSE END;
 		IF p.out = NIL THEN NEW(p.out, outCap) END;
 		p.beg := 0; p.end := 0;
+		IF w.sec # NIL THEN p.l := w.sec.Client(p.name) END;
 		ActorVNet.HelloFrame(w.hello, hl); okp := Put(p, w.hello, hl);
 		RETURN TRUE
 	END Connect;
@@ -151,13 +184,13 @@ MODULE ActorVNetTcp;
 	PROCEDURE Shut (w: Wire; j: INTEGER);
 		VAR t: Conn;
 	BEGIN
-		Close(w.c[j].fd); DEC(w.nc);
+		Close(w.c[j].fd); w.c[j].l := NIL; DEC(w.nc);
 		t := w.c[j]; w.c[j] := w.c[w.nc]; w.c[w.nc] := t	(* буфер закрытого — месту в конце *)
 	END Shut;
 
 	PROCEDURE Frames (w: Wire; j: INTEGER): BOOLEAN;
 	(* разобрать целые кадры буфера соединения j; FALSE — закрыть *)
-		VAR pos, len: INTEGER;
+		VAR pos, len: INTEGER; name: ActorVNet.Name;
 	BEGIN
 		pos := 0;
 		LOOP
@@ -169,6 +202,10 @@ MODULE ActorVNetTcp;
 				IF len > LEN(w.hello) THEN RETURN FALSE END;
 				S.MOVE(S.ADR(w.c[j].in[pos + 4]), S.ADR(w.hello[0]), len);
 				IF ~ActorVNet.Accept(w.hello, len, w.c[j].peer, w.c[j].width) THEN INC(w.refused); RETURN FALSE END;
+				IF w.c[j].l # NIL THEN
+					w.c[j].l.Peer(name);
+					IF (name # w.c[j].peer) & ~(mutNoCertName IN mutations) THEN INC(w.forged); RETURN FALSE END
+				END;
 				w.c[j].hello := TRUE; INCL(w.widths, w.c[j].width MOD 32)
 			ELSE ActorVNet.Deliver(w.c[j].in^, pos + 4, len)
 			END;
@@ -181,43 +218,83 @@ MODULE ActorVNetTcp;
 		RETURN TRUE
 	END Frames;
 
+	PROCEDURE Linked (w: Wire; VAR p: PeerRec);
+	(* исходящее соединение с каналом: рукопожатие (ответы сервера), затем отдать накопленное *)
+		VAR k: INTEGER;
+	BEGIN
+		REPEAT k := p.l.Recv(p.fd, w.sink, 0, LEN(w.sink)) UNTIL k <= 0;
+		IF (k = 0) OR (k = -2) THEN Drop(w, p) ELSE Push(w, p) END
+	END Linked;
+
+	PROCEDURE Readable (w: Wire; j: INTEGER): INTEGER;
+	(* прочесть соединение j; пост: как NetRecv — > 0 байт, -1 нечего, 0 закрыто, -2 ошибка *)
+	BEGIN
+		IF w.c[j].l = NIL THEN RETURN Os.hook.NetRecv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), inCap - w.c[j].n) END;
+		RETURN w.c[j].l.Recv(w.c[j].fd, w.c[j].in^, w.c[j].n, inCap - w.c[j].n)
+	END Readable;
+
 	PROCEDURE Poll* (w: Wire; ms: INTEGER): INTEGER;
 	(** Ждёт сокеты до ms мс: принимает соединения, читает кадры (Deliver),
 		дописывает исходящие буферы. Не из обработчика.
 		Пост: кадров и соединений обработано (0 — ничего не пришло). *)
-		VAR nf, i, j, r, fd, ev, k: INTEGER; did: INTEGER;
+		VAR nf, i, j, r, fd, ev, k: INTEGER; did: INTEGER; l: ActorVSec.Link;
 	BEGIN
 		did := 0;
 		w.fds[0].fd := w.ls; w.fds[0].events := Os.evIn; w.fds[0].revents := 0; nf := 1;
-		FOR j := 0 TO w.nc - 1 DO w.fds[nf].fd := w.c[j].fd; w.fds[nf].events := Os.evIn; w.fds[nf].revents := 0; INC(nf) END;
+		FOR j := 0 TO w.nc - 1 DO
+			w.fds[nf].fd := w.c[j].fd; w.fds[nf].events := Os.evIn; w.fds[nf].revents := 0;
+			l := w.c[j].l;
+			IF l # NIL THEN
+				IF l.Pending() > 0 THEN w.fds[nf].events := Os.evIn + Os.evOut END;
+				IF l.Buffered() THEN ms := 0 END
+			END;
+			INC(nf)
+		END;
 		FOR i := 0 TO w.np - 1 DO
-			IF (w.p[i].fd >= 0) & (w.p[i].beg < w.p[i].end) THEN
-				w.fds[nf].fd := w.p[i].fd; w.fds[nf].events := Os.evOut; w.fds[nf].revents := 0; INC(nf)
+			w.p[i].at := -1; l := w.p[i].l;
+			IF (w.p[i].fd >= 0) & ((w.p[i].beg < w.p[i].end) OR (l # NIL)) THEN
+				w.fds[nf].fd := w.p[i].fd; w.fds[nf].events := 0; w.fds[nf].revents := 0;
+				IF (l = NIL) & (w.p[i].beg < w.p[i].end) OR (l # NIL) & (l.Pending() > 0) THEN w.fds[nf].events := Os.evOut END;
+				IF l # NIL THEN
+					IF w.fds[nf].events = 0 THEN w.fds[nf].events := Os.evIn ELSE w.fds[nf].events := Os.evIn + Os.evOut END;
+					IF l.Buffered() OR l.Ready() & (w.p[i].beg < w.p[i].end) THEN ms := 0 END
+				END;
+				w.p[i].at := nf; INC(nf)
 			END
 		END;
 		r := Os.hook.NetPoll(w.fds, nf, ms);
-		IF r <= 0 THEN RETURN 0 END;
 		(* исходящие *)
-		FOR i := 0 TO w.np - 1 DO IF (w.p[i].fd >= 0) & (w.p[i].beg < w.p[i].end) THEN Push(w, w.p[i]) END END;
+		FOR i := 0 TO w.np - 1 DO
+			IF w.p[i].fd >= 0 THEN
+				IF w.p[i].l # NIL THEN
+					IF (w.p[i].at >= 0) & (w.fds[w.p[i].at].revents # 0) OR w.p[i].l.Buffered() OR w.p[i].l.Failed()
+						OR w.p[i].l.Ready() & (w.p[i].beg < w.p[i].end) THEN Linked(w, w.p[i]) END
+				ELSIF (r > 0) & (w.p[i].beg < w.p[i].end) THEN Push(w, w.p[i])
+				END
+			END
+		END;
 		(* входящие: с конца, Shut переставляет *)
 		j := w.nc - 1;
 		WHILE j >= 0 DO
-			ev := w.fds[j + 1].revents;
-			IF ev # 0 THEN
-				k := Os.hook.NetRecv(w.c[j].fd, S.ADR(w.c[j].in[w.c[j].n]), inCap - w.c[j].n);
+			ev := w.fds[j + 1].revents; l := w.c[j].l;
+			IF (ev # 0) OR (l # NIL) & (l.Buffered() OR l.Failed()) THEN
+				k := Readable(w, j);
 				IF k > 0 THEN
 					INC(w.c[j].n, k); INC(did);
 					IF ~Frames(w, j) THEN Shut(w, j) END
-				ELSIF k # -1 THEN Shut(w, j); INC(w.lost)	(* 0 — собеседник закрыл, -2 — ошибка; -1 — нечего читать *)
+				ELSIF k # -1 THEN	(* 0 — собеседник закрыл, -2 — ошибка; -1 — нечего читать *)
+					IF (l # NIL) & l.Failed() THEN INC(w.refused) ELSE INC(w.lost) END;
+					Shut(w, j)
 				END
 			END;
 			DEC(j)
 		END;
-		IF w.fds[0].revents # 0 THEN
+		IF (r > 0) & (w.fds[0].revents # 0) THEN
 			fd := Os.hook.NetAccept(w.ls);
 			IF (fd >= 0) & (w.nc < maxConns) THEN
 				w.c[w.nc].fd := fd; w.c[w.nc].n := 0; w.c[w.nc].hello := FALSE;
 				IF w.c[w.nc].in = NIL THEN NEW(w.c[w.nc].in, inCap) END;
+				IF w.sec # NIL THEN w.c[w.nc].l := w.sec.Server() ELSE w.c[w.nc].l := NIL END;
 				INC(w.nc); INC(w.accepted); INC(did)
 			ELSIF fd >= 0 THEN Close(fd)
 			END
@@ -229,15 +306,30 @@ MODULE ActorVNetTcp;
 	(** Пост: байт в исходящих буферах. *)
 		VAR i, s: INTEGER;
 	BEGIN
-		s := 0; FOR i := 0 TO w.np - 1 DO IF w.p[i].fd >= 0 THEN INC(s, w.p[i].end - w.p[i].beg) END END;
+		s := 0;
+		FOR i := 0 TO w.np - 1 DO
+			IF w.p[i].fd >= 0 THEN
+				INC(s, w.p[i].end - w.p[i].beg);
+				IF w.p[i].l # NIL THEN INC(s, w.p[i].l.Pending()) END
+			END
+		END;
 		RETURN s
 	END Pending;
+
+	PROCEDURE PeerLink* (w: Wire; IN name: ARRAY OF CHAR): ActorVSec.Link;
+	(** Пост: канал исходящего соединения к узлу name; NIL — соединения нет или провод без Secure. *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < w.np) & (w.p[i].name # name) DO INC(i) END;
+		IF (i = w.np) OR (w.p[i].fd < 0) THEN RETURN NIL END;
+		RETURN w.p[i].l
+	END PeerLink;
 
 	PROCEDURE Shutdown* (w: Wire);
 		VAR i: INTEGER;
 	BEGIN
 		Close(w.ls); w.ls := -1;
-		FOR i := 0 TO w.np - 1 DO Close(w.p[i].fd); w.p[i].fd := -1 END;
+		FOR i := 0 TO w.np - 1 DO Close(w.p[i].fd); w.p[i].fd := -1; w.p[i].l := NIL END;
 		WHILE w.nc > 0 DO Shut(w, w.nc - 1) END
 	END Shutdown;
 

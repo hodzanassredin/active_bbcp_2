@@ -5,9 +5,10 @@ MODULE CryptoTLSPush;
 
 	Рукопожатие и записи ведёт тот же CryptoTLS.Connection: транспорт у него — память. ReceiveRecord зовётся,
 	только когда запись целиком лежит в очереди, поэтому он не блокируется; приёмник отдаёт читателю не больше
-	текущей записи, чтобы читатель не унёс байты следующей. Очереди выделяются по требованию и отпускаются, когда пусты. *)
+	текущей записи, чтобы читатель не унёс байты следующей. Очереди выделяются по требованию и отпускаются, когда пусты;
+	после Keep пустые очереди остаются за сессией, и рабочий обмен идёт без выделений (ActorVTls, ADR 0100). *)
 
-	IMPORT CryptoTLS, TCP := CryptoAosTCP, Streams := CryptoAosStreams, AO := CryptoAosCompat, SYSTEM;
+	IMPORT CryptoTLS, TCP := CryptoAosTCP, Streams := CryptoAosStreams, AO := CryptoAosCompat, X509 := CryptoX509, SYSTEM;
 
 	(* Копирование между очередями и массивами — SYSTEM.MOVE (байты одного размера), не по байту. *)
 
@@ -23,7 +24,7 @@ MODULE CryptoTLSPush;
 			recLeft: INTEGER;	(* сколько байтов текущей записи ещё не выдано читателю *)
 			plq: Chars; plBeg, plEnd: INTEGER;	(* расшифрованное, ещё не прочитанное *)
 			outq: Chars; outBeg, outEnd: INTEGER;	(* шифрованный вывод, ещё не ушедший в сокет *)
-			dead-, trimmed: BOOLEAN
+			dead-, trimmed, keep: BOOLEAN
 		END;
 
 		MemRecv = POINTER TO RECORD (Streams.Receiver) s: Session END;
@@ -131,7 +132,10 @@ MODULE CryptoTLSPush;
 			IF s.tls.State() = TCP.Closed THEN s.dead := TRUE END
 		END;
 		IF ~s.trimmed & ~s.dead & (s.tls.State() = TCP.Established) THEN s.trimmed := TRUE; s.tls.TrimHandshake() END;
-		IF s.inBeg = s.inEnd THEN s.inq := NIL; s.inBeg := 0; s.inEnd := 0 END
+		IF s.inBeg = s.inEnd THEN
+			IF ~s.keep THEN s.inq := NIL END;
+			s.inBeg := 0; s.inEnd := 0
+		END
 	END Step;
 
 	PROCEDURE (s: Session) PlainAvailable* (): INTEGER, NEW;
@@ -146,7 +150,10 @@ MODULE CryptoTLSPush;
 		n := s.plEnd - s.plBeg; IF n > len THEN n := len END;
 		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.plq[s.plBeg]), SYSTEM.ADR(b[beg]), n) END;
 		INC(s.plBeg, n);
-		IF s.plBeg >= s.plEnd THEN s.plq := NIL; s.plBeg := 0; s.plEnd := 0 END
+		IF s.plBeg >= s.plEnd THEN
+			IF ~s.keep THEN s.plq := NIL END;
+			s.plBeg := 0; s.plEnd := 0
+		END
 	END ReadPlain;
 
 	PROCEDURE (s: Session) Established* (): BOOLEAN, NEW;
@@ -185,8 +192,33 @@ MODULE CryptoTLSPush;
 	PROCEDURE (s: Session) Consumed* (n: INTEGER), NEW;
 	BEGIN
 		INC(s.outBeg, n);
-		IF s.outBeg >= s.outEnd THEN s.outq := NIL; s.outBeg := 0; s.outEnd := 0 END
+		IF s.outBeg >= s.outEnd THEN
+			IF ~s.keep THEN s.outq := NIL END;
+			s.outBeg := 0; s.outEnd := 0
+		END
 	END Consumed;
+
+	PROCEDURE (s: Session) Keep* (), NEW;
+		(** Пустые очереди не отпускать: память сессии растёт до наибольшей пачки и дальше не выделяется. *)
+	BEGIN
+		s.keep := TRUE
+	END Keep;
+
+	PROCEDURE (s: Session) Buffered* (): BOOLEAN, NEW;
+		(** Есть ли неотданный открытый текст или целая неразобранная запись: Step и ReadPlain дадут данные без сокета. *)
+		VAR n: INTEGER;
+	BEGIN
+		IF s.dead THEN RETURN FALSE END;
+		IF s.plEnd > s.plBeg THEN RETURN TRUE END;
+		n := s.inEnd - s.inBeg;
+		RETURN (n >= 5) & (n >= 5 + 256 * (ORD(s.inq[s.inBeg + 3]) MOD 256) + (ORD(s.inq[s.inBeg + 4]) MOD 256))
+	END Buffered;
+
+	PROCEDURE (s: Session) PeerCertificate* (): X509.Certificate, NEW;
+		(** Сертификат второй стороны после рукопожатия; NIL — его не было. *)
+	BEGIN
+		RETURN s.tls.PeerCertificate()
+	END PeerCertificate;
 
 	PROCEDURE (s: Session) Cnsa* (): BOOLEAN, NEW;
 	(** Согласованное соединение целиком из списка CNSA (версия, набор, группа, подпись, ключ сертификата). *)

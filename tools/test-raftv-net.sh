@@ -4,6 +4,9 @@
 #
 #   tools/test-raftv-net.sh                 # 3 узла службы состава, 3 журнала, 2 участника, 2 клиента журнала
 #   tools/test-raftv-net.sh --batches 20 --keep
+#   tools/test-raftv-net.sh --tls           # провод — TLS 1.3 (ActorVTls, ADR 0100; сертификаты tools/vtls-certs.sh)
+#   tools/test-raftv-net.sh --tls --cnsa    # то же в режиме CNSA (сертификаты P-384)
+#   tools/test-raftv-net.sh --tls --mut certswap|stolenkey   # порча: у L1 сертификат L0 / чужой ключ (ожидается FAIL)
 #
 # Сценарий:
 # 1) поднимаются M0..M2 (служба состава) и L0..L2 (служба журнала), у каждой выбирается лидер;
@@ -18,27 +21,46 @@ BB_KERNEL_DEFAULT=active
 . "$(dirname "$0")/env.sh"
 need_active
 
-BATCHES=10; KEEP=0; BASE=7400; LBASE=7410; N=3
+BATCHES=10; KEEP=0; TLS=0; CNSA=0; MUT=; BASE=7400; LBASE=7410; N=3
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--batches) BATCHES=$2; shift 2;;
 		--keep) KEEP=1; shift;;
+		--tls) TLS=1; shift;;
+		--cnsa) CNSA=1; shift;;
+		--mut) MUT=$2; shift 2;;
 		*) echo "test-raftv-net: неизвестный ключ $1" >&2; exit 2;;
 	esac
 done
 
 if [ -z "${RV_IN_NS:-}" ]; then
-	exec unshare -rn env RV_IN_NS=1 "$0" --batches "$BATCHES" $([ "$KEEP" = 1 ] && echo --keep)
+	exec unshare -rn env RV_IN_NS=1 "$0" --batches "$BATCHES" $([ "$KEEP" = 1 ] && echo --keep) \
+		$([ "$TLS" = 1 ] && echo --tls) $([ "$CNSA" = 1 ] && echo --cnsa) $([ -n "$MUT" ] && echo --mut "$MUT")
 fi
 ip link set lo up 2>/dev/null || true
 
-MODS="ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVNodeTcp RaftVMembers RaftVLog Raft_devVNet"
+MODS="ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage ActorVSec RaftVNode RaftVNodeTcp RaftVMembers RaftVLog ActorVTls Raft_devVNet"
 "$BB/tools/go64.sh" $MODS > /tmp/raftv-net-compile.log 2>&1 || { tail -20 /tmp/raftv-net-compile.log; exit 1; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/raftv-net.XXXXXX")
 declare -A pid
 cleanup() { for p in "${pid[@]}"; do kill -9 "$p" 2>/dev/null; done; [ "$KEEP" = 1 ] && echo "каталог: $work" || rm -rf "$work"; }
 trap cleanup EXIT
+
+EXTRA=""
+if [ "$TLS" = 1 ]; then
+	c=""; [ "$CNSA" = 1 ] && c=--cnsa
+	sh "$BB/tools/vtls-certs.sh" $c "$work/certs" M0 M1 M2 L0 L1 L2 P0 P1 J0 J1 >"$work/certs.log" 2>&1 \
+		|| { echo "FAIL raftv-net: сертификаты не выданы"; cat "$work/certs.log"; exit 1; }
+	EXTRA="--TLS=1 --CERTDIR=$work/certs"; [ "$CNSA" = 1 ] && EXTRA="$EXTRA --CNSA=1"
+	case "$MUT" in
+		certswap) cp "$work/certs/L0.pem" "$work/certs/L1.pem"; cp "$work/certs/L0.key" "$work/certs/L1.key";;
+		stolenkey) cp "$work/certs/stolen-L1.key" "$work/certs/L1.key";;
+		"") ;;
+		*) echo "test-raftv-net: --mut certswap|stolenkey" >&2; exit 2;;
+	esac
+elif [ -n "$MUT" ]; then echo "test-raftv-net: --mut — только с --tls" >&2; exit 2
+fi
 
 wait_for() {	# файл, предел в сотых долях секунды
 	local i; for ((i = 0; i < $2; i++)); do [ -f "$1" ] && return 0; sleep 0.01; done; return 1
@@ -51,7 +73,7 @@ fail() { echo "FAIL raftv-net: $*"; for f in "$work"/log-*; do echo "== $f"; tai
 launch() {	# роль, номер
 	echo "Raft_devVNet.Run" > "$work/cmd-$1"
 	( cd "$INSTALL" && exec env LD_LIBRARY_PATH="$INSTALL" ./blackbox-console --DIR="$work" --ROLE="$1" --IDX="$2" \
-		--N="$N" --BASE="$BASE" --LBASE="$LBASE" --BATCHES="$BATCHES" \
+		--N="$N" --BASE="$BASE" --LBASE="$LBASE" --BATCHES="$BATCHES" $EXTRA \
 		< "$work/cmd-$1" > "$work/log-$1.txt" 2>&1 ) &
 	pid[$1]=$!
 }
@@ -105,6 +127,17 @@ read rn rb < "$work/J1.read"
 [ "$rb" = 0 ] || fail "J1: не сошлось $rb байт"
 echo "raftv-net: новый клиент прочёл $rn пачек, содержимое сходится"
 
+if [ "$TLS" = 1 ]; then
+	touch "$work/stop"
+	for r in "${!pid[@]}"; do wait_for "$work/$r.done" 500; done
+	for r in M0 M1 M2 L0 L1 L2 P0 J0; do
+		[ -s "$work/$r.tls" ] || continue
+		read rd fl < "$work/$r.tls"
+		[ "$fl" = 0 ] || fail "$r: отвергнуто каналов TLS: $fl"
+		[ "$rd" -gt 0 ] || fail "$r: нет проверенных каналов TLS"
+	done
+	echo "raftv-net: каналы TLS проверены у всех, отвергнутых нет"
+fi
 grep -l "TRAP" "$work"/log-* >/dev/null 2>&1 && fail "трап"
 touch "$work/stop"
 for r in "${!pid[@]}"; do wait_for "$work/$r.done" 500; done
