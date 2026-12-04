@@ -1,0 +1,579 @@
+MODULE WebElm;
+(** Сессия в стиле Elm на акторе ActorV (ADR 0099): модель, сообщение, обновление, вид. Слой 2 мини-фреймворка Web
+	над WebServer, WebReply, WebWsServer (ADR 0092).
+
+	Сессия браузера — актор ActorV. Его состояние — запись пользователя, расширение Model: поля модели плюс
+	служебные поля сессии. Пишет пользователь три метода:
+	- Start(self) — начальная модель (Elm: init); зовётся письмом Started, то есть и после перезапуска;
+	- Update(self, m): BOOLEAN — письмо m меняет модель (Elm: update); m — любое письмо ActorV: событие
+	  браузера Event, срок Due (Debounce, Throttle) или письмо другого актора (подписка, Elm: Sub);
+	  TRUE — модель изменилась, вид надо перерисовать; эффекты — письма (Tell, After, Request), не ожидание;
+	- View(h) — вид модели разметкой WebReply.Html в буфер модуля (Elm: view).
+
+	Транспорт — WebSocket (по умолчанию) или SSE + POST. Mount(srv, "/x/", app) ставит четыре маршрута:
+	страница с корнем <div id="elm"> и сценарием (GET /x/), WebSocket (GET /x/ws), поток SSE (GET /x/sse),
+	события для SSE (POST /x/ev; тело — «сессия жетон событие»). Страница с ?t=sse выбирает SSE.
+
+	Протокол. Браузер -> сервер: «e<код> <аргумент>» — событие (Event: code, arg), «a» — подтверждение вида
+	(кредит). Сервер -> браузер: вид целиком — HTML корня; первая буква «v» (подтверждать не надо) или «V»
+	(подтвердить: режим кредита). В SSE — события «v»/«V» и в начале «s» с «сессия жетон». Сценарий страницы ставит
+	слушатели click, input, change, submit на корень; элемент с атрибутом data-click="код" (data-input, data-change,
+	data-submit) шлёт событие с кодом; аргумент — data-arg, иначе значение элемента, у формы — значение первого
+	поля (поле очищается). Вид заменяет содержимое корня (innerHTML); фокус и выделение элемента с id сохраняются.
+
+	Обратное давление. По умолчанию — слияние (conflate): обновление только помечает вид грязным и шлёт себе одно
+	письмо Render, поэтому пачка событий в ящике даёт один вид; если у соединения в выводе больше hiWater байт
+	(медленный клиент), вид откладывается на retryMs и рисуется один раз, когда вывод ушёл. Кредит — явно
+	(SetCredit(n)): не больше n неподтверждённых видов, подтверждение «a» добавляет единицу.
+
+	Debounce и Throttle — таймер актора (ActorV.After) с номером: письмо Due(t) приходит в Update; устаревшее Due
+	(после него был новый Debounce того же t) отбрасывается сверкой номера, поэтому таймер не отменяется (Cancel по
+	номеру ActorV может попасть в чужой таймер после 256 переиспользований слота).
+
+	Ноль выделений на событие: письма — записи на стеке (Tell копирует в блок вне кучи), вид — в буфер модуля
+	(WebReply.Body растёт только до прогрева), кадр WebSocket и событие SSE — в буфер модуля, таблица сессий —
+	массив модуля. Выделения — на сессию (ячейка ActorV, сессия WebWsServer) и при росте буферов.
+
+	Один поток: соединения трогает только главная нить, поэтому исполнитель ActorV — последовательный (Attach или
+	Run/Drain в главном цикле, как у WebWsActor); при рабочих нитях (StartWorkers) Mount — трап 22. Модель — запись
+	без указателей (состояния вне кучи). *)
+
+	IMPORT S := SYSTEM, Kernel, ActorV, WebHttp, WebServer, WebReply, WebWsServer;
+
+	CONST
+		argMax* = 2000;		(** наибольший аргумент события, байт; длиннее — сообщение закрывает соединение (1009) *)
+		maxTimers* = 8;		(** таймеров Debounce/Throttle на сессию: t в 0 .. maxTimers - 1 *)
+
+		(** порчи — только для тестов (mutations) *)
+		mutNoConflate* = 0;	(** вид рисуется на каждое обновление, без письма Render *)
+		mutNoCredit* = 1;		(** кредит не проверяется *)
+		mutStaleDue* = 2;		(** Due без сверки номера: Debounce пропускает каждое *)
+		mutAnyToken* = 3;		(** POST события без сверки жетона *)
+		mutNoBackpressure* = 4;	(** отставание вывода не проверяется *)
+
+		head = 8;			(* байт Event до arg *)
+		defHiWater = 65536; defRetryMs = 20;
+
+	TYPE
+		Bytes = POINTER TO ARRAY OF BYTE;
+
+		Event* = RECORD (ActorV.Msg)	(** событие браузера *)
+			code*, len*: INTEGER;	(** код из data-click и т. п.; длина аргумента *)
+			arg*: ARRAY argMax OF BYTE	(** аргумент UTF-8, arg[0 .. len - 1] *)
+		END;
+
+		Due* = RECORD (ActorV.Msg)	(** срок таймера t (Debounce, Throttle) *)
+			t-: INTEGER;
+			seq: INTEGER
+		END;
+
+		Bind = RECORD (ActorV.Msg) slot, gen, credit: INTEGER END;	(* аргумент создания: место в таблице сессий *)
+		Render = RECORD (ActorV.Msg) END;
+		Ack = RECORD (ActorV.Msg) END;
+
+		Timer = RECORD seq, ms: INTEGER; until: LONGINT; pend: BOOLEAN END;
+
+		Model* = ABSTRACT RECORD (ActorV.State)
+			slot, gen: INTEGER;
+			bound, dirty, pending: BOOLEAN;
+			credit: INTEGER;
+			views-: INTEGER;	(** видов отправлено *)
+			tm: ARRAY maxTimers OF Timer
+		END;
+
+		App* = POINTER TO RECORD
+			kind: ActorV.Kind;
+			credit: INTEGER;	(* 0 — слияние *)
+			hiWater, retryMs: INTEGER;
+			title: ARRAY 64 OF SHORTCHAR;
+			prefix: ARRAY 64 OF SHORTCHAR;
+			page: Bytes; pageLen: INTEGER;
+			listener: Wsl;
+			ep: WebWsServer.Endpoint;
+			sseSes: SseSes;
+			sessions-: INTEGER;	(** живых сессий *)
+			events-, refused-: INTEGER	(** событий принято; отвергнуто (жетон, разбор, письмо не принято) *)
+		END;
+
+		Wsl = POINTER TO RECORD (WebWsServer.Listener) app: App END;
+		SseSes = POINTER TO RECORD (WebServer.Session) app: App END;
+		Page = POINTER TO RECORD (WebServer.Handler) app: App END;
+		SseH = POINTER TO RECORD (WebServer.Handler) app: App END;
+		EvH = POINTER TO RECORD (WebServer.Handler) app: App END;
+
+		Slot = RECORD
+			used: BOOLEAN;
+			gen, next: INTEGER;	(* next — следующий свободный *)
+			app: App;
+			ref: ActorV.Ref;
+			ws: WebWsServer.Ws;
+			conn: WebServer.Conn;	(* поток SSE *)
+			token: INTEGER
+		END;
+
+		Slots = POINTER TO ARRAY OF Slot;
+
+	VAR
+		mutations*: SET;	(** порчи для тестов *)
+		slots: Slots; hi, free: INTEGER;	(* таблица сессий: занято до hi; свободные — список по next *)
+		view: WebReply.Body;	(* вид рисуется сюда *)
+		frame: Bytes;			(* кадр к отправке *)
+		seed: INTEGER;
+		none: ActorV.Ref;
+		render: Render; ack: Ack;
+		empty: ARRAY 1 OF BYTE;
+
+	(* --- письма ------------------------------------------------------------------------------------- *)
+
+	PROCEDURE (IN e: Event) Used* (): INTEGER;
+	BEGIN
+		RETURN head + e.len
+	END Used;
+
+	PROCEDURE (IN e: Event) Str* (OUT s: ARRAY OF SHORTCHAR), NEW;
+		(** Аргумент строкой байтов UTF-8 с 0X; длинный обрезается по границе знака. *)
+		VAR n, i: INTEGER;
+	BEGIN
+		n := e.len;
+		IF n > LEN(s) - 1 THEN
+			n := LEN(s) - 1;
+			WHILE (n > 0) & (e.arg[n] MOD 256 DIV 64 = 2) DO DEC(n) END	(* не резать знак: arg[n] — продолжение 10xxxxxx *)
+		END;
+		FOR i := 0 TO n - 1 DO s[i] := SHORT(CHR(e.arg[i] MOD 256)) END;
+		s[n] := 0X
+	END Str;
+
+	PROCEDURE (IN e: Event) Int* (OUT v: INTEGER): BOOLEAN, NEW;
+		(** Аргумент целым (знак, до 9 цифр). *)
+		VAR i, d: INTEGER; neg: BOOLEAN;
+	BEGIN
+		v := 0; i := 0; neg := FALSE;
+		IF (e.len > 0) & (e.arg[0] = ORD("-")) THEN neg := TRUE; i := 1 END;
+		IF (i >= e.len) OR (e.len - i > 9) THEN RETURN FALSE END;
+		WHILE i < e.len DO
+			d := e.arg[i] - ORD("0");
+			IF (d < 0) OR (d > 9) THEN v := 0; RETURN FALSE END;
+			v := v * 10 + d; INC(i)
+		END;
+		IF neg THEN v := -v END;
+		RETURN TRUE
+	END Int;
+
+	(* --- таблица сессий (главная нить) ---------------------------------------------------------------- *)
+
+	PROCEDURE NewSlot (app: App): INTEGER;
+		VAR i: INTEGER; ns: Slots;
+	BEGIN
+		IF free >= 0 THEN i := free; free := slots[i].next
+		ELSE
+			IF hi = LEN(slots^) THEN
+				NEW(ns, 2 * hi);
+				FOR i := 0 TO hi - 1 DO ns[i] := slots[i] END;
+				slots := ns
+			END;
+			i := hi; INC(hi)
+		END;
+		slots[i].used := TRUE; slots[i].app := app; slots[i].next := -1;
+		slots[i].ws := NIL; slots[i].conn := NIL; ActorV.Clear(slots[i].ref);
+		(* жетон: xorshift32; не криптостойкий, только против чужой сессии по ошибке *)
+		seed := ORD(BITS(seed) / BITS(ASH(seed, 13))); seed := ORD(BITS(seed) / BITS(ASH(seed, -17) MOD 32768));
+		seed := ORD(BITS(seed) / BITS(ASH(seed, 5)));
+		slots[i].token := seed MOD 1000000000 + 1;
+		INC(app.sessions);
+		RETURN i
+	END NewSlot;
+
+	PROCEDURE Live (i, gen: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN (i >= 0) & (i < hi) & slots[i].used & (slots[i].gen = gen)
+	END Live;
+
+	PROCEDURE Spawn (i: INTEGER): BOOLEAN;
+		VAR b: Bind; app: App;
+	BEGIN
+		app := slots[i].app;
+		b.slot := i; b.gen := slots[i].gen; b.credit := app.credit;
+		RETURN ActorV.SpawnWith(app.kind, none, b, NIL, slots[i].ref)
+	END Spawn;
+
+	PROCEDURE Drop (i: INTEGER);
+		(* сессия кончилась: актор останавливается, место — в свободные под новым поколением *)
+	BEGIN
+		IF (i < 0) OR (i >= hi) OR ~slots[i].used THEN RETURN END;
+		IF ActorV.Alive(slots[i].ref) & ActorV.Stop(slots[i].ref) THEN END;
+		DEC(slots[i].app.sessions);
+		slots[i].used := FALSE; INC(slots[i].gen);
+		slots[i].ws := NIL; slots[i].conn := NIL; slots[i].app := NIL;
+		slots[i].next := free; free := i
+	END Drop;
+
+	PROCEDURE Backlog (i: INTEGER): INTEGER;
+	BEGIN
+		IF slots[i].ws # NIL THEN
+			IF slots[i].ws.conn # NIL THEN RETURN slots[i].ws.conn.Pending() END
+		ELSIF slots[i].conn # NIL THEN RETURN slots[i].conn.Pending()
+		END;
+		RETURN 0
+	END Backlog;
+
+	(* --- приём событий ------------------------------------------------------------------------------- *)
+
+	PROCEDURE Deliver (i: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER);
+		(* «e<код> <арг>» или «a» — письмом актору сессии i *)
+		VAR e: Event; app: App; k, code, d, j: INTEGER; ok: BOOLEAN;
+	BEGIN
+		app := slots[i].app;
+		IF (len = 1) & (x[beg] = ORD("a")) THEN
+			IF ~ActorV.Tell(slots[i].ref, ack) THEN INC(app.refused) END;
+			RETURN
+		END;
+		IF (len < 2) OR (x[beg] # ORD("e")) THEN INC(app.refused); RETURN END;
+		k := beg + 1; code := 0; ok := FALSE;
+		WHILE (k < beg + len) & (x[k] >= ORD("0")) & (x[k] <= ORD("9")) & (code < 100000000) DO
+			code := code * 10 + (x[k] - ORD("0")); INC(k); ok := TRUE
+		END;
+		IF ~ok THEN INC(app.refused); RETURN END;
+		IF (k < beg + len) & (x[k] = ORD(" ")) THEN INC(k) END;
+		d := beg + len - k;
+		IF d > argMax THEN INC(app.refused); RETURN END;
+		e.code := code; e.len := d;
+		FOR j := 0 TO d - 1 DO e.arg[j] := x[k + j] END;
+		IF ActorV.Tell(slots[i].ref, e) THEN INC(app.events) ELSE INC(app.refused) END
+	END Deliver;
+
+	PROCEDURE (l: Wsl) Open* (ws: WebWsServer.Ws);
+		VAR i: INTEGER;
+	BEGIN
+		i := NewSlot(l.app); slots[i].ws := ws; ws.user := i;
+		IF ~Spawn(i) THEN Drop(i); ws.user := -1; ws.Close(1011) END
+	END Open;
+
+	PROCEDURE (l: Wsl) Message* (ws: WebWsServer.Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN);
+		VAR i: INTEGER;
+	BEGIN
+		i := ws.user;
+		IF (i >= 0) & (i < hi) & slots[i].used & (slots[i].ws = ws) THEN Deliver(i, data, beg, len) END
+	END Message;
+
+	PROCEDURE (l: Wsl) Closed* (ws: WebWsServer.Ws);
+		VAR i: INTEGER;
+	BEGIN
+		i := ws.user;
+		IF (i >= 0) & (i < hi) & slots[i].used & (slots[i].ws = ws) THEN Drop(i) END
+	END Closed;
+
+	PROCEDURE (s: SseSes) Closed* (c: WebServer.Conn);
+		VAR i: INTEGER;
+	BEGIN
+		i := c.user;
+		IF (i >= 0) & (i < hi) & slots[i].used & (slots[i].conn = c) THEN Drop(i) END
+	END Closed;
+
+	PROCEDURE Grow (n: INTEGER);
+		VAR cap: INTEGER;
+	BEGIN
+		IF LEN(frame^) >= n THEN RETURN END;
+		cap := LEN(frame^); WHILE cap < n DO cap := 2 * cap END;
+		NEW(frame, cap)
+	END Grow;
+
+	PROCEDURE PutNum (VAR b: ARRAY OF BYTE; VAR pos: INTEGER; v: INTEGER);
+		VAR t: ARRAY 12 OF BYTE; k: INTEGER;
+	BEGIN
+		k := 0;
+		REPEAT t[k] := S.VAL(BYTE, ORD("0") + v MOD 10); v := v DIV 10; INC(k) UNTIL v = 0;
+		WHILE k > 0 DO DEC(k); b[pos] := t[k]; INC(pos) END
+	END PutNum;
+
+	PROCEDURE (h: SseH) Serve* (c: WebServer.Conn);
+		VAR i, pos: INTEGER; ok: BOOLEAN;
+	BEGIN
+		i := NewSlot(h.app); slots[i].conn := c;
+		c.AddHeader("Cache-Control", "no-cache");
+		c.BeginStream(200, "text/event-stream", h.app.sseSes);
+		c.user := i;
+		pos := 0; Grow(64);
+		ok := WebHttp.Put(frame^, pos, "event: s" + 0AX + "data: ");
+		PutNum(frame^, pos, i); frame[pos] := ORD(" "); INC(pos); PutNum(frame^, pos, slots[i].token);
+		frame[pos] := 10; frame[pos + 1] := 10; INC(pos, 2);
+		c.StreamWrite(frame^, 0, pos);
+		IF ~Spawn(i) THEN Drop(i); c.Close END
+	END Serve;
+
+	PROCEDURE Num (IN x: ARRAY OF BYTE; VAR k: INTEGER; end: INTEGER; OUT v: INTEGER): BOOLEAN;
+		VAR ok: BOOLEAN;
+	BEGIN
+		v := 0; ok := FALSE;
+		WHILE (k < end) & (x[k] >= ORD("0")) & (x[k] <= ORD("9")) & (v < 100000000) DO
+			v := v * 10 + (x[k] - ORD("0")); INC(k); ok := TRUE
+		END;
+		IF ok & (k < end) & (x[k] = ORD(" ")) THEN INC(k); RETURN TRUE END;
+		RETURN FALSE
+	END Num;
+
+	PROCEDURE (h: EvH) Serve* (c: WebServer.Conn);
+		(* тело: «<сессия> <жетон> <событие>» *)
+		VAR w: WebServer.Work; k, end, i, tok: INTEGER;
+	BEGIN
+		w := c.w; k := w.bodyBeg; end := w.bodyBeg + w.bodyLen;
+		IF Num(w.in^, k, end, i) & Num(w.in^, k, end, tok) & (i < hi) & slots[i].used & (slots[i].app = h.app)
+				& (slots[i].conn # NIL) & ((slots[i].token = tok) OR (mutAnyToken IN mutations)) THEN
+			Deliver(i, w.in^, k, end - k);
+			c.Reply(204, "", empty, 0)
+		ELSE
+			INC(h.app.refused);
+			c.Reply(403, "", empty, 0)
+		END
+	END Serve;
+
+	PROCEDURE (h: Page) Serve* (c: WebServer.Conn);
+	BEGIN
+		c.Reply(200, "text/html; charset=utf-8", h.app.page^, h.app.pageLen)
+	END Serve;
+
+	(* --- отправка вида ------------------------------------------------------------------------------- *)
+
+	PROCEDURE SendView (i: INTEGER; confirm: BOOLEAN);
+		(* view — в браузер сессии i: кадр WebSocket «v»/«V» + HTML или событие SSE *)
+		VAR n, pos, k, b: INTEGER; ok: BOOLEAN;
+	BEGIN
+		n := view.n;
+		IF slots[i].ws # NIL THEN
+			Grow(n + 1);
+			IF confirm THEN frame[0] := ORD("V") ELSE frame[0] := ORD("v") END;
+			view.CopyTo(frame^, 1);
+			slots[i].ws.SendBytes(frame^, 0, n + 1, FALSE)
+		ELSIF slots[i].conn # NIL THEN
+			(* строки HTML — по строке data: *)
+			k := 0; FOR pos := 0 TO n - 1 DO IF view.Byte(pos) = 10 THEN INC(k) END END;
+			Grow(n + 7 * k + 32);
+			pos := 0;
+			IF confirm THEN ok := WebHttp.Put(frame^, pos, "event: V" + 0AX + "data: ")
+			ELSE ok := WebHttp.Put(frame^, pos, "event: v" + 0AX + "data: ") END;
+			FOR k := 0 TO n - 1 DO
+				b := view.Byte(k);
+				IF b = 10 THEN ok := WebHttp.Put(frame^, pos, 0AX + "data: ")
+				ELSIF b # 13 THEN frame[pos] := S.VAL(BYTE, b); INC(pos) END
+			END;
+			frame[pos] := 10; frame[pos + 1] := 10; INC(pos, 2);
+			slots[i].conn.StreamWrite(frame^, 0, pos)
+		END
+	END SendView;
+
+	(* --- актор сессии ------------------------------------------------------------------------------------ *)
+
+	PROCEDURE (VAR s: Model) Start* (IN self: ActorV.Ref), NEW, EMPTY;
+	(** Начальная модель; поля модели до Start не обнулены. *)
+
+	PROCEDURE (VAR s: Model) Update* (IN self: ActorV.Ref; IN m: ActorV.Msg): BOOLEAN, NEW, ABSTRACT;
+	(** Письмо m (Event, Due, письмо другого актора); TRUE — перерисовать вид. Ждать нельзя: ответ — письмом. *)
+
+	PROCEDURE (VAR s: Model) View* (VAR h: WebReply.Html), NEW, ABSTRACT;
+	(** Вид модели: разметка содержимого корня. Модель не меняет. *)
+
+	PROCEDURE (VAR s: Model) Stop* (IN self: ActorV.Ref), NEW, EMPTY;
+	(** Сессия кончилась (соединение закрыто): последнее письмо актора. *)
+
+	PROCEDURE (VAR s: Model) Paint (IN self: ActorV.Ref), NEW;
+		VAR app: App; h: WebReply.Html; id: INTEGER;
+	BEGIN
+		IF ~s.bound OR ~s.dirty OR ~Live(s.slot, s.gen) THEN RETURN END;
+		app := slots[s.slot].app;
+		IF app.credit > 0 THEN
+			IF (s.credit <= 0) & ~(mutNoCredit IN mutations) THEN RETURN END	(* подтверждение «a» позовёт снова *)
+		ELSIF (Backlog(s.slot) > app.hiWater) & ~(mutNoBackpressure IN mutations) THEN
+			s.pending := TRUE;
+			IF ~ActorV.After(self, app.retryMs, render, id) THEN s.pending := FALSE END;
+			RETURN
+		END;
+		view.Reset; h.Init(view); s.View(h); h.CloseAll;
+		SendView(s.slot, app.credit > 0);
+		s.dirty := FALSE; INC(s.views);
+		IF app.credit > 0 THEN DEC(s.credit) END
+	END Paint;
+
+	PROCEDURE (VAR s: Model) Mark (IN self: ActorV.Ref), NEW;
+		(* вид грязный; одно письмо Render на пачку *)
+	BEGIN
+		s.dirty := TRUE;
+		IF mutNoConflate IN mutations THEN s.Paint(self); RETURN END;
+		IF ~s.pending THEN
+			s.pending := TRUE;
+			IF ~ActorV.Tell(self, render) THEN s.pending := FALSE END
+		END
+	END Mark;
+
+	PROCEDURE (VAR s: Model) Debounce* (IN self: ActorV.Ref; t, ms: INTEGER), NEW;
+		(** Due(t) придёт через ms мс после последнего вызова Debounce(t): прежние сроки t устаревают.
+			Пред: 0 <= t < maxTimers — 20. *)
+		VAR d: Due; id: INTEGER;
+	BEGIN
+		ASSERT((t >= 0) & (t < maxTimers), 20);
+		INC(s.tm[t].seq); s.tm[t].pend := FALSE;
+		d.t := t; d.seq := s.tm[t].seq;
+		IF ActorV.After(self, ms, d, id) THEN END
+	END Debounce;
+
+	PROCEDURE (VAR s: Model) Throttle* (IN self: ActorV.Ref; t, ms: INTEGER): BOOLEAN, NEW;
+		(** TRUE — действуй сейчас (с прошлого раза прошло ms мс); FALSE — рано: Due(t) придёт в конце окна, один
+			раз на окно, и откроет следующее. Пред: 0 <= t < maxTimers — 20. *)
+		VAR d: Due; id: INTEGER; now: LONGINT;
+	BEGIN
+		ASSERT((t >= 0) & (t < maxTimers), 20);
+		now := Kernel.Time(); s.tm[t].ms := ms;
+		IF ~s.tm[t].pend & (now >= s.tm[t].until) THEN s.tm[t].until := now + ms; RETURN TRUE END;
+		IF ~s.tm[t].pend THEN
+			s.tm[t].pend := TRUE; INC(s.tm[t].seq);
+			d.t := t; d.seq := s.tm[t].seq;
+			IF ~ActorV.After(self, SHORT(s.tm[t].until - now), d, id) THEN s.tm[t].pend := FALSE END
+		END;
+		RETURN FALSE
+	END Throttle;
+
+	PROCEDURE (VAR s: Model) Receive* (IN self: ActorV.Ref; IN m: ActorV.Msg);
+		VAR i: INTEGER;
+	BEGIN
+		WITH m: ActorV.Started DO
+			s.bound := FALSE; s.dirty := TRUE; s.pending := FALSE; s.credit := 0; s.views := 0;
+			FOR i := 0 TO maxTimers - 1 DO s.tm[i].seq := 0; s.tm[i].ms := 0; s.tm[i].until := 0; s.tm[i].pend := FALSE END;
+			s.Start(self)
+		| m: Bind DO
+			s.slot := m.slot; s.gen := m.gen; s.credit := m.credit; s.bound := TRUE; s.Mark(self)
+		| m: Render DO
+			s.pending := FALSE; s.Paint(self)
+		| m: Ack DO
+			INC(s.credit); IF s.dirty THEN s.Mark(self) END
+		| m: ActorV.Stopping DO
+			s.Stop(self)
+		| m: Due DO
+			IF (m.seq = s.tm[m.t].seq) OR (mutStaleDue IN mutations) THEN
+				IF s.tm[m.t].pend THEN s.tm[m.t].pend := FALSE; s.tm[m.t].until := Kernel.Time() + s.tm[m.t].ms END;
+				IF s.Update(self, m) THEN s.Mark(self) END
+			END
+		ELSE
+			IF s.Update(self, m) THEN s.Mark(self) END
+		END
+	END Receive;
+
+	(* --- приложение ------------------------------------------------------------------------------- *)
+
+	PROCEDURE NewApp* (IN sample: Model; IN title: ARRAY OF SHORTCHAR): App;
+		(** Приложение: вид акторов-сессий с состоянием типа sample. Пред: sample без указателей — 20. *)
+		VAR a: App; res: INTEGER;
+	BEGIN
+		NEW(a); ActorV.RegisterKind(sample, a.kind, res); ASSERT(res = ActorV.ok, 21);
+		a.hiWater := defHiWater; a.retryMs := defRetryMs; a.title := title$;
+		RETURN a
+	END NewApp;
+
+	PROCEDURE (a: App) SetCredit* (n: INTEGER), NEW;
+		(** n > 0 — кредит: не больше n неподтверждённых видов; 0 — слияние (по умолчанию). До Mount. *)
+	BEGIN
+		ASSERT(n >= 0, 20); a.credit := n
+	END SetCredit;
+
+	PROCEDURE (a: App) SetHiWater* (bytes, retryMs: INTEGER), NEW;
+		(** Слияние: вид ждёт, пока в выводе соединения больше bytes байт, проверяя каждые retryMs мс. *)
+	BEGIN
+		ASSERT(retryMs > 0, 20); a.hiWater := bytes; a.retryMs := retryMs
+	END SetHiWater;
+
+	PROCEDURE (a: App) Broadcast* (IN m: ActorV.Msg): INTEGER, NEW;
+		(** Письмо m каждой живой сессии приложения (подписка: тик города, общий счётчик); число принявших. *)
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0;
+		FOR i := 0 TO hi - 1 DO
+			IF slots[i].used & (slots[i].app = a) & ActorV.Tell(slots[i].ref, m) THEN INC(n) END
+		END;
+		RETURN n
+	END Broadcast;
+
+	PROCEDURE (a: App) Pending* (): INTEGER, NEW;
+		(** Байт видов в выводе соединений сессий, ещё не ушедших в сокеты (мера отставания). *)
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0;
+		FOR i := 0 TO hi - 1 DO IF slots[i].used & (slots[i].app = a) THEN INC(n, Backlog(i)) END END;
+		RETURN n
+	END Pending;
+
+	PROCEDURE Put (VAR b: Bytes; VAR n: INTEGER; IN s: ARRAY OF SHORTCHAR);
+		VAR nb: Bytes; k, i: INTEGER;
+	BEGIN
+		k := 0; WHILE s[k] # 0X DO INC(k) END;
+		IF n + k > LEN(b^) THEN
+			NEW(nb, 2 * (n + k)); FOR i := 0 TO n - 1 DO nb[i] := b[i] END; b := nb
+		END;
+		FOR i := 0 TO k - 1 DO b[n + i] := S.VAL(BYTE, ORD(s[i])) END;
+		INC(n, k)
+	END Put;
+
+	PROCEDURE BuildPage (a: App);
+		(* страница: корень и сценарий; в JS нет одинарных кавычек — строки CP в них *)
+		VAR b: Bytes; n: INTEGER; t: ARRAY 400 OF SHORTCHAR; i, k: INTEGER;
+	BEGIN
+		NEW(b, 4096); n := 0;
+		Put(b, n, '<!doctype html><html><head><meta charset="utf-8"><title>');
+		(* заголовок экранируется *)
+		k := 0;
+		FOR i := 0 TO LEN(a.title$) - 1 DO
+			IF a.title[i] = "<" THEN t[k] := "&"; t[k + 1] := "l"; t[k + 2] := "t"; t[k + 3] := ";"; INC(k, 4)
+			ELSIF a.title[i] = "&" THEN t[k] := "&"; t[k + 1] := "a"; t[k + 2] := "m"; t[k + 3] := "p"; t[k + 4] := ";"; INC(k, 5)
+			ELSE t[k] := a.title[i]; INC(k) END
+		END;
+		t[k] := 0X; Put(b, n, t);
+		Put(b, n, '</title></head><body><div id="elm"></div><script>(function(){');
+		Put(b, n, 'var R=document.getElementById("elm"),B="'); Put(b, n, a.prefix); Put(b, n, '",');
+		Put(b, n, 'S=location.search.indexOf("t=sse")>=0,W,T;');
+		Put(b, n, 'function ap(h){var a=document.activeElement,id=a&&a.id,s,e;');
+		Put(b, n, 'if(id){try{s=a.selectionStart;e=a.selectionEnd}catch(x){}}R.innerHTML=h;');
+		Put(b, n, 'if(id){var q=document.getElementById(id);if(q){q.focus();try{q.setSelectionRange(s,e)}catch(x){}}}}');
+		Put(b, n, 'function snd(t){if(S){if(T)fetch(B+"ev",{method:"POST",body:T+" "+t})}else if(W&&W.readyState==1)W.send(t)}');
+		Put(b, n, 'function on(k,v){var el=v.target.closest("[data-"+k+"]");if(!el||!R.contains(el))return;');
+		Put(b, n, 'if(k=="submit")v.preventDefault();var g=el.getAttribute("data-arg");');
+		Put(b, n, 'if(g===null){if(k=="submit"){var f=el.querySelector("input,textarea");g=f?f.value:"";if(f)f.value=""}');
+		Put(b, n, 'else g=el.value===undefined?"":el.value}snd("e"+el.getAttribute("data-"+k)+" "+g)}');
+		Put(b, n, '["click","input","change","submit"].forEach(function(k){R.addEventListener(k,function(v){on(k,v)})});');
+		Put(b, n, 'if(S){var es=new EventSource(B+"sse");es.addEventListener("s",function(m){T=m.data});');
+		Put(b, n, 'es.addEventListener("v",function(m){ap(m.data)});es.addEventListener("V",function(m){ap(m.data);snd("a")})}');
+		Put(b, n, 'else{W=new WebSocket((location.protocol=="https:"?"wss://":"ws://")+location.host+B+"ws");');
+		Put(b, n, 'W.onmessage=function(m){var d=m.data;ap(d.substring(1));if(d.charAt(0)=="V")snd("a")}}');
+		Put(b, n, '})()</script></body></html>');
+		a.page := b; a.pageLen := n
+	END BuildPage;
+
+	PROCEDURE Mount* (srv: WebServer.Server; IN prefix: ARRAY OF SHORTCHAR; a: App);
+		(** Маршруты приложения под prefix (с «/» в конце, до 59 знаков): страница, ws, sse, ev.
+			Пред: последовательный исполнитель ActorV (нет рабочих нитей) — 22; prefix кончается «/» — 20. *)
+		VAR p: Page; sh: SseH; eh: EvH; path: ARRAY 64 OF SHORTCHAR; n: INTEGER;
+	BEGIN
+		ASSERT(ActorV.Workers() = 0, 22);
+		n := LEN(prefix$);
+		ASSERT((n > 0) & (n < 60) & (prefix[n - 1] = "/"), 20);
+		a.prefix := prefix$;
+		BuildPage(a);
+		NEW(a.listener); a.listener.app := a;
+		a.ep := WebWsServer.NewEndpoint(a.listener); a.ep.maxMsg := argMax + 16;
+		NEW(a.sseSes); a.sseSes.app := a;
+		NEW(p); p.app := a; NEW(sh); sh.app := a; NEW(eh); eh.app := a;
+		srv.Handle(prefix, {WebHttp.mGet, WebHttp.mHead}, TRUE, p);
+		path := prefix + "ws"; srv.Handle(path, {WebHttp.mGet}, TRUE, a.ep);
+		path := prefix + "sse"; srv.Handle(path, {WebHttp.mGet}, TRUE, sh);
+		path := prefix + "ev"; srv.Handle(path, {WebHttp.mPost}, TRUE, eh)
+	END Mount;
+
+	PROCEDURE Sessions* (): INTEGER;
+		(** Живых сессий всех приложений. *)
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0; FOR i := 0 TO hi - 1 DO IF slots[i].used THEN INC(n) END END;
+		RETURN n
+	END Sessions;
+
+BEGIN
+	NEW(slots, 16); hi := 0; free := -1;
+	view := WebReply.NewBody(4096); NEW(frame, 4096);
+	seed := SHORT(Kernel.Time() MOD 1000000007) + 1;
+	ActorV.Clear(none)
+END WebElm.
