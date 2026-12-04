@@ -26,7 +26,17 @@ MODULE ActorVTls;
 	номером из списка отвергается при рукопожатии (счётчик revoked), а при смене списка каждое живое соединение
 	сверяется заново при следующем обращении провода (Failed, Recv): соединение отозванного рвётся. Список
 	перечитывает Rescan; Signal делает это и Rotate по сигналу — меняющемуся содержимому файла-сигнала. В рабочем
-	режиме (Write, Flush, Recv) сверка не выделяет память. *)
+	режиме (Write, Flush, Recv) сверка не выделяет память.
+
+	Срок сертификата (ADR 0104): CryptoTLS проверяет notBefore и notAfter каждого сертификата цепочки второй стороны
+	при рукопожатии (CryptoX509.VerifyChain); рукопожатие с истёкшим или ещё не начавшимся сертификатом обрывается
+	(failed), канал не открывается. Срок собственного сертификата узла не проверяется до рукопожатия: узел с истёкшим
+	сертификатом работает, пока соседи не откажут; Rotate подставляет новый.
+
+	CRL (RevokeCrl, RevokeCrlFile; ADR 0104): список отзыва корня кластера (PEM, RFC 5280) разбирается CryptoX509,
+	проверяется — издатель среди корней Config, корень может подписывать списки (CA, cRLSign), подпись, срок
+	(thisUpdate, nextUpdate) — и его номера входят в тот же список отозванных, что и RevokeFile (отдельная часть:
+	новый CRL заменяет прежний, Rescan перечитывает оба файла). Непроверенный CRL не принимается, прежний остаётся. *)
 
 	IMPORT S := SYSTEM, Os, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoEC, ActorVSec;
 
@@ -37,6 +47,9 @@ MODULE ActorVTls;
 		ok* = 0; badRoot* = 1; badCertificate* = 2; badKey* = 3;
 		noFiles* = 4;	(** Rotate: Config загружен не из файлов *)
 		badList* = 5;	(** RevokeFile, Rescan: список не читается или в нём не шестнадцатеричный номер *)
+		badCrl* = 6;	(** RevokeCrl, RevokeCrlFile, Rescan: нет CRL в тексте или файле, он не разбирается или не читается файл *)
+		crlUntrusted* = 7;	(** CRL: издатель не из корней Config, корень не может подписывать списки или подпись не сходится *)
+		crlStale* = 8;	(** CRL: срок списка вышел (nextUpdate) или ещё не начался (thisUpdate) *)
 		pathLen = 512;
 		maxSerial = 32;	(* байт номера; номер сертификата — до 20 *)
 		maxList = 1048576;
@@ -47,6 +60,8 @@ MODULE ActorVTls;
 		mutNoSwap* = 2;	(** Rotate читает новые файлы, но прежний контекст остаётся: новые соединения со старым сертификатом *)
 		mutNoRevoke* = 3;	(** отзыв не проверяется: сертификат из списка принимается *)
 		mutNoLiveRevoke* = 4;	(** список сверяется только при рукопожатии: живое соединение отозванного не рвётся *)
+		mutNoExpiry* = 5;	(** CryptoTLS не проверяет срок сертификатов второй стороны (AllowOutdated) *)
+		mutNoCrlCheck* = 6;	(** CRL принимается без проверки подписи и срока *)
 
 	TYPE
 		Serial = RECORD n: INTEGER; b: ARRAY maxSerial OF SHORTCHAR END;
@@ -58,8 +73,12 @@ MODULE ActorVTls;
 			ready-, failed-: LONGINT;	(** рукопожатий прошло; каналов отвергнуто (рукопожатие, проверка, срок, запись) *)
 			rotations-, rotateFailed-: LONGINT;	(** смен сертификата и ключа удалось; не удалось *)
 			revoked-: LONGINT;	(** каналов отвергнуто отзывом: при рукопожатии и живых, порванных сменой списка (входят в failed) *)
-			listed-: INTEGER;	(** номеров в списке отозванных *)
+			listed-: INTEGER;	(** номеров в списке отозванных (файл и Revoke) *)
+			crlListed-: INTEGER;	(** номеров, пришедших из CRL (сверх listed) *)
+			crlUpdates-, crlFailed-: LONGINT;	(** CRL принято; отвергнуто *)
 			ctx: CryptoTLS.Context;
+			roots: CryptoX509.Certificate;	(* корни Config: ими проверяется CRL *)
+			crl: List; crlFile: ARRAY pathLen OF CHAR;
 			pq, pqSet: BOOLEAN;
 			files: BOOLEAN; root, cert, key, revFile: ARRAY pathLen OF CHAR;
 			rev: List; gen: INTEGER;	(* список и его поколение; живое соединение сверяется, когда поколение сменилось *)
@@ -88,6 +107,7 @@ MODULE ActorVTls;
 		IF c.cnsa THEN ctx.SetCnsa(TRUE) END;
 		IF c.pqSet THEN ctx.SetPqHybrid(c.pq) END;
 		ctx.RequireClientCertificate(TRUE);
+		IF mutNoExpiry IN mutations THEN ctx.AllowOutdated(TRUE) END;
 		RETURN ctx
 	END NewCtx;
 
@@ -116,12 +136,48 @@ MODULE ActorVTls;
 		RETURN ok
 	END FillPem;
 
+	PROCEDURE Current (IN certPem: ARRAY OF SHORTCHAR): BOOLEAN;
+	(* сертификат читается и сейчас в сроке (notBefore <= сейчас <= notAfter) *)
+		VAR cert: CryptoX509.Certificate; res: INTEGER;
+	BEGIN
+		cert := CryptoX509.ReadPemChain(certPem, res);
+		RETURN (cert # NIL) & CryptoX509.Verify(cert, {})
+	END Current;
+
+	PROCEDURE Slurp (IN path: ARRAY OF CHAR; OUT b: POINTER TO ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR fd, n: INTEGER; len: LONGINT;
+	BEGIN
+		b := NIL; fd := Os.hook.FOpenRead(path);
+		IF fd < 0 THEN RETURN FALSE END;
+		len := Os.hook.FLength(fd);
+		IF (len <= 0) OR (len > 65536) THEN Os.hook.FClose(fd); RETURN FALSE END;
+		n := SHORT(len); NEW(b, n + 1);
+		n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), n); Os.hook.FClose(fd);
+		IF n < 0 THEN RETURN FALSE END;
+		b[n] := 0X;
+		RETURN TRUE
+	END Slurp;
+
+	PROCEDURE RootsOf (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
+		VAR res: INTEGER;
+	BEGIN
+		RETURN CryptoX509.ReadPemChain(pem, res)
+	END RootsOf;
+
+	PROCEDURE RootsOfFile (IN path: ARRAY OF CHAR): CryptoX509.Certificate;
+		VAR b: POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		IF Slurp(path, b) THEN RETURN RootsOf(b^) END;
+		RETURN NIL
+	END RootsOfFile;
+
 	PROCEDURE Load* (IN root, cert, key: ARRAY OF CHAR; cnsa: BOOLEAN; OUT c: Config; OUT res: INTEGER);
 	(** Корень кластера, сертификат и ключ узла (PEM; ключ ECDSA, SEC1 или PKCS#8) из файлов; cnsa — режим CNSA.
 		Имена файлов запоминаются для Rotate. Пост: res = ok — c готов; иначе c = NIL, res — badRoot,
 		badCertificate или badKey. *)
 	BEGIN
 		c := Fresh(cnsa); res := FillFiles(c.ctx, root, cert, key);
+		IF res = ok THEN c.roots := RootsOfFile(root) END;
 		IF res # ok THEN c := NIL
 		ELSIF (LEN(root$) < pathLen) & (LEN(cert$) < pathLen) & (LEN(key$) < pathLen) THEN
 			c.files := TRUE; c.root := root$; c.cert := cert$; c.key := key$
@@ -132,7 +188,7 @@ MODULE ActorVTls;
 	(** Как Load, но корень, сертификат и ключ — текст PEM (Rotate недоступен, есть RotatePem). *)
 	BEGIN
 		c := Fresh(cnsa); res := FillPem(c.ctx, root, cert, key);
-		IF res # ok THEN c := NIL END
+		IF res # ok THEN c := NIL ELSE c.roots := RootsOf(root) END
 	END LoadPem;
 
 	PROCEDURE Match (IN certPem, keyPem: ARRAY OF SHORTCHAR): BOOLEAN;
@@ -151,40 +207,29 @@ MODULE ActorVTls;
 		RETURN same
 	END Match;
 
-	PROCEDURE Slurp (IN path: ARRAY OF CHAR; OUT b: POINTER TO ARRAY OF SHORTCHAR): BOOLEAN;
-		VAR fd, n: INTEGER; len: LONGINT;
-	BEGIN
-		b := NIL; fd := Os.hook.FOpenRead(path);
-		IF fd < 0 THEN RETURN FALSE END;
-		len := Os.hook.FLength(fd);
-		IF (len <= 0) OR (len > 65536) THEN Os.hook.FClose(fd); RETURN FALSE END;
-		n := SHORT(len); NEW(b, n + 1);
-		n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), n); Os.hook.FClose(fd);
-		IF n < 0 THEN RETURN FALSE END;
-		b[n] := 0X;
-		RETURN TRUE
-	END Slurp;
-
-	PROCEDURE Install (c: Config; ctx: CryptoTLS.Context; res: INTEGER);
+	PROCEDURE Install (c: Config; ctx: CryptoTLS.Context; roots: CryptoX509.Certificate; res: INTEGER);
 	BEGIN
 		IF res # ok THEN INC(c.rotateFailed)
 		ELSE
-			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx END;
+			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx; c.roots := roots END;
 			INC(c.rotations)
 		END
 	END Install;
 
 	PROCEDURE Rotate* (c: Config; OUT res: INTEGER);
 	(** Сменить сертификат и ключ без перезапуска: корень, сертификат и ключ перечитываются из файлов Load.
-		Новые соединения идут с новыми, открытые доживают со старыми. Ключ обязан быть от нового сертификата.
+		Новые соединения идут с новыми, открытые доживают со старыми. Новый сертификат обязан быть в сроке (иначе
+		badCertificate: узел, сменивший сертификат на просроченный, не открыл бы ни одного соединения), ключ — от него.
 		Выделяет память: не из рабочего цикла письма. Пост: res = ok — смена сделана (rotations + 1); иначе (noFiles,
 		badRoot, badCertificate, badKey) прежний контекст на месте (rotateFailed + 1). *)
 		VAR ctx: CryptoTLS.Context; cert, key: POINTER TO ARRAY OF SHORTCHAR;
 	BEGIN
 		IF ~c.files THEN res := noFiles; INC(c.rotateFailed); RETURN END;
 		ctx := NewCtx(c); res := FillFiles(ctx, c.root, c.cert, c.key);
-		IF (res = ok) & (~Slurp(c.cert, cert) OR ~Slurp(c.key, key) OR ~Match(cert^, key^)) THEN res := badKey END;
-		Install(c, ctx, res)
+		IF (res = ok) & ~Slurp(c.cert, cert) THEN res := badCertificate END;
+		IF (res = ok) & ~Current(cert^) THEN res := badCertificate END;
+		IF (res = ok) & (~Slurp(c.key, key) OR ~Match(cert^, key^)) THEN res := badKey END;
+		Install(c, ctx, RootsOfFile(c.root), res)
 	END Rotate;
 
 	PROCEDURE RotatePem* (c: Config; IN root, cert, key: ARRAY OF SHORTCHAR; OUT res: INTEGER);
@@ -192,8 +237,9 @@ MODULE ActorVTls;
 		VAR ctx: CryptoTLS.Context;
 	BEGIN
 		ctx := NewCtx(c); res := FillPem(ctx, root, cert, key);
+		IF (res = ok) & ~Current(cert) THEN res := badCertificate END;
 		IF (res = ok) & ~Match(cert, key) THEN res := badKey END;
-		Install(c, ctx, res)
+		Install(c, ctx, RootsOf(root), res)
 	END RotatePem;
 
 	PROCEDURE SetPqHybrid* (c: Config; on: BOOLEAN);
@@ -289,6 +335,7 @@ MODULE ActorVTls;
 		VAR i: INTEGER;
 	BEGIN
 		FOR i := 0 TO c.listed - 1 DO IF Same(c.rev[i], s) THEN RETURN TRUE END END;
+		FOR i := 0 TO c.crlListed - 1 DO IF Same(c.crl[i], s) THEN RETURN TRUE END END;
 		RETURN FALSE
 	END Listed;
 
@@ -378,14 +425,81 @@ MODULE ActorVTls;
 		RETURN TRUE
 	END ReadList;
 
-	PROCEDURE Rescan* (c: Config; OUT res: INTEGER);
-	(** Перечитать файл списка отозванных (RevokeFile). Выделяет память. Пост: res = ok — список заменён (поколение
-		сменилось: живые соединения сверятся при следующем обращении); badList — файл не прочитан, список прежний;
-		noFiles — файл не задан. *)
+	PROCEDURE ParseCrl (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT l: List; OUT n: INTEGER): INTEGER;
+	(* CRL из PEM: разобран, выдан корнем Config и в силе — его номера в l; иначе код ошибки *)
+		VAR k: CryptoX509.Crl; r: CryptoX509.Certificate; res, e, best: INTEGER; s: Serial; i, j: INTEGER;
+	BEGIN
+		l := NIL; n := 0;
+		k := CryptoX509.ReadPemCrl(pem, res);
+		IF k = NIL THEN RETURN badCrl END;
+		IF mutNoCrlCheck IN mutations THEN e := CryptoX509.Ok
+		ELSE
+			best := CryptoX509.ErrUntrusted; e := CryptoX509.ErrUntrusted; r := c.roots;
+			WHILE (r # NIL) & (e # CryptoX509.Ok) DO
+				e := CryptoX509.CheckCrl(k, r, {});
+				IF (e # CryptoX509.Ok) & (e # CryptoX509.ErrUntrusted) THEN best := e END;
+				r := r.next
+			END;
+			IF e # CryptoX509.Ok THEN e := best END
+		END;
+		IF e = CryptoX509.Ok THEN
+			FOR i := 0 TO k.count - 1 DO
+				s.n := LEN(k.serials[i]^);
+				IF s.n > maxSerial THEN RETURN badCrl END;
+				FOR j := 0 TO s.n - 1 DO s.b[j] := k.serials[i][j] END;
+				Trim(s); Append(l, n, s)
+			END;
+			RETURN ok
+		ELSIF (e = CryptoX509.ErrExpired) OR (e = CryptoX509.ErrNotYetValid) THEN RETURN crlStale
+		ELSIF e = CryptoX509.ErrMalformed THEN RETURN badCrl
+		END;
+		RETURN crlUntrusted
+	END ParseCrl;
+
+	PROCEDURE RevokeCrl* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	(** Принять CRL корня кластера (PEM): его номера заменяют номера прежнего CRL (список RevokeFile и Revoke не
+		меняется). Выделяет память. Пост: res = ok — принят (crlUpdates + 1, поколение сменилось: живые соединения
+		сверятся при следующем обращении); badCrl, crlUntrusted, crlStale — отвергнут (crlFailed + 1), прежний CRL на
+		месте. *)
 		VAR l: List; n: INTEGER;
 	BEGIN
-		IF c.revFile = "" THEN res := noFiles; RETURN END;
-		IF ReadList(c.revFile, l, n) THEN c.rev := l; c.listed := n; INC(c.gen); res := ok ELSE res := badList END
+		res := ParseCrl(c, pem, l, n);
+		IF res = ok THEN c.crl := l; c.crlListed := n; INC(c.gen); INC(c.crlUpdates) ELSE INC(c.crlFailed) END
+	END RevokeCrl;
+
+	PROCEDURE RevokeCrlFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
+	(** Как RevokeCrl, но CRL — файл path (PEM); путь запоминается для Rescan. Пост: как у RevokeCrl; badCrl — и когда
+		файл не читается (путь запоминается и тогда: файл может появиться к Rescan). *)
+		VAR b: POINTER TO ARRAY OF SHORTCHAR; fd: INTEGER; len: LONGINT; n: INTEGER;
+	BEGIN
+		IF LEN(path$) >= pathLen THEN res := badCrl; INC(c.crlFailed); RETURN END;
+		c.crlFile := path$;
+		res := badCrl; fd := Os.hook.FOpenRead(path);
+		IF fd >= 0 THEN
+			len := Os.hook.FLength(fd);
+			IF (len > 0) & (len <= maxList) THEN
+				n := SHORT(len); NEW(b, n + 1);
+				n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), n);
+				IF n >= 0 THEN b[n] := 0X; Os.hook.FClose(fd); RevokeCrl(c, b^, res); RETURN END
+			END;
+			Os.hook.FClose(fd)
+		END;
+		INC(c.crlFailed)
+	END RevokeCrlFile;
+
+	PROCEDURE Rescan* (c: Config; OUT res: INTEGER);
+	(** Перечитать файл списка отозванных (RevokeFile) и файл CRL (RevokeCrlFile), какие заданы. Выделяет память.
+		Пост: res = ok — списки заменены (поколение сменилось: живые соединения сверятся при следующем обращении);
+		badList — файл списка не прочитан, список прежний; badCrl, crlUntrusted, crlStale — как у RevokeCrl, CRL
+		прежний (файл списка при этом уже заменён); noFiles — ни один файл не задан. *)
+		VAR l: List; n: INTEGER;
+	BEGIN
+		IF (c.revFile = "") & (c.crlFile = "") THEN res := noFiles; RETURN END;
+		res := ok;
+		IF c.revFile # "" THEN
+			IF ReadList(c.revFile, l, n) THEN c.rev := l; c.listed := n; INC(c.gen) ELSE res := badList END
+		END;
+		IF (c.crlFile # "") & (res = ok) THEN RevokeCrlFile(c, c.crlFile, res) END
 	END Rescan;
 
 	PROCEDURE RevokeFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
@@ -588,7 +702,7 @@ MODULE ActorVTls;
 
 	PROCEDURE Signal* (c: Config; IN path: ARRAY OF CHAR; OUT acted: BOOLEAN);
 	(** Сигнал — файл path: когда его содержимое (до 31 знака) стало другим, сделать Rotate (если Config из файлов) и
-		Rescan (если задан файл списка). Смотрит файл не чаще раза в 100 мс; без перемен не выделяет память.
+		Rescan (если задан файл списка или CRL). Смотрит файл не чаще раза в 100 мс; без перемен не выделяет память.
 		Пост: acted — сигнал принят (итоги — rotations, rotateFailed, revoked, listed). *)
 		VAR now: LONGINT; fd, n, res: INTEGER; t: ARRAY 32 OF SHORTCHAR;
 	BEGIN
@@ -603,7 +717,7 @@ MODULE ActorVTls;
 		IF t = c.sigSeen THEN RETURN END;
 		FOR n := 0 TO LEN(t) - 1 DO c.sigSeen[n] := t[n] END;
 		IF c.files THEN Rotate(c, res) END;
-		IF c.revFile # "" THEN Rescan(c, res) END;
+		IF (c.revFile # "") OR (c.crlFile # "") THEN Rescan(c, res) END;
 		acted := TRUE
 	END Signal;
 

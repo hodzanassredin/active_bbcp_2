@@ -20,9 +20,18 @@ FILES = [("Root", "ca.pem"), ("ACert", "a.pem"), ("AKey", "a.key"), ("BCert", "b
          ("ANextCert", "a-next.pem"), ("ANextKey", "a-next.key"), ("BNextCert", "b-next.pem"), ("BNextKey", "b-next.key")]
 
 
-def consts(d, suffix):
+# только P-256: сертификаты узлов с несвоевременным сроком (AExpired, AFuture, BExpired, BFuture) и CRL корня (CrlA/B/C — отзыв узла;
+# CrlEmpty — без отозванных; CrlExpired — вышел nextUpdate; CrlForeign — чужой издатель; CrlForged — имя корня, чужая подпись)
+EXTRA = [("AExpiredCert", "a-expired.pem"), ("AExpiredKey", "a-expired.key"), ("AFutureCert", "a-future.pem"),
+         ("AFutureKey", "a-future.key"), ("BExpiredCert", "b-expired.pem"), ("BExpiredKey", "b-expired.key"), ("BFutureCert", "b-future.pem"),
+         ("BFutureKey", "b-future.key"), ("CrlA", "crl-a.pem"), ("CrlB", "crl-b.pem"), ("CrlC", "crl-c.pem"),
+         ("CrlEmpty", "crl-empty.pem"), ("CrlExpired", "crl-expired.pem"), ("CrlForeign", "crl-foreign.pem"),
+         ("CrlForged", "crl-forged.pem")]
+
+
+def consts(d, suffix, files=FILES):
     out = []
-    for name, f in FILES:
+    for name, f in files:
         pem = (d / f).read_text().strip().replace("\n", "")
         chunks = [pem[i:i + 120] for i in range(0, len(pem), 120)]
         for i, c in enumerate(chunks):
@@ -37,7 +46,8 @@ def main():
     out = ["MODULE Actor_devVTlsData;",
            "(** Корень и узлы a, b, c для тестов ActorVTls: ECDSA P-256 (без суффикса) и P-384 для CNSA (суффикс 384), имя в SAN;",
            "\tчужой корень и узел a от него (ForeignA); чужой ключ к сертификату a (StolenAKey); вторые сертификаты a и b (ANext, BNext)",
-           "\tдля смены сертификата без перезапуска. Сгенерировано",
+           "\tдля смены сертификата без перезапуска; сертификаты a и b с истёкшим и не наступившим сроком (AExpired, AFuture, BExpired, BFuture) и CRL корня",
+           "\t(Crl*: отзыв узла, пустой, истёкший, чужой издатель, подделанная подпись) только для P-256. Сгенерировано",
            "\tActor_dev/Vectors/make-vtls-data.py (tools/vtls-certs.sh); ключи тестовые. *)",
            "", "\tCONST"]
     with tempfile.TemporaryDirectory() as t:
@@ -47,6 +57,8 @@ def main():
             subprocess.run(["sh", str(ROOT / "tools" / "vtls-certs.sh"), *flag, str(d), "a", "b", "c"],
                            check=True, capture_output=True)
             out += consts(d, suffix)
+            if not suffix:
+                out += consts(d, suffix, EXTRA)
     out.append("END Actor_devVTlsData.")
     OUT.write_text("\n".join(out) + "\n")
     print("написано", OUT)
