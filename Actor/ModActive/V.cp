@@ -109,6 +109,8 @@ MODULE ActorV;
 		mutParSpinStuck* = 28;	(** многонитевой: нить, уходя спать, остаётся в spinners — письма не будят спящих *)
 		mutParPlainCount* = 29;	(** AtomicAdd/AtomicInc простой записью вместо lock xadd — счёт теряется *)
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
+		mutExtBatchLost* = 30;	(** пачка главной нити: публикация теряет вторую половину акторов — их письма не разбираются *)
+		mutExtBatchNoWait* = 31;	(** пачка главной нити: Quiesce, Claim и Yield не публикуют её — ожидание своих же писем виснет *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -116,6 +118,7 @@ MODULE ActorV;
 		refillN = 32;	(* блоков за один заход нити в общий список *)
 		batchMax = 64;	(* писем одному получателю подряд, которые нить копит до одной записи в ящик *)
 		stealMax = 16;	(* наибольшая кража, актором *)
+		extBatchCap = 4096;	(* акторов в пачке главной нити; полная пачка публикуется сама (ADR 0094) *)
 		cnt30 = 40000000H;	(* счётчики писем: по модулю 2^30 *)
 		spinN = 400;	(* пустых оборотов нити до сна *)
 		wBytes = 4096;
@@ -355,6 +358,8 @@ MODULE ActorV;
 		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER; wneg: ARRAY 128 OF S.ADDRESS;	(* нити, которых в wrk нет (главная нить): обход wrk на каждый вызов дорог *)
 		poolLock, extLock, spinners, wakePend, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
 		slowOwner, extT: S.ADDRESS;
+		bq: S.ADDRESS;	(* пачка главной нити (ADR 0094): акторы (вид, ячейка) с sched = 1, ещё не в очередях нитей; mmap, extBatchCap пар *)
+		bN, bDepth: INTEGER;	(* акторов в пачке; глубина BeginBatch. Пишет только главная нить (extT) *)
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
 		extHead, extCnt: ARRAY nClasses OF INTEGER;	(* запас блоков нитей вне исполнителя (главная нить), под extLock: без общего poolLock на каждое письмо *)
 		threads: ARRAY maxW OF VOs.Thread;
@@ -485,6 +490,7 @@ MODULE ActorV;
 
 	PROCEDURE ^ FlushBuf (w: W);
 	PROCEDURE ^ MyW (): W;
+	PROCEDURE ^ FlushMine;
 
 	PROCEDURE SlowLock;
 	(* Замок редких операций (Spawn, Stop, таймеры, каталог и др.), вложенный. Вне многонитевого режима — ничего. *)
@@ -497,6 +503,7 @@ MODULE ActorV;
 			IF slowOwner = me THEN INC(slowDepth)
 			ELSE
 				x := Xadd(S.ADR(slowUsers), 1);	(* с барьером, до чтения чего-либо под замком: Finish без замка (Деккер) видит, что замок занят или ждут *)
+				IF (bN > 0) & (slowLock # 0) THEN FlushMine END;	(* замок занят: пачка главной нити не ждёт у держателя, которому могут быть нужны её акторы *)
 				LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := 1
 			END
 		END
@@ -1229,6 +1236,40 @@ MODULE ActorV;
 
 	(* --- очереди готовых акторов рабочих нитей (ADR 0079) ------------------------------------------------ *)
 
+	PROCEDURE QGrow (q: W; need: INTEGER);
+	(* Под q.qLock: места в кольце нити q не меньше need пар. *)
+		VAR b, first, len: S.ADDRESS; cells, n: INTEGER;
+	BEGIN
+		IF q.qCap < need THEN
+			IF q.qCap = 0 THEN cells := 1024 ELSE cells := q.qCap * 2 END;
+			WHILE cells < need DO cells := cells * 2 END;
+			b := Map(Pages(cells, 8)); ASSERT(b # 0, 103);
+			IF q.qCount > 0 THEN
+				n := MIN(q.qCount, q.qCap - q.qHead);
+				first := q.qHead; first := q.q + first * 8; len := n; len := len * 8;
+				S.MOVE(first, b, Lo(len));
+				IF n < q.qCount THEN S.MOVE(q.q, b + len, (q.qCount - n) * 8) END
+			END;
+			IF q.q # 0 THEN Unmap(q.q, Pages(q.qCap, 8)) END;
+			q.q := b; q.qCap := cells; q.qHead := 0
+		END
+	END QGrow;
+
+	PROCEDURE QPushN (q: W; src: S.ADDRESS; n: INTEGER);
+	(* n пар (вид, ячейка) с адреса src — в хвост очереди нити q под одним взятием замка (пачка главной нити). *)
+		VAR j, t: INTEGER;
+	BEGIN
+		LockAt(S.ADR(q.qLock));
+		QGrow(q, q.qCount + n);
+		t := q.qHead + q.qCount; IF t >= q.qCap THEN DEC(t, q.qCap) END;
+		FOR j := 0 TO n - 1 DO
+			S.PUT(q.q + t * 8, NextAt(src + j * 8)); S.PUT(q.q + t * 8 + 4, NextAt(src + j * 8 + 4));
+			INC(t); IF t = q.qCap THEN t := 0 END
+		END;
+		INC(q.qCount, n);
+		UnlockAt(S.ADR(q.qLock))
+	END QPushN;
+
 	PROCEDURE QPush (q: W; kid, i: INTEGER);
 	(* Актор (вид, ячейка) — в хвост очереди нити q. Очередь — кольцо вне кучи под спин-замком нити. *)
 		VAR b, first, len: S.ADDRESS; cells, n, t: INTEGER;
@@ -1312,11 +1353,46 @@ MODULE ActorV;
 	BEGIN
 		w := MyW();
 		IF w = NIL THEN
+			IF (bDepth > 0) & (Kernel.ThisThread() = extT) THEN
+				(* пачка главной нити (ADR 0094): актор уже наш (sched = 1), в очередь нитей он встанет при публикации;
+				   до неё ячейку не трогает ни одна нить, и строки кеша не ходят между ядрами на каждое письмо *)
+				IF bN = extBatchCap THEN FlushMine END;
+				S.PUT(bq + bN * 8, kid); S.PUT(bq + bN * 8 + 4, i); INC(bN);
+				RETURN
+			END;
 			rr := (rr + 1) MOD nw; w := wrk[rr]
 		END;
 		QPush(w, kid, i);
 		WakeSleepers
 	END Schedule;
+
+	PROCEDURE PublishBatch;
+	(* Акторы пачки главной нити — в очереди нитей кусками по одному взятию замка очереди, затем пробуждение. *)
+		VAR j, n, per, t: INTEGER;
+	BEGIN
+		n := bN; bN := 0;
+		IF mutExtBatchLost IN mutations THEN n := n DIV 2 END;
+		IF n = 0 THEN RETURN END;
+		per := (n + nw - 1) DIV nw; j := 0;
+		WHILE j < n DO
+			rr := (rr + 1) MOD nw; t := MIN(n, j + per);
+			QPushN(wrk[rr], bq + j * 8, t - j);
+			j := t
+		END;
+		Fence;
+		IF (n > 1) & (sleepers > 0) THEN	(* работа во всех очередях: будим всех спящих одним вызовом *)
+			VOs.hook.Lock(mu^);
+			IF sleepers > 0 THEN wakePend := 1; VOs.hook.Broadcast(cv^) END;
+			VOs.hook.Unlock(mu^)
+		ELSE WakeSleepers
+		END
+	END PublishBatch;
+
+	PROCEDURE FlushMine;
+	(* Вызов с главной нити при открытой пачке — публикует её; с прочих нитей ничего не делает. *)
+	BEGIN
+		IF (bN > 0) & par & (Kernel.ThisThread() = extT) THEN PublishBatch END
+	END FlushMine;
 
 	PROCEDURE WakePar (kid, i: INTEGER; c: Cell);
 	(* Ячейке пришло письмо: если она не в очереди и не исполняется (sched = 0) — в очередь. Разбор «исполняется
@@ -3114,6 +3190,7 @@ MODULE ActorV;
 		VAR t0: LONGINT; r: INTEGER;
 	BEGIN
 		IF ~par THEN RETURN rqCount = 0 END;
+		IF ~(mutExtBatchNoWait IN mutations) THEN FlushMine END;	(* тишина главной нити включает её пачку *)
 		t0 := Services.Ticks();
 		LOOP
 			IF InFlight() = 0 THEN
@@ -3150,6 +3227,43 @@ MODULE ActorV;
 		IF d > 0 THEN LockAt(S.ADR(slowLock)); slowOwner := me; slowDepth := d END;
 		RETURN 0
 	END Drain;
+
+	PROCEDURE BeginBatch*;
+	(** Открывает пачку отправлений главной нити (ADR 0094). Пока пачка открыта, письма (Tell, Spawn, Stop, Unclaim и
+		прочее) с главной нити ложатся в ящики как обычно, но акторы, которых они делают готовыми, не встают в очереди
+		рабочих нитей: их разберут после публикации — EndBatch внешнего уровня, Flush, полной пачки (4096 акторов) или
+		ожидания главной нити (Quiesce, Drain, Claim занятого актора, Yield, занятые замки Lock и RLock). До
+		публикации письмо в пути (InFlight его считает), Tell уже вернул TRUE, порядок писем не меняется. Вложенные
+		пары считаются; память пачки берётся один раз, без кучи. Вне режима нитей и не с главной нити (той, что
+		звала StartWorkers) — ничего не делает: письма идут сразу. StopWorkers закрывает пачку. *)
+	BEGIN
+		IF par & (Kernel.ThisThread() = extT) THEN
+			IF bq = 0 THEN bq := Map(Pages(extBatchCap, 8)); IF bq = 0 THEN RETURN END END;	(* без памяти — без пачки *)
+			INC(bDepth)
+		END
+	END BeginBatch;
+
+	PROCEDURE EndBatch*;
+	(** Закрывает уровень пачки; внешний уровень публикует её (как Flush). Без открытой пачки — ничего. *)
+	BEGIN
+		IF par & (Kernel.ThisThread() = extT) & (bDepth > 0) THEN
+			DEC(bDepth);
+			IF bDepth = 0 THEN FlushMine END
+		END
+	END EndBatch;
+
+	PROCEDURE Flush*;
+	(** Публикует пачку главной нити: её акторы — в очереди рабочих нитей; пачка остаётся открытой. С других нитей и
+		без пачки — ничего. *)
+	BEGIN
+		FlushMine
+	END Flush;
+
+	PROCEDURE Batched* (): INTEGER;
+	(** Пост: акторов в пачке главной нити, ещё не в очередях рабочих нитей (0 без пачки). *)
+	BEGIN
+		RETURN bN
+	END Batched;
 
 	PROCEDURE WorkerIndex* (): INTEGER;
 	(** Пост: номер рабочей нити 0 .. Workers()-1, на которой идёт вызов; -1 — нить вне исполнителя. *)
@@ -3195,7 +3309,7 @@ MODULE ActorV;
 			wrk[i] := S.VAL(W, a); wrk[i].idx := i; wrk[i].seed := 12345 + 7919 * i
 		END;
 		FOR i := 0 TO 127 DO whint[i] := 0; wneg[i] := 0 END;
-		extT := Kernel.ThisThread();
+		extT := Kernel.ThisThread(); bN := 0; bDepth := 0;
 		nw := n; quitting := 0; started := 0; sleepers := 0; spinners := 0; wakePend := 0; extSent := 0; extDone := 0; rr := 0;
 		(* очередь готовых Run -> очереди нитей; sched = 1 у тех, кто в очереди *)
 		FOR kid := 1 TO nKinds - 1 DO
@@ -3243,6 +3357,7 @@ MODULE ActorV;
 	BEGIN
 		IF ~par THEN RETURN END;
 		ASSERT(MyW() = NIL, 20);
+		bN := 0; bDepth := 0;	(* пачка главной нити: её акторы встанут в очередь Run обходом ячеек ниже *)
 		quitting := 1;
 		VOs.hook.Lock(mu^); VOs.hook.Broadcast(cv^); VOs.hook.Unlock(mu^);
 		FOR i := 0 TO created - 1 DO VOs.hook.Join(threads[i]) END;
@@ -3435,7 +3550,8 @@ MODULE ActorV;
 			ELSE
 				IF NextAtP(S.ADR(l.w)) # 0 THEN	(* занят: пачка этой нити не должна ждать у держателя, которому нужны эти письма в ящике (StopQuiet ждёт inflight) *)
 					w := MyW();
-					IF (w # NIL) & (w.bufN > 0) THEN FlushBuf(w) END
+					IF (w # NIL) & (w.bufN > 0) THEN FlushBuf(w) END;
+					FlushMine	(* и пачка главной нити (ADR 0094): держатель может ждать её акторов *)
 				END;
 				n := 0;
 				WHILE (NextAtP(S.ADR(l.w)) # 0) OR (Xchg(S.ADR(l.w), 1) # 0) DO
@@ -3479,6 +3595,7 @@ MODULE ActorV;
 	(** Уступает процессор другой нити (для ожидания занятого актора, Claim = 1). *)
 		VAR r: INTEGER;
 	BEGIN
+		IF ~(mutExtBatchNoWait IN mutations) THEN FlushMine END;	(* ждущий занятого актора не ждёт свою же пачку *)
 		VOs.hook.Yield
 	END Yield;
 
@@ -3492,7 +3609,10 @@ MODULE ActorV;
 	BEGIN
 		IF ~Occupied(r, k, c) THEN RETURN 2 END;
 		IF ~par THEN RETURN 0 END;
-		IF (c.sched # 0) OR (Xchg(S.ADR(c.sched), 1) # 0) THEN RETURN 1 END;
+		IF (c.sched # 0) OR (Xchg(S.ADR(c.sched), 1) # 0) THEN
+			IF ~(mutExtBatchNoWait IN mutations) THEN FlushMine END;	(* актор может быть занят пачкой главной нити: публикуем, его разберут *)
+			RETURN 1
+		END;
 		IF (c.gen # r.gen) OR (fStopping IN BITS(c.flags)) THEN
 			x := Xchg(S.ADR(c.sched), 0);
 			(* на время занятия письмо (Stopping, Started нового жильца) не ставило ячейку в очередь: перепроверка, как в Unclaim *)
