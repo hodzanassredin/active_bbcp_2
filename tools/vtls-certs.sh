@@ -9,7 +9,10 @@
 #                                 EKU serverAuth и clientAuth;
 #   foreign-ca.pem, foreign-ca.key — чужой корень (порча «чужой корень»);
 #   foreign-<узел>.pem/.key     — тот же узел, подписанный чужим корнем;
-#   stolen-<узел>.key           — чужой ключ к сертификату узла (порча «чужой ключ»).
+#   stolen-<узел>.key           — чужой ключ к сертификату узла (порча «чужой ключ»);
+#   <узел>-next.pem, <узел>-next.key — второй сертификат узла (новый ключ, то же имя, тот же корень):
+#                                 им заменяют <узел>.pem/.key при смене сертификата без перезапуска.
+# Серийный номер сертификата для списка отозванных: openssl x509 -in <узел>.pem -noout -serial
 # Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA.
 # openssl нужен только для выдачи, не для работы.
 set -eu
@@ -44,6 +47,7 @@ root "$DIR/foreign-ca.key" "$DIR/foreign-ca.pem" "Foreign root"
 for n in "$@"; do
 	case "$n" in *[!A-Za-z0-9_.-]*|'') echo "vtls-certs: недопустимое имя узла '$n'" >&2; exit 2;; esac
 	node "$n" "$DIR/$n.key" "$DIR/$n.pem" "$DIR/ca.pem" "$DIR/ca.key"
+	node "$n" "$DIR/$n-next.key" "$DIR/$n-next.pem" "$DIR/ca.pem" "$DIR/ca.key"
 	node "$n" "$DIR/foreign-$n.key" "$DIR/foreign-$n.pem" "$DIR/foreign-ca.pem" "$DIR/foreign-ca.key"
 	key "$DIR/stolen-$n.key"
 done

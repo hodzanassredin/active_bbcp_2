@@ -65,7 +65,7 @@ Cas_devBench|slow|300|CasHash CasChunk
 Actor_devDense|proc|300|ActorDense||active
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
 Actor_devVNetTcp|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec ActorVNetTcp||active
-# Провод ActorVNetTcp на TLS 1.3 (ActorVTls, ADR 0100): гибрид ML-KEM, CNSA, без выделений, чужой корень и ключ, подмена сервера и имени; порчи VTLS_MUT=0..1, VNETTCP_MUT=0.
+# Провод ActorVNetTcp на TLS 1.3 (ActorVTls, ADR 0100): гибрид ML-KEM, CNSA, без выделений, чужой корень и ключ, подмена сервера и имени; порчи VTLS_MUT=0..4 (2 — новый контекст не подставлен, 3 — отзыв не проверяется, 4 — живое соединение не рвётся), VNETTCP_MUT=0.
 Actor_devVTls|proc|300|CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStrings CryptoAosIP CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec ActorVNetTcp ActorVTls Actor_devVTlsData||active
 Actor_devVOs|proc|300|Os LinOs ActorVOs ActorVOs__Lin||active
 System_devOs|proc|300|Os LinOs||active
@@ -223,6 +223,10 @@ Web_devWsActor|proc|300|WebHttp Os LinOs WebServer WebWs WebWsServer ActorV Acto
 Web_devElm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Пример ObxWebElm: счётчик и список задач на WebElm по WebSocket.
 Obx_devWebElm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+# WebForm (ADR 0101): описание формы отдельно от вида, проверки, зависимости по индексам, условные группы, отправка, вид и JSON, 0 выделений; порчи mutations.
+Web_devForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+# Пример ObxWebForm: форма регистрации на WebElm по WebSocket.
+Obx_devWebForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.

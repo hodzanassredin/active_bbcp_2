@@ -12,9 +12,12 @@ MODULE Raft_devVNet;
 		последней); любой J по файлу read читает журнал и пишет ROLE.read: число пачек и сверку содержимого (1 — всё сошлось).
 	Время участников — общие часы ОС (NowMs / 128).
 
-	--TLS=1 --CERTDIR=<каталог> [--CNSA=1]: провод по TLS 1.3 (ActorVTls, ADR 0100); корень CERTDIR/ca.pem, сертификат и
-	ключ процесса — CERTDIR/ROLE.pem и .key; узлы службы ждут от соседей сертификатов M<i> и L<i>. При выходе процесс
-	пишет ROLE.tls: проверенных и отвергнутых каналов. *)
+	--TLS=1 --CERTDIR=<каталог> [--CNSA=1] [--VTLSMUT=<число>]: провод по TLS 1.3 (ActorVTls, ADR 0100); корень
+	CERTDIR/ca.pem, сертификат и ключ процесса — CERTDIR/ROLE.pem и .key; узлы службы ждут от соседей сертификатов
+	M<i> и L<i>. Список отозванных номеров — CERTDIR/revoked.txt; файл DIR/signal (сменилось содержимое) заставляет
+	перечитать сертификат и ключ процесса и список отозванных (ActorVTls.Signal, ADR 0103). При выходе процесс
+	пишет ROLE.tls: проверенных и отвергнутых каналов, и ROLE.tls2: отвергнутых отзывом и смен сертификата;
+	по файлу DIR/dump счётчики пишутся, пока он есть. *)
 
 	IMPORT SYSTEM, Dialog, Strings, Services, Os, ActorV, VG := ActorVGrain, Core := RaftCore, RaftSm, RaftStorage,
 		VN := RaftVNode, T := RaftVNodeTcp, VM := RaftVMembers, RL := RaftVLog, ActorVTls;
@@ -23,7 +26,7 @@ MODULE Raft_devVNet;
 		Check = POINTER TO RECORD (VG.LogReader) n, bad: INTEGER END;
 
 	VAR
-		dir, role: ARRAY 256 OF CHAR;
+		dir, role: ARRAY 256 OF CHAR; a1, a2: ARRAY 32 OF CHAR; dumpAt: LONGINT;
 		idx, n, base, lbase, batches: INTEGER;
 		w: T.Wire;
 		sec: ActorVTls.Config;
@@ -66,6 +69,24 @@ MODULE Raft_devVNet;
 		Strings.IntToString(a, s); Strings.IntToString(b, t); Put(name, s + " " + t)
 	END PutInts;
 
+	PROCEDURE Dump;
+	(* по файлу DIR/dump (не чаще 100 мс) — текущие счётчики канала в ROLE.tls и ROLE.tls2 *)
+		VAR now: LONGINT;
+	BEGIN
+		now := Os.hook.NowMs();
+		IF (now - dumpAt < 100) OR ~Exists("dump") THEN RETURN END;
+		dumpAt := now;
+		Strings.IntToString(sec.revoked, a1); Strings.IntToString(sec.rotations, a2);
+		PutInts(role + ".tls", sec.ready, sec.failed); Put(role + ".tls2", a1 + " " + a2)
+	END Dump;
+
+	PROCEDURE Signal;
+	(* файл DIR/signal переменился — Rotate и Rescan (не чаще 100 мс) *)
+		VAR acted: BOOLEAN;
+	BEGIN
+		IF sec # NIL THEN ActorVTls.Signal(sec, dir + "/signal", acted); Dump END
+	END Signal;
+
 	PROCEDURE Adr (port: INTEGER; OUT s: ARRAY OF CHAR);
 		VAR d: ARRAY 16 OF CHAR;
 	BEGIN
@@ -83,8 +104,10 @@ MODULE Raft_devVNet;
 	BEGIN
 		IF GetInt("TLS", 0) # 0 THEN
 			GetPar("CERTDIR", a);
+			ActorVTls.mutations := BITS(GetInt("VTLSMUT", 0));
 			ActorVTls.Load(a + "/ca.pem", a + "/" + role + ".pem", a + "/" + role + ".key", GetInt("CNSA", 0) # 0, sec, i);
 			ASSERT(i = ActorVTls.ok, 102);
+			ActorVTls.RevokeFile(sec, a + "/revoked.txt", i);	(* файла нет — список пуст; перечитывает Signal *)
 			T.Secure(w, sec)
 		END;
 		FOR i := 0 TO n - 1 DO
@@ -107,6 +130,7 @@ MODULE Raft_devVNet;
 		ActorV.Clear(none); ok := VN.Start(c, none); ASSERT(ok, 101);
 		Put(role + ".ready", "1"); role0 := -1;
 		WHILE ~Exists("stop") DO
+			Signal;
 			k := ActorV.Run(-1); k := T.Poll(w, 2); k := ActorV.Run(-1);
 			VN.Status(c, r, term, leader, commit, applied);
 			IF (r = Core.leader) # (role0 = Core.leader) THEN
@@ -129,6 +153,7 @@ MODULE Raft_devVNet;
 		ActorV.Clear(none); ok := VM.Start(p, none); ASSERT(ok, 101);
 		Put(role + ".ready", "1"); lists := 0; t0 := Os.hook.NowMs();
 		WHILE ~Exists("stop") DO
+			Signal;
 			IF Os.hook.NowMs() - t0 >= 64 THEN VM.Tick(p, Now()); t0 := Os.hook.NowMs() END;
 			k := ActorV.Run(-1); k := T.Poll(w, 5); k := ActorV.Run(-1);
 			IF p.lists # lists THEN
@@ -178,6 +203,7 @@ MODULE Raft_devVNet;
 		l := RL.New(w, 5000 + idx * 13 + SHORT(Os.hook.NowMs() MOD 1000));
 		Put(role + ".ready", "1"); done1 := FALSE; done2 := FALSE; done3 := FALSE;
 		WHILE ~Exists("stop") DO
+			Signal;
 			k := T.Poll(w, 5);
 			IF idx > 0 THEN done1 := TRUE; done2 := TRUE END;	(* J1 и дальше только читают *)
 			IF ~done1 & Exists("phase1") THEN done1 := TRUE; Phase(l, "done1") END;
@@ -199,7 +225,11 @@ MODULE Raft_devVNet;
 		ELSIF role[0] = "P" THEN Member
 		ELSIF role[0] = "J" THEN Journal
 		END;
-		IF sec # NIL THEN PutInts(role + ".tls", sec.ready, sec.failed) END;
+		IF sec # NIL THEN
+			Strings.IntToString(sec.revoked, a1); Strings.IntToString(sec.rotations, a2);
+			PutInts(role + ".tls", sec.ready, sec.failed);
+			Put(role + ".tls2", a1 + " " + a2)
+		END;
 		Put(role + ".done", "1");
 		IF w # NIL THEN T.Shutdown(w) END
 	END Run;
