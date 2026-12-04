@@ -4,7 +4,7 @@ MODULE ObxAntsNode;
 	Процесс с номером IDX — узел ActorVNet "N<IDX>" по TCP (ActorVNetTcp,
 	порт PORT + IDX); номера 0 .. remoteFrom-1 живут на машине HOST, остальные —
 	на машине REMOTE. С --TLS=1 провод идёт по TLS 1.3 со взаимной проверкой
-	(ActorVTls, ADR 0099): корень CERTDIR/ca.pem, сертификат и ключ узла
+	(ActorVTls, ADR 0100): корень CERTDIR/ca.pem, сертификат и ключ узла
 	CERTDIR/N<IDX>.pem и .key (tools/vtls-certs.sh); --CNSA=1 — режим CNSA. Стада и гнездо — виды ObxAnts; их
 	снимки — в файле DIR/N<IDX>.snap (ActorVJournal.FileStore), снимок
 	после каждого письма (SetSnapEvery 1), до отправки писем на провод.

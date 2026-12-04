@@ -1,4 +1,4 @@
-# 0099. TLS 1.3 для проводов ActorVNetTcp и RaftVNodeTcp: канал ActorVSec, ActorVTls, сертификаты узлов
+# 0100. TLS 1.3 для проводов ActorVNetTcp и RaftVNodeTcp: канал ActorVSec, ActorVTls, сертификаты узлов
 
 Статус: принято (решения исполнителя по поручению владельца от 04.12.2026; ветка `vtls`). Опирается на ADR 0080-0082
 и 0090 (Crypto, TLS, CNSA), 0085 и 0093 (провод `ActorVNetTcp`), 0095 (муравьи), 0096 (провод Raft).

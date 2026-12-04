@@ -1,5 +1,5 @@
 #!/bin/sh
-# Сертификаты узлов для TLS сети ActorV (ActorVTls, ADR 0099).
+# Сертификаты узлов для TLS сети ActorV (ActorVTls, ADR 0100).
 #
 #   tools/vtls-certs.sh [--cnsa] КАТАЛОГ УЗЕЛ...
 #
