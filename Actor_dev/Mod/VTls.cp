@@ -6,10 +6,13 @@ MODULE Actor_devVTls;
 
 	Смена сертификата и ключа без перезапуска (ADR 0103): новое соединение идёт с новым сертификатом, открытое
 	доживает со старым; неудачная смена оставляет прежний. Отзыв: номер из списка отвергается при рукопожатии и
-	рвёт живое соединение; список — файл, перечитывается по сигналу (Signal). Порчи — переменные среды
-	VTLS_MUT (ActorVTls.mutations) и VNETTCP_MUT (ActorVNetTcp.mutations). *)
+	рвёт живое соединение; список — файл, перечитывается по сигналу (Signal). Срок сертификата (ADR 0104):
+	истёкший и ещё не начавшийся сертификат любой из сторон обрывает рукопожатие, Rotate не принимает сертификат вне
+	срока. CRL: разбор, проверка издателя, подписи и срока, отзыв по CRL при рукопожатии и на живом соединении,
+	отказ от поддельного, чужого и просроченного CRL. Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
+	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
-	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, ActorVNet, ActorVNetTcp, ActorVTls, D := Actor_devVTlsData, UnitAssert;
+	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, D := Actor_devVTlsData, UnitAssert;
 
 	CONST
 		hybrid = 4588; p384kem = 4589; mlkem1024 = 514;	(* группы TLS *)
@@ -408,5 +411,198 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(0, ca.listed, "список: пуст");
 		UnitAssert.EqualInt(2, Deliver("b", 2), "список: после отмены отзыва кадры доходят")
 	END TestProcRevokeFile;
+
+	(* --- срок сертификата (ADR 0104) ----------------------------------------------------- *)
+
+	PROCEDURE TestProcExpiredServer*;
+	(* сертификат сервера b с истёкшим сроком: клиент обрывает рукопожатие *)
+		VAR ca: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Refused(ca, Cfg(D.Root, D.BExpiredCert, D.BExpiredKey, FALSE), "b", "срок сервера истёк");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "срок сервера истёк: клиент не принял сервер")
+	END TestProcExpiredServer;
+
+	PROCEDURE TestProcExpiredClient*;
+	(* сертификат клиента a с истёкшим сроком: сервер обрывает рукопожатие *)
+		VAR cb: ActorVTls.Config;
+	BEGIN
+		cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		Refused(Cfg(D.Root, D.AExpiredCert, D.AExpiredKey, FALSE), cb, "b", "срок клиента истёк");
+		UnitAssert.EqualInt(0, SHORT(cb.ready), "срок клиента истёк: сервер не принял клиента")
+	END TestProcExpiredClient;
+
+	PROCEDURE TestProcNotYetValidServer*;
+	(* сертификат сервера, срок которого ещё не начался (notBefore в 2099): клиент отвергает *)
+		VAR ca: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Refused(ca, Cfg(D.Root, D.BFutureCert, D.BFutureKey, FALSE), "b", "сервер из будущего");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "сервер из будущего: клиент не принял сервер")
+	END TestProcNotYetValidServer;
+
+	PROCEDURE TestProcNotYetValidClient*;
+	(* сертификат клиента из будущего: сервер отвергает *)
+		VAR cb: ActorVTls.Config;
+	BEGIN
+		cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		Refused(Cfg(D.Root, D.AFutureCert, D.AFutureKey, FALSE), cb, "b", "клиент из будущего");
+		UnitAssert.EqualInt(0, SHORT(cb.ready), "клиент из будущего: сервер не принял клиента")
+	END TestProcNotYetValidClient;
+
+	PROCEDURE TestProcRotateExpired*;
+	(* смена на сертификат с истёкшим сроком не принимается: прежний контекст остаётся, узел работает *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RotatePem(cb, D.Root, D.BExpiredCert, D.BExpiredKey, res);
+		UnitAssert.EqualInt(ActorVTls.badCertificate, res, "смена на истёкший: не принята");
+		ActorVTls.RotatePem(cb, D.Root, D.BFutureCert, D.BFutureKey, res);
+		UnitAssert.EqualInt(ActorVTls.badCertificate, res, "смена на будущий: не принята");
+		UnitAssert.EqualInt(2, SHORT(cb.rotateFailed), "смена вне срока: два отказа учтены");
+		UnitAssert.EqualInt(0, SHORT(cb.rotations), "смена вне срока: смен нет");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "смена вне срока: прежний сертификат работает")
+	END TestProcRotateExpired;
+
+	(* --- CRL (ADR 0104) --------------------------------------------------------------------- *)
+
+	PROCEDURE TestCrlParse*;
+	(* разбор CRL и его проверка на уровне CryptoX509 *)
+		VAR k, e: CryptoX509.Crl; root, foreign: CryptoX509.Certificate; res: INTEGER; full: ARRAY 4096 OF SHORTCHAR;
+	BEGIN
+		root := CryptoX509.ReadPemChain(D.Root, res); foreign := CryptoX509.ReadPemChain(D.ForeignRoot, res);
+		UnitAssert.True(root.crlSign & root.isCA, "корень: CA и cRLSign");
+		k := CryptoX509.ReadPemCrl(D.CrlB, res);
+		UnitAssert.True(k # NIL, "CRL разобран");
+		UnitAssert.EqualInt(2, k.version, "CRL: версия 2");
+		UnitAssert.EqualInt(1, k.count, "CRL: одна запись");
+		UnitAssert.True(k.hasNext, "CRL: есть nextUpdate");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.CheckCrl(k, root, {}), "CRL: корень кластера принимает");
+		UnitAssert.EqualInt(CryptoX509.ErrUntrusted, CryptoX509.CheckCrl(k, foreign, {}), "CRL: чужой корень — другой издатель");
+		e := CryptoX509.ReadPemCrl(D.CrlEmpty, res);
+		UnitAssert.True(e # NIL, "CRL: пустой список разобран");
+		UnitAssert.EqualInt(0, e.count, "CRL: пустой список");
+		e := CryptoX509.ReadPemCrl(D.CrlExpired, res);
+		UnitAssert.EqualInt(CryptoX509.ErrExpired, CryptoX509.CheckCrl(e, root, {}), "CRL: nextUpdate вышел");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.CheckCrl(e, root, {CryptoX509.AllowOutdated}), "CRL: AllowOutdated снимает срок");
+		e := CryptoX509.ReadPemCrl(D.CrlForged, res);
+		UnitAssert.EqualInt(CryptoX509.ErrBadSignature, CryptoX509.CheckCrl(e, root, {}), "CRL: подпись другого ключа");
+		UnitAssert.True(CryptoX509.ReadPemCrl(D.Root, res) = NIL, "CRL: сертификат — не CRL");
+		UnitAssert.True(CryptoX509.ReadPemCrl("", res) = NIL, "CRL: пустой текст");
+		full := D.CrlB; full[150] := 0X;
+		UnitAssert.True(CryptoX509.ReadPemCrl(full, res) = NIL, "CRL: обрезанный текст не разбирается");
+		UnitAssert.EqualInt(CryptoX509.ErrMalformed, res, "CRL: обрезанный — ErrMalformed")
+	END TestCrlParse;
+
+	PROCEDURE TestProcCrlHandshake*;
+	(* CRL корня отзывает сертификат сервера b: рукопожатие отвергнуто; CRL — отдельная часть списка *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER; hex: ARRAY 64 OF CHAR;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CRL: принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "CRL: один номер");
+		UnitAssert.EqualInt(0, ca.listed, "CRL: список RevokeFile не тронут");
+		UnitAssert.EqualInt(1, SHORT(ca.crlUpdates), "CRL: обновление учтено");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "CRL: отозванный сервер не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "CRL: отказ учтён как отзыв");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "CRL: проверенных каналов нет");
+		UnitAssert.True(ActorVTls.SerialOfPem(D.BCert, hex), "CRL: номер сертификата b");
+		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CRL: пустой список принят");
+		UnitAssert.EqualInt(0, ca.crlListed, "CRL: новый CRL заменил прежний");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "CRL: после замены на пустой сервер принят")
+	END TestProcCrlHandshake;
+
+	PROCEDURE TestProcCrlLive*;
+	(* CRL пришёл после рукопожатия: живое соединение отозванного рвётся *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "живой CRL: кадры дошли");
+		ActorVTls.RevokeCrl(ca, D.CrlB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "живой CRL: принят");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "живой CRL: живое соединение отозвано");
+		UnitAssert.EqualInt(1, SHORT(wa.lost), "живой CRL: соединение закрыто");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "живой CRL: и новое рукопожатие отвергнуто")
+	END TestProcCrlLive;
+
+	PROCEDURE TestProcCrlClient*;
+	(* CRL у сервера отзывает сертификат клиента a *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrl(cb, D.CrlA, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CRL клиента: принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "CRL клиента: отозванный клиент не принят");
+		UnitAssert.EqualInt(1, SHORT(cb.revoked), "CRL клиента: отказ учтён")
+	END TestProcCrlClient;
+
+	PROCEDURE TestProcCrlRejected*;
+	(* поддельный, чужой, просроченный и мусорный CRL не принимаются: список остаётся прежним, узел работает *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlForged, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "CRL: подпись другого ключа");
+		ActorVTls.RevokeCrl(ca, D.CrlForeign, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "CRL: чужой издатель");
+		ActorVTls.RevokeCrl(ca, D.CrlExpired, res);
+		UnitAssert.EqualInt(ActorVTls.crlStale, res, "CRL: срок вышел");
+		ActorVTls.RevokeCrl(ca, "not a crl", res);
+		UnitAssert.EqualInt(ActorVTls.badCrl, res, "CRL: не CRL");
+		ActorVTls.RevokeCrl(ca, D.ACert, res);
+		UnitAssert.EqualInt(ActorVTls.badCrl, res, "CRL: сертификат вместо CRL");
+		UnitAssert.EqualInt(5, SHORT(ca.crlFailed), "CRL: пять отказов учтены");
+		UnitAssert.EqualInt(0, SHORT(ca.crlUpdates), "CRL: ни одного принятого");
+		UnitAssert.EqualInt(0, ca.crlListed, "CRL: список пуст");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "CRL: после отказов сервер b принят");
+		UnitAssert.EqualInt(0, SHORT(ca.revoked), "CRL: отзывов нет")
+	END TestProcCrlRejected;
+
+	PROCEDURE TestProcCrlKeepsPrevious*;
+	(* принятый CRL не заменяется отвергнутым *)
+		VAR ca: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "прежний CRL: принят");
+		ActorVTls.RevokeCrl(ca, D.CrlForged, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "прежний CRL: поддельный отвергнут");
+		UnitAssert.EqualInt(1, ca.crlListed, "прежний CRL: остался на месте")
+	END TestProcCrlKeepsPrevious;
+
+	PROCEDURE TestProcCrlFile*;
+	(* CRL — файл: RevokeCrlFile, Rescan и Signal перечитывают его; нет файла — badCrl, прежний остаётся *)
+		VAR ca, cb: ActorVTls.Config; d: ARRAY 512 OF CHAR; res: INTEGER; acted: BOOLEAN;
+	BEGIN
+		Tmp("crl", d);
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrlFile(ca, d + "/crl.pem", res);
+		UnitAssert.EqualInt(ActorVTls.badCrl, res, "файл CRL: файла нет");
+		Write(d + "/crl.pem", D.CrlEmpty);
+		ActorVTls.Rescan(ca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "файл CRL: пустой CRL прочитан");
+		UnitAssert.EqualInt(0, ca.crlListed, "файл CRL: номеров нет");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "файл CRL: кадры дошли");
+		Write(d + "/crl.pem", D.CrlB); Write(d + "/signal", "1"); Os.hook.SleepUs(200000);
+		ActorVTls.Signal(ca, d + "/signal", acted);
+		UnitAssert.True(acted, "файл CRL: сигнал принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "файл CRL: по сигналу прочитан отзыв b");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "файл CRL: живое соединение отозвано");
+		Os.hook.FRemove(d + "/crl.pem");
+		ActorVTls.Rescan(ca, res);
+		UnitAssert.EqualInt(ActorVTls.badCrl, res, "файл CRL: файл исчез — badCrl");
+		UnitAssert.EqualInt(1, ca.crlListed, "файл CRL: прежний CRL остался")
+	END TestProcCrlFile;
 
 END Actor_devVTls.

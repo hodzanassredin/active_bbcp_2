@@ -71,6 +71,10 @@ MODULE CryptoX509;
 		OidSubjectAltName = "551D11";
 		OidBasicConstraints = "551D13";
 		OidKeyUsage = "551D0F";
+		OidCrlNumber = "551D14";
+		OidAuthorityKeyId = "551D23";
+		OidReasonCode = "551D15";
+		OidInvalidityDate = "551D18";
 		OidCommonName = "550403";
 		OidCountry = "550406";
 		OidOrganisation = "55040A";
@@ -78,6 +82,18 @@ MODULE CryptoX509;
 		OidState = "550408";
 
 	TYPE
+		Crl* = POINTER TO RECORD	(* список отозванных сертификатов, RFC 5280, 5 *)
+			version-: AO.SIGNED32;
+			thisUpdate-, nextUpdate-: Dates.DateTime;
+			hasNext-: BOOLEAN;
+			issuerRaw-: POINTER TO ARRAY OF SHORTCHAR;
+			issuerLen-: AO.SIGNED32;
+			count-: AO.SIGNED32;	(* записей об отзыве *)
+			serials-: POINTER TO ARRAY OF POINTER TO ARRAY OF SHORTCHAR;	(* [0 .. count-1]; без ведущих нулевых байтов *)
+			critUnsupported-: BOOLEAN;	(* критичное расширение списка или записи, которого мы не знаем *)
+			sig: Certificate	(* подписанная часть и подпись в том виде, что понимает CheckSignature *)
+		END;
+
 		MlDsaKey* = POINTER TO ARRAY OF SHORTCHAR;	(* закрытый ключ ML-DSA в расширенной форме (FIPS 204, skEncode) *)
 
 		StdLogSender = POINTER TO RECORD(Streams.Sender) END;
@@ -120,6 +136,7 @@ MODULE CryptoX509;
 			pathLen* : AO.SIGNED32;
 			keyUsagePresent* : BOOLEAN;
 			keyCertSign* : BOOLEAN;
+			crlSign* : BOOLEAN;	(* keyUsage содержит cRLSign (бит 6) *)
 			critUnsupported* : BOOLEAN;	(* критичное расширение, которого мы не знаем *)
 			sanCount* : AO.SIGNED32;
 			sanValue* : ARRAY MaxSans OF POINTER TO ARRAY OF SHORTCHAR;
@@ -921,7 +938,8 @@ MODULE CryptoX509;
 				END;
 				cert.keyUsagePresent := TRUE;
 				IF (gns.svalue # NIL) & (LEN(gns.svalue^) > 0) THEN
-					cert.keyCertSign := (ORD(gns.svalue^[0]) DIV 4 MOD 2) = 1
+					cert.keyCertSign := (ORD(gns.svalue^[0]) DIV 4 MOD 2) = 1;
+					cert.crlSign := (ORD(gns.svalue^[0]) DIV 2 MOD 2) = 1
 				END
 			ELSIF crit THEN
 				(* RFC 5280, 4.2: неизвестное критичное расширение
@@ -968,6 +986,7 @@ MODULE CryptoX509;
 		c.pathLen := 0;
 		c.keyUsagePresent := FALSE;
 		c.keyCertSign := FALSE;
+		c.crlSign := FALSE;
 		c.critUnsupported := FALSE;
 		c.version := 1;
 		(* Полная DER-запись и подписанная часть. *)
@@ -1240,6 +1259,257 @@ MODULE CryptoX509;
 	BEGIN
 		RETURN ReadPemChain(pem, res)
 	END ReadPemCert;
+
+	(* --- список отозванных сертификатов (CRL, RFC 5280, 5) ----------------------------------- *)
+
+	PROCEDURE UnknownCritical (exts : ASN1.Triplet; entry : BOOLEAN): BOOLEAN;
+	(* среди расширений exts (SEQUENCE OF Extension) есть критичное не из известных списку или записи *)
+		VAR e, oid, c : ASN1.Triplet; crit, known : BOOLEAN;
+	BEGIN
+		e := exts.child;
+		WHILE e # NIL DO
+			oid := e.child;
+			IF (e.class # ASN1.ASN1Universal) OR (e.tag # ASN1.Sequence) OR (oid = NIL) THEN
+				RETURN TRUE
+			END;
+			c := oid.next;
+			crit := (c # NIL) & (c.class = ASN1.ASN1Universal) & (c.tag = ASN1.Boolean) & c.bvalue;
+			IF entry THEN
+				known := OidIs(oid, OidReasonCode, 3) OR OidIs(oid, OidInvalidityDate, 3)
+			ELSE
+				known := OidIs(oid, OidCrlNumber, 3) OR OidIs(oid, OidAuthorityKeyId, 3)
+			END;
+			IF crit & ~known THEN
+				RETURN TRUE
+			END;
+			e := e.next
+		END;
+		RETURN FALSE
+	END UnknownCritical;
+
+	PROCEDURE IsTime (t : ASN1.Triplet): BOOLEAN;
+	BEGIN
+		RETURN (t # NIL) & (t.class = ASN1.ASN1Universal) & ((t.tag = ASN1.UTCTime) OR (t.tag = 18H))
+	END IsTime;
+
+	PROCEDURE ReadCrl* (IN der : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; VAR res : AO.SIGNED32): Crl;
+	(** Разобрать CRL из DER. Подпись и издатель здесь не проверяются (CheckCrl). Пост: NIL и res # Ok —
+		ErrMalformed (не CRL, обрезан, серийный номер длиннее 32 байт) или ErrUnsupported (алгоритм подписи). *)
+		VAR k : Crl; s : Certificate; r : Streams.StringReader; root, tbs, sigAlg, sigVal, d, e, x : ASN1.Triplet;
+			innerType, innerSalt : AO.SIGNED32; innerHash : ARRAY 16 OF SHORTCHAR; len0 : AO.SIZE;
+			n, j, first : AO.SIGNED32;
+	BEGIN
+		res := Ok;
+		IF (ofs < 0) OR (len <= 0) OR (ofs + len > LEN(der)) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		NEW(r);
+		r.InitStringReader(len);
+		r.SetRaw(der, ofs, len);
+		root := ASN1.Decode(r, 0, len0);
+		IF (root = NIL) OR ~root.ok OR (root.class # ASN1.ASN1Universal) OR (root.tag # ASN1.Sequence)
+			OR (root.child = NIL) OR (root.child.next = NIL) OR (root.child.next.next = NIL) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		tbs := root.child;
+		sigAlg := tbs.next;
+		sigVal := sigAlg.next;
+		IF (tbs.class # ASN1.ASN1Universal) OR (tbs.tag # ASN1.Sequence) OR ~tbs.ok OR (tbs.raw = NIL) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		NEW(s);
+		s.sigType := SigRsaPkcs1;
+		s.pssSaltLen := -1;
+		s.tbs := tbs.raw;
+		s.tbsLen := tbs.rawLen;
+		IF ~ParseSigAlg(sigAlg, s.sigType, s.hashName, s.pssSaltLen) THEN
+			res := ErrUnsupported;
+			RETURN NIL
+		END;
+		IF (sigVal.class # ASN1.ASN1Universal) OR (sigVal.tag # ASN1.BitString)
+			OR (sigVal.svalue = NIL) OR (LEN(sigVal.svalue^) = 0) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		s.signature := sigVal.svalue;
+		s.sigLen := LEN(sigVal.svalue^);
+		NEW(k);
+		k.sig := s;
+		k.version := 1;
+		(* TBSCertList: version INTEGER OPTIONAL, signature, issuer, thisUpdate, nextUpdate OPTIONAL,
+		   revokedCertificates SEQUENCE OPTIONAL, [0] crlExtensions OPTIONAL *)
+		d := tbs.child;
+		IF (d # NIL) & (d.class = ASN1.ASN1Universal) & (d.tag = ASN1.Integer) THEN
+			k.version := d.ivalue + 1;
+			d := d.next
+		END;
+		IF (d = NIL) OR (d.class # ASN1.ASN1Universal) OR (d.tag # ASN1.Sequence) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		innerSalt := -1;
+		IF ~ParseSigAlg(d, innerType, innerHash, innerSalt) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		IF (innerType # s.sigType) OR (innerHash # s.hashName) OR (innerSalt # s.pssSaltLen) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		d := d.next;
+		IF (d = NIL) OR (d.class # ASN1.ASN1Universal) OR (d.tag # ASN1.Sequence) OR (d.raw = NIL) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		k.issuerRaw := d.raw;
+		k.issuerLen := d.rawLen;
+		d := d.next;
+		IF ~IsTime(d) OR ~ReadTime(d, k.thisUpdate) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		d := d.next;
+		IF IsTime(d) THEN
+			IF ~ReadTime(d, k.nextUpdate) THEN
+				res := ErrMalformed;
+				RETURN NIL
+			END;
+			k.hasNext := TRUE;
+			d := d.next
+		END;
+		k.count := 0;
+		IF (d # NIL) & (d.class = ASN1.ASN1Universal) & (d.tag = ASN1.Sequence) THEN
+			n := 0;
+			e := d.child;
+			WHILE e # NIL DO INC(n); e := e.next END;
+			NEW(k.serials, n);
+			e := d.child;
+			WHILE e # NIL DO
+				x := e.child;
+				IF (e.class # ASN1.ASN1Universal) OR (e.tag # ASN1.Sequence) OR (x = NIL) OR (x.class # ASN1.ASN1Universal)
+					OR (x.tag # ASN1.Integer) OR (x.svalue = NIL) OR (LEN(x.svalue^) > 32) OR (x.next = NIL)
+					OR ~IsTime(x.next) THEN
+					res := ErrMalformed;
+					RETURN NIL
+				END;
+				first := 0;
+				WHILE (first < LEN(x.svalue^) - 1) & (x.svalue[first] = 0X) DO INC(first) END;
+				NEW(k.serials[k.count], LEN(x.svalue^) - first);
+				FOR j := first TO LEN(x.svalue^) - 1 DO k.serials[k.count][j - first] := x.svalue[j] END;
+				INC(k.count);
+				x := x.next.next;
+				IF x # NIL THEN
+					IF (x.class # ASN1.ASN1Universal) OR (x.tag # ASN1.Sequence) THEN
+						res := ErrMalformed;
+						RETURN NIL
+					END;
+					IF UnknownCritical(x, TRUE) THEN k.critUnsupported := TRUE END
+				END;
+				e := e.next
+			END;
+			d := d.next
+		END;
+		IF d # NIL THEN
+			IF (d.class = ASN1.ASN1Context) & (d.tag MOD 32 = 0) & d.constructed & (d.child # NIL)
+				& (d.child.class = ASN1.ASN1Universal) & (d.child.tag = ASN1.Sequence) THEN
+				IF UnknownCritical(d.child, FALSE) THEN k.critUnsupported := TRUE END
+			ELSE
+				res := ErrMalformed;
+				RETURN NIL
+			END
+		END;
+		RETURN k
+	END ReadCrl;
+
+	PROCEDURE ReadPemCrl* (IN pem : ARRAY OF SHORTCHAR; VAR res : AO.SIGNED32): Crl;
+	(** Первый «-----BEGIN X509 CRL-----» текста PEM (размер не ограничен, в отличие от сертификата: список растёт
+		с числом отозванных). Пост: как у ReadCrl; нет блока — ErrMalformed. *)
+		VAR start, stop, i, n : AO.SIZE; got : AO.SIGNED32; b64, der : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		res := Ok;
+		IF ~FindPem(pem, 0, "-----BEGIN X509 CRL-----", start, stop) THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		NEW(b64, stop - start + 1);
+		NEW(der, stop - start + 1);
+		n := 0;
+		FOR i := start TO stop - 1 DO
+			IF pem[i] > ' ' THEN
+				b64[n] := pem[i];
+				INC(n)
+			END
+		END;
+		b64[n] := 0X;
+		got := Base64.Decode(b64^, der^);
+		IF got <= 0 THEN
+			res := ErrMalformed;
+			RETURN NIL
+		END;
+		RETURN ReadCrl(der^, 0, got, res)
+	END ReadPemCrl;
+
+	PROCEDURE CheckCrl* (k : Crl; issuer : Certificate; flags : SET): AO.SIGNED32;
+	(** Список k выдан издателем issuer: имя издателя списка — имя субъекта сертификата, сертификат — центр
+		(basicConstraints CA, keyUsage с cRLSign, если keyUsage есть), его срок и подпись списка в порядке, срок
+		списка (thisUpdate, nextUpdate) не вышел; AllowOutdated снимает проверку сроков. Пост: Ok, ErrUntrusted
+		(другой издатель), ErrNoCA, ErrUnsupported (критичное расширение), ErrBadSignature, ErrNotYetValid, ErrExpired. *)
+		VAR now : Dates.DateTime; err : AO.SIGNED32;
+	BEGIN
+		IF (k = NIL) OR (issuer = NIL) OR (k.issuerRaw = NIL) OR (issuer.subjectRaw = NIL) THEN
+			RETURN ErrMalformed
+		END;
+		IF ~SameBytes(k.issuerRaw^, issuer.subjectRaw^, k.issuerLen, issuer.subjectLen) THEN
+			RETURN ErrUntrusted
+		END;
+		IF issuer.critUnsupported OR k.critUnsupported THEN
+			RETURN ErrUnsupported
+		END;
+		IF ~issuer.isCA OR (issuer.keyUsagePresent & ~issuer.crlSign) THEN
+			RETURN ErrNoCA
+		END;
+		err := CheckDate(issuer, flags);
+		IF err # Ok THEN
+			RETURN err
+		END;
+		IF ~CheckSignature(k.sig, issuer) THEN
+			RETURN ErrBadSignature
+		END;
+		IF AllowOutdated IN flags THEN
+			RETURN Ok
+		END;
+		now := Dates.Now();
+		IF Dates.CompareDateTime(k.thisUpdate, now) > 0 THEN
+			RETURN ErrNotYetValid
+		ELSIF k.hasNext & (Dates.CompareDateTime(now, k.nextUpdate) > 0) THEN
+			RETURN ErrExpired
+		END;
+		RETURN Ok
+	END CheckCrl;
+
+	PROCEDURE CrlRevokes* (k : Crl; IN serial : ARRAY OF SHORTCHAR; len : AO.SIGNED32): BOOLEAN;
+	(** Номер serial[0 .. len-1] (DER-содержимое INTEGER, ведущие нули не важны) есть в списке k. *)
+		VAR i, j, first : AO.SIGNED32; same : BOOLEAN;
+	BEGIN
+		IF (k = NIL) OR (len <= 0) OR (len > LEN(serial)) THEN
+			RETURN FALSE
+		END;
+		first := 0;
+		WHILE (first < len - 1) & (serial[first] = 0X) DO INC(first) END;
+		FOR i := 0 TO k.count - 1 DO
+			IF LEN(k.serials[i]^) = len - first THEN
+				same := TRUE;
+				FOR j := 0 TO len - first - 1 DO
+					IF k.serials[i][j] # serial[first + j] THEN same := FALSE END
+				END;
+				IF same THEN RETURN TRUE END
+			END
+		END;
+		RETURN FALSE
+	END CrlRevokes;
 
 	PROCEDURE AddTrusted* (certificate : Certificate);
 	BEGIN

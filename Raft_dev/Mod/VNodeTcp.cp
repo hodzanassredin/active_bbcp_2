@@ -30,6 +30,8 @@ MODULE Raft_devVNodeTcp;
 		tls: INTEGER;	(* 0 — открытый TCP, 1 — TLS (гибрид), 2 — TLS CNSA *)
 		sec: ARRAY maxN OF ActorVTls.Config; csec: ActorVTls.Config;	(* каналы узлов и клиента *)
 		cname: ARRAY maxN OF ARRAY 4 OF CHAR;	(* имена, которых клиент ждёт от узлов *)
+		badNode: INTEGER;	(* узел с плохим сертификатом (-1 — нет); badHow — что с ним не так *)
+		badHow: INTEGER;	(* 1 — номер в списке отозванных у остальных, 2 — в CRL корня, 3 — сертификат с истёкшим сроком *)
 
 	(* --- автомат: сумма ------------------------------------------------------- *)
 
@@ -149,15 +151,38 @@ MODULE Raft_devVNodeTcp;
 			| 2: ActorVTls.LoadPem(D.Root, D.CCert, D.CKey, FALSE, c, res)
 			END
 		END;
+		IF (badHow = 3) & (badNode = i) & (tls = 1) THEN ActorVTls.LoadPem(D.Root, D.BExpiredCert, D.BExpiredKey, FALSE, c, res) END;
 		ASSERT(res = ActorVTls.ok, 104);
 		RETURN c
 	END Sec;
+
+	PROCEDURE Distrust (c: ActorVTls.Config; i: INTEGER);
+	(* c (канал узла или клиента) не принимает отозванный узел badNode: по номеру или по CRL корня *)
+		VAR hex: ARRAY 64 OF CHAR; res: INTEGER;
+	BEGIN
+		IF (badNode < 0) OR (i = badNode) THEN RETURN END;
+		IF badHow = 1 THEN
+			CASE badNode OF
+			| 0: ASSERT(ActorVTls.SerialOfPem(D.ACert, hex), 105)
+			| 1: ASSERT(ActorVTls.SerialOfPem(D.BCert, hex), 105)
+			| 2: ASSERT(ActorVTls.SerialOfPem(D.CCert, hex), 105)
+			END;
+			ASSERT(ActorVTls.Revoke(c, hex), 106)
+		ELSIF badHow = 2 THEN
+			CASE badNode OF
+			| 0: ActorVTls.RevokeCrl(c, D.CrlA, res)
+			| 1: ActorVTls.RevokeCrl(c, D.CrlB, res)
+			| 2: ActorVTls.RevokeCrl(c, D.CrlC, res)
+			END;
+			ASSERT(res = ActorVTls.ok, 107)
+		END
+	END Distrust;
 
 	PROCEDURE StartNode (i: INTEGER);
 		VAR res: INTEGER; a: ARRAY 32 OF CHAR; n: ARRAY 4 OF CHAR; j: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		IF wire[i] = NIL THEN Adr(i, a); T.New(a, wire[i], res); ASSERT(res = 0, 100) END;
-		IF tls > 0 THEN sec[i] := Sec(i); T.Secure(wire[i], sec[i]) END;
+		IF tls > 0 THEN sec[i] := Sec(i); Distrust(sec[i], i); T.Secure(wire[i], sec[i]) END;
 		FOR j := 0 TO maxN - 1 DO IF j # i THEN Adr(j, a); Name(j, n); T.PeerAs(wire[i], j, a, n) END END;
 		cfg[i] := VN.NewConfig(i, maxN, wire[i], store[i], newSm);
 		cfg[i].seed := 31 + i; T.AddNode(wire[i], cfg[i]);
@@ -197,7 +222,7 @@ MODULE Raft_devVNodeTcp;
 		FOR i := 0 TO maxN - 1 DO store[i] := RaftStorage.NewMem(); StartNode(i) END;
 		T.New("", cw, res); ASSERT(res = 0, 102);
 		IF tls > 0 THEN
-			IF csec = NIL THEN csec := Sec(0) END;
+			IF csec = NIL THEN csec := Sec(0); Distrust(csec, 0) END;
 			T.Secure(cw, csec)
 		END;
 		FOR i := 0 TO maxN - 1 DO
@@ -521,7 +546,7 @@ MODULE Raft_devVNodeTcp;
 		IF cw # NIL THEN T.Shutdown(cw); cw := NIL END;
 		i := ActorV.Run(-1);
 		VN.mutations := {}; T.mutations := {}; RL.mutations := {}; VM.mutations := {};
-		tls := 0; csec := NIL; FOR i := 0 TO maxN - 1 DO cname[i] := ""; sec[i] := NIL END
+		tls := 0; badNode := -1; badHow := 0; csec := NIL; FOR i := 0 TO maxN - 1 DO cname[i] := ""; sec[i] := NIL END
 	END Teardown;
 
 	(* --- TLS ------------------------------------------------------------------------- *)
@@ -594,9 +619,84 @@ MODULE Raft_devVNodeTcp;
 		ClientRefused("подмена сервера")
 	END TestTlsWrongServerName;
 
+	(* --- узел с плохим сертификатом не входит (ADR 0103, 0104) -------------------------------- *)
+
+	PROCEDURE Excluded (node, how: INTEGER; IN what: ARRAY OF CHAR);
+	(* узел node предъявляет сертификат, который остальные отвергают (how): кластер из двух остальных избирает
+		лидера и принимает команды, узел не получает ни одной записи и не становится лидером *)
+		VAR v, i, revoked, rejected: INTEGER;
+	BEGIN
+		tls := 1; badNode := node; badHow := how;
+		Setup(NewCounter);
+		UnitAssert.True(WaitLeader() >= 0, what + ": лидер выбран");
+		UnitAssert.True(Leader() # node, what + ": лидер не из исключённого узла");
+		FOR i := 1 TO 10 DO UnitAssert.True(Call(TRUE, 7, i, i, v), what + ": команда принята большинством") END;
+		UnitAssert.EqualInt(55, v, what + ": сумма у лидера");
+		Steps(40);
+		rejected := 0;
+		FOR i := 0 TO maxN - 1 DO
+			IF i = node THEN
+				UnitAssert.EqualInt(0, cfg[i].sm.sm(Counter).sum, what + ": узел с плохим сертификатом не получил ни одной записи")
+			ELSE
+				UnitAssert.EqualInt(55, cfg[i].sm.sm(Counter).sum, what + ": узел в кластере применил все команды");
+				INC(rejected, SHORT(sec[i].failed))
+			END
+		END;
+		UnitAssert.True(rejected > 0, what + ": остальные отвергли каналы узла");
+		IF how # 3 THEN
+			revoked := 0; FOR i := 0 TO maxN - 1 DO INC(revoked, SHORT(sec[i].revoked)) END;
+			UnitAssert.True(revoked > 0, what + ": отказы учтены как отзыв")
+		END;
+		UnitAssert.EqualInt(0, Traps(), what + ": без трапов")
+	END Excluded;
+
+	PROCEDURE TestTlsRevokedNodeExcluded*;
+	(* номер сертификата узла c — в списке отозванных у a, b и клиента *)
+	BEGIN
+		Excluded(2, 1, "отозван по номеру")
+	END TestTlsRevokedNodeExcluded;
+
+	PROCEDURE TestTlsCrlNodeExcluded*;
+	(* сертификат узла c отозван CRL корня, который приняли a, b и клиент *)
+	BEGIN
+		Excluded(2, 2, "отозван по CRL")
+	END TestTlsCrlNodeExcluded;
+
+	PROCEDURE TestTlsExpiredNodeExcluded*;
+	(* узел b с истёкшим сертификатом: рукопожатие обрывается, большинство — a и c *)
+	BEGIN
+		Excluded(1, 3, "срок истёк")
+	END TestTlsExpiredNodeExcluded;
+
+	PROCEDURE TestTlsRevokedLive*;
+	(* узел c в кластере, затем отозван у a и b: открытые соединения рвутся, команды идут большинством, c застывает *)
+		VAR v, i, frozen: INTEGER; hex: ARRAY 64 OF CHAR;
+	BEGIN
+		tls := 1;
+		Setup(NewCounter);
+		UnitAssert.True(WaitLeader() >= 0, "отзыв на ходу: лидер выбран");
+		FOR i := 1 TO 5 DO UnitAssert.True(Call(TRUE, 7, i, i, v), "отзыв на ходу: команда принята") END;
+		Steps(40);
+		frozen := cfg[2].sm.sm(Counter).sum;
+		UnitAssert.EqualInt(15, frozen, "отзыв на ходу: узел c применил первые команды");
+		UnitAssert.True(ActorVTls.SerialOfPem(D.CCert, hex), "отзыв на ходу: номер сертификата c");
+		UnitAssert.True(ActorVTls.Revoke(sec[0], hex), "отзыв на ходу: отозван у a");
+		UnitAssert.True(ActorVTls.Revoke(sec[1], hex), "отзыв на ходу: отозван у b");
+		UnitAssert.True(ActorVTls.Revoke(csec, hex), "отзыв на ходу: отозван у клиента");
+		Steps(60);
+		FOR i := 6 TO 10 DO UnitAssert.True(Call(TRUE, 7, i, i, v), "отзыв на ходу: большинство принимает команды") END;
+		UnitAssert.EqualInt(55, v, "отзыв на ходу: сумма у лидера");
+		Steps(60);
+		UnitAssert.EqualInt(55, cfg[0].sm.sm(Counter).sum, "отзыв на ходу: узел a применил все команды");
+		UnitAssert.EqualInt(55, cfg[1].sm.sm(Counter).sum, "отзыв на ходу: узел b применил все команды");
+		UnitAssert.EqualInt(frozen, cfg[2].sm.sm(Counter).sum, "отзыв на ходу: узел c застыл на том, что успел применить");
+		UnitAssert.True(sec[0].revoked + sec[1].revoked > 0, "отзыв на ходу: отказы учтены")
+	END TestTlsRevokedLive;
+
 	PROCEDURE Init;
 		VAR res: INTEGER; a: Add;
 	BEGIN
+		badNode := -1;
 		ActorV.RegisterMsg(a, res)
 	END Init;
 
