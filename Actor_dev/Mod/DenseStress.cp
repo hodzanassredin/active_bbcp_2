@@ -4,7 +4,7 @@ MODULE Actor_devDenseStress;
 
 	Одна ступень — один процесс: tools/stress-dense.sh запускает
 	Actor_devDenseStress.Run с параметрами командной строки и собирает
-	строки STRESS в том же виде, что tools/stress-actors.sh. Состояние
+	строки STRESS. Состояние
 	актора — муравей: три INTEGER. Модуль SYSTEM не импортирует.
 
 	Параметры:

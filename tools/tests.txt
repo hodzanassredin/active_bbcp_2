@@ -61,17 +61,6 @@ Cas_devChunk||180|CasHash CasChunk
 Cas_devTree||300|CasHash CasStore CasChunk CasTree
 Cas_devChange||180|CasHash CasStore CasChange
 Cas_devBench|slow|300|CasHash CasChunk
-# Подсистема Actor: акторы, супервизор, исполнители (amd64).
-Actor_devMain|proc|300|ActorCore ActorSup ActorRun||active
-Actor_devRouter|proc|300|ActorCore ActorSup ActorRun ActorVHash ActorHash ActorRouter||active
-Actor_devEvent|proc|300|ActorCore ActorSup ActorRun ActorEvent||active
-Actor_devPersist|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal||active
-Actor_devNet|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorNetTcp AsyncIO||active
-Actor_devGrain|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorVHash ActorHash ActorGrain||active
-Actor_devReliable|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim ActorReliable||active
-Actor_devBounded|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorSim||active
-Actor_devTls|proc|300|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet AsyncIO ActorNetTls Actor_devTlsData CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS||active
-Actor_devBench|proc slow|900|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist ActorFileJournal CasHash CasStore KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal System_devCRaw System_devClock||active
 # Плотные акторы ActorDense (опытный модуль): ячейки и очередь вне кучи, сборщик их не видит.
 Actor_devDense|proc|300|ActorDense||active
 # Ядро местных акторов ActorV (опытный модуль): письма-записи в блоках вне кучи, надзор, таймеры, запросы.
@@ -116,18 +105,10 @@ Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb
 Raft_devVNode|proc|300|ActorV RaftCore RaftSm RaftStorage RaftVNode||active
 # Состав ActorVNet из Raft (ADR 0091): автомат аренды, участники RaftVMembers переносят список в ActorVNet, порчи.
 Raft_devVMembers|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers||active
-# Водитель узла RaftNode над ActorNetMem: сбои по зерну, инварианты, подтверждённое не теряется, мутации водителя.
-Raft_devNode|proc|900|ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim RaftCore RaftSm RaftStorage RaftNode||active
-# Служба состава: команды журнала, аренда, снимок, смена состава через RaftNode.
-Raft_devMembership|proc|300|RaftMembership RaftCore RaftSm RaftStorage RaftNode ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim||active
-# Состав из службы у ActorGrain: ключи переезжают, порчи моста и применения.
-Raft_devGrain|proc|300|RaftMembership RaftGrainMembership ActorGrain RaftCore RaftSm RaftStorage RaftNode ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim||active
-# Виртуальные акторы на RaftJournal: служба состава, разрывы, чтение через ReadIndex, 100 зёрен.
-Raft_devGrainJournal|proc|900|RaftMembership RaftGrainMembership ActorGrain RaftCore RaftSm RaftStorage RaftNode RaftJournal ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim||active
-# Журнал стойких акторов поверх Raft: пул ActorRun, свои часы узлов, гибель и разрыв лидера.
-Raft_devJournal|proc|600|ActorCore ActorSup ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem RaftCore RaftSm RaftStorage RaftNode RaftJournal||active
-# Стойкие акторы на RaftJournal под ActorSim по зёрнам: запись с ответом позже, сбои, два воплощения, мутации.
-Raft_devPersist|proc|900|ActorCore ActorRun ActorJournal ActorCodec ActorPersist CasHash ActorNet ActorNetMem ActorSim RaftCore RaftSm RaftStorage RaftNode RaftJournal||active
+# Провод TCP узлов RaftVNode, клиент службы из другого «процесса», журнал пачек ActorVGrain на Raft (ADR 0096), порчи.
+Raft_devVNodeTcp|proc|600|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVNodeTcp RaftVMembers RaftVLog||active
+# Узлы RaftVNode в памяти и состав RaftVMembers: пять узлов, зёрна сбоев, вывод узла, ротация, уборка, мусор.
+Raft_devVPort|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers||active
 # Хранилище Kv: страницы, дерево против эталона, обрыв питания в каждой точке фиксации.
 Kv_devBasic|proc|300|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
 Kv_devTree|proc|600|Os LinOs ActorVOs ActorVOs__Lin KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel||active
@@ -140,8 +121,6 @@ Async_devChannels|proc|300|AsyncSelect AsyncChan AsyncOnce||active
 Async_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent||active
 # Примеры событий Obx: обмен, буфер, отмена, мультикаст, срок, философы.
 Obx_devEvents|proc|300|AsyncSelect AsyncChan AsyncEvent ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5||active
-# Счёт и координатор ObxCluster: границы Fits, снимок 128 номеров, повтор операции.
-Obx_devCluster||180|ObxCluster ActorCore||active
 # Муравьи ObxAnts на ActorVGrain (ADR 0095): шаг муравья, стада, Go с чужим счётчиком не шагает, гнездо считает повтор один раз, выгрузка и переезд снимка не меняют путь (Replay); порчи mutNoFence, mutNestAdds, mutNoFood. Кластер в процессах — tools/test-ants.sh.
 Obx_devAnts|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVNetTcp ActorJournal ActorVJournal ObxAnts ObxAntsNode||active
 # Particle Life ObxLife на виртуальных акторах: сохранение числа частиц по видам, детерминизм по зерну, равенство прямому счёту всех пар, переполнение клетки в пул, хеш одинаков на i386 и amd64, шаг без выделений; выгрузка клеток в MemStore (в покое и посреди счёта) не меняет итог; порчи LIFE_MUT.
@@ -163,10 +142,6 @@ Obx_devTrafficCityFile|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow Act
 Obx_devTrafficTransit|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity||active
 # Положение Солнца, восход/закат, часовой пояс (ObxSun, ADR 0074): эталон — tools/sun_ref.py и api.sunrise-sunset.org.
 Obx_devSun||180|ObxSun
-# Муравьи ObxAnts: шаг, события и снимок, счёт гнезда, стадо на трёх узлах в памяти.
-Obx_devAnts||180|ObxAnts ObxAntsNode||active
-# Счёт и координатор ObxCluster: границы Fits, окно 128 номеров, поток в двадцать окон, 600 переводов по сети в памяти.
-Obx_devCluster||300|ObxCluster ActorCore||active
 # Транзакционная память: откат, Retry, OrElse, ожидание, цена.
 Async_devStm|proc slow|300|AsyncStm AsyncSelect AsyncChan||active
 # Парные замеры задач, каналов и свободного монитора-объекта (итог обмена).

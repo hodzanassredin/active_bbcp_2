@@ -225,8 +225,8 @@ whose name contains `_dev`.
 tools/test.sh                 # all modules from tools/tests.txt
 tools/test.sh --list
 tools/test.sh System_devMain  # selected modules
-tools/test32.sh               # i386: Unit, Tasks, Cas, Kv, Crypto, Async, Actor, Raft, ObxCluster
-tools/test-cluster.sh --world 32   # cluster on the i386 build (also test-crypto-tls/test-robust)
+tools/test32.sh               # i386: Unit, Tasks, Cas, Kv, Crypto, Async, Actor, Raft, Web
+tools/test-crypto-tls.sh --world 32   # TLS on the i386 build (also test-robust)
 tools/test-win64.sh           # Windows x64 under wine
 tools/test-gui.sh             # tasks in the window, gtk4-broadwayd
 tools/test-demo-gui.sh        # DemoAnts in the window, gtk4-broadwayd
@@ -234,10 +234,9 @@ tools/check-examples.sh --run # examples in documentation against modules and lo
 tools/check-links.py          # relative links in .md
 tools/check-reject.sh         # negative checks of ordinary language rules on Tasks
 tools/test-mpi.sh             # computon MPI transport, optional
-tools/test-cluster.sh         # ActorNet and Raft in separate processes, TCP
+tools/test-raftv-net.sh       # Raft on ActorV in separate processes: membership and batch-log services, kill -9 of leaders
 tools/test-ants.sh            # ObxAnts on ActorVGrain/ActorVNet: herds move between node processes (Obx_devAnts.Cluster via Os; --million, --mut)
 tools/test-ants-gui.sh        # ObxAntsView window commands on gtk4-broadwayd
-tools/stress-actors.sh        # how many actors fit: ladders under a memory limit (--quick, --mode)
 tools/stress-dense.sh         # dense actors (ActorDense, experimental): 1, 10, 100 million (--quick, --ladder)
 tools/test-resolver.sh        # resolver without network, optional
 tools/test-robust.sh          # RobustParallel facade, optional
@@ -313,8 +312,7 @@ code, and the checks to run before a commit.
 |---|---|
 | `Docu/ru/Tasks.md`, `Docu/Tasks.md` | `Tasks` module |
 | `Docu/ru/Async.md`, `Docu/Async.md` | channels, selection and events, transactions, workers, computons |
-| `Actor/Docu/ru/Actors.md`, `Actor/Docu/Actors.md` | actors, supervision, journals, nodes |
-| `Actor/Docu/ru/Cluster.md`, `Actor/Docu/Cluster.md` | a cluster application: accounts on virtual actors, a transfer saga, membership and restarts |
+| `Actor/Docu/ru/Actors.md`, `Actor/Docu/Actors.md` | the ActorV kernel, virtual actors and the network, streams, the debugger, dense actors, journals |
 | `Cas/Docu/ru/Cas.md`, `Cas/Docu/Cas.md` | content-addressed block store |
 | `Kv/Docu/ru/Kv.md`, `Kv/Docu/Kv.md` | key-value store |
 | `Raft/Docu/ru/Raft.md`, `Raft/Docu/Raft.md` | replicated log |
