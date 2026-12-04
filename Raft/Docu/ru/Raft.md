@@ -226,8 +226,18 @@ ADR 0091, этап 3: обвязка Raft переписывается на но
 с `now`. Участник — актор `ActorV` на тиках владельца: продлевает аренду, читает список через `ReadIndex`,
 идёт по подсказке о лидере, повторяет по тайм-ауту тем же номером. `Sync` (владелец, вне обработчика) переносит
 список в `ActorVNet.SetAlive`: живые и мёртвые по аренде, кого в списке нет — мёртв; ключи переезжают на
-`ActorVNet.Rebalance`. Пока участник и служба — в одном процессе (местные адреса `ActorV`); процессы и сетевой
-сценарий — следующий шаг. Тесты — `Raft_devVMembers` (порчи `mutNoExpire`, `mutSameInc`, `mutKeepAbsent`).
+`ActorVNet.Rebalance`. Живой участник с наименьшим именем шлёт `Purge(now, purgeAfter)`, когда в списке есть
+мёртвые записи (порча `mutNoPurge`). Тесты — `Raft_devVMembers` (порчи `mutNoExpire`, `mutSameInc`, `mutKeepAbsent`).
+
+`RaftVNodeTcp` (ADR 0096) — провод TCP узлов `RaftVNode`, один на процесс: узлы процесса (`AddNode`) получают кадры
+прямо, соседи (`Peer`: номер и адрес) — по TCP; по соединениям идут кадры Raft, запросы клиентов и ответы. Клиент из
+другого процесса — заглушки (`StubRef(w, id)`: `Propose`/`Query` заглушке уходят узлу службы, `Reply` — отправителю;
+так `RaftVMembers.Participant` работает с удалённой службой без изменений) или синхронный `Call` (вне обработчика:
+по подсказке о лидере, повтор тем же номером, отказ через `giveUpMs`). `RaftVLog` — журнал пачек `ActorVGrain.Log`
+на Raft (замена `RaftJournal` для `ActorVJournal`): пачка больше тела команды идёт кусками `Frag` и становится
+записью на `Commit`; `Trim` срезает, `Read` читает кусками через ReadIndex. Тесты — `Raft_devVNodeTcp`,
+`Raft_devVPort` (сценарии старых `Raft_devNode`/`Membership`); процессы — `tools/test-raftv-net.sh` (модуль
+`Raft_devVNet`).
 
 ### Журнал стойких акторов
 

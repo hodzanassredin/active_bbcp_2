@@ -12,8 +12,9 @@ MODULE RaftVMembers;
 	поэтому автомат детерминирован. Не больше maxMembers записей одновременно.
 
 	Участник (Participant) — актор ActorV: тикает от владельца (Tick с общим временем now), одна операция за
-	раз, повтор по тайм-ауту и по подсказке о лидере, сеанс Raft не даёт применить повтор дважды. Узлы службы
-	— местные адреса RaftVNode (участник и служба в одном процессе; процессы — следующий шаг). *)
+	раз, повтор по тайм-ауту и по подсказке о лидере, сеанс Raft не даёт применить повтор дважды. Живой
+	участник с наименьшим именем шлёт Purge(now, purgeAfter), когда в списке есть мёртвые (ADR 0096). Узлы службы —
+	местные адреса RaftVNode или заглушки RaftVNodeTcp.StubRef (служба в другом процессе). *)
 
 	IMPORT ActorV, ActorVNet, Core := RaftCore, RaftSm, VN := RaftVNode;
 
@@ -24,6 +25,7 @@ MODULE RaftVMembers;
 		mutNoExpire* = 0;	(** живость не смотрит на аренду *)
 		mutKeepAbsent* = 1;	(** Apply не считает мёртвым того, кого в списке нет *)
 		mutSameInc* = 2;	(** повторное вступление получает прежний номер воплощения *)
+		mutNoPurge* = 3;	(** участник не шлёт Purge *)
 		retryTicks = 5;
 
 	TYPE
@@ -53,11 +55,13 @@ MODULE RaftVMembers;
 			lists-, writes-: INTEGER;	(** прочитано списков; подтверждено записей *)
 			left-: BOOLEAN;
 			lease*, renewEvery*, listEvery*: INTEGER;	(** в единицах now и тиках *)
+		purgeAfter*: INTEGER;	(** уборка записей, чья аренда кончилась столько назад (единицы now); < 0 — не убирать *)
+		purges-: INTEGER;	(** подтверждено команд Purge от этого участника *)
 			svc: ARRAY Core.maxNodes OF ActorV.Ref;
 			ns, leader, client, seq, tag: INTEGER;
-			busy, write, leaving, fresh: BOOLEAN;
+			busy, write, leaving, fresh, purge, purging: BOOLEAN;
 			now: LONGINT;
-			ticks, sentAt, lastRenew, lastList: INTEGER;
+			ticks, sentAt, lastRenew, lastList, lastPurge: INTEGER;
 			body: ARRAY VN.bodyCap OF BYTE; blen: INTEGER
 		END;
 
@@ -188,6 +192,13 @@ MODULE RaftVMembers;
 		NEW(b, 4); p := 0; Put(b, p, x); RETURN b
 	END Res;
 
+	PROCEDURE Sane (x: LONGINT): BOOLEAN;
+	(* время и срок из команды: |x| < 2^60, чтобы now + lease и now - grace не переполнялись (i386 ловит переполнение
+		LONGINT трапом; испорченная команда не должна ронять узел) *)
+	BEGIN
+		RETURN (x > -0DE0B6B3A7640000L) & (x < 0DE0B6B3A7640000L)
+	END Sane;
+
 	PROCEDURE (m: Machine) Apply* (index: INTEGER; IN cmd: ARRAY OF BYTE; beg, len: INTEGER): RaftSm.Bytes;
 		VAR b: ARRAY 256 OF BYTE; p, op, i, k: INTEGER; good: BOOLEAN; now, x: LONGINT; name: Name;
 	BEGIN
@@ -196,7 +207,7 @@ MODULE RaftVMembers;
 		p := 0; good := TRUE; op := Get(b, len, p, good);
 		IF op = opJoin THEN
 			now := GetL(b, len, p, good); x := GetL(b, len, p, good); GetName(b, len, p, good, name);
-			IF ~good THEN RETURN Res(-1) END;
+			IF ~good OR ~Sane(now) OR ~Sane(x) THEN RETURN Res(-1) END;
 			i := Find(m.l, name);
 			IF i < 0 THEN
 				IF m.l.n = maxMembers THEN RETURN Res(-2) END;
@@ -213,7 +224,7 @@ MODULE RaftVMembers;
 			RETURN Res(0)
 		ELSIF op = opPurge THEN
 			now := GetL(b, len, p, good); x := GetL(b, len, p, good);
-			IF ~good THEN RETURN Res(-1) END;
+			IF ~good OR ~Sane(now) OR ~Sane(x) THEN RETURN Res(-1) END;
 			k := 0; i := 0;
 			WHILE i < m.l.n DO
 				IF m.l.m[i].leaseUntil <= now - x THEN Remove(m.l, i); INC(k) ELSE INC(i) END
@@ -333,6 +344,7 @@ MODULE RaftVMembers;
 		IF p.busy OR p.left THEN RETURN END;
 		IF p.leaving THEN LeaveCmd(p.name, p.body, p.blen); p.write := TRUE
 		ELSIF p.ticks - p.lastRenew >= p.renewEvery THEN JoinCmd(p.name, p.now, p.lease, p.body, p.blen); p.write := TRUE
+		ELSIF p.purge THEN PurgeCmd(p.now, p.purgeAfter, p.body, p.blen); p.write := TRUE; p.purge := FALSE; p.purging := TRUE
 		ELSIF p.ticks - p.lastList >= p.listEvery THEN ListQuery(p.now, p.body, p.blen); p.write := FALSE
 		ELSE RETURN
 		END;
@@ -340,17 +352,34 @@ MODULE RaftVMembers;
 		p.busy := TRUE; p.Send
 	END Next;
 
+	PROCEDURE (p: Participant) ShouldPurge (): BOOLEAN, NEW;
+	(* Purge шлёт один участник — живой с наименьшим именем; в списке есть мёртвая запись; не чаще renewEvery тиков.
+		Мёртвая по аренде запись может быть моложе purgeAfter — автомат удалит только старые, повтор — позже. *)
+		VAR i: INTEGER; me, dead: BOOLEAN;
+	BEGIN
+		IF (p.purgeAfter < 0) OR p.leaving OR (mutNoPurge IN mutations) OR (p.ticks - p.lastPurge < p.renewEvery) THEN RETURN FALSE END;
+		me := FALSE; dead := FALSE;
+		FOR i := 0 TO p.list.n - 1 DO
+			IF ~p.list.m[i].alive THEN dead := TRUE
+			ELSIF p.list.m[i].name < p.name THEN RETURN FALSE
+			ELSIF p.list.m[i].name = p.name THEN me := TRUE
+			END
+		END;
+		RETURN me & dead
+	END ShouldPurge;
+
 	PROCEDURE (p: Participant) OnReply (IN r: VN.Reply), NEW;
 	BEGIN
 		IF ~p.busy OR p.write & (r.tag # p.seq) OR ~p.write & (r.tag # p.tag) THEN RETURN END;
 		IF r.res = VN.ok THEN
 			p.busy := FALSE;
-			IF p.write THEN
+			IF p.write & p.purging THEN INC(p.purges); p.purging := FALSE; p.lastPurge := p.ticks
+			ELSIF p.write THEN
 				INC(p.writes); p.lastRenew := p.ticks;
 				IF p.leaving THEN p.left := TRUE END
 			ELSE
 				p.lastList := p.ticks;
-				IF DecodeList(r.data, r.len, p.list) THEN INC(p.lists); p.fresh := TRUE END
+				IF DecodeList(r.data, r.len, p.list) THEN INC(p.lists); p.fresh := TRUE; p.purge := p.ShouldPurge() END
 			END;
 			p.Next
 		ELSIF (r.res = VN.notLeader) & (r.leader >= 0) & (r.leader < p.ns) & (r.leader # p.leader) THEN
@@ -382,12 +411,12 @@ MODULE RaftVMembers;
 
 	PROCEDURE NewParticipant* (IN name: ARRAY OF CHAR; client: INTEGER): Participant;
 	(** Участник name с номером сеанса Raft client (новый для каждого воплощения). Аренда 30, продление каждые 5
-		тиков, чтение каждый тик. Пред: имя — латиница, короче ActorVNet.nameLen — 20; client > 0 — 21. *)
+		тиков, чтение каждый тик, уборка записей с арендой, кончившейся 30 назад (purgeAfter). Пред: имя — латиница, короче ActorVNet.nameLen — 20; client > 0 — 21. *)
 		VAR p: Participant;
 	BEGIN
 		ASSERT(Ok(name), 20); ASSERT(client > 0, 21);
-		NEW(p); p.name := name$; p.client := client; p.lease := 30; p.renewEvery := 5; p.listEvery := 1;
-		p.lastRenew := -1000000; p.lastList := -1000000; ActorV.Clear(p.ref);
+		NEW(p); p.name := name$; p.client := client; p.lease := 30; p.renewEvery := 5; p.listEvery := 1; p.purgeAfter := 30;
+		p.lastRenew := -1000000; p.lastList := -1000000; p.lastPurge := -1000000; ActorV.Clear(p.ref);
 		RETURN p
 	END NewParticipant;
 
@@ -403,6 +432,7 @@ MODULE RaftVMembers;
 		VAR t: TickMsg;
 	BEGIN
 		ASSERT(p.ns > 0, 20);
+		t.now := 0;	(* первое письмо после Started — этот тик: без нуля аренда считалась от мусора стека *)
 		RETURN ActorV.SpawnWith(kind, parent, t, p, p.ref)
 	END Start;
 
