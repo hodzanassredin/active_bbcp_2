@@ -111,11 +111,17 @@ MODULE ActorV;
 		mutParStealDrop* = 16;	(** многонитевой: украденные акторы, кроме первого, теряются *)
 		mutExtBatchLost* = 30;	(** пачка главной нити: публикация теряет вторую половину акторов — их письма не разбираются *)
 		mutExtBatchNoWait* = 31;	(** пачка главной нити: Quiesce, Claim и Yield не публикуют её — ожидание своих же писем виснет *)
+		(** порчи сверх MAX(SET) — элементы mutations2 (номер порчи n = 32 + элемент) *)
+		mut2MainDupBlock* = 0;	(** 32: запас главной нити: взятые из обменного массива номера остаются в нём — блок выдаётся дважды *)
+		mut2MainSpillLost* = 1;	(** 33: запас главной нити: излишек при переполнении не возвращается — блоки теряются (BlocksInUse растёт) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
 		cacheMax = 128;	(* блоков одного класса в запасе нити; больше — половина в общий список *)
 		refillN = 32;	(* блоков за один заход нити в общий список *)
+		mCap = 256;
+		prefetchAhead = 2;	(* блоков вперёд, которые главная нить забирает в кеш заранее *)	(* запас главной нити: блоков одного класса в массиве (без замка, без чтения блоков) *)
+		xCap = 2048;	(* обменный массив класса: номера блоков, отданных рабочими нитями, для главной нити *)
 		batchMax = 64;	(* писем одному получателю подряд, которые нить копит до одной записи в ящик *)
 		stealMax = 16;	(* наибольшая кража, актором *)
 		extBatchCap = 4096;	(* акторов в пачке главной нити; полная пачка публикуется сама (ADR 0094) *)
@@ -222,7 +228,6 @@ MODULE ActorV;
 		Kind* = POINTER TO LIMITED RECORD
 			id-: INTEGER;	(** номер вида, с 1; он же Ref.kind *)
 			heap-: BOOLEAN;	(** состояния в куче: в типе есть указатели *)
-			live-: INTEGER;	(** акторов живо (вместе с останавливающимися) *)
 			hi-: INTEGER;	(** номера ячеек меньше hi *)
 			delivered-, failed-, restarts-: LONGINT;
 			strategy-, maxFailures-, withinMs-: INTEGER;	(** надзор за детьми акторов этого вида *)
@@ -234,8 +239,12 @@ MODULE ActorV;
 			hsts: Anys;	(* вид с указателями: массивы состояний *)
 			objs: ObjTab;	(* вид с указателями: объекты владельца *)
 			nch: INTEGER;
+			pad0: ARRAY 16 OF INTEGER;	(* hi, hdr, sts читает каждый Occupied и каждая нить перед разбором: горячие слова ниже
+				(Xadd/Cas рождения и остановки с разных нитей) — на своей строке кеша, иначе строку читателей рвут на каждый Finish *)
 			free: INTEGER;	(* голова стека свободных ячеек, -1 — нет: кладут Cas без замка (PushFree), берут под замком fl (NewCell) *)
-			fl: INTEGER	(* замок выдачи ячеек: единственный потребитель стека (нет ABA) и рост hi *)
+			fl: INTEGER;	(* замок выдачи ячеек: единственный потребитель стека (нет ABA) и рост hi *)
+			live-: INTEGER;	(** акторов живо (вместе с останавливающимися) *)
+			pad1: ARRAY 16 OF INTEGER
 		END;
 
 		MsgType = POINTER TO RECORD
@@ -325,6 +334,7 @@ MODULE ActorV;
 		deadLetters-: LONGINT;	(** писем DeadLetter послано наблюдателю *)
 		deadDropped-: LONGINT;	(** мёртвых писем сверх предела частоты: без письма *)
 		mutations*: SET;	(** порчи для тестов *)
+		mutations2*: SET;	(** порчи для тестов с номерами 32 и выше (mut2...) *)
 		testDelayUs*: INTEGER;	(** тест: пауза отправителя между проверкой поколения и записью письма (расширяет окно гонки); 0 — нет *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
 		slabs-: INTEGER;	(** участков по 1 МБ взято *)
@@ -356,12 +366,30 @@ MODULE ActorV;
 		(* многонитевой исполнитель *)
 		par: BOOLEAN;	(* StartWorkers выполнен *)
 		nw: INTEGER; wrk: ARRAY maxW OF W; whint: ARRAY 128 OF INTEGER; wneg: ARRAY 128 OF S.ADDRESS;	(* нити, которых в wrk нет (главная нить): обход wrk на каждый вызов дорог *)
-		poolLock, extLock, spinners, wakePend, slowLock, slowDepth, slowUsers, quitting, sleepers, started, rr, extSent, extDone, created: INTEGER;
-		slowOwner, extT: S.ADDRESS;
+		(* Глобальные слова разложены по строкам кеша по тому, кто их пишет (компилятор кладёт переменные подряд в порядке
+		   объявления; pad — 64 байта): иначе Xadd главной нити (extSent) и чтения в каждом письме рвут строку, которую
+		   рабочие нити пишут на каждую остановку (extDone) и каждый заход ко сну (sleepers, spinners). *)
+		padG0: ARRAY 16 OF INTEGER;
+		extSent, rr, extLock: INTEGER;	(* главная нить и прочие нити вне исполнителя *)
 		bq: S.ADDRESS;	(* пачка главной нити (ADR 0094): акторы (вид, ячейка) с sched = 1, ещё не в очередях нитей; mmap, extBatchCap пар *)
 		bN, bDepth: INTEGER;	(* акторов в пачке; глубина BeginBatch. Пишет только главная нить (extT) *)
+		padG1: ARRAY 16 OF INTEGER;
+		spinners, sleepers, wakePend: INTEGER;	(* рабочие нити: крутятся и засыпают *)
+		padG2: ARRAY 16 OF INTEGER;
+		extDone, poolLock: INTEGER;	(* рабочие нити: письма, пропавшие при остановке; общий список блоков *)
+		padG3: ARRAY 16 OF INTEGER;
+		slowLock, slowDepth, slowUsers: INTEGER; slowOwner: S.ADDRESS;	(* замок редких операций *)
+		padG4: ARRAY 16 OF INTEGER;
+		quitting, started, created: INTEGER; extT: S.ADDRESS;	(* пишутся при запуске и остановке нитей *)
 		freeCnt: ARRAY nClasses OF INTEGER; blkTotal: INTEGER;
-		extHead, extCnt: ARRAY nClasses OF INTEGER;	(* запас блоков нитей вне исполнителя (главная нить), под extLock: без общего poolLock на каждое письмо *)
+		extHead, extCnt: ARRAY nClasses OF INTEGER;	(* запас блоков прочих нитей вне исполнителя, под extLock: без общего poolLock на каждое письмо *)
+		(* Запас главной нити (extT) — массив номеров, пишет и читает только она: ни замка, ни чтения поля связи блока. Блоки
+		   главной нити (письма, Started и Stopping) освобождают рабочие нити, и каждый из них при выдаче холодный: обход списка
+		   свободных читал бы связь в каждом — промах кеша на блок подряд, один за другим. Поэтому рабочие нити, отдавая излишек
+		   запаса, пишут номера в обменный массив класса (xBlk, под poolLock; свой список они только что трогали), а главная
+		   нить берёт оттуда номера куском, не касаясь блоков. *)
+		mBlk: ARRAY nClasses, mCap OF INTEGER; mN: ARRAY nClasses OF INTEGER;
+		xBlk: ARRAY nClasses, xCap OF INTEGER; xN: ARRAY nClasses OF INTEGER;
 		threads: ARRAY maxW OF VOs.Thread;
 		mu: PMutex; cv: PCond;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
@@ -460,6 +488,7 @@ MODULE ActorV;
 
 	PROCEDURE [code] Relax 0F3H, 090H;	(* pause *)
 	PROCEDURE [code] Fence 00FH, 0AEH, 0F0H;	(* mfence: запись в очередь видна раньше последующего чтения sleepers/spinners *)
+	PROCEDURE [code] PrefetchW (adr: S.ADDRESS) 00FH, 00DH, 008H;	(* prefetchw [eax]: строку — в кеш для записи заранее; без поддержки — пустая команда *)
 
 	PROCEDURE NextAtP (a: S.ADDRESS): INTEGER;
 		VAR x: INTEGER;
@@ -518,11 +547,10 @@ MODULE ActorV;
 		END
 	END SlowUnlock;
 
-	PROCEDURE MyW (): W;
-	(* Запись рабочей нити текущей нити ОС или NIL (главная и прочие нити вне исполнителя). *)
-		VAR t: S.ADDRESS; h, i: INTEGER;
+	PROCEDURE MyWOf (t: S.ADDRESS): W;
+	(* Запись рабочей нити для нити ОС t (Kernel.ThisThread) или NIL (главная и прочие нити вне исполнителя). *)
+		VAR h, i: INTEGER;
 	BEGIN
-		t := Kernel.ThisThread();
 		IF t = extT THEN RETURN NIL END;	(* главная нить, включившая исполнитель: самый частый отправитель вне нитей *)
 		h := Lo(ASH(t, -12) + ASH(t, -17)) MOD 128;
 		i := whint[h];
@@ -535,6 +563,12 @@ MODULE ActorV;
 		END;
 		wneg[h] := t;
 		RETURN NIL
+	END MyWOf;
+
+	PROCEDURE MyW (): W;
+	(* Запись рабочей нити текущей нити ОС или NIL. *)
+	BEGIN
+		RETURN MyWOf(Kernel.ThisThread())
 	END MyW;
 
 	(* --- блоки ------------------------------------------------------------------ *)
@@ -594,19 +628,77 @@ MODULE ActorV;
 		RETURN c
 	END ClassOf;
 
-	PROCEDURE AllocPar (c: INTEGER): INTEGER;
-	(* Многонитевой режим: блок из запаса своей нити; запас пуст — refillN блоков из общего списка под замком.
-	   Нить вне исполнителя берёт блок из общего списка. *)
-		VAR w: W; n, nx, i: INTEGER;
+	PROCEDURE RefillMain (c: INTEGER): BOOLEAN;
+	(* Главная нить: запас класса c пуст — номера из обменного массива куском (блоков не читает), иначе refillN блоков из
+	   общего списка. Пост: FALSE — памяти нет. *)
+		VAR i, k, nx, b: INTEGER;
 	BEGIN
-		w := MyW();
+		LockAt(S.ADR(poolLock));
+		k := MIN(xN[c], mCap DIV 2);
+		IF k > 0 THEN
+			b := xN[c] - k; IF ~(mut2MainDupBlock IN mutations2) THEN xN[c] := b END;
+			FOR i := 0 TO k - 1 DO nx := xBlk[c, b + i]; mBlk[c, i] := nx END;
+			mN[c] := k
+		ELSE
+			IF (freeBlk[c] = 0) & ~NewSlab(c) THEN UnlockAt(S.ADR(poolLock)); RETURN FALSE END;
+			i := 0;
+			WHILE (i < refillN) & (freeBlk[c] # 0) DO
+				nx := freeBlk[c]; freeBlk[c] := NextAt(BlockAdr(nx)); DEC(freeCnt[c]);
+				mBlk[c, i] := nx; INC(i)
+			END;
+			mN[c] := i
+		END;
+		UnlockAt(S.ADR(poolLock));
+		RETURN TRUE
+	END RefillMain;
+
+	PROCEDURE SpillMain (c: INTEGER);
+	(* Главная нить: запас класса c полон — нижняя половина в обменный массив (есть место) или в общий список. *)
+		VAR i, h, k, b: INTEGER;
+	BEGIN
+		h := mCap DIV 2;
+		LockAt(S.ADR(poolLock));
+		IF mut2MainSpillLost IN mutations2 THEN
+		ELSIF xN[c] + h <= xCap THEN
+			b := xN[c];
+			FOR i := 0 TO h - 1 DO k := mBlk[c, i]; xBlk[c, b + i] := k END;
+			xN[c] := b + h
+		ELSE
+			FOR i := 0 TO h - 1 DO k := mBlk[c, i]; SetNext(BlockAdr(k), freeBlk[c]); freeBlk[c] := k END;
+			INC(freeCnt[c], h)
+		END;
+		UnlockAt(S.ADR(poolLock));
+		FOR i := 0 TO mN[c] - h - 1 DO mBlk[c, i] := mBlk[c, h + i] END;
+		DEC(mN[c], h)
+	END SpillMain;
+
+	PROCEDURE AllocPar (c: INTEGER): INTEGER;
+	(* Многонитевой режим: блок из запаса своей нити; запас пуст — refillN блоков из общего списка под замком (рабочая нить
+	   при пустом списке — из обменного массива). Главная нить — из своего массива (RefillMain); прочие нити вне
+	   исполнителя — из запаса под extLock. *)
+		VAR w: W; t: S.ADDRESS; n, nx, i: INTEGER;
+	BEGIN
+		t := Kernel.ThisThread();
+		IF t = extT THEN
+			IF (mN[c] = 0) & ~RefillMain(c) THEN RETURN 0 END;
+			i := mN[c] - 1; mN[c] := i;
+			(* блок отдала рабочая нить, его строка у её ядра: следующий за выдаваемыми забираем заранее, иначе запись
+			   заголовка ждёт промаха, а первый же Cas (Deposit) — её *)
+			IF i >= prefetchAhead THEN PrefetchW(BlockAdr(mBlk[c, i - prefetchAhead])) END;
+			RETURN mBlk[c, i]
+		END;
+		w := MyWOf(t);
 		IF w # NIL THEN
 			IF w.cHead[c] = 0 THEN
 				LockAt(S.ADR(poolLock));
-				IF (freeBlk[c] = 0) & ~NewSlab(c) THEN UnlockAt(S.ADR(poolLock)); RETURN 0 END;
+				IF (freeBlk[c] = 0) & (xN[c] = 0) & ~NewSlab(c) THEN UnlockAt(S.ADR(poolLock)); RETURN 0 END;
 				i := 0;
 				WHILE (i < refillN) & (freeBlk[c] # 0) DO
 					nx := freeBlk[c]; freeBlk[c] := NextAt(BlockAdr(nx)); DEC(freeCnt[c]);
+					SetNext(BlockAdr(nx), w.cHead[c]); w.cHead[c] := nx; INC(w.cCnt[c]); INC(i)
+				END;
+				WHILE (i < refillN) & (xN[c] > 0) DO
+					DEC(xN[c]); nx := xBlk[c, xN[c]];
 					SetNext(BlockAdr(nx), w.cHead[c]); w.cHead[c] := nx; INC(w.cCnt[c]); INC(i)
 				END;
 				UnlockAt(S.ADR(poolLock))
@@ -631,17 +723,30 @@ MODULE ActorV;
 	END AllocPar;
 
 	PROCEDURE FreePar (n: INTEGER);
-		VAR w: W; c, i, k, nx: INTEGER;
+		VAR w: W; c, i, k: INTEGER; t: S.ADDRESS;
 	BEGIN
 		c := slabCls[n DIV slabPlaces];
-		w := MyW();
+		t := Kernel.ThisThread();
+		IF t = extT THEN
+			IF mN[c] = mCap THEN SpillMain(c) END;
+			mBlk[c, mN[c]] := n; INC(mN[c]);
+			RETURN
+		END;
+		w := MyWOf(t);
 		IF w # NIL THEN
 			SetNext(BlockAdr(n), w.cHead[c]); w.cHead[c] := n; INC(w.cCnt[c]);
-			IF w.cCnt[c] > cacheMax THEN	(* половина запаса — в общий список *)
+			IF w.cCnt[c] > cacheMax THEN	(* половина запаса — в обменный массив главной нити или в общий список *)
 				LockAt(S.ADR(poolLock));
-				FOR i := 1 TO cacheMax DIV 2 DO
-					k := w.cHead[c]; w.cHead[c] := NextAt(BlockAdr(k)); DEC(w.cCnt[c]);
-					SetNext(BlockAdr(k), freeBlk[c]); freeBlk[c] := k; INC(freeCnt[c])
+				IF xN[c] + cacheMax DIV 2 <= xCap THEN
+					FOR i := 1 TO cacheMax DIV 2 DO
+						k := w.cHead[c]; w.cHead[c] := NextAt(BlockAdr(k)); DEC(w.cCnt[c]);
+						xBlk[c, xN[c]] := k; INC(xN[c])
+					END
+				ELSE
+					FOR i := 1 TO cacheMax DIV 2 DO
+						k := w.cHead[c]; w.cHead[c] := NextAt(BlockAdr(k)); DEC(w.cCnt[c]);
+						SetNext(BlockAdr(k), freeBlk[c]); freeBlk[c] := k; INC(freeCnt[c])
+					END
 				END;
 				UnlockAt(S.ADR(poolLock))
 			END
@@ -1853,7 +1958,12 @@ MODULE ActorV;
 			END;
 			c := CellOf(k, h); nx := c.next;
 			IF mutParPopPlain IN mutations THEN k.free := nx; i := h; EXIT END;
-			IF Cas(a, h, nx) = h THEN i := h; EXIT END
+			IF Cas(a, h, nx) = h THEN
+				i := h;
+				(* следующая свободная ячейка — вероятно, следующее рождение; её строки у ядра нити, что её освободила *)
+				IF nx >= 0 THEN PrefetchW(S.VAL(S.ADDRESS, CellOf(k, nx))); PrefetchW(StateAdr(k, nx)) END;
+				EXIT
+			END
 		END;
 		IF ~(mutParPopPlain IN mutations) THEN UnlockAt(S.ADR(k.fl)) END;
 		c := CellOf(k, i);
@@ -3156,7 +3266,7 @@ MODULE ActorV;
 	BEGIN
 		n := blkTotal;
 		FOR c := 0 TO nClasses - 1 DO
-			DEC(n, freeCnt[c]); DEC(n, extCnt[c]);
+			DEC(n, freeCnt[c]); DEC(n, extCnt[c]); DEC(n, mN[c]); DEC(n, xN[c]);
 			FOR i := 0 TO nw - 1 DO DEC(n, wrk[i].cCnt[c]) END
 		END;
 		blocksUsed := n
@@ -3379,6 +3489,14 @@ MODULE ActorV;
 		FOR cls := 0 TO nClasses - 1 DO
 			WHILE (extHead[cls] # 0) & ~(mutParExtNoFlush IN mutations) DO
 				x := extHead[cls]; extHead[cls] := NextAt(BlockAdr(x)); DEC(extCnt[cls]);
+				SetNext(BlockAdr(x), freeBlk[cls]); freeBlk[cls] := x; INC(freeCnt[cls])
+			END;
+			WHILE (mN[cls] > 0) & ~(mutParExtNoFlush IN mutations) DO
+				DEC(mN[cls]); x := mBlk[cls, mN[cls]];
+				SetNext(BlockAdr(x), freeBlk[cls]); freeBlk[cls] := x; INC(freeCnt[cls])
+			END;
+			WHILE xN[cls] > 0 DO
+				DEC(xN[cls]); x := xBlk[cls, xN[cls]];
 				SetNext(BlockAdr(x), freeBlk[cls]); freeBlk[cls] := x; INC(freeCnt[cls])
 			END;
 			FOR i := 0 TO nw - 1 DO
@@ -3622,15 +3740,24 @@ MODULE ActorV;
 		RETURN 0
 	END Claim;
 
+	PROCEDURE ^ StopQuietAt (IN r: Ref; k: Kind; c: Cell): BOOLEAN;
+
 	PROCEDURE StopQuiet* (IN r: Ref): BOOLEAN;
 	(** Остановка без потери писем (выгрузка зерна): ставит флаг остановки (новые письма получают отказ), ждёт отправителей
 		в пути и, если в ящике успело оказаться письмо, флаг снимает и отказывает. Зовётся для ячейки, занятой Claim,
 		или из обработчика самого актора. Вне режима нитей — Stop.
 		Пост: TRUE — актор останавливается; FALSE — в ящике есть письма или актор уже останавливается: звать позже. *)
-		VAR k: Kind; c: Cell; res0: BOOLEAN; n: INTEGER;
+		VAR k: Kind; c: Cell; res0: BOOLEAN;
 	BEGIN
 		IF ~par THEN res0 := Stop(r); RETURN TRUE END;
-		IF ~Occupied(r, k, c) OR ~SetStopping(c) THEN RETURN FALSE END;	(* флаг — Cas с барьером (Деккер с отправителем) *)
+		RETURN Occupied(r, k, c) & StopQuietAt(r, k, c)
+	END StopQuiet;
+
+	PROCEDURE StopQuietAt (IN r: Ref; k: Kind; c: Cell): BOOLEAN;
+	(* StopQuiet в режиме нитей для занятой ячейки c актора r (Occupied уже проверен). *)
+		VAR res0: BOOLEAN; n: INTEGER;
+	BEGIN
+		IF ~SetStopping(c) THEN RETURN FALSE END;	(* флаг — Cas с барьером (Деккер с отправителем) *)
 		n := 0;
 		WHILE c.inflight > 0 DO INC(n); IF n < 100 THEN Relax ELSE VOs.hook.Yield; n := 0 END END;
 		IF Pending(c) THEN
@@ -3641,15 +3768,16 @@ MODULE ActorV;
 			SlowLock; DoStop(r, k, c); SlowUnlock; res0 := TRUE
 		END;
 		RETURN res0
-	END StopQuiet;
+	END StopQuietAt;
 
 	PROCEDURE Unclaim* (IN r: Ref; stop: BOOLEAN): BOOLEAN;
 	(** Отпускает ячейку, занятую Claim; stop = TRUE — перед этим StopQuiet. Письма, пришедшие за время занятия, не
 		ставили ячейку в очередь: перепроверка, как в Requeue. Пост: stop = TRUE и TRUE — актор останавливается. *)
 		VAR k: Kind; c: Cell; x: INTEGER; stopped: BOOLEAN;
 	BEGIN
-		stopped := ~stop OR StopQuiet(r);
-		IF ~par OR ~Occupied(r, k, c) THEN RETURN stopped END;
+		IF ~par THEN RETURN ~stop OR StopQuiet(r) END;
+		IF ~Occupied(r, k, c) THEN RETURN ~stop END;	(* как прежде: StopQuiet незанятой ячейки — FALSE *)
+		stopped := ~stop OR StopQuietAt(r, k, c);
 		x := Xchg(S.ADR(c.sched), 0);
 		IF (c.gen = r.gen) & Pending(c) & (Xchg(S.ADR(c.sched), 1) = 0) THEN Schedule(k.id, r.i) END;
 		RETURN stopped

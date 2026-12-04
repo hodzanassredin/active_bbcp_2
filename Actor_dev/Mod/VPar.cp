@@ -15,7 +15,9 @@ MODULE Actor_devVPar;
 	- счётчики надстроек (AtomicAdd, AtomicInc) не теряют приращений с четырёх нитей, перенос в старшие четыре байта верен;
 	- пачка главной нити (BeginBatch/EndBatch, ADR 0094): до публикации письма лежат в ящиках, но не разбираются; после —
 	  разобраны все; ожидание главной нити (Quiesce) публикует пачку само; полная пачка публикуется сама.
-	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..31): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
+	- запас блоков главной нити (массив номеров и обменный массив с рабочими нитями): блок не выдаётся дважды, излишек
+	  при переполнении не теряется.
+	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..33): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
 	IMPORT S := SYSTEM, VOs := ActorVOs, Os, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
 
@@ -70,10 +72,12 @@ MODULE Actor_devVPar;
 		viol, childWrong: INTEGER;
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
+	(* Порча n < 32 — результат; n >= 32 — в ActorV.mutations2 (элемент n - 32), результат пуст. *)
 		VAR n: LONGINT;
 	BEGIN
-		n := Os.hook.EnvInt(name);
+		n := Os.hook.EnvInt(name); ActorV.mutations2 := {};
 		IF n < 0 THEN RETURN {} END;
+		IF n >= 32 THEN ActorV.mutations2 := {SHORT(n) - 32}; RETURN {} END;
 		RETURN {SHORT(n)}
 	END EnvMut;
 
@@ -249,7 +253,7 @@ MODULE Actor_devVPar;
 	PROCEDURE Teardown*;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
-		ActorV.mutations := {}; ActorV.testDelayUs := 0
+		ActorV.mutations := {}; ActorV.mutations2 := {}; ActorV.testDelayUs := 0
 	END Teardown;
 
 	PROCEDURE NewNodes (n: INTEGER; VAR refs: ARRAY OF ActorV.Ref);
@@ -622,6 +626,32 @@ MODULE Actor_devVPar;
 		UnitAssert.EqualInt(base, after, "запас главной нити вернулся в общий список при StopWorkers");
 		ok := ActorV.Stop(r); i := ActorV.Run(-1)
 	END TestProcExtCacheBalance;
+
+	(* Запас главной нити — массив номеров (ADR 0097): берёт из обменного массива, куда рабочие нити отдают излишек своих
+	   запасов, и при переполнении отдаёт туда половину. Таймеры главной нити: After берёт блок на ней, Cancel там же его
+	   освобождает — запас проходит через переполнение и обратно; письма с главной нити — через обменный массив. *)
+
+	PROCEDURE TestProcMainCacheCycle*;
+		VAR r, none: ActorV.Ref; i, j, base: INTEGER; inc: Inc; ok: BOOLEAN; ids: POINTER TO ARRAY OF INTEGER;
+	BEGIN
+		ActorV.Clear(none); NEW(ids, 1500);
+		UnitAssert.True(ActorV.Spawn(crashies, none, r), "актор");
+		UnitAssert.True(ActorV.StartWorkers(3), "нити запущены");
+		UnitAssert.True(ActorV.Quiesce(5000), "тишина");
+		base := ActorV.BlocksInUse();
+		inc.a := 1;
+		FOR j := 1 TO 4 DO
+			FOR i := 1 TO 3000 DO ok := ActorV.Tell(r, inc); UnitAssert.True(ok, "письмо") END;
+			UnitAssert.True(ActorV.Quiesce(30000), "тишина после писем");
+			FOR i := 0 TO LEN(ids^) - 1 DO UnitAssert.True(ActorV.After(r, 600000, inc, ids[i]), "таймер") END;
+			FOR i := 0 TO LEN(ids^) - 1 DO UnitAssert.True(ActorV.Cancel(ids[i]), "отмена") END
+		END;
+		UnitAssert.EqualInt(4 * 3000, CrashN(r), "все письма разобраны, ни одно не пропало и не задвоилось");
+		UnitAssert.EqualInt(base, ActorV.BlocksInUse(), "блоки на месте при нитях");
+		ActorV.StopWorkers;
+		UnitAssert.EqualInt(base, ActorV.BlocksInUse(), "блоки на месте после StopWorkers");
+		ok := ActorV.Stop(r); i := ActorV.Run(-1)
+	END TestProcMainCacheCycle;
 
 	(* Спящая нить просыпается от письма главной нити. Нити спят после спина (spinN оборотов), поэтому между письмами пауза. *)
 
