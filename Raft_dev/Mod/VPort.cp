@@ -84,7 +84,7 @@ MODULE Raft_devVPort;
 
 	PROCEDURE Rand (n: INTEGER): INTEGER;
 	BEGIN
-		rnd := rnd * 1103515245 + 12345;	(* заворот INTEGER: без деления LONGINT *)
+		rnd := (rnd MOD 32768) * 1103 + 12345;	(* без переполнения INTEGER (i386 его ловит) и без деления LONGINT *)
 		RETURN SHORT(ASH(rnd, -8)) MOD n
 	END Rand;
 
@@ -342,7 +342,7 @@ MODULE Raft_devVPort;
 		FOR i := 1 TO 300 DO
 			len := 1 + Rand(60); FOR k := 0 TO len - 1 DO b[k] := Byte(Rand(256)) END;
 			b[0] := Byte(Rand(6)); b[1] := 0; b[2] := 0; b[3] := 0;
-			IF b[0] = 3 THEN b[0] := 9 END;	(* Purge с мусором — законная уборка, не порча *)
+			IF b[0] = 3 THEN b[0] := 9 END;	(* Purge с мусором — законная уборка, не порча (переполнение — в Join) *)
 			r := Cmd(m, b, len);
 			q := m.Query(b, len)
 		END;

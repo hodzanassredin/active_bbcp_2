@@ -192,6 +192,13 @@ MODULE RaftVMembers;
 		NEW(b, 4); p := 0; Put(b, p, x); RETURN b
 	END Res;
 
+	PROCEDURE Sane (x: LONGINT): BOOLEAN;
+	(* время и срок из команды: |x| < 2^60, чтобы now + lease и now - grace не переполнялись (i386 ловит переполнение
+		LONGINT трапом; испорченная команда не должна ронять узел) *)
+	BEGIN
+		RETURN (x > -0DE0B6B3A7640000L) & (x < 0DE0B6B3A7640000L)
+	END Sane;
+
 	PROCEDURE (m: Machine) Apply* (index: INTEGER; IN cmd: ARRAY OF BYTE; beg, len: INTEGER): RaftSm.Bytes;
 		VAR b: ARRAY 256 OF BYTE; p, op, i, k: INTEGER; good: BOOLEAN; now, x: LONGINT; name: Name;
 	BEGIN
@@ -200,7 +207,7 @@ MODULE RaftVMembers;
 		p := 0; good := TRUE; op := Get(b, len, p, good);
 		IF op = opJoin THEN
 			now := GetL(b, len, p, good); x := GetL(b, len, p, good); GetName(b, len, p, good, name);
-			IF ~good THEN RETURN Res(-1) END;
+			IF ~good OR ~Sane(now) OR ~Sane(x) THEN RETURN Res(-1) END;
 			i := Find(m.l, name);
 			IF i < 0 THEN
 				IF m.l.n = maxMembers THEN RETURN Res(-2) END;
@@ -217,7 +224,7 @@ MODULE RaftVMembers;
 			RETURN Res(0)
 		ELSIF op = opPurge THEN
 			now := GetL(b, len, p, good); x := GetL(b, len, p, good);
-			IF ~good THEN RETURN Res(-1) END;
+			IF ~good OR ~Sane(now) OR ~Sane(x) THEN RETURN Res(-1) END;
 			k := 0; i := 0;
 			WHILE i < m.l.n DO
 				IF m.l.m[i].leaseUntil <= now - x THEN Remove(m.l, i); INC(k) ELSE INC(i) END

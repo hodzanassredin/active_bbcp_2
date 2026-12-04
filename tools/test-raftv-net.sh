@@ -61,10 +61,7 @@ stop() {	# роль: kill -9 без сообщения оболочки «Killed
 leader() {	# префикс службы: роль лидера или пусто
 	local i; for ((i = 0; i < N; i++)); do [ "$(cat "$work/$1$i.st" 2>/dev/null)" = 1 ] && [ -n "${pid[$1$i]:-}" ] && { echo "$1$i"; return; }; done
 }
-wait_stop() {	# роль: kill -9 без сообщения оболочки «Killed»
-	kill -9 "${pid[$1]}" 2>/dev/null; wait "${pid[$1]}" 2>/dev/null; unset "pid[$1]"
-}
-leader() {
+wait_leader() {
 	local i l; for ((i = 0; i < 1000; i++)); do l=$(leader "$1"); [ -n "$l" ] && { echo "$l"; return 0; }; sleep 0.01; done; return 1
 }
 
