@@ -122,7 +122,8 @@ MODULE ActorVTls;
 	BEGIN
 		IF ~ctx.AddTrustedFile(root) THEN RETURN badRoot
 		ELSIF ~ctx.LoadCertificateFile(cert) OR ~ctx.LoadClientCertificateFile(cert) THEN RETURN badCertificate
-		ELSIF ~ctx.LoadEcPrivateKeyFile(key) OR ~ctx.LoadClientEcPrivateKeyFile(key) THEN RETURN badKey
+		ELSIF ~(ctx.LoadEcPrivateKeyFile(key) & ctx.LoadClientEcPrivateKeyFile(key))
+				& ~(ctx.LoadSlhDsaPrivateKeyFile(key, "") & ctx.LoadClientSlhDsaPrivateKeyFile(key, "")) THEN RETURN badKey
 		END;
 		RETURN ok
 	END FillFiles;
@@ -131,7 +132,8 @@ MODULE ActorVTls;
 	BEGIN
 		IF ~ctx.AddTrustedPem(root) THEN RETURN badRoot
 		ELSIF ~ctx.LoadCertificatePem(cert) OR ~ctx.LoadClientCertificatePem(cert) THEN RETURN badCertificate
-		ELSIF ~ctx.LoadEcPrivateKeyPem(key) OR ~ctx.LoadClientEcPrivateKeyPem(key) THEN RETURN badKey
+		ELSIF ~(ctx.LoadEcPrivateKeyPem(key) & ctx.LoadClientEcPrivateKeyPem(key))
+				& ~(ctx.LoadSlhDsaPrivateKeyPem(key, "") & ctx.LoadClientSlhDsaPrivateKeyPem(key, "")) THEN RETURN badKey
 		END;
 		RETURN ok
 	END FillPem;
@@ -172,7 +174,7 @@ MODULE ActorVTls;
 	END RootsOfFile;
 
 	PROCEDURE Load* (IN root, cert, key: ARRAY OF CHAR; cnsa: BOOLEAN; OUT c: Config; OUT res: INTEGER);
-	(** Корень кластера, сертификат и ключ узла (PEM; ключ ECDSA, SEC1 или PKCS#8) из файлов; cnsa — режим CNSA.
+	(** Корень кластера, сертификат и ключ узла (PEM; ключ ECDSA, SEC1 или PKCS#8, либо SLH-DSA, PKCS#8) из файлов; cnsa — режим CNSA.
 		Имена файлов запоминаются для Rotate. Пост: res = ok — c готов; иначе c = NIL, res — badRoot,
 		badCertificate или badKey. *)
 	BEGIN
@@ -192,11 +194,20 @@ MODULE ActorVTls;
 	END LoadPem;
 
 	PROCEDURE Match (IN certPem, keyPem: ARRAY OF SHORTCHAR): BOOLEAN;
-	(* ключ keyPem — от сертификата certPem: тот же эллиптический ключ (d*G совпадает с открытым ключом сертификата) *)
+	(* ключ keyPem — от сертификата certPem: тот же эллиптический ключ (d*G совпадает с открытым ключом сертификата) или
+	   тот же ключ SLH-DSA (PK.seed || PK.root закрытого ключа равно открытому ключу сертификата) *)
 		VAR cert: CryptoX509.Certificate; curve: CryptoEC.Curve; d, x, y: CryptoEC.BigInt; res: INTEGER;
-			ok, same: BOOLEAN; i: INTEGER;
+			ok, same: BOOLEAN; i: INTEGER; slh: CryptoX509.SlhDsaKey; slhSet: INTEGER;
 	BEGIN
 		cert := CryptoX509.ReadPemChain(certPem, res);
+		IF (cert # NIL) & (cert.keyType = CryptoX509.KeySlhDsa) THEN
+			IF ~CryptoX509.ReadPemSlhDsaPrivateKey(keyPem, slhSet, slh, res) OR (slhSet # cert.slhdsaSet) THEN RETURN FALSE END;
+			same := TRUE;
+			FOR i := 0 TO LEN(cert.slhdsaKey^) - 1 DO
+				IF slh[LEN(slh^) DIV 2 + i] # cert.slhdsaKey[i] THEN same := FALSE END
+			END;
+			RETURN same
+		END;
 		IF (cert = NIL) OR (cert.ecCurve = NIL) THEN RETURN FALSE END;
 		IF ~CryptoX509.ReadPemEcPrivateKey(keyPem, curve, d, res) OR (curve = NIL) THEN RETURN FALSE END;
 		IF curve.nbits # cert.ecCurve.nbits THEN RETURN FALSE END;

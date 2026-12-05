@@ -89,6 +89,23 @@ MODULE Crypto_devTlsMlDsa;
 		UnitAssert.True(~Handshake(D.C44, D.K44, FALSE, TRUE, cnsa), "клиент CNSA не принимает ML-DSA-44")
 	END TestCnsa;
 
+	PROCEDURE TestMutual*;
+		(* клиентский сертификат на ключе ML-DSA-87: клиент подписывает CertificateVerify схемой mldsa87 (SendClientFlight13 раньше
+		   считал, что у клиента нет сертификата, если нет ключа RSA или EC) *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; pc, pk: Pem;
+	BEGIN
+		Unpipe(D.C87, pc); Unpipe(D.K87B, pk);
+		sctx := CryptoTLS.NewContext(); cctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(pc) & sctx.LoadMlDsaPrivateKeyPem(pk), "сервер: сертификат и ключ");
+		UnitAssert.True(sctx.AddTrustedPem(pc), "сервер: корень клиентов");
+		sctx.RequireClientCertificate(TRUE);
+		UnitAssert.True(cctx.AddTrustedPem(pc), "клиент: корень");
+		UnitAssert.True(cctx.LoadClientCertificatePem(pc) & cctx.LoadClientMlDsaPrivateKeyPem(pk), "клиент: сертификат и ключ");
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		Settle(s, c);
+		UnitAssert.True(s.Established() & c.Established(), "взаимное рукопожатие с ML-DSA-87 завершено")
+	END TestMutual;
+
 	PROCEDURE TestKeyMismatch*;
 		(* ключ другого набора, чем сертификат: сервер не может подписать *)
 		VAR cnsa: BOOLEAN;

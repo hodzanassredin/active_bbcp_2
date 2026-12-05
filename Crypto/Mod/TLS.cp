@@ -5,7 +5,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	IMPORT SYSTEM, Cnsa := CryptoCnsa, IP := CryptoAosIP, TCP := CryptoAosTCP, Streams := CryptoAosStreams, Files := CryptoAosFileStreams, StdLog, Kernel, BIT:= CryptoAosBIT, Dates:= CryptoAosDates, Strings := CryptoAosStrings, Ciphers := CryptoCiphers, HMAC := CryptoHMAC, Rng := CryptoFortunaRng, CryptoHashes, CryptoMD5, CryptoSHA1, CryptoRSA, AosBigNumbers := CryptoAosBigNumbers, PKCS1 := CryptoPKCS1, X509 := CryptoX509, AO := CryptoAosCompat, Pipes := CryptoAosPipes, Services, X25519 := CryptoX25519, Gcm := CryptoGcm, U := CryptoUtils, SysFiles := Files,
 		EC := CryptoEC, ECDSA := CryptoECDSA, PSS := CryptoPSS, Ed25519 := CryptoEd25519, ChaCha20 := CryptoChaCha20,
-		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM, MLDSA := CryptoMLDSA;
+		HKDF := CryptoHKDF, MLKEM := CryptoMLKEM, MLDSA := CryptoMLDSA, SLH := CryptoSLHDSA,
+		PKCS8 := CryptoPKCS8;
 
 	CONST
 		MaxSniContexts = 16;
@@ -122,6 +123,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SigMlDsa44* = 0904H;
 		SigMlDsa65* = 0905H;
 		SigMlDsa87* = 0906H;
+		(* SLH-DSA (draft-reddy-tls-slhdsa-02, 18.11.2025; те же значения в OpenSSL, коммит 4a08aa13 от 23.06.2026):
+		   0911H..0916H — SHA-2 (128s, 128f, 192s, 192f, 256s, 256f), 0917H..091CH — SHAKE в том же порядке. *)
+		SigSlhDsaFirst* = 0911H;
+		SigSlhDsaLast* = 091CH;
 				
 				(* not supported
 				TlsDhDssWithAes256CbcSha* = 0036H; 
@@ -194,7 +199,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SessionCleanUpInterval = 60;
 		DefaultSessionLifetime = 3600;
 		DefaultSuitesNbr = 9;
-		MaxSignatureLength = 5000;	(* ML-DSA-87: 4627 *)
+		MaxSignatureLength = 16300;	(* SLH-DSA-192s: 16224 — самая длинная подпись, что умещается в запись вместе с заголовками *)
 		MaxCertificateChain = 8;
 	(* TLS 1.3: длины ключей и секретов, число key_share в ClientHello. *)
 		MaxTLS13Secret = 48;
@@ -317,6 +322,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			ecPrivate : EC.BigInt;
 			mldsaSet : AO.SIGNED32;	(* закрытый ключ ML-DSA сервера: набор 44/65/87 и разобранный ключ *)
 			mldsaSk : X509.MlDsaKey;
+			slhdsaSet : AO.SIGNED32;	(* закрытый ключ SLH-DSA сервера: набор по CryptoSLHDSA и ключ 4n байт *)
+			slhdsaSk : X509.SlhDsaKey;
 			lengthOfRsaCertificate : AO.SIZE;
 			sessionCache : ARRAY SessionHashtableSize OF Session;
 			active : BOOLEAN;
@@ -336,6 +343,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			clientEcPrivate : EC.BigInt;
 			clientMldsaSet : AO.SIGNED32;
 			clientMldsaSk : X509.MlDsaKey;
+			clientSlhdsaSet : AO.SIGNED32;
+			clientSlhdsaSk : X509.SlhDsaKey;
 			requireClientCert : BOOLEAN;
 			verifyFlags : SET;
 			owned : BOOLEAN;
@@ -1207,9 +1216,33 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		|       SigMlDsa65 : RETURN 8
 		|       SigMlDsa87 : RETURN 9
 		ELSE
+			IF (scheme >= SigSlhDsaFirst) & (scheme <= SigSlhDsaLast) THEN RETURN 10 + scheme - SigSlhDsaFirst END;
 			RETURN (-1)
 		END
 	END SchemeBit;
+
+	(* SLH-DSA: набор по CryptoSLHDSA (0 SHA2-128s, 1 SHAKE-128s, 2 SHA2-128f, ...) для кодовой точки схемы; -1 для остальных.
+	   Кодовые точки идут парами в порядке 128s, 128f, 192s, 192f, 256s, 256f: сначала SHA-2, потом SHAKE. *)
+	PROCEDURE SlhDsaSetOf (scheme : AO.SIGNED32): AO.SIGNED32;
+	BEGIN
+		IF (scheme >= SigSlhDsaFirst) & (scheme < SigSlhDsaFirst + 6) THEN RETURN 2 * (scheme - SigSlhDsaFirst) END;
+		IF (scheme >= SigSlhDsaFirst + 6) & (scheme <= SigSlhDsaLast) THEN RETURN 2 * (scheme - SigSlhDsaFirst - 6) + 1 END;
+		RETURN -1
+	END SlhDsaSetOf;
+
+	PROCEDURE SlhDsaScheme (set : AO.SIGNED32): AO.SIGNED32;
+	BEGIN
+		IF (set < 0) OR (set > 11) THEN RETURN 0 END;
+		IF ODD(set) THEN RETURN SigSlhDsaFirst + 6 + set DIV 2 ELSE RETURN SigSlhDsaFirst + set DIV 2 END
+	END SlhDsaScheme;
+
+	(* Схема SLH-DSA, которую мы согласуем в TLS: рукопожатие не фрагментируется, а CertificateVerify вместе с четырьмя
+	   байтами заголовка сообщения и четырьмя байтами схемы и длины обязан уместиться в одну запись (16384 байта) —
+	   подходят 128s и 192s (подписи 7856 и 16224 байта); варианты f и 256s в сертификатах годятся, в TLS — нет (ADR 0109). *)
+	PROCEDURE SlhDsaTlsOk (set : AO.SIGNED32): BOOLEAN;
+	BEGIN
+		RETURN (set >= 0) & (set <= 11) & (SLH.SigSize(set) + 8 <= MaxPlaintextLength)
+	END SlhDsaTlsOk;
 
 	PROCEDURE GroupBit (id : AO.SIGNED32): AO.SIGNED32;
 	BEGIN
@@ -1259,7 +1292,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SigRsaPssRsaeSha256, SigRsaPssRsaeSha384,
 			SigEd25519, SigMlDsa44, SigMlDsa65, SigMlDsa87 : RETURN TRUE
 		ELSE
-			RETURN FALSE
+			RETURN (SlhDsaSetOf(scheme) >= 0) & SlhDsaTlsOk(SlhDsaSetOf(scheme))
 		END
 	END CertificateVerifyScheme13;
 
@@ -1581,6 +1614,33 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN MLDSA.Verify(set, cert.mldsaKey^, ctx, 0, data, dataLen, tmp^)
 	END TLSVerifyMlDsa;
 
+	(* Подпись SLH-DSA для CertificateVerify: чистый SLH-DSA с пустым контекстом над содержимым. *)
+	PROCEDURE TLSSignSlh (set : AO.SIGNED32; sk : X509.SlhDsaKey; IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
+			VAR sig : ARRAY OF SHORTCHAR; sigOfs : AO.SIZE; VAR sigLen : AO.SIZE): BOOLEAN;
+		VAR tmp : POINTER TO ARRAY OF SHORTCHAR; i, n : AO.SIZE; ctx : ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		n := SLH.SigSize(set);
+		IF (sk = NIL) OR (n = 0) OR (LEN(sk^) # SLH.SkSize(set)) OR (sigOfs + n > LEN(sig)) THEN RETURN FALSE END;
+		NEW(tmp, n);
+		IF ~SLH.SignRandom(set, sk^, ctx, 0, data, dataLen, tmp^) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO sig[sigOfs + i] := tmp[i] END;
+		sigLen := n;
+		RETURN TRUE
+	END TLSSignSlh;
+
+	PROCEDURE TLSVerifySlh (scheme : AO.SIGNED32; cert : X509.Certificate;
+			IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
+			IN sig : ARRAY OF SHORTCHAR; sigOfs, sigLen : AO.SIZE): BOOLEAN;
+		VAR tmp : POINTER TO ARRAY OF SHORTCHAR; i : AO.SIZE; set : AO.SIGNED32; ctx : ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		set := SlhDsaSetOf(scheme);
+		IF (cert.keyType # X509.KeySlhDsa) OR (cert.slhdsaKey = NIL) OR (cert.slhdsaSet # set)
+			OR (sigLen # SLH.SigSize(set)) OR (sigOfs + sigLen > LEN(sig)) THEN RETURN FALSE END;
+		NEW(tmp, sigLen);
+		FOR i := 0 TO sigLen - 1 DO tmp[i] := sig[sigOfs + i] END;
+		RETURN SLH.Verify(set, cert.slhdsaKey^, ctx, 0, data, dataLen, tmp^)
+	END TLSVerifySlh;
+
 	PROCEDURE TLSVerify (scheme : AO.SIGNED32; cert : X509.Certificate;
 			IN data : ARRAY OF SHORTCHAR; dataLen : AO.SIZE;
 			IN sig : ARRAY OF SHORTCHAR; sigOfs, sigLen : AO.SIZE): BOOLEAN;
@@ -1589,6 +1649,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		IF (cert = NIL) OR (sigLen <= 0) THEN RETURN FALSE END;
 		IF MlDsaSetOf(scheme) # 0 THEN RETURN TLSVerifyMlDsa(scheme, cert, data, dataLen, sig, sigOfs, sigLen) END;
+		IF SlhDsaSetOf(scheme) >= 0 THEN RETURN TLSVerifySlh(scheme, cert, data, dataLen, sig, sigOfs, sigLen) END;
 		IF scheme = SigEd25519 THEN
 			IF (cert.keyType # X509.KeyEd25519) OR (sigLen # 64)
 				OR (sigOfs + sigLen > LEN(sig)) THEN
@@ -2062,6 +2123,104 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
 		RETURN SELF.LoadClientMlDsaPrivateKeyPem(pem)
 	END LoadClientMlDsaPrivateKeyFile;
+
+	(* DER открытого PKCS#8 из PEM: «ENCRYPTED PRIVATE KEY» расшифровывается паролем pw (UTF-8), «PRIVATE KEY» берётся как
+	   есть (pw не читается). Результат — новый массив; при отказе NIL. *)
+	PROCEDURE PlainKeyDer (IN pem, pw : ARRAY OF SHORTCHAR; VAR der : POINTER TO ARRAY OF SHORTCHAR;
+			VAR derLen : AO.SIZE): BOOLEAN;
+		VAR buf : POINTER TO ARRAY OF SHORTCHAR; n, pl, i : AO.SIZE; res : AO.SIGNED32;
+	BEGIN
+		der := NIL; derLen := 0;
+		NEW(buf, 16384);
+		IF X509.PemBlockToDer(pem, "ENCRYPTED PRIVATE KEY", buf^, n) THEN
+			pl := 0; WHILE (pl < LEN(pw)) & (pw[pl] # 0X) DO INC(pl) END;
+			IF ~PKCS8.Decrypt(buf^, n, pw, pl, der, derLen, res) THEN RETURN FALSE END;
+			RETURN TRUE
+		ELSIF X509.PemBlockToDer(pem, "PRIVATE KEY", buf^, n) THEN
+			NEW(der, n);
+			FOR i := 0 TO n - 1 DO der[i] := buf[i] END;
+			derLen := n;
+			FOR i := 0 TO LEN(buf^) - 1 DO buf[i] := 0X END;
+			RETURN TRUE
+		END;
+		RETURN FALSE
+	END PlainKeyDer;
+
+	PROCEDURE WipeDer (der : POINTER TO ARRAY OF SHORTCHAR);
+		VAR i : AO.SIZE;
+	BEGIN
+		IF der # NIL THEN FOR i := 0 TO LEN(der^) - 1 DO der[i] := 0X END END
+	END WipeDer;
+
+	(* Закрытые ключи ML-DSA и SLH-DSA, в том числе под паролем (ADR 0109): pw — пароль PKCS#8 «ENCRYPTED PRIVATE KEY»;
+	   у открытого «PRIVATE KEY» он не читается. *)
+	PROCEDURE (SELF: Context) LoadMlDsaPrivateKeyPemPw* (IN pem, pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR der : POINTER TO ARRAY OF SHORTCHAR; n : AO.SIZE; res : AO.SIGNED32; ok : BOOLEAN;
+	BEGIN
+		SELF.mldsaSk := NIL;
+		IF ~PlainKeyDer(pem, pw, der, n) THEN RETURN FALSE END;
+		ok := X509.ReadDerMlDsaPrivateKey(der^, n, SELF.mldsaSet, SELF.mldsaSk, res);
+		WipeDer(der);
+		RETURN ok
+	END LoadMlDsaPrivateKeyPemPw;
+
+	PROCEDURE (SELF: Context) LoadMlDsaPrivateKeyFilePw* (IN path : ARRAY OF CHAR; IN pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadMlDsaPrivateKeyPemPw(pem, pw)
+	END LoadMlDsaPrivateKeyFilePw;
+
+	PROCEDURE (SELF: Context) LoadClientMlDsaPrivateKeyPemPw* (IN pem, pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR der : POINTER TO ARRAY OF SHORTCHAR; n : AO.SIZE; res : AO.SIGNED32; ok : BOOLEAN;
+	BEGIN
+		SELF.clientMldsaSk := NIL;
+		IF ~PlainKeyDer(pem, pw, der, n) THEN RETURN FALSE END;
+		ok := X509.ReadDerMlDsaPrivateKey(der^, n, SELF.clientMldsaSet, SELF.clientMldsaSk, res);
+		WipeDer(der);
+		RETURN ok
+	END LoadClientMlDsaPrivateKeyPemPw;
+
+	PROCEDURE (SELF: Context) LoadClientMlDsaPrivateKeyFilePw* (IN path : ARRAY OF CHAR; IN pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadClientMlDsaPrivateKeyPemPw(pem, pw)
+	END LoadClientMlDsaPrivateKeyFilePw;
+
+	PROCEDURE (SELF: Context) LoadSlhDsaPrivateKeyPem* (IN pem, pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR der : POINTER TO ARRAY OF SHORTCHAR; n : AO.SIZE; res : AO.SIGNED32; ok : BOOLEAN;
+	BEGIN
+		SELF.slhdsaSk := NIL;
+		IF ~PlainKeyDer(pem, pw, der, n) THEN RETURN FALSE END;
+		ok := X509.ReadDerSlhDsaPrivateKey(der^, n, SELF.slhdsaSet, SELF.slhdsaSk, res);
+		WipeDer(der);
+		RETURN ok
+	END LoadSlhDsaPrivateKeyPem;
+
+	PROCEDURE (SELF: Context) LoadSlhDsaPrivateKeyFile* (IN path : ARRAY OF CHAR; IN pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadSlhDsaPrivateKeyPem(pem, pw)
+	END LoadSlhDsaPrivateKeyFile;
+
+	PROCEDURE (SELF: Context) LoadClientSlhDsaPrivateKeyPem* (IN pem, pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR der : POINTER TO ARRAY OF SHORTCHAR; n : AO.SIZE; res : AO.SIGNED32; ok : BOOLEAN;
+	BEGIN
+		SELF.clientSlhdsaSk := NIL;
+		IF ~PlainKeyDer(pem, pw, der, n) THEN RETURN FALSE END;
+		ok := X509.ReadDerSlhDsaPrivateKey(der^, n, SELF.clientSlhdsaSet, SELF.clientSlhdsaSk, res);
+		WipeDer(der);
+		RETURN ok
+	END LoadClientSlhDsaPrivateKeyPem;
+
+	PROCEDURE (SELF: Context) LoadClientSlhDsaPrivateKeyFile* (IN path : ARRAY OF CHAR; IN pw : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR pem : ARRAY 16384 OF SHORTCHAR; len : INTEGER;
+	BEGIN
+		IF ~ReadFile(path, pem, len) THEN RETURN FALSE END;
+		RETURN SELF.LoadClientSlhDsaPrivateKeyPem(pem, pw)
+	END LoadClientSlhDsaPrivateKeyFile;
 
 	PROCEDURE (SELF: Context) LoadClientCertificatePem* (IN pem : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
 		VAR c : X509.Certificate; res : AO.SIGNED32;
@@ -4508,11 +4667,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 0X;	(* certificate_request_context *)
 		INC(pos);
 		(* extensions: signature_algorithms (13). *)
-		data[pos] := 0X; data[pos + 1] := 18X;
+		data[pos] := 0X; data[pos + 1] := 20X;
 		INC(pos, 2);
 		data[pos] := 0X; data[pos + 1] := 0DX;
-		data[pos + 2] := 0X; data[pos + 3] := 14X;
-		data[pos + 4] := 0X; data[pos + 5] := 12X;
+		data[pos + 2] := 0X; data[pos + 3] := 1CX;
+		data[pos + 4] := 0X; data[pos + 5] := 1AX;
 		INC(pos, 6);
 		(* P-256, P-384, PSS-256, PSS-384, Ed25519, PKCS#1-256. *)
 		data[pos] := 04X; data[pos + 1] := 03X; INC(pos, 2);
@@ -4524,6 +4683,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 09X; data[pos + 1] := 04X; INC(pos, 2);
 		data[pos] := 09X; data[pos + 1] := 05X; INC(pos, 2);
 		data[pos] := 09X; data[pos + 1] := 06X; INC(pos, 2);
+		(* SLH-DSA-SHA2-128s, SHAKE-128s, SHA2-192s, SHAKE-192s *)
+		data[pos] := 09X; data[pos + 1] := 11X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 17X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 13X; INC(pos, 2);
+		data[pos] := 09X; data[pos + 1] := 19X; INC(pos, 2);
 		SELF.SendHandshake(data, CertificateRequest, ofs - 4, pos - ofs)
 	END SendCertificateRequest13;
 
@@ -5109,7 +5273,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 0X; INC(pos);
 		(* signature_algorithms: ECDSA P-256/P-384, RSA-PSS 256/384,
 		   RSA PKCS#1 SHA-256, Ed25519 (только проверка). *)
-		IF SELF.CnsaOn() THEN nsig := 3 ELSE nsig := 9 END;
+		IF SELF.CnsaOn() THEN nsig := 3 ELSE nsig := 13 END;
 		data[pos] := 0X; data[pos + 1] := 0DX; INC(pos, 2);
 		n := 2 + 2 * nsig;
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
@@ -5128,7 +5292,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			| 5 : n := SigEd25519
 			| 6 : n := SigMlDsa44
 			| 7 : n := SigMlDsa65
-			ELSE n := SigMlDsa87
+			| 8 : n := SigMlDsa87
+			| 9 : n := SigSlhDsaFirst	(* SLH-DSA-SHA2-128s *)
+			| 10 : n := SigSlhDsaFirst + 6	(* SLH-DSA-SHAKE-128s *)
+			| 11 : n := SigSlhDsaFirst + 2	(* SLH-DSA-SHA2-192s *)
+			ELSE n := SigSlhDsaFirst + 8	(* SLH-DSA-SHAKE-192s *)
 			END
 			END;
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256));
@@ -5569,6 +5737,19 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			IF SELF.hs.haveSigSchemes & (b >= 0) & (SHORT(b) IN offered) THEN RETURN MlDsaScheme(SELF.context.mldsaSet) END;
 			RETURN 0
 		END;
+		IF (SELF.context # NIL) & (SELF.context.slhdsaSk # NIL) & (SELF.context.certChain # NIL)
+				& (SELF.context.certChain.keyType = X509.KeySlhDsa) THEN
+			(* ключ SLH-DSA: набор сертификата, открытая часть ключа та же, что в сертификате; клиент обязан назвать схему;
+			   в режиме CNSA SLH-DSA не входит в список (ADR 0102) *)
+			IF SELF.CnsaOn() OR (SELF.context.slhdsaSet # SELF.context.certChain.slhdsaSet)
+				OR ~SlhDsaTlsOk(SELF.context.slhdsaSet) OR (SELF.context.certChain.slhdsaKey = NIL)
+				OR (LEN(SELF.context.slhdsaSk^) # SLH.SkSize(SELF.context.slhdsaSet))
+				OR ~U.EqualBytesCT(SELF.context.slhdsaSk^, SELF.context.certChain.slhdsaKey^, SLH.SkSize(SELF.context.slhdsaSet) DIV 2,
+					0, SLH.PkSize(SELF.context.slhdsaSet)) THEN RETURN 0 END;
+			b := SchemeBit(SlhDsaScheme(SELF.context.slhdsaSet));
+			IF SELF.hs.haveSigSchemes & (b >= 0) & (SHORT(b) IN offered) THEN RETURN SlhDsaScheme(SELF.context.slhdsaSet) END;
+			RETURN 0
+		END;
 		IF SELF.CnsaOn() THEN
 			(* режим CNSA: ECDSA P-384 с SHA-384 или RSA-PSS с SHA-384 при ключе от 3072 бит; клиент должен их назвать *)
 			IF ServerHasEc(SELF.context) THEN
@@ -5597,6 +5778,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) ClientSignScheme13 (): AO.SIGNED32, NEW;
 	BEGIN
 		IF (SELF.context # NIL) & (SELF.context.clientMldsaSk # NIL) THEN RETURN MlDsaScheme(SELF.context.clientMldsaSet) END;
+		IF (SELF.context # NIL) & (SELF.context.clientSlhdsaSk # NIL) & SlhDsaTlsOk(SELF.context.clientSlhdsaSet) THEN
+			RETURN SlhDsaScheme(SELF.context.clientSlhdsaSet)
+		END;
 		IF (SELF.context # NIL) & (SELF.context.clientEcCurve # NIL) THEN
 			IF SELF.context.clientEcCurve.n = 8 THEN RETURN SigEcdsaP256Sha256 END;
 			IF SELF.context.clientEcCurve.n = 12 THEN RETURN SigEcdsaP384Sha384 END;
@@ -5685,7 +5869,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.TranscriptHash13(digest, digestLen);
 		CertVerifyContent(context, 33, digest, digestLen, content, contentLen);
 		sigLen := 0;
-		IF MlDsaSetOf(scheme) # 0 THEN
+		IF SlhDsaSetOf(scheme) >= 0 THEN
+			IF SELF.client THEN
+				IF ~TLSSignSlh(SlhDsaSetOf(scheme), SELF.context.clientSlhdsaSk, content, contentLen, data, ofs + 4, sigLen) THEN
+					SELF.SendError(InternalError); RETURN FALSE
+				END
+			ELSIF ~TLSSignSlh(SlhDsaSetOf(scheme), SELF.context.slhdsaSk, content, contentLen, data, ofs + 4, sigLen) THEN
+				SELF.SendError(InternalError); RETURN FALSE
+			END
+		ELSIF MlDsaSetOf(scheme) # 0 THEN
 			IF SELF.client THEN
 				IF ~TLSSignMlDsa(MlDsaSetOf(scheme), SELF.context.clientMldsaSk, content, contentLen, data, ofs + 4, sigLen) THEN
 					SELF.SendError(InternalError); RETURN FALSE
@@ -5721,7 +5913,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR hasCert : BOOLEAN;
 	BEGIN
 		hasCert := (SELF.context.clientCertChain # NIL)
-			& ((SELF.context.clientPrivateKey # NIL) OR (SELF.context.clientEcCurve # NIL));
+			& ((SELF.context.clientPrivateKey # NIL) OR (SELF.context.clientEcCurve # NIL)
+				OR (SELF.context.clientMldsaSk # NIL) OR (SELF.context.clientSlhdsaSk # NIL));
 		IF SELF.certificateRequested THEN
 			IF ~SELF.SendCertificate13(SELF.outbuf, 4) THEN
 				SELF.SendError(InternalError);
