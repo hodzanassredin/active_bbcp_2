@@ -9,6 +9,10 @@
 #   tools/test-raftv-net.sh --tls --mut certswap|stolenkey   # порча: у L1 сертификат L0 / чужой ключ (ожидается FAIL)
 #   tools/test-raftv-net.sh --rotate         # смена сертификатов и ключей всех процессов без перезапуска, затем отзыв старых (ADR 0103)
 #   tools/test-raftv-net.sh --revoke         # отзыв сертификата P1: остальные рвут с ним связь, P0 убирает его запись
+#   tools/test-raftv-net.sh --revoke --crl   # отзыв P1 CRL корня: файл CERTDIR/crl.pem, сигнал (ADR 0111)
+#   tools/test-raftv-net.sh --rotate --crl   # старые сертификаты всех процессов отзываются CRL корня
+#   tools/test-raftv-net.sh --revoke --ica   # сертификаты от промежуточного центра (в файле лист и центр), CRL выдаёт центр
+#   tools/test-raftv-net.sh --revoke --ica --tls --cnsa  # то же с цепочкой P-384 (CNSA)
 #   tools/test-raftv-net.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
 #   tools/test-raftv-net.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)
 #   tools/test-raftv-net.sh --revoke --mut noliverevoke # порча: живое соединение отозванного не рвётся (FAIL)
@@ -27,7 +31,7 @@ BB_KERNEL_DEFAULT=active
 need_active
 
 BATCHES=10; KEEP=0; TLS=0; CNSA=0; MUT=; BASE=7400; LBASE=7410; N=3
-ROTATE=0; REVOKE=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}; ROLES="M0 M1 M2 L0 L1 L2 P0 P1 J0"
+ROTATE=0; REVOKE=0; CRL=0; ICA=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}; ROLES="M0 M1 M2 L0 L1 L2 P0 P1 J0"
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--batches) BATCHES=$2; shift 2;;
@@ -37,6 +41,8 @@ while [ $# -gt 0 ]; do
 		--mut) MUT=$2; shift 2;;
 		--rotate) ROTATE=1; TLS=1; shift;;
 		--revoke) REVOKE=1; TLS=1; shift;;
+		--crl) CRL=1; shift;;
+		--ica) ICA=1; CRL=1; shift;;
 		*) echo "test-raftv-net: неизвестный ключ $1" >&2; exit 2;;
 	esac
 done
@@ -44,7 +50,7 @@ done
 if [ -z "${RV_IN_NS:-}" ]; then
 	exec unshare -rn env RV_IN_NS=1 "$0" --batches "$BATCHES" $([ "$KEEP" = 1 ] && echo --keep) \
 		$([ "$TLS" = 1 ] && echo --tls) $([ "$CNSA" = 1 ] && echo --cnsa) $([ -n "$MUT" ] && echo --mut "$MUT") \
-		$([ "$ROTATE" = 1 ] && echo --rotate) $([ "$REVOKE" = 1 ] && echo --revoke)
+		$([ "$ROTATE" = 1 ] && echo --rotate) $([ "$REVOKE" = 1 ] && echo --revoke) $([ "$CRL" = 1 ] && echo --crl) $([ "$ICA" = 1 ] && echo --ica)
 fi
 ip link set lo up 2>/dev/null || true
 
@@ -75,7 +81,13 @@ if [ "$TLS" = 1 ]; then
 		echo "test-raftv-net: --mut noswap|norevoke|noliverevoke — только с --rotate или --revoke" >&2; exit 2
 	fi
 	[ "$TLSMUT" != 0 ] && EXTRA="$EXTRA --VTLSMUT=$TLSMUT"
-	# Списки отозванных: процессы читают CERTDIR/revoked.txt только по сигналу, до него файла нет.
+	[ "$CRL" = 1 ] && [ "$ROTATE$REVOKE" = 00 ] && { echo "test-raftv-net: --crl и --ica — только с --rotate или --revoke" >&2; exit 2; }
+	[ "$ICA" = 1 ] && [ "$ROTATE" = 1 ] && { echo "test-raftv-net: --ica — только с --revoke (смена сертификата идёт без цепочки)" >&2; exit 2; }
+	if [ "$ICA" = 1 ]; then
+		# сертификаты от промежуточного центра: в файле лист и центр; CRL выдаёт центр
+		for r in $ROLES J1; do cp "$work/certs/i-$r.pem" "$work/certs/$r.pem"; cp "$work/certs/i-$r.key" "$work/certs/$r.key"; done
+	fi
+	# Списки отозванных: процессы читают CERTDIR/revoked.txt и crl.pem только по сигналу, до него файлов нет.
 	if [ "$ROTATE" = 1 ]; then
 		: > "$work/certs/revoke-old.txt"
 		for r in $ROLES; do
@@ -143,15 +155,19 @@ wait_sum() {	# поле, минимум, предел в сотых долях �
 if [ "$ROTATE" = 1 ]; then
 	# Новые сертификаты и ключи на место старых, старые номера — в список отозванных, сигнал: процессы перечитывают
 	# свои файлы. Живые соединения со старыми сертификатами рвутся, новые идут с новыми.
-	for r in $ROLES; do cp "$work/certs/$r-next.pem" "$work/certs/$r.pem"; cp "$work/certs/$r-next.key" "$work/certs/$r.key"; done
-	mv "$work/certs/revoke-old.txt" "$work/certs/revoked.txt"
+	# с CRL корня (crl-all.pem) в нём и старый сертификат J1, которого нет в списке номеров: J1 тоже получает новый
+	for r in $ROLES $([ "$CRL" = 1 ] && echo J1); do cp "$work/certs/$r-next.pem" "$work/certs/$r.pem"; cp "$work/certs/$r-next.key" "$work/certs/$r.key"; done
+	if [ "$CRL" = 1 ]; then mv "$work/certs/crl-all.pem" "$work/certs/crl.pem"	# CRL корня со всеми старыми сертификатами
+	else mv "$work/certs/revoke-old.txt" "$work/certs/revoked.txt"; fi
 	echo 1 > "$work/signal"; touch "$work/dump"
 	wait_sum 2 6 500 || fail "сертификаты не перечитаны (смен: $(sum_field 2))"
 	wait_sum 1 1 500 || fail "живые соединения со старыми сертификатами не порваны (отозванных: $(sum_field 1))"
 	echo "raftv-net: сертификаты всех процессов сменены, старые номера отозваны"
 fi
 if [ "$REVOKE" = 1 ]; then
-	mv "$work/certs/revoke-P1.txt" "$work/certs/revoked.txt"
+	if [ "$ICA" = 1 ]; then mv "$work/certs/crl-ica-P1.pem" "$work/certs/crl.pem"
+	elif [ "$CRL" = 1 ]; then mv "$work/certs/crl-P1.pem" "$work/certs/crl.pem"
+	else mv "$work/certs/revoke-P1.txt" "$work/certs/revoked.txt"; fi
 	echo 1 > "$work/signal"; touch "$work/dump"
 	wait_sum 1 1 500 || fail "живые соединения с P1 не порваны (отозванных: $(sum_field 1))"
 	echo "raftv-net: сертификат P1 отозван, живые соединения с ним порваны"

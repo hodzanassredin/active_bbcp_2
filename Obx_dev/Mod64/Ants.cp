@@ -21,7 +21,9 @@ MODULE Obx_devAnts;
 	живые соединения со старым сертификатом рвутся, узлы соединяются заново — с новым. Дальше сценарий идёт
 	обычным порядком. С --TLS=1 и --REVOKE=1: в список отозванных попадает сертификат N2
 	(CERTDIR/revoke-N2.txt → revoked.txt) — N0 и N1 рвут соединения с N2 и не принимают новых; на этом сценарий
-	кончается. --TLSMUT=<число> передаётся узлам (порчи ActorVTls). *)
+	кончается. С --CRL=1 (ADR 0111) отзыв идёт не списком номеров, а CRL: CERTDIR/crl-<узел>.pem на место CERTDIR/crl.pem
+	(с --ICA=1 — CRL промежуточного центра crl-ica-<узел>.pem; сертификаты узлов с цепочкой центра подкладывает
+	tools/test-ants.sh). --TLSMUT=<число> передаётся узлам (порчи ActorVTls). *)
 
 	IMPORT Os, Dialog, Console, Strings, UnitAssert, ActorV, VG := ActorVGrain, ObxAnts, ObxAntsNode;
 
@@ -481,11 +483,18 @@ MODULE Obx_devAnts;
 	END WaitQuiet;
 
 	PROCEDURE RevokeNode (IN tag: ARRAY OF CHAR): BOOLEAN;
-	(* список отозванных: CERTDIR/revoke-<tag>.txt на место CERTDIR/revoked.txt, сигнал узлам *)
-		VAR cd: ARRAY 1024 OF CHAR; res: INTEGER;
+	(* список отозванных: CERTDIR/revoke-<tag>.txt на место CERTDIR/revoked.txt, сигнал узлам; с --CRL=1 — CRL корня
+	   CERTDIR/crl-<узел>.pem (с --ICA=1 — CRL центра crl-ica-<узел>.pem) на место CERTDIR/crl.pem *)
+		VAR cd, src, dst, base: ARRAY 1024 OF CHAR; res: INTEGER;
 	BEGIN
 		Dialog.GetPar("CERTDIR", cd, res);
-		IF (res # 0) OR ~Os.hook.FRename(cd + "/revoke-" + tag + ".txt", cd + "/revoked.txt") THEN
+		IF ObxAntsNode.ParInt("CRL", 0) # 0 THEN
+			IF (LEN(tag$) > 4) & (tag[0] = "o") & (tag[1] = "l") & (tag[2] = "d") & (tag[3] = "-") THEN Strings.Extract(tag, 4, LEN(tag$) - 4, base) ELSE base := tag$ END;
+			IF ObxAntsNode.ParInt("ICA", 0) # 0 THEN src := cd + "/crl-ica-" + base + ".pem" ELSE src := cd + "/crl-" + base + ".pem" END;
+			dst := cd + "/crl.pem"
+		ELSE src := cd + "/revoke-" + tag + ".txt"; dst := cd + "/revoked.txt"
+		END;
+		IF (res # 0) OR ~Os.hook.FRename(src, dst) THEN
 			Fail("revocation list for " + tag + " not prepared"); RETURN FALSE
 		END;
 		ObxAntsNode.PutText(dir, "signal", tag);

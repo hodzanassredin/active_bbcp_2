@@ -340,12 +340,18 @@ ActorVNetTcp.Peer(w, "B", "10.0.0.2:7100")	(* the server must show a certificate
 - **Revocation.** A revoked certificate is refused at the handshake and an open connection with it is closed at the
   next access of the wire (`cfg.revoked` counts both). The list has three sources: serial numbers added with
   `Revoke(cfg, hex)`, a file of serial numbers (`RevokeFile`, one hex number per line, `#` starts a comment) and a CRL.
-- **CRL.** `RevokeCrl(cfg, pem, res)` and `RevokeCrlFile(cfg, path, res)` accept a certificate revocation list of the
-  cluster root (PEM, RFC 5280). The list must name the root as its issuer, the root must be a CA allowed to sign
-  lists (`cRLSign`), the signature and the period (`thisUpdate`, `nextUpdate`) must be valid, and an unknown critical
-  extension rejects the list. A new CRL replaces the previous one; a rejected one (`badCrl`, `crlUntrusted`,
-  `crlStale`) leaves the previous one in place. `Rescan` and `Signal` reread the CRL file too. Delta CRLs, indirect
-  CRLs and OCSP are not supported: a cluster has one root and a full list.
+- **CRL.** `RevokeCrl(cfg, pem, res)` and `RevokeCrlFile(cfg, path, res)` accept certificate revocation lists (PEM,
+  RFC 5280). A list must name as its issuer the cluster root or an intermediate CA the config trusts, that CA must be
+  allowed to sign lists (`cRLSign`), the signature (ECDSA, RSA) and the period (`thisUpdate`, `nextUpdate`) must be
+  valid, and an unknown critical extension rejects the list. A text may carry several lists (one per issuer): all are
+  accepted or none. A number in the list of issuer X revokes only a certificate issued by X. A new CRL text replaces the
+  previous ones; a rejected one (`badCrl`, `crlUntrusted`, `crlStale`) leaves the previous ones in place. `Rescan` and
+  `Signal` reread the CRL file too. Intermediate CAs come from the chain in the node's own certificate file (leaf first,
+  then the CA; ADR 0111) or from `AddIssuers(cfg, pem, res)` (the CA must lead to a root of the config). Delta CRLs,
+  indirect CRLs and OCSP are not supported.
+- **Validity on an open connection (ADR 0111).** A verified connection compares the validity of the peer's chain (leaf
+  and intermediates) with the host clock every 250 ms; an expired certificate closes the connection (`cfg.expired`,
+  part of `failed`). The check allocates nothing.
 - **Raft.** The same channel protects `RaftVNodeTcp` (`Secure`, `PeerAs`). A node whose certificate is revoked,
   expired or revoked by a CRL does not join: the other two nodes of a three-node service elect a leader and commit
   commands, the excluded node applies nothing and never leads (`Raft_devVNodeTcp`, `TestTls*Excluded`,

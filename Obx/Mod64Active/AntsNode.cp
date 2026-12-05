@@ -34,8 +34,9 @@ MODULE ObxAntsNode;
 		--HOST, --REMOTE, --PORT	адреса (127.0.0.1, как HOST, 21000); каталог DIR и часы
 			у машин общие (сетевой каталог, NTP);
 		--TLS=1 --CERTDIR=<каталог> [--CNSA=1]	канал TLS 1.3, сертификаты из каталога; список отозванных
-			номеров — CERTDIR/revoked.txt; файл DIR/signal (сменилось содержимое) — перечитать сертификат и ключ
-			узла и список отозванных (ActorVTls.Signal, ADR 0103); --TLSMUT=<число> — порчи ActorVTls (биты 2 .. 4);
+			номеров — CERTDIR/revoked.txt, CRL — CERTDIR/crl.pem (один или несколько списков подряд; центр из цепочки в файле
+			сертификата узла); файл DIR/signal (сменилось содержимое) — перечитать сертификат и ключ
+			узла, список отозванных и CRL (ActorVTls.Signal, ADR 0103, 0111); --TLSMUT=<число> — порчи ActorVTls (биты 2 .. 4);
 		--DETECT=<мс>	сколько молчит живой узел (1500); --PATIENCE=<мс> (1000);
 		--VIEW=0	не писать клетки для окна; --WATCH=1 — выйти, если файл gui не меняется 10 с;
 		--LIFE=<с>	выйти через столько секунд (0 — не выходить);
@@ -292,6 +293,7 @@ MODULE ObxAntsNode;
 		ActorVTls.mutations := BITS(ParInt("TLSMUT", 0));
 		ActorVTls.Load(root, cert, key, ParInt("CNSA", 0) # 0, sec, res); ASSERT(res = ActorVTls.ok, 107);
 		ActorVTls.RevokeFile(sec, cd + "/revoked.txt", res);	(* файла нет — список пуст; перечитывает Signal *)
+		ActorVTls.RevokeCrlFile(sec, cd + "/crl.pem", res);	(* файла нет — CRL нет (badCrl); перечитывает Signal *)
 		VT.Secure(w, sec)
 	END Secure;
 

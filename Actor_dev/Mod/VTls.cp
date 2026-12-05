@@ -9,10 +9,11 @@ MODULE Actor_devVTls;
 	рвёт живое соединение; список — файл, перечитывается по сигналу (Signal). Срок сертификата (ADR 0104):
 	истёкший и ещё не начавшийся сертификат любой из сторон обрывает рукопожатие, Rotate не принимает сертификат вне
 	срока. CRL: разбор, проверка издателя, подписи и срока, отзыв по CRL при рукопожатии и на живом соединении,
-	отказ от поддельного, чужого и просроченного CRL. Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
+	отказ от поддельного, чужого и просроченного CRL. Срок на живом соединении, CRL промежуточного центра (подписи
+	ECDSA P-256, RSA и ECDSA P-384 в режиме CNSA) и несколько CRL в одном тексте (ADR 0111). Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
 	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
-	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, CryptoSLHDSA,
+	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, CryptoSLHDSA,
 		D := Actor_devVTlsData, SD := Crypto_devX509SlhData, SH := Crypto_devSlhCerts, UnitAssert;
 
 	CONST
@@ -43,7 +44,7 @@ MODULE Actor_devVTls;
 		IF wa # NIL THEN ActorVNetTcp.Shutdown(wa); wa := NIL END;
 		IF wb # NIL THEN ActorVNetTcp.Shutdown(wb); wb := NIL END;
 		ActorVNet.Leave;
-		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}
+		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}; ActorVTls.clockSkewDays := 0
 	END Teardown;
 
 	PROCEDURE Adr (x: INTEGER; OUT adr: ARRAY OF CHAR);
@@ -645,5 +646,228 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(ActorVTls.badCrl, res, "файл CRL: файл исчез — badCrl");
 		UnitAssert.EqualInt(1, ca.crlListed, "файл CRL: прежний CRL остался")
 	END TestProcCrlFile;
+
+	(* --- срок на живом соединении, промежуточные центры (ADR 0111) ----------------------------- *)
+
+	PROCEDURE Later (days: INTEGER; OUT d: Dates.DateTime);
+	BEGIN
+		Dates.NowInto(d); Dates.AddDays(d, days)
+	END Later;
+
+	PROCEDURE TestChainDates*;
+	(* срок цепочки по пути VerifyChain: лист и промежуточные центры, корень не сверяется; без подписей *)
+		VAR root, leaf, short: CryptoX509.Certificate; res: INTEGER; d: Dates.DateTime;
+	BEGIN
+		root := CryptoX509.ReadPemChain(D.Root, res);
+		leaf := CryptoX509.ReadPemChain(D.IBCert, res);
+		short := CryptoX509.ReadPemChain(D.ISBCert, res);
+		UnitAssert.True((leaf # NIL) & (leaf.next # NIL) & (short # NIL) & (short.next # NIL), "цепочки: лист и центр");
+		Later(0, d);
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.ChainDates(leaf, leaf, root, d, {}), "срок: сегодня в сроке");
+		Later(4000, d);
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.ChainDates(leaf, leaf, root, d, {}), "срок: через 11 лет центр на 100 лет в сроке");
+		UnitAssert.EqualInt(CryptoX509.ErrExpired, CryptoX509.ChainDates(short, short, root, d, {}),
+			"срок: центр на 10 лет вышел, хотя лист на 100 лет в сроке");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.ChainDates(short, short, root, d, {CryptoX509.AllowOutdated}), "срок: AllowOutdated");
+		Later(40000, d);
+		UnitAssert.EqualInt(CryptoX509.ErrExpired, CryptoX509.ChainDates(leaf, leaf, root, d, {}), "срок: через 110 лет лист вышел");
+		Later(-3650, d);
+		UnitAssert.EqualInt(CryptoX509.ErrNotYetValid, CryptoX509.ChainDates(leaf, leaf, root, d, {}), "срок: до выдачи");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.ChainDates(NIL, NIL, root, d, {}), "срок: нет сертификата")
+	END TestChainDates;
+
+	PROCEDURE ExpiryRun (ca, cb: ActorVTls.Config; days: INTEGER; IN what: ARRAY OF CHAR);
+	(* соединение живо, часы хоста уходят на days дней вперёд: живое соединение рвётся (ca — клиент, видит сертификат b) *)
+	BEGIN
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), what + ": кадры дошли");
+		UnitAssert.EqualInt(0, SHORT(ca.expired + cb.expired), what + ": пока ничего не истекло");
+		ActorVTls.clockSkewDays := days;
+		Os.hook.SleepUs(400000);
+		PollBoth(20)
+	END ExpiryRun;
+
+	PROCEDURE TestProcExpiryLive*;
+	(* сертификат истёк на открытом соединении (часы хоста ушли вперёд): обе стороны рвут соединение; новое при тех же часах не
+	   открывается, при верных часах — открывается *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ExpiryRun(ca, cb, 40000, "живой срок");
+		UnitAssert.EqualInt(1, SHORT(ca.expired), "живой срок: клиент оборвал соединение по сроку сервера");
+		UnitAssert.EqualInt(1, SHORT(cb.expired), "живой срок: сервер оборвал соединение по сроку клиента");
+		UnitAssert.EqualInt(1, SHORT(wa.lost), "живой срок: соединение закрыто");
+		UnitAssert.EqualInt(0, SHORT(ca.revoked + cb.revoked), "живой срок: это не отзыв");
+		ActorVTls.clockSkewDays := 0;
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "живой срок: при верных часах новое соединение работает")
+	END TestProcExpiryLive;
+
+	PROCEDURE TestProcExpiryLiveIntermediate*;
+	(* центр цепочки узла b истёк, лист ещё нет: клиент рвёт живое соединение, у сервера a срок в порядке *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.ISBCert, D.ISBKey, FALSE);
+		ExpiryRun(ca, cb, 4000, "живой срок центра");
+		UnitAssert.EqualInt(1, SHORT(ca.expired), "живой срок центра: клиент оборвал соединение");
+		UnitAssert.EqualInt(0, SHORT(cb.expired), "живой срок центра: сертификат клиента a в сроке")
+	END TestProcExpiryLiveIntermediate;
+
+	PROCEDURE TestProcIcaChain*;
+	(* узлы от промежуточного центра: в файле лист и центр; соединение с корнем кластера в доверенных; центр узнан из своей
+	   цепочки *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.IBCert, D.IBKey, FALSE);
+		UnitAssert.EqualInt(0, ca.issuerCount, "центр: у узла от корня центров нет");
+		UnitAssert.EqualInt(1, cb.issuerCount, "центр: у узла от центра он узнан из цепочки");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "центр: кадры дошли");
+		UnitAssert.EqualInt(1, SHORT(ca.ready), "центр: клиент проверил сервер с цепочкой")
+	END TestProcIcaChain;
+
+	PROCEDURE Ica (VAR ca, cb: ActorVTls.Config; IN what: ARRAY OF CHAR);
+	(* ca — узел a от корня, знает центр (AddIssuers); cb — узел b от центра *)
+		VAR res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.IBCert, D.IBKey, FALSE);
+		ActorVTls.AddIssuers(ca, D.Ica, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, what + ": центр принят");
+		UnitAssert.EqualInt(1, ca.issuerCount, what + ": один центр");
+		ActorVTls.AddIssuers(ca, D.Ica, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, what + ": повтор не ошибка");
+		UnitAssert.EqualInt(1, ca.issuerCount, what + ": центр не удвоился")
+	END Ica;
+
+	PROCEDURE TestProcCrlIca*;
+	(* CRL центра отзывает сертификат узла b от центра: при рукопожатии; без центра CRL не принимается *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "CRL центра: центра Config не знает");
+		Ica(ca, cb, "CRL центра");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CRL центра: принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "CRL центра: один номер");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "CRL центра: отозванный сервер не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "CRL центра: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaEmpty, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CRL центра: пустой принят");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "CRL центра: после замены на пустой сервер принят")
+	END TestProcCrlIca;
+
+	PROCEDURE TestProcCrlIcaLive*;
+	(* CRL центра пришёл после рукопожатия: живое соединение рвётся; CRL корня с тем же номером не нужен *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		Ica(ca, cb, "живой CRL центра");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "живой CRL центра: кадры дошли");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "живой CRL центра: принят");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "живой CRL центра: соединение отозвано");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "живой CRL центра: новое рукопожатие отвергнуто")
+	END TestProcCrlIcaLive;
+
+	PROCEDURE TestProcCrlIcaScope*;
+	(* номер сертификата, выданного корнем, в CRL центра ничего не отзывает: список издателя действует на его сертификаты *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.AddIssuers(ca, D.Ica, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "область CRL: центр принят");
+		ActorVTls.RevokeCrl(cb, D.CrlIcaX, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "область CRL: центра узел b не знает");
+		ActorVTls.AddIssuers(cb, D.Ica, res);
+		ActorVTls.RevokeCrl(cb, D.CrlIcaX, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "область CRL: принят");
+		UnitAssert.EqualInt(1, cb.crlListed, "область CRL: в списке номер узла a");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "область CRL: узел a от корня не отозван чужим списком");
+		UnitAssert.EqualInt(0, SHORT(cb.revoked), "область CRL: отзывов нет")
+	END TestProcCrlIcaScope;
+
+	PROCEDURE TestProcCrlMany*;
+	(* несколько CRL в одном тексте (корень и центр): принимаются все или ни одного *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER; two, bad: ARRAY 8192 OF SHORTCHAR;
+	BEGIN
+		Ica(ca, cb, "несколько CRL");
+		two := D.CrlC + D.CrlIcaB;
+		ActorVTls.RevokeCrl(ca, two, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "несколько CRL: приняты");
+		UnitAssert.EqualInt(2, ca.crlListed, "несколько CRL: два номера, по одному от издателя");
+		UnitAssert.EqualInt(1, SHORT(ca.crlUpdates), "несколько CRL: одно обновление");
+		bad := D.CrlIcaEmpty + D.CrlForged;
+		ActorVTls.RevokeCrl(ca, bad, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "несколько CRL: один поддельный — отвергнуты все");
+		UnitAssert.EqualInt(2, ca.crlListed, "несколько CRL: прежние на месте");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "несколько CRL: узел b от центра отозван");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "несколько CRL: отказ учтён")
+	END TestProcCrlMany;
+
+	PROCEDURE TestProcCrlIcaRsa*;
+	(* цепочка с RSA-подписями: CRL центра подписан RSA; поддельная подпись отвергается; CRL RSA-корня тоже принимается *)
+		VAR ca, cb: ActorVTls.Config; res, p: INTEGER; forged: ARRAY 4096 OF SHORTCHAR;
+	BEGIN
+		ca := Cfg(D.RsaRoot, D.RsaACert, D.RsaAKey, FALSE); cb := Cfg(D.RsaRoot, D.RsaBCert, D.RsaBKey, FALSE);
+		UnitAssert.EqualInt(1, ca.issuerCount, "RSA: центр узнан из цепочки");
+		forged := D.CrlRsaB; p := LEN(forged$) - 22 - 20;
+		IF forged[p] = "A" THEN forged[p] := "B" ELSE forged[p] := "A" END;
+		ActorVTls.RevokeCrl(ca, forged, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "RSA: подпись испорчена");
+		ActorVTls.RevokeCrl(ca, D.CrlRsaIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL RSA-корня принят");
+		ActorVTls.RevokeCrl(ca, D.CrlRsaB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL центра принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "RSA: отозванный сервер не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "RSA: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(cb, D.CrlRsaA, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL с клиентом принят у сервера")
+	END TestProcCrlIcaRsa;
+
+	PROCEDURE TestProcCrlIcaCnsa*;
+	(* режим CNSA: цепочка P-384, CRL центра подписан ECDSA P-384 (SHA-384) *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root384, D.IACert384, D.IAKey384, TRUE); cb := Cfg(D.Root384, D.IBCert384, D.IBKey384, TRUE);
+		UnitAssert.EqualInt(1, ca.issuerCount, "CNSA: центр узнан из цепочки");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB384, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CNSA: CRL центра принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "CNSA: один номер");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "CNSA: отозванный сервер не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "CNSA: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaEmpty384, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CNSA: пустой CRL принят");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "CNSA: после пустого CRL сервер принят");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "CNSA: CRL чужой цепочки (P-256) не принят")
+	END TestProcCrlIcaCnsa;
+
+	PROCEDURE TestProcCrlIcaFile*;
+	(* CRL центра — файл с несколькими CRL: Rescan и Signal перечитывают его, живое соединение рвётся *)
+		VAR ca, cb: ActorVTls.Config; d: ARRAY 512 OF CHAR; res: INTEGER; acted: BOOLEAN; two: ARRAY 8192 OF SHORTCHAR;
+	BEGIN
+		Tmp("crlica", d);
+		Ica(ca, cb, "файл CRL центра");
+		ActorVTls.RevokeCrlFile(ca, d + "/crl.pem", res);
+		UnitAssert.EqualInt(ActorVTls.badCrl, res, "файл CRL центра: файла нет");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "файл CRL центра: кадры дошли");
+		two := D.CrlEmpty + D.CrlIcaB;
+		Write(d + "/crl.pem", two); Write(d + "/signal", "1"); Os.hook.SleepUs(200000);
+		ActorVTls.Signal(ca, d + "/signal", acted);
+		UnitAssert.True(acted, "файл CRL центра: сигнал принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "файл CRL центра: отзыв b прочитан");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "файл CRL центра: живое соединение отозвано")
+	END TestProcCrlIcaFile;
 
 END Actor_devVTls.

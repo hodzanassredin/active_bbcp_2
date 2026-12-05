@@ -81,6 +81,23 @@ MODULE CryptoAosDates;
 		RETURN OberonToDateTime(d, t)
 	END Now;
 
+	PROCEDURE NowInto* (VAR dt : DateTime);
+	(** То же, что Now, но в запись вызывающего: не выделяет память (проверки срока в рабочем цикле). *)
+		VAR d, t: AO.SIGNED32;
+	BEGIN
+		Clock.Get(t, d);
+		dt.second := t MOD 64;
+		t := t DIV 64;
+		dt.minute := t MOD 64;
+		t := t DIV 64;
+		dt.hour := t MOD 24;
+		dt.day := d MOD 32;
+		d := d DIV 32;
+		dt.month := d MOD 16;
+		d := d DIV 16;
+		dt.year := 1900 + d
+	END NowInto;
+
 	PROCEDURE WeekDate* (Date : DateTime; VAR year, week, weekday : AO.SIGNED32);
 		VAR doy, i, yy, c, g, jan1: AO.SIGNED32; leap: BOOLEAN;
 	BEGIN
