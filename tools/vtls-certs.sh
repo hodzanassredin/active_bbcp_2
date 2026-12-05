@@ -1,7 +1,7 @@
 #!/bin/sh
 # Сертификаты узлов для TLS сети ActorV (ActorVTls, ADR 0100).
 #
-#   tools/vtls-certs.sh [--cnsa] КАТАЛОГ УЗЕЛ...
+#   tools/vtls-certs.sh [--cnsa | --slhdsa] КАТАЛОГ УЗЕЛ...
 #
 # Создаёт в КАТАЛОГЕ:
 #   ca.pem, ca.key              — корень кластера (CA:TRUE);
@@ -20,21 +20,36 @@
 #   crl-foreign.pem             — CRL чужого корня (другой издатель) с первым узлом;
 #   crl-forged.pem              — CRL с именем издателя корня кластера, но подписью другого ключа.
 # Серийный номер сертификата для списка отозванных: openssl x509 -in <узел>.pem -noout -serial
-# Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA.
+# Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA; с --slhdsa — SLH-DSA-SHA2-128s
+# (FIPS 205, RFC 9909; подпись чистая, без хеша: рукопожатие ActorVTls с ней подписывает схема slhdsa_sha2_128s, ADR 0109).
+# Режимы --cnsa и --slhdsa несовместимы: SLH-DSA в список CNSA 2.0 не входит (ADR 0102).
+# --slhdsa требует openssl 3.5 и новее (SLH-DSA); без него скрипт отказывается. Ветка --slhdsa прогнана с openssl 3.5.10
+# (05.12.2026, OPENSSL=путь): корень и лист проверены Crypto_devO35.TestVtlsChain; Actor_devVTls.TestProcSlhDsa проверяет
+# тот же путь на сертификатах, собранных кодом.
 # openssl нужен только для выдачи, не для работы.
 set -eu
-CURVE=prime256v1; MD=sha256
-if [ "${1:-}" = "--cnsa" ]; then CURVE=secp384r1; MD=sha384; shift; fi
+CURVE=prime256v1; MD=sha256; MDOPT=-sha256; MDCNF=sha256; ALG=ec
+if [ "${1:-}" = "--cnsa" ]; then CURVE=secp384r1; MD=sha384; MDOPT=-sha384; MDCNF=sha384; shift
+elif [ "${1:-}" = "--slhdsa" ]; then ALG=slh; MD=""; MDOPT=""; MDCNF=default; shift; fi
 [ $# -ge 2 ] || { echo "vtls-certs: нужен каталог и хотя бы один узел" >&2; exit 2; }
 DIR=$1; shift
 OPENSSL=${OPENSSL:-openssl}
 mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
 
-key() { "$OPENSSL" ecparam -name "$CURVE" -genkey -noout | "$OPENSSL" pkcs8 -topk8 -nocrypt -out "$1"; }
+if [ "$ALG" = slh ]; then
+	"$OPENSSL" list -signature-algorithms 2>/dev/null | grep -qi "SLH-DSA-SHA2-128s" \
+		|| { echo "vtls-certs: --slhdsa: нужен openssl 3.5 или новее с SLH-DSA (OPENSSL=путь)" >&2; exit 2; }
+fi
+
+key() {
+	if [ "$ALG" = slh ]; then "$OPENSSL" genpkey -algorithm SLH-DSA-SHA2-128s -out "$1"
+	else "$OPENSSL" ecparam -name "$CURVE" -genkey -noout | "$OPENSSL" pkcs8 -topk8 -nocrypt -out "$1"
+	fi
+}
 
 root() {	# key pem cn
 	key "$1"
-	"$OPENSSL" req -x509 -new -key "$1" -"$MD" -days 36500 -subj "/CN=$3" \
+	"$OPENSSL" req -x509 -new -key "$1" $MDOPT -days 36500 -subj "/CN=$3" \
 		-addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$2"
 }
 
@@ -44,7 +59,7 @@ node() {	# san key pem ca cakey
 	"$OPENSSL" req -new -key "$2" -subj "/CN=$1" -out "$DIR/.csr.$$"
 	printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
 		"extendedKeyUsage=serverAuth,clientAuth" "subjectAltName=DNS:$1" > "$ext"
-	"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -CA "$4" -CAkey "$5" -CAcreateserial -days 36500 -"$MD" \
+	"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -CA "$4" -CAkey "$5" -CAcreateserial -days 36500 $MDOPT \
 		-extfile "$ext" -out "$3" 2>/dev/null
 	rm -f "$ext" "$DIR/.csr.$$"
 }
@@ -68,7 +83,7 @@ database = $CA/index
 serial = $CA/serial
 crlnumber = $CA/crlnumber
 new_certs_dir = $CA
-default_md = $MD
+default_md = $MDCNF
 default_crl_days = 36500
 policy = pol
 unique_subject = no

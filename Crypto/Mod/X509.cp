@@ -13,7 +13,7 @@ MODULE CryptoX509;
 		CryptoRSA, ASN1 := CryptoASN1, (*CONV FROM KernelLog*)
 		StdLog, AO := CryptoAosCompat, Hashes := CryptoHashes, PKCS1 := CryptoPKCS1,
 		EC := CryptoEC, ECDSA := CryptoECDSA, Ed25519 := CryptoEd25519, PSS := CryptoPSS,
-		U := CryptoUtils, Base64 := CryptoBase64, MLDSA := CryptoMLDSA;
+		U := CryptoUtils, Base64 := CryptoBase64, MLDSA := CryptoMLDSA, SLH := CryptoSLHDSA;
 
 	CONST
 		Trace = FALSE;
@@ -26,11 +26,18 @@ MODULE CryptoX509;
 		KeyEc* = 2;
 		KeyEd25519* = 3;
 		KeyMlDsa* = 4;
+		KeySlhDsa* = 5;
+
+		(* Формы закрытого ключа ML-DSA в PKCS#8 (draft-ietf-lamps-dilithium-certificates). *)
+		FormSeed* = 0;	(* seed [0], 32 байта *)
+		FormExpanded* = 1;	(* расширенный ключ, OCTET STRING *)
+		FormBoth* = 2;	(* SEQUENCE { seed, расширенный ключ } *)
 		SigRsaPkcs1* = 0;
 		SigEcdsa* = 1;
 		SigRsaPss* = 2;
 		SigEd25519* = 3;
 		SigMlDsa* = 4;
+		SigSlhDsa* = 5;
 
 		(* Коды ошибок проверки. *)
 		Ok* = 0;
@@ -65,6 +72,7 @@ MODULE CryptoX509;
 		OidMlDsa44 = "608648016503040311";	(* 2.16.840.1.101.3.4.3.17; 65 — ...12, 87 — ...13 (RFC 9881) *)
 		OidMlDsa65 = "608648016503040312";
 		OidMlDsa87 = "608648016503040313";
+		OidSlhDsaPrefix = "6086480165030403";	(* 2.16.840.1.101.3.4.3.20 .. .31 — 12 наборов SLH-DSA (RFC 9909) *)
 		OidSha256Alg = "608648016503040201";
 		OidSha384Alg = "608648016503040202";
 		OidSha512Alg = "608648016503040203";
@@ -95,6 +103,7 @@ MODULE CryptoX509;
 		END;
 
 		MlDsaKey* = POINTER TO ARRAY OF SHORTCHAR;	(* закрытый ключ ML-DSA в расширенной форме (FIPS 204, skEncode) *)
+		SlhDsaKey* = POINTER TO ARRAY OF SHORTCHAR;	(* закрытый ключ SLH-DSA, 4n байт: SK.seed, SK.prf, PK.seed, PK.root (FIPS 205) *)
 
 		StdLogSender = POINTER TO RECORD(Streams.Sender) END;
 		Entity* = EXTENSIBLE RECORD
@@ -115,6 +124,8 @@ MODULE CryptoX509;
 			edKey* : ARRAY 32 OF SHORTCHAR;
 			mldsaSet* : AO.SIGNED32;	(* ключ ML-DSA: 44, 65 или 87; байты ключа в mldsaKey *)
 			mldsaKey* : POINTER TO ARRAY OF SHORTCHAR;
+			slhdsaSet* : AO.SIGNED32;	(* ключ SLH-DSA: набор 0..11 по CryptoSLHDSA; байты ключа PK.seed || PK.root в slhdsaKey *)
+			slhdsaKey* : POINTER TO ARRAY OF SHORTCHAR;
 			sigType* : AO.SIGNED32;
 			pssSaltLen* : AO.SIGNED32;
 			issuer-, subject- : Entity;
@@ -180,6 +191,40 @@ MODULE CryptoX509;
 		RETURN U.EqualBytesCT(want, t.svalue^, 0, 0, hexLen)
 	END OidIs;
 
+	PROCEDURE SlhDsaSetOfOid (t : ASN1.Triplet): AO.SIGNED32;
+		(* набор SLH-DSA (0..11 по CryptoSLHDSA) для OID RFC 9909; -1 для остальных.
+		   OID 20..25 — SHA-2, 26..31 — SHAKE; внутри — 128s, 128f, 192s, 192f, 256s, 256f. *)
+		VAR k : AO.SIGNED32; pre : ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		IF (t = NIL) OR (t.class # ASN1.ASN1Universal) OR (t.tag # ASN1.Oid) OR (t.svalue = NIL)
+			OR (LEN(t.svalue^) # 9) THEN RETURN -1 END;
+		U.Hex2Bin(OidSlhDsaPrefix, 0, pre, 0, 8);
+		IF ~U.EqualBytesCT(pre, t.svalue^, 0, 0, 8) THEN RETURN -1 END;
+		k := ORD(t.svalue^[8]) - 20;
+		IF (k < 0) OR (k > 11) THEN RETURN -1 END;
+		IF k < 6 THEN RETURN 2 * k ELSE RETURN 2 * (k - 6) + 1 END
+	END SlhDsaSetOfOid;
+
+	PROCEDURE SlhDsaOidByte (set : AO.SIGNED32): AO.SIGNED32;
+		(* последний байт OID набора SLH-DSA (обратно к SlhDsaSetOfOid) *)
+	BEGIN
+		IF ODD(set) THEN RETURN 26 + set DIV 2 ELSE RETURN 20 + set DIV 2 END
+	END SlhDsaOidByte;
+
+	PROCEDURE SlhDsaName (set : AO.SIGNED32; VAR name : ARRAY OF SHORTCHAR);
+		(* «SLH-DSA-S2-128s» (SHA-2) и «SLH-DSA-K-128s» (SHAKE): hashName вмещает 15 знаков *)
+	BEGIN
+		CASE set DIV 2 OF
+			0: IF ODD(set) THEN CopyStr("SLH-DSA-K-128s", name) ELSE CopyStr("SLH-DSA-S2-128s", name) END
+		| 1: IF ODD(set) THEN CopyStr("SLH-DSA-K-128f", name) ELSE CopyStr("SLH-DSA-S2-128f", name) END
+		| 2: IF ODD(set) THEN CopyStr("SLH-DSA-K-192s", name) ELSE CopyStr("SLH-DSA-S2-192s", name) END
+		| 3: IF ODD(set) THEN CopyStr("SLH-DSA-K-192f", name) ELSE CopyStr("SLH-DSA-S2-192f", name) END
+		| 4: IF ODD(set) THEN CopyStr("SLH-DSA-K-256s", name) ELSE CopyStr("SLH-DSA-S2-256s", name) END
+		| 5: IF ODD(set) THEN CopyStr("SLH-DSA-K-256f", name) ELSE CopyStr("SLH-DSA-S2-256f", name) END
+		ELSE CopyStr("SLH-DSA-?", name)
+		END
+	END SlhDsaName;
+
 	PROCEDURE HashAlgName (oid : ASN1.Triplet; VAR name : ARRAY OF SHORTCHAR): BOOLEAN;
 	BEGIN
 		IF OidIs(oid, OidSha256Alg, 9) THEN
@@ -230,6 +275,8 @@ MODULE CryptoX509;
 			sigType := SigMlDsa; CopyStr("ML-DSA-65", hashName); RETURN TRUE
 		ELSIF OidIs(oid, OidMlDsa87, 9) THEN
 			sigType := SigMlDsa; CopyStr("ML-DSA-87", hashName); RETURN TRUE
+		ELSIF SlhDsaSetOfOid(oid) >= 0 THEN
+			sigType := SigSlhDsa; SlhDsaName(SlhDsaSetOfOid(oid), hashName); RETURN TRUE
 		ELSIF OidIs(oid, OidRsaPss, 9) THEN
 			sigType := SigRsaPss;
 			params := oid.next;
@@ -326,6 +373,9 @@ MODULE CryptoX509;
 		ELSIF a.keyType = KeyMlDsa THEN
 			RETURN (a.mldsaSet = b.mldsaSet) & (a.mldsaKey # NIL) & (b.mldsaKey # NIL)
 				& (LEN(a.mldsaKey^) = LEN(b.mldsaKey^)) & U.EqualBytesCT(a.mldsaKey^, b.mldsaKey^, 0, 0, LEN(a.mldsaKey^))
+		ELSIF a.keyType = KeySlhDsa THEN
+			RETURN (a.slhdsaSet = b.slhdsaSet) & (a.slhdsaKey # NIL) & (b.slhdsaKey # NIL)
+				& (LEN(a.slhdsaKey^) = LEN(b.slhdsaKey^)) & U.EqualBytesCT(a.slhdsaKey^, b.slhdsaKey^, 0, 0, LEN(a.slhdsaKey^))
 		END;
 		RETURN FALSE
 	END SameKey;
@@ -444,6 +494,13 @@ MODULE CryptoX509;
 			MlDsaName(issuer.mldsaSet, nm);
 			RETURN (c.hashName = nm$) & (c.sigLen = MLDSA.SigSize(issuer.mldsaSet))
 				& MLDSA.Verify(issuer.mldsaSet, issuer.mldsaKey^, c.hashName, 0, c.tbs^, c.tbsLen, c.signature^)
+		END;
+		IF c.sigType = SigSlhDsa THEN
+			(* чистый SLH-DSA с пустым контекстом по всему TBSCertificate (RFC 9909); набор подписи — набор ключа издателя *)
+			IF (issuer.keyType # KeySlhDsa) OR (issuer.slhdsaKey = NIL) THEN RETURN FALSE END;
+			SlhDsaName(issuer.slhdsaSet, nm);
+			RETURN (c.hashName = nm$) & (c.sigLen = SLH.SigSize(issuer.slhdsaSet))
+				& SLH.Verify(issuer.slhdsaSet, issuer.slhdsaKey^, c.hashName, 0, c.tbs^, c.tbsLen, c.signature^)
 		END;
 		h := Hashes.NewHash(c.hashName);
 		IF h = NIL THEN
@@ -1116,6 +1173,17 @@ MODULE CryptoX509;
 			NEW(c.mldsaKey, LEN(spki.child.next.svalue^));
 			FOR i := 0 TO LEN(spki.child.next.svalue^) - 1 DO
 				c.mldsaKey[i] := spki.child.next.svalue^[i]
+			END
+		ELSIF SlhDsaSetOfOid(alg.child) >= 0 THEN
+			c.keyType := KeySlhDsa;
+			c.slhdsaSet := SlhDsaSetOfOid(alg.child);
+			IF (alg.child.next # NIL) OR (LEN(spki.child.next.svalue^) # SLH.PkSize(c.slhdsaSet)) THEN
+				res := ErrMalformed;
+				RETURN NIL
+			END;
+			NEW(c.slhdsaKey, LEN(spki.child.next.svalue^));
+			FOR i := 0 TO LEN(spki.child.next.svalue^) - 1 DO
+				c.slhdsaKey[i] := spki.child.next.svalue^[i]
 			END
 		ELSIF OidIs(alg.child, OidEd25519, 3) THEN
 			c.keyType := KeyEd25519;
@@ -2049,6 +2117,184 @@ MODULE CryptoX509;
 		IF ~PemToDer(pem, start, stop, der, derLen) THEN RETURN FALSE END;
 		RETURN ReadDerMlDsaPrivateKey(der, derLen, set, sk, res)
 	END ReadPemMlDsaPrivateKey;
+
+	(* ---------- закрытые ключи ML-DSA и SLH-DSA: запись PKCS#8, чтение SLH-DSA ---------- *)
+
+	PROCEDURE PutDerLen (VAR b : ARRAY OF SHORTCHAR; VAR o : AO.SIZE; n : AO.SIZE);
+	BEGIN
+		IF n < 128 THEN b[o] := SHORT(CHR(n)); INC(o)
+		ELSIF n < 256 THEN b[o] := 81X; b[o + 1] := SHORT(CHR(n)); INC(o, 2)
+		ELSE b[o] := 82X; b[o + 1] := SHORT(CHR(n DIV 256)); b[o + 2] := SHORT(CHR(n MOD 256)); INC(o, 3)
+		END
+	END PutDerLen;
+
+	PROCEDURE DerLenSize (n : AO.SIZE): AO.SIZE;
+	BEGIN
+		IF n < 128 THEN RETURN 1 ELSIF n < 256 THEN RETURN 2 ELSE RETURN 3 END
+	END DerLenSize;
+
+	(* PKCS#8 (RFC 5958, version 0) с алгоритмом 2.16.840.1.101.3.4.3.<last> без параметров; privateKey — содержимое
+	   OCTET STRING. Результат — новый массив ровно по длине DER. *)
+	PROCEDURE WrapPkcs8 (last : AO.SIGNED32; IN priv : ARRAY OF SHORTCHAR; privLen : AO.SIZE;
+			VAR der : POINTER TO ARRAY OF SHORTCHAR);
+		VAR o, bodyLen, i : AO.SIZE; pre : ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		bodyLen := 3 + 13 + 1 + DerLenSize(privLen) + privLen;
+		NEW(der, 1 + DerLenSize(bodyLen) + bodyLen);
+		o := 0; der[o] := 30X; INC(o); PutDerLen(der^, o, bodyLen);
+		der[o] := 2X; der[o + 1] := 1X; der[o + 2] := 0X; INC(o, 3);
+		der[o] := 30X; der[o + 1] := 0BX; der[o + 2] := 6X; der[o + 3] := 9X; INC(o, 4);
+		U.Hex2Bin(OidSlhDsaPrefix, 0, pre, 0, 8);
+		FOR i := 0 TO 7 DO der[o + i] := pre[i] END;
+		INC(o, 8); der[o] := SHORT(CHR(last)); INC(o);
+		der[o] := 4X; INC(o); PutDerLen(der^, o, privLen);
+		FOR i := 0 TO privLen - 1 DO der[o + i] := priv[i] END
+	END WrapPkcs8;
+
+	(* Запись закрытого ключа ML-DSA: формы FormSeed и FormBoth берут seed (32 байта, расширенный ключ выводится
+	   KeyGen), FormExpanded — sk (skEncode, MLDSA.SkSize). Нужный из двух аргументов обязателен, другой не читается. *)
+	PROCEDURE WriteDerMlDsaPrivateKey* (set : AO.SIGNED32; IN seed, sk : ARRAY OF SHORTCHAR; form : AO.SIGNED32;
+			VAR der : POINTER TO ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR priv, dsk, pk : POINTER TO ARRAY OF SHORTCHAR; skSize, o, i, total : AO.SIZE; last : AO.SIGNED32;
+	BEGIN
+		der := NIL;
+		IF set = 44 THEN last := 17 ELSIF set = 65 THEN last := 18 ELSIF set = 87 THEN last := 19 ELSE RETURN FALSE END;
+		skSize := MLDSA.SkSize(set);
+		IF form = FormSeed THEN
+			IF LEN(seed) < 32 THEN RETURN FALSE END;
+			NEW(priv, 34); priv[0] := 80X; priv[1] := 20X;
+			FOR i := 0 TO 31 DO priv[2 + i] := seed[i] END;
+			total := 34
+		ELSIF form = FormExpanded THEN
+			IF LEN(sk) < skSize THEN RETURN FALSE END;
+			NEW(priv, 1 + 3 + skSize); o := 0; priv[o] := 4X; INC(o); PutDerLen(priv^, o, skSize);
+			FOR i := 0 TO skSize - 1 DO priv[o + i] := sk[i] END;
+			total := o + skSize
+		ELSIF form = FormBoth THEN
+			IF LEN(seed) < 32 THEN RETURN FALSE END;
+			NEW(pk, MLDSA.PkSize(set)); NEW(dsk, skSize);
+			IF ~MLDSA.KeyGenDet(set, seed, pk^, dsk^) THEN RETURN FALSE END;
+			NEW(priv, 1 + 3 + 34 + 1 + 3 + skSize); o := 0; priv[o] := 30X; INC(o);
+			PutDerLen(priv^, o, 34 + 1 + DerLenSize(skSize) + skSize);
+			priv[o] := 4X; priv[o + 1] := 20X; INC(o, 2);
+			FOR i := 0 TO 31 DO priv[o + i] := seed[i] END;
+			INC(o, 32); priv[o] := 4X; INC(o); PutDerLen(priv^, o, skSize);
+			FOR i := 0 TO skSize - 1 DO priv[o + i] := dsk[i] END;
+			total := o + skSize
+		ELSE
+			RETURN FALSE
+		END;
+		WrapPkcs8(last, priv^, total, der);
+		FOR i := 0 TO LEN(priv^) - 1 DO priv[i] := 0X END;
+		RETURN TRUE
+	END WriteDerMlDsaPrivateKey;
+
+	(* Пересчёт открытой части из SK.seed, SK.prf, PK.seed (KeyGen) и сверка с PK.seed || PK.root ключа. *)
+	PROCEDURE CheckSlhDsaKey* (set : AO.SIGNED32; IN sk : ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR n, i : AO.SIZE; a, b, c : ARRAY 32 OF SHORTCHAR; pk, dsk : POINTER TO ARRAY OF SHORTCHAR; ok : BOOLEAN;
+	BEGIN
+		IF (set < 0) OR (set > 11) OR (LEN(sk) < SLH.SkSize(set)) THEN RETURN FALSE END;
+		n := SLH.PkSize(set) DIV 2;
+		FOR i := 0 TO n - 1 DO a[i] := sk[i]; b[i] := sk[n + i]; c[i] := sk[2 * n + i] END;
+		NEW(pk, SLH.PkSize(set)); NEW(dsk, SLH.SkSize(set));
+		ok := SLH.KeyGenDet(set, a, b, c, pk^, dsk^);
+		FOR i := 0 TO 31 DO a[i] := 0X; b[i] := 0X; c[i] := 0X END;
+		ok := ok & U.EqualBytesCT(dsk^, sk, 0, 0, 4 * n);
+		FOR i := 0 TO LEN(dsk^) - 1 DO dsk[i] := 0X END;
+		RETURN ok
+	END CheckSlhDsaKey;
+
+	(* Закрытый ключ SLH-DSA из PKCS#8 (RFC 9909, раздел 7): privateKey — сам ключ SK.seed || SK.prf || PK.seed ||
+	   PK.root, 4n байт, без вложенного OCTET STRING. Открытая часть пересчитывается из SK.seed, SK.prf, PK.seed
+	   (CheckSlhDsaKey, один KeyGen: доли секунды) и обязана совпасть, иначе отказ: ключ с чужим корнем дал бы подписи,
+	   которых никто не примет. *)
+	PROCEDURE ReadDerSlhDsaPrivateKey* (IN der : ARRAY OF SHORTCHAR; derLen : AO.SIZE; VAR set : AO.SIGNED32;
+			VAR sk : SlhDsaKey; VAR res : AO.SIGNED32): BOOLEAN;
+		VAR r : Streams.StringReader; root, alg, priv : ASN1.Triplet; len0 : AO.SIZE; n, i : AO.SIZE;
+			dsk : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		res := ErrMalformed; sk := NIL; set := 0;
+		IF (derLen <= 0) OR (derLen > LEN(der)) THEN RETURN FALSE END;
+		NEW(r); r.InitStringReader(derLen); r.SetRaw(der, 0, derLen);
+		root := ASN1.Decode(r, 0, len0);
+		IF (root = NIL) OR ~root.ok OR (root.child = NIL) OR (root.child.next = NIL) THEN RETURN FALSE END;
+		alg := root.child.next;
+		IF (alg.child = NIL) THEN RETURN FALSE END;
+		set := SlhDsaSetOfOid(alg.child);
+		IF set < 0 THEN set := 0; res := ErrUnsupported; RETURN FALSE END;
+		priv := alg.next;
+		IF (priv = NIL) OR (priv.tag # ASN1.String) OR (priv.svalue = NIL) THEN set := 0; RETURN FALSE END;
+		n := SLH.PkSize(set) DIV 2;
+		IF LEN(priv.svalue^) # 4 * n THEN set := 0; RETURN FALSE END;
+		NEW(dsk, 4 * n);
+		FOR i := 0 TO 4 * n - 1 DO dsk[i] := priv.svalue^[i] END;
+		IF ~CheckSlhDsaKey(set, dsk^) THEN
+			FOR i := 0 TO 4 * n - 1 DO dsk[i] := 0X END;
+			set := 0; RETURN FALSE
+		END;
+		sk := dsk; res := Ok;
+		RETURN TRUE
+	END ReadDerSlhDsaPrivateKey;
+
+	PROCEDURE ReadPemSlhDsaPrivateKey* (IN pem : ARRAY OF SHORTCHAR; VAR set : AO.SIGNED32; VAR sk : SlhDsaKey;
+			VAR res : AO.SIGNED32): BOOLEAN;
+		VAR start, stop, derLen : AO.SIZE; der : ARRAY MaxPem OF SHORTCHAR;
+	BEGIN
+		res := ErrMalformed; sk := NIL; set := 0;
+		IF ~FindPem(pem, 0, "-----BEGIN PRIVATE KEY-----", start, stop) THEN res := ErrUnsupported; RETURN FALSE END;
+		IF ~PemToDer(pem, start, stop, der, derLen) THEN RETURN FALSE END;
+		RETURN ReadDerSlhDsaPrivateKey(der, derLen, set, sk, res)
+	END ReadPemSlhDsaPrivateKey;
+
+	(* Запись закрытого ключа SLH-DSA (4n байт, см. выше) в PKCS#8. *)
+	PROCEDURE WriteDerSlhDsaPrivateKey* (set : AO.SIGNED32; IN sk : ARRAY OF SHORTCHAR;
+			VAR der : POINTER TO ARRAY OF SHORTCHAR): BOOLEAN;
+	BEGIN
+		der := NIL;
+		IF (set < 0) OR (set > 11) OR (LEN(sk) < SLH.SkSize(set)) THEN RETURN FALSE END;
+		WrapPkcs8(SlhDsaOidByte(set), sk, SLH.SkSize(set), der);
+		RETURN TRUE
+	END WriteDerSlhDsaPrivateKey;
+
+	PROCEDURE PutStr (IN str : ARRAY OF SHORTCHAR; VAR dst : ARRAY OF SHORTCHAR; VAR o : AO.SIZE);
+		VAR i : AO.SIZE;
+	BEGIN
+		i := 0;
+		WHILE (i < LEN(str)) & (str[i] # 0X) DO dst[o] := str[i]; INC(o); INC(i) END
+	END PutStr;
+
+	(* DER в PEM с заголовком header («PRIVATE KEY», «ENCRYPTED PRIVATE KEY», «CERTIFICATE»), строки по 64 знака. *)
+	PROCEDURE DerToPem* (IN der : ARRAY OF SHORTCHAR; derLen : AO.SIZE; IN header : ARRAY OF SHORTCHAR;
+			VAR pem : POINTER TO ARRAY OF SHORTCHAR);
+		VAR b64 : POINTER TO ARRAY OF SHORTCHAR; n, o, i, k, hl : AO.SIZE;
+	BEGIN
+		NEW(b64, 4 * ((derLen + 2) DIV 3) + 8);
+		Base64.Encode(der, derLen, b64^);
+		n := 0; WHILE (n < LEN(b64^)) & (b64[n] # 0X) DO INC(n) END;
+		hl := 0; WHILE header[hl] # 0X DO INC(hl) END;
+		NEW(pem, 2 * (hl + 17) + n + n DIV 64 + 4);
+		o := 0;
+		PutStr("-----BEGIN ", pem^, o); PutStr(header, pem^, o); PutStr("-----", pem^, o); pem[o] := 0AX; INC(o);
+		i := 0;
+		WHILE i < n DO
+			k := 0;
+			WHILE (k < 64) & (i < n) DO pem[o] := b64[i]; INC(o); INC(i); INC(k) END;
+			pem[o] := 0AX; INC(o)
+		END;
+		PutStr("-----END ", pem^, o); PutStr(header, pem^, o); PutStr("-----", pem^, o); pem[o] := 0AX; INC(o);
+		pem[o] := 0X
+	END DerToPem;
+
+	(* Блок PEM с заголовком header («PRIVATE KEY», «ENCRYPTED PRIVATE KEY») — в DER; FALSE, если блока нет или он неверен. *)
+	PROCEDURE PemBlockToDer* (IN pem, header : ARRAY OF SHORTCHAR; VAR der : ARRAY OF SHORTCHAR;
+			VAR derLen : AO.SIZE): BOOLEAN;
+		VAR start, stop, k : AO.SIZE; h : ARRAY 80 OF SHORTCHAR;
+	BEGIN
+		k := 0;
+		PutStr("-----BEGIN ", h, k); PutStr(header, h, k); PutStr("-----", h, k); h[k] := 0X;
+		IF ~FindPem(pem, 0, h, start, stop) THEN RETURN FALSE END;
+		RETURN PemToDer(pem, start, stop, der, derLen)
+	END PemBlockToDer;
 
 	PROCEDURE Check (b : BOOLEAN);
 	BEGIN
