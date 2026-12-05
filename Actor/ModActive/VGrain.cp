@@ -449,7 +449,7 @@ MODULE ActorVGrain;
 	END CntL;
 
 	PROCEDURE BufTake (i: INTEGER): INTEGER;
-	(* BufLock с готовым номером буфера нити i = BI() (ADR 0106). *)
+	(* BufLock с готовым номером буфера нити i = BI() (ADR 0107). *)
 	BEGIN
 		IF i = 0 THEN ext.Lock END;
 		IF (bufs[i] = NIL) OR (LEN(bufs[i]) < bufNeed) THEN NEW(bufs[i], bufNeed) END;
@@ -981,7 +981,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE ShardOf (key: LONGINT): INTEGER;
 	(* Шард ключа — старшие биты произведения слов ключа на нечётные константы (умножение INTEGER по модулю 2^32), без
-	   деления LONGINT: шард считается на каждый Tell, подъём и выгрузку по нескольку раз (ADR 0106). Раскладка по шардам
+	   деления LONGINT: шард считается на каждый Tell, подъём и выгрузку по нескольку раз (ADR 0107). Раскладка по шардам
 	   живёт только в памяти процесса. *)
 		VAR lo, hi, x: INTEGER;
 	BEGIN
@@ -1043,7 +1043,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE TPublishH (k: Kind; key: LONGINT; h, i, gen: INTEGER);
 	(* Запись ключа получает ячейку (после TReserve): поиск места и запись — под одним спин-замком шарда, читатель видит
-	   запись целиком (ADR 0106). *)
+	   запись целиком (ADR 0107). *)
 		VAR e: TE; sh, q: INTEGER; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
@@ -1380,7 +1380,7 @@ MODULE ActorVGrain;
 	END Save;
 
 	PROCEDURE SaveB (bi: INTEGER; k: Kind; key: LONGINT; IN r: ActorV.Ref; own, stop: BOOLEAN; p: INTEGER): BOOLEAN;
-	(* Save с готовым номером буфера нити bi = BI() (ADR 0106). *)
+	(* Save с готовым номером буфера нити bi = BI() (ADR 0107). *)
 		VAR res0: BOOLEAN;
 	BEGIN
 		bi := BufTake(bi); res0 := SaveX(bi, k, key, r, own, stop, p); BufUnlock(bi);
@@ -1497,7 +1497,7 @@ MODULE ActorVGrain;
 		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		g := Journaled(k);
 		IF ~(m IS ActorV.Started) & ~(m IS ActorV.Stopping) & ~g THEN
-			IF sd.last # k.clock THEN sd.last := k.clock END;	(* строка боковой записи остаётся общей для чтения (ADR 0106) *)
+			IF sd.last # k.clock THEN sd.last := k.clock END;	(* строка боковой записи остаётся общей для чтения (ADR 0107) *)
 			id.kind := k.id; id.pad := 0; id.key := sd.key;
 			Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
 			IF (fPass IN BITS(sd.flags)) & (sd.gen = self.gen) THEN AfterLetterSh(k, self, sd, m) END;
@@ -1525,7 +1525,7 @@ MODULE ActorVGrain;
 		IF tail & (sd.gen = self.gen) & ActorV.Alive(self) THEN ReplayTail(k, self, sd) END;	(* после Started, как при подъёме *)
 		IF m IS ActorV.Stopping THEN
 			(* Выгрузка (Retire) обнулила sd.gen до отпускания ячейки: забывать нечего, и замок шарда не берётся — его строка
-			   не уходит к рабочей нити на каждую выгрузку (ADR 0106). sd.gen = self.gen (остановка не выгрузкой) — как прежде. *)
+			   не уходит к рабочей нити на каждую выгрузку (ADR 0107). sd.gen = self.gen (остановка не выгрузкой) — как прежде. *)
 			IF sd.gen = self.gen THEN
 				sl[ShardOf(sd.key)].Lock; Forget(k, self, sd); sl[ShardOf(sd.key)].Unlock
 			END
@@ -1680,7 +1680,7 @@ MODULE ActorVGrain;
 	PROCEDURE Activate (k: Kind; key: LONGINT; h: INTEGER; keep: BOOLEAN; OUT r: ActorV.Ref): BOOLEAN;
 	(* h = Hash(key, 0). Под замком шарда ключа (а журнальный вид — и общим). Новая ячейка занята (SpawnClaimed) до конца подготовки:
 		Started её нити не видят, пока состояние, боковая запись и запись таблицы не готовы. keep — ячейка остаётся занятой
-		после TRUE: вызывающий кладёт письмо и сам зовёт ActorV.Unclaim (ADR 0106). *)
+		после TRUE: вызывающий кладёт письмо и сам зовёт ActorV.Unclaim (ADR 0107). *)
 		VAR none: ActorV.Ref; sd: Side; len, bi: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
 	BEGIN
 		(* Снимок читается до ячейки (чужой ячейку отдаёт сразу) один раз: буфер нити держится до заполнения состояния
@@ -1748,7 +1748,7 @@ MODULE ActorVGrain;
 	BEGIN
 		sh := ShardOf(key); sl[sh].Lock;
 		(* Поднятая ячейка занята до письма: Started и письмо встают в очередь нити одним Schedule (Unclaim), и нить не
-		   разбирает Started, пока главная нить кладёт письмо в тот же ящик (ADR 0106). *)
+		   разбирает Started, пока главная нить кладёт письмо в тот же ящик (ADR 0107). *)
 		res0 := LocateK(k, key, h, TRUE, r, claimed);
 		IF res0 THEN
 			res0 := ActorV.Tell(r, m);
@@ -1919,7 +1919,7 @@ MODULE ActorVGrain;
 	(* --- выгрузка ---------------------------------------------------------------------- *)
 
 	PROCEDURE PassivateAtB (bi: INTEGER; k: Kind; p: INTEGER; own: BOOLEAN): BOOLEAN;
-	(* own — выгружается актор, чей обработчик идёт (отложенное Passivate(self)); bi = BI() (ADR 0106). *)
+	(* own — выгружается актор, чей обработчик идёт (отложенное Passivate(self)); bi = BI() (ADR 0107). *)
 		VAR e: TE; r: ActorV.Ref; key: LONGINT;
 	BEGIN
 		e := TAt(k, p); RefOf(k, e.i, e.gen, r); key := e.key;
@@ -1934,7 +1934,7 @@ MODULE ActorVGrain;
 
 	PROCEDURE PassivateXB (bi: INTEGER; IN id: Id; h: INTEGER): BOOLEAN;
 	(* PassivateX с готовыми номером буфера нити bi = BI() и хешем h = Hash(id.key, 0): признак «занят» — в saveBusyT[bi]
-	   (ADR 0106). *)
+	   (ADR 0107). *)
 		VAR k: Kind; p, i: INTEGER; sd: Side;
 	BEGIN
 		saveBusyT[bi] := FALSE; k := KindOf(id);

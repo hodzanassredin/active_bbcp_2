@@ -17,3 +17,5 @@ may change (ADR 0092).
 `WebElm` (ADR 0099): Elm-style session on an `ActorV` actor per browser session: `Model` record + `Start`/`Update`/`View`, view as HTML into a module buffer, WebSocket or SSE + POST, conflation by default and explicit credit, `Debounce`/`Throttle` on an actor timer, zero allocations per event. Example `ObxWebElm`; tests `Web_devElm`, `Obx_devWebElm`.
 
 `WebForm` (ADR 0101): forms on WebElm: a pointer-free `Form` description (fields, rules, same-as dependencies by index, conditional groups) apart from the view; `State` in the session model; `Handle` takes WebElm events, `Render` draws into the WebReply buffer, `WriteJson` writes the submitted values; errors per field, external actor errors, zero allocations per event. Example `ObxWebForm`; tests `Web_devForm`, `Obx_devWebForm`.
+
+`WebH2` / `WebHpack` (ADR 0106): HTTP/2 over ALPN `h2` (`CryptoTLS.Context.SetAlpn("h2,http/1.1")`, `WebH2.Install(srv)` before `Listen`): frames, streams, flow control, HPACK; streams run through the same `Handler`s via a virtual connection. No push, no h2c, no WebSocket over h2. Tests `Web_devHpack`, `Web_devH2`, `Web_devH2Tls`, `tools/test-web-h2.sh`.

@@ -204,6 +204,8 @@ Comm_devFixesLin|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# Web: HPACK (RFC 7541): целые, примеры приложения C (запросы, ответы, Huffman, вытеснение), отказы, кодировщик.
+Web_devHpack||180|WebHpack||active
 # Web: разбор HTTP/1.1 (заголовок при любом разрезе, пределы, подмена запроса, chunked, дата).
 Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
@@ -214,6 +216,10 @@ Web_devReply|proc|300|WebHttp Os LinOs WebServer WebReply||active
 Web_devChain|proc|300|WebHttp Os LinOs WebServer WebReply WebChain||active
 # Пример ObxWebApp: приложение на WebChain/WebReply (группа с журналом и проверкой заголовка, JSON, HTML, редирект по обратной печати).
 Obx_devWebApp|proc|300|WebHttp Os LinOs WebServer WebReply WebChain ObxWebApp||active
+# HTTP/2 (ADR 0106): кадры, потоки, окна, заголовки, ошибки, возврат к HTTP/1.1 — по сырому TCP; клиент кадров Web_devH2Client.
+Web_devH2|proc|300|WebHttp Os LinOs WebServer WebHpack WebH2 Web_devH2Client||active
+# HTTP/2 по TLS: ALPN h2 между CryptoTLS клиента и сервера, запрос кадрами; клиент без h2 — HTTP/1.1.
+Web_devH2Tls|proc|300|WebHttp Os LinOs WebServer WebTls WebHpack WebH2 Web_devH2Client CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStreams CryptoAosCommStreams CryptoAosTCP CryptoAosStrings CryptoAosIP CryptoAosFileStreams CryptoAosBIT CryptoAosClock CryptoAosDates CryptoCnsa CryptoCiphers CryptoHashes CryptoHMAC CryptoAosRandom CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoSHA256 CryptoFortuna CryptoFortunaRng CryptoMD5 CryptoSHA1 CryptoBase64 CryptoModExp CryptoRSA CryptoPKCS1 CryptoASN1 CryptoEC CryptoECDSA CryptoFieldElement CryptoSha512Sse CryptoSHA512 CryptoEd25519 CryptoPSS CryptoKeccakF1600 CryptoKeccakSponge CryptoMLDSA CryptoX509 CryptoAosPipes CryptoX25519 CryptoAES CryptoAesNi CryptoGcm CryptoChaCha20 CryptoHKDF CryptoMLKEM CryptoTLS CryptoTLSPush||active
 Web_devClient|proc|300|WebHttp Os LinOs WebServer WebClient||active
 Web_devWs||180|WebWs CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 Web_devJson||180|WebJson JsonWrite||active
