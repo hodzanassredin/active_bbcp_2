@@ -126,3 +126,4 @@
 | [0105](0105-vpersist-vsim.md) | Персистентный актор `ActorVPersist` (события, снимки, восстановление, свежесть, журнал с ответом позже) и шаговый исполнитель `ActorVSim` на ядре ActorV вместо удалённых `ActorPersist`/`ActorSim` | принято |
 | [0106](0106-web-http2-alpn.md) | HTTP/2 в веб-сервере: переход по ALPN h2, кадры, HPACK (`WebHpack`), потоки и управление потоком (`WebH2`), запрос потока обслуживается виртуальным соединением теми же обработчиками; без push, WebTransport, deflate | принято |
 | [0107](0107-vgrain-cycle-main-thread-shared-lines.md) | Выгрузка и подъём зерна с главной нити: шард без деления, письмо в занятую ячейку до `Unclaim`, `Stopping` без замка шарда | принято |
+| [0108](0108-webform-window-conditions-diff.md) | WebForm: окно BlackBox из описания формы (`ObxWebFormWin`), условия видимости И/ИЛИ и `Less`, формы до 128 полей, Diff видов в `WebElm` (`SetDiff`) | принято |

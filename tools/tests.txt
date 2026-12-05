@@ -237,6 +237,8 @@ Obx_devWebElm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer Act
 Web_devForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Пример ObxWebForm: форма регистрации на WebElm по WebSocket.
 Obx_devWebForm|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
+# Окно BlackBox из описания формы (ADR 0108): элементы управления по WebForm.Form, ввод, ошибки, условная группа, отправка.
+Obx_devWebFormWin|proc|300|WebHttp Os LinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm ObxWebFormWin CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.
