@@ -5904,7 +5904,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR(scheme MOD 256));
 		data[ofs + 2] := (*WARN CONV CAST*)SHORT(CHR(sigLen DIV 256));
 		data[ofs + 3] := (*WARN CONV CAST*)SHORT(CHR(sigLen MOD 256));
-		SELF.hs.negotiatedSigScheme := scheme;
+		(* согласованной остаётся схема сервера: клиентская подпись её не меняет *)
+		IF ~SELF.client THEN SELF.hs.negotiatedSigScheme := scheme END;
 		SELF.SendHandshake(data, CertificateVerify, ofs - 4, 4 + sigLen);
 		RETURN TRUE
 	END SendCertificateVerify13;
