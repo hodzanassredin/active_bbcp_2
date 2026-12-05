@@ -74,7 +74,7 @@ CNSA 2.0), 0103 и 0104 (смена сертификата, срок, CRL в `Ac
     Паролей у ключей узла нет (файлы `tools/vtls-certs.sh` без шифрования).
 12. `tools/vtls-certs.sh --slhdsa КАТАЛОГ УЗЕЛ...`: тот же состав файлов, ключи SLH-DSA-SHA2-128s, подпись без хеша
     (`default_md = default`). Нужен openssl 3.5 и новее; без него скрипт отказывается с кодом 2. Несовместим с
-    `--cnsa`. **В среде разработки (openssl 3.0.13) ветка не прогонялась**; тот же путь по сертификатам, собранным
+    `--cnsa`. Ветка прогнана с openssl 3.5.10 (`OPENSSL=…/openssl35`: корень и лист выданы и проверены `Crypto_devO35.TestVtlsChain`); тот же путь по сертификатам, собранным
     кодом, проверяет `Actor_devVTls.TestProcSlhDsa`.
 
 ### Закрытые ключи PKCS#8 под паролем (`CryptoPKCS8`, новый модуль)
@@ -106,9 +106,17 @@ CNSA 2.0), 0103 и 0104 (смена сертификата, срок, CRL в `Ac
 - `Crypto_devTlsSlh` (5, ядро active): рукопожатие с SLH-DSA, клиентский сертификат SLH-DSA, режим CNSA отвергает,
   ключ не от сертификата, ключи под паролем (SLH-DSA и ML-DSA-65). `Crypto_devTlsMlDsa.TestMutual` — клиент ML-DSA.
 - `Actor_devVTls.TestProcSlhDsa`: два узла с ключами SLH-DSA под корнем на ключе RFC, взаимная проверка по проводу.
-- **Против openssl:** openssl с ML-DSA и SLH-DSA (3.5+) в среде нет, поэтому сверка ML-DSA и SLH-DSA с openssl не
-  сделана; слой PBES2 сверен с openssl 3.0.13 на ключе EC, ключи ML-DSA — с независимой реализацией на Python, ключ и
-  сертификат SLH-DSA — с примерами RFC 9909. `tools/test-crypto-mldsa-tls.sh` и скрипт `--slhdsa` ждут машины с openssl 3.5.
+- **Против openssl 3.5.10 (05.12.2026, сборка владельца `~/.local/openssl-3.5`):** `Crypto_devO35` (данные из `Crypto_dev/Vectors/make-o35.py`):
+  самоподписанные сертификаты SLH-DSA-SHA2-128s и ML-DSA-65 от openssl разбираются и проверяются, порча отвергается; ключи
+  PKCS#8 под паролем (PBES2, AES-256-CBC, PBKDF2-HMAC-SHA-256 и SHA-384, пароль UTF-8) расшифровываются в тот же PKCS#8, что
+  openssl пишет без пароля, открытая часть ключа совпадает с сертификатом; корень и лист от `vtls-certs.sh --slhdsa`
+  (скрипт с `OPENSSL=openssl35` отработал целиком) проверяются нашим кодом. Обратное направление (процедура
+  `Crypto_devO35.Dump`, ручная проверка): `openssl verify` принял наш самоподписанный сертификат SLH-DSA; `openssl pkey -passin`
+  прочитал наши ключи SLH-DSA (CBC, SHA-256) и ML-DSA-65 (CBC, SHA-384) под паролем и ключ ML-DSA в форме seed+expanded.
+  `tools/test-crypto-mldsa-tls.sh` с этим openssl — 0 провалов (сервер и клиент mldsa44/65/87, три формы ключа, CNSA,
+  сертификат клиента). Рукопожатие TLS с SLH-DSA против openssl не проверено: в 3.5.10 `list -tls-signature-algorithms`
+  не называет схем slhdsa, они придут с коммитом 4a08aa13 (в 3.5 его нет). AES-256-GCM в PBES2 openssl-командой не пишется,
+  GCM сверен только с независимой реализацией на Python. Ключи EC под паролем и PBKDF2 сверены раньше (openssl 3.0.13, hashlib).
 
 ## Рассмотренные варианты
 
@@ -131,5 +139,5 @@ CNSA 2.0), 0103 и 0104 (смена сертификата, срок, CRL в `Ac
 - В режиме CNSA SLH-DSA отвергается везде (ADR 0102) — предупреждения `CryptoCnsa` не менялись.
 - Не сделано: SLH-DSA `f` и 256s в `CertificateVerify` (нужна фрагментация), HashSLH-DSA в сертификатах (в RFC 9909
   есть OID `id-hash-slh-dsa-*`, в профиль сертификатов TLS они не входят), пароль ключа узла в `ActorVTls`, шифрование
-  закрытых ключей RSA и ECDSA (`ReadPem…PrivateKey` читает только открытые), PBES1 и AES-128/192, сверка ML-DSA и
-  SLH-DSA с openssl 3.5.
+  закрытых ключей RSA и ECDSA (`ReadPem…PrivateKey` читает только открытые), PBES1 и AES-128/192, рукопожатие TLS с SLH-DSA против openssl (в 3.5.10
+  схем нет).

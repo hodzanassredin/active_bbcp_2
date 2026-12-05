@@ -910,8 +910,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Ключ SLH-DSA при чтении сверяется с выведенным KeyGen (доли секунды); сервер TLS сверяет `PK.seed || PK.root` ключа с сертификатом.
 - Попутно исправлен дефект: клиентский сертификат ML-DSA не отправлялся (`SendClientFlight13` знал только RSA и EC).
 - `ActorVTls` читает ключ узла SLH-DSA; `tools/vtls-certs.sh --slhdsa` (нужен openssl 3.5; здесь 3.0.13 — ветка скрипта не прогонялась).
-- Сверка с openssl: PBES2-слой — на ключе EC (openssl 3.0.13), ключи ML-DSA — независимая реализация на Python, SLH-DSA — примеры RFC 9909.
-  ML-DSA/SLH-DSA против openssl 3.5 не сверены (нет в среде). Долг: прогнать `test-crypto-mldsa-tls.sh` и `vtls-certs.sh --slhdsa` на машине с openssl 3.5.
+- Сверка с openssl 3.5.10 снята 05.12.2026 (ADR 0109): сертификаты и ключи под паролем ML-DSA-65 и SLH-DSA-128s в обе стороны (`Crypto_devO35`, `Crypto_devO35.Dump`), `vtls-certs.sh --slhdsa`, `test-crypto-mldsa-tls.sh` — 0 провалов. Рукопожатие TLS с SLH-DSA против openssl не проверено: схем slhdsa в 3.5.10 нет. Побочно: клиент больше не затирает согласованную схему своей подписью CertificateVerify (`NegotiatedScheme` — схема сервера).
 
 ## Статус плана на 05.12.2026
 Сделано и влито в main-obx (04–05.12): XMSS/XMSS^MT и LMS/HSS (ADR 0102); TLS — срок сертификата, CRL, отзыв в Raft

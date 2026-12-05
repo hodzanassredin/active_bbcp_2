@@ -23,8 +23,9 @@
 # Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA; с --slhdsa — SLH-DSA-SHA2-128s
 # (FIPS 205, RFC 9909; подпись чистая, без хеша: рукопожатие ActorVTls с ней подписывает схема slhdsa_sha2_128s, ADR 0109).
 # Режимы --cnsa и --slhdsa несовместимы: SLH-DSA в список CNSA 2.0 не входит (ADR 0102).
-# --slhdsa требует openssl 3.5 и новее (SLH-DSA); без него скрипт отказывается. Ветка --slhdsa в среде разработки не
-# прогонялась: там openssl 3.0.13, а Actor_devVTls.TestProcSlhDsa проверяет тот же путь на сертификатах, собранных кодом.
+# --slhdsa требует openssl 3.5 и новее (SLH-DSA); без него скрипт отказывается. Ветка --slhdsa прогнана с openssl 3.5.10
+# (05.12.2026, OPENSSL=путь): корень и лист проверены Crypto_devO35.TestVtlsChain; Actor_devVTls.TestProcSlhDsa проверяет
+# тот же путь на сертификатах, собранных кодом.
 # openssl нужен только для выдачи, не для работы.
 set -eu
 CURVE=prime256v1; MD=sha256; MDOPT=-sha256; MDCNF=sha256; ALG=ec
