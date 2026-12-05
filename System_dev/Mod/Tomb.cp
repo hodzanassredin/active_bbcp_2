@@ -3,7 +3,7 @@ MODULE System_devTomb;
 	его типы не ссылается ни один блок кучи, и запись уходит из Kernel.modList; живой объект выгруженного типа держит
 	надгробие. *)
 
-	IMPORT Kernel, H := System_devTombHold, UnitAssert;
+	IMPORT Kernel, Meta, H := System_devTombHold, UnitAssert;
 
 	CONST code = "System_devTombCode";
 
@@ -57,5 +57,24 @@ MODULE System_devTomb;
 		H.keep := NIL; Kernel.Collect;
 		UnitAssert.True(Tombs() = 0, "без объекта надгробие освобождено")
 	END TestProcLiveObjectKeepsTomb;
+
+	PROCEDURE TestProcMetaItemAfterRelease*;
+	(** Meta.Item держит Module и описатель типа вне кучи (ADR 0112): после выгрузки и освобождения надгробия Valid
+		отвечает FALSE и не читает освобождённый блок; Kernel.ModLive/TypeLive — по записи блока. *)
+		VAR mi, vi, ti: Meta.Item; m: Kernel.Module; t: Kernel.Type;
+	BEGIN
+		H.make := FALSE; H.keep := NIL;
+		Meta.Lookup(code, mi); UnitAssert.True(mi.Valid(), "модуль найден");
+		mi.Lookup("v", vi); mi.Lookup("R", ti);
+		UnitAssert.True(vi.Valid() & ti.Valid(), "элементы живы");
+		m := Kernel.ThisMod(code); t := Kernel.ThisType(m, "R");
+		UnitAssert.True(Kernel.ModLive(m) & Kernel.TypeLive(t), "живы по ядру");
+		ASSERT(m.refcnt = 0, 100); Kernel.UnloadMod(m); ASSERT(m.refcnt < 0, 101);
+		UnitAssert.True(~Kernel.ModLive(m) & ~Kernel.TypeLive(t), "выгружен — не жив до сборки");
+		Kernel.Collect;
+		UnitAssert.True(Tombs() = 0, "надгробие освобождено");
+		UnitAssert.True(~Kernel.ModLive(m) & ~Kernel.TypeLive(t), "после освобождения — не жив");
+		UnitAssert.True(~mi.Valid() & ~vi.Valid() & ~ti.Valid(), "элементы недействительны")
+	END TestProcMetaItemAfterRelease;
 
 END System_devTomb.

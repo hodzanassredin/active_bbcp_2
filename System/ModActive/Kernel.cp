@@ -413,7 +413,8 @@ MODULE Kernel;
 		used: LONGINT;	(* bytes allocated on system heap *)
 		(* Надгробия (ADR 0110): блок описателей (Module + описатели типов) выгруженного модуля держится, пока на его
 		   типы ссылается блок кучи; descs — адрес и размер блока описателей каждого загруженного модуля. *)
-		descs: ARRAY maxDescs OF RECORD adr, size: INTEGER END; nDescs, tombs: INTEGER;
+		descs: ARRAY maxDescs OF RECORD adr, size: INTEGER; dead: BOOLEAN END; nDescs, tombs: INTEGER;
+		(* dead: блок освобождён (ReleaseTombs), запись помнит его диапазон для ModLive/TypeLive (ADR 0112). *)
 		(* allocated <= used <= total. used = total when ~gradualCommit *)
 		finalizers: FList;
 		hotFinalizers: FList;
@@ -954,16 +955,20 @@ MODULE Kernel;
 	(* Блок описателей нового модуля — в таблицу надгробий; таблица полна — блок не освободится никогда (как раньше). *)
 		VAR i: INTEGER;
 	BEGIN
-		i := 0; WHILE (i < nDescs) & (descs[i].adr # 0) DO INC(i) END;
+		(* Сначала мёртвая запись, чей диапазон пересекает новый блок (старые адреса теперь указывают в новый модуль),
+		   затем пустая, затем любая мёртвая (ADR 0112). *)
+		i := 0; WHILE (i < nDescs) & ~(descs[i].dead & (descs[i].adr < adr + size) & (adr < descs[i].adr + descs[i].size)) DO INC(i) END;
+		IF i = nDescs THEN i := 0; WHILE (i < nDescs) & (descs[i].adr # 0) DO INC(i) END END;
+		IF i = maxDescs THEN i := 0; WHILE (i < nDescs) & ~descs[i].dead DO INC(i) END; IF i = nDescs THEN i := maxDescs END END;
 		IF i < maxDescs THEN
-			descs[i].adr := adr; descs[i].size := size; IF i = nDescs THEN INC(nDescs) END
+			descs[i].adr := adr; descs[i].size := size; descs[i].dead := FALSE; IF i = nDescs THEN INC(nDescs) END
 		END
 	END RecordDesc;
 
 	PROCEDURE FindDesc (mod: Module): INTEGER;
 		VAR i: INTEGER;
 	BEGIN
-		i := 0; WHILE (i < nDescs) & (descs[i].adr # S.VAL(S.ADDRESS, mod)) DO INC(i) END;
+		i := 0; WHILE (i < nDescs) & ((descs[i].adr # S.VAL(S.ADDRESS, mod)) OR descs[i].dead) DO INC(i) END;
 		IF i = nDescs THEN i := -1 END;
 		RETURN i
 	END FindDesc;
@@ -1826,6 +1831,31 @@ MODULE Kernel;
 			log.String("Noinit"); log.Ln
 		END
 	END InitModule;
+
+	PROCEDURE ModLive* (m: Module): BOOLEAN;
+	(** m — загруженный модуль (refcnt >= 0). m не разыменуется, пока не найден в modList: блок описателей
+		выгруженного модуля после сборки освобождается (ADR 0110), держатели Module вне кучи спрашивают здесь (ADR 0112). *)
+		VAR p: Module;
+	BEGIN
+		p := modList; WHILE (p # NIL) & (p # m) DO p := p.next END;
+		RETURN (p # NIL) & (p.refcnt >= 0)
+	END ModLive;
+
+	PROCEDURE TypeLive* (t: Type): BOOLEAN;
+	(** Модуль описателя t загружен. t в блоке описателей динамического модуля — по записи блока, без разыменования
+		освобождённого; вне блоков — модуль статический, его описатели не освобождаются (ADR 0112). *)
+		VAR i: INTEGER; a, d: S.ADDRESS; m: Module;
+	BEGIN
+		IF t = NIL THEN RETURN FALSE END;
+		a := S.VAL(S.ADDRESS, t);
+		i := 0; WHILE (i < nDescs) & ~((descs[i].adr # 0) & (descs[i].adr <= a) & (a < descs[i].adr + descs[i].size)) DO INC(i) END;
+		IF i < nDescs THEN
+			IF descs[i].dead THEN RETURN FALSE END;
+			d := descs[i].adr; m := S.VAL(Module, d)	(* adr — INTEGER: расширить до адреса, не переосмыслить *)
+		ELSE m := t.mod
+		END;
+		RETURN (m # NIL) & (m.refcnt >= 0)
+	END TypeLive;
 
 	PROCEDURE ThisLoadedMod* (IN name: ARRAY OF CHAR): Module;
 	(** loaded modules only *)
@@ -2886,7 +2916,7 @@ MODULE Kernel;
 				IF prev = NIL THEN modList := next ELSE prev.next := next END;
 				DEC(used, descs[i].size); DEC(tombs);
 				platform.DeallocateModMem(descs[i].adr, descs[i].size, TRUE);
-				descs[i].adr := 0; descs[i].size := 0
+				descs[i].dead := TRUE
 			ELSE prev := m
 			END;
 			m := next
