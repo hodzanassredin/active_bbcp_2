@@ -69,6 +69,11 @@ MODULE ActorV;
 		mailboxFull* = 6;	(** ящик адресата полон (capacity) *)
 		lateReply* = 7;	(** причина DeadLetter: ответ пришёл после тайм-аута запроса *)
 		remoteLost* = 8;	(** причина DeadLetter: письмо другому узлу не ушло (Undelivered из сети) *)
+		(** результаты Swap и RegisterKindByName (горячая замена, ADR 0110) *)
+		swapBusy* = 9;	(** обработчик ячейки вида не закончил письмо в срок: замены нет *)
+		swapModule* = 10;	(** модуль не загрузился, в нём нет типа с тем же именем, тип не расширяет State или имя модуля прежнее *)
+		swapInUse* = 11;	(** прежний модуль импортируют или его типы у живых ячеек другого вида *)
+		swapOldKept* = 12;	(** замена сделана, но прежний модуль не выгружен (Kernel.UnloadMod отказал) *)
 
 		(** стратегии надзора: что делать с ребёнком после трапа в Receive *)
 		resume* = 1;	(** письмо потеряно, состояние как было *)
@@ -114,6 +119,9 @@ MODULE ActorV;
 		(** порчи сверх MAX(SET) — элементы mutations2 (номер порчи n = 32 + элемент) *)
 		mut2MainDupBlock* = 0;	(** 32: запас главной нити: взятые из обменного массива номера остаются в нём — блок выдаётся дважды *)
 		mut2MainSpillLost* = 1;	(** 33: запас главной нити: излишек при переполнении не возвращается — блоки теряются (BlocksInUse растёт) *)
+		mut2SwapNoQuiet* = 2;	(** 34: Swap не занимает ячейки и не ждёт обработчиков (нет тихой точки) *)
+		mut2SwapByOffset* = 3;	(** 35: Swap переносит состояние байтами по смещению, а не полями по имени *)
+		mut2NoUnloadGuard* = 4;	(** 36: сторож выгрузки молчит — модуль с живыми ячейками вида выгружается *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -201,6 +209,14 @@ MODULE ActorV;
 
 		Visitor* = ABSTRACT RECORD END;
 
+		(** Прежнее значение поля, сменившего тип при горячей замене (State.Migrate, ADR 0110). *)
+		Old* = RECORD
+			form-: INTEGER;	(** вид прежнего поля, как в Meta: 1 BOOLEAN, 2 SHORTCHAR, 3 CHAR, 4 BYTE, 5 SHORTINT, 6 INTEGER,
+				7 SHORTREAL, 8 REAL, 9 SET, 10 LONGINT; 0 — запись или массив (значения нет) *)
+			int-: LONGINT;	(** формы 1–6, 9, 10: значение целым (BOOLEAN — 0 или 1, SET — биты) *)
+			real-: REAL	(** формы 7, 8 *)
+		END;
+
 		(** Крючок наблюдения (SetDebugHook): зовётся на горячем пути, из любой нити исполнителя, без выделений. *)
 		DebugHook* = PROCEDURE (ev: INTEGER; IN to, from: Ref; mtype, x: INTEGER);
 
@@ -220,6 +236,12 @@ MODULE ActorV;
 		END;
 
 		Addrs = POINTER TO ARRAY OF S.ADDRESS;
+		(* поле прежнего типа состояния, снятое до выгрузки его модуля (Swap) *)
+		OldField = POINTER TO RECORD
+			next: OldField;
+			name: Kernel.Name;
+			offs, size, fp, form: INTEGER	(* size — на этой платформе; fp — отпечаток раскладки поля (CalcStruct) *)
+		END;
 		Ints = POINTER TO ARRAY OF INTEGER;
 		Anys = POINTER TO ARRAY OF ANYPTR;
 		ObjTab = POINTER TO ARRAY OF Anys;
@@ -413,6 +435,10 @@ MODULE ActorV;
 	PROCEDURE (VAR s: State) Init* (IN self: Ref; obj: ANYPTR), NEW, EMPTY;
 	(** Вид с указателями: объект владельца, переданный в SpawnWith; зовётся
 		перед письмом Started (и после перезапуска). *)
+
+	PROCEDURE (VAR s: State) Migrate* (IN field: ARRAY OF CHAR; IN old: Old), NEW, EMPTY;
+	(** Горячая замена (Swap): поле field есть и в прежнем типе состояния, но другого типа; s.field обнулено,
+		old — прежнее значение. Остальные поля к этому времени перенесены. Из Migrate не звать ActorV. *)
 
 	PROCEDURE (IN m: Msg) Used* (): INTEGER, NEW, EXTENSIBLE;
 	(** Использованная длина записи в байтах: переменная часть — последнее
@@ -1127,10 +1153,9 @@ MODULE ActorV;
 		RETURN NIL
 	END Find;
 
-	PROCEDURE RegisterKindX (IN sample: State; OUT k: Kind; OUT res: INTEGER);
-		VAR t: Kernel.Type; nk: POINTER TO ARRAY OF Kind; i: INTEGER;
+	PROCEDURE RegisterKindT (t: Kernel.Type; OUT k: Kind; OUT res: INTEGER);
+		VAR nk: POINTER TO ARRAY OF Kind; i: INTEGER;
 	BEGIN
-		t := Kernel.TypeOf(sample);
 		NEW(k); k.typ := t; k.size := t.size;
 		k.heap := (t.ptroffs[0] >= 0) OR (t.ptroffs[1] >= 0);
 		k.sstride := (t.size + 7) DIV 8 * 8;
@@ -1143,7 +1168,7 @@ MODULE ActorV;
 		END;
 		k.id := nKinds; kinds[nKinds] := k; INC(nKinds);
 		res := ok
-	END RegisterKindX;
+	END RegisterKindT;
 
 	PROCEDURE RegisterKind* (IN sample: State; OUT k: Kind; OUT res: INTEGER);
 	(** Новый вид акторов с состоянием типа sample. Тип без указателей —
@@ -1151,8 +1176,32 @@ MODULE ActorV;
 		Пост: res = ok, k — пустой вид; стратегия надзора за детьми —
 		restart, предел отказов 3, без задержки; Stop ждёт детей до 5 с. *)
 	BEGIN
-		SlowLock; RegisterKindX(sample, k, res); SlowUnlock
+		SlowLock; RegisterKindT(Kernel.TypeOf(sample), k, res); SlowUnlock
 	END RegisterKind;
+
+	PROCEDURE StateType (IN mod, typ: ARRAY OF CHAR; base: Kernel.Type): Kernel.Type;
+	(* Пост: тип typ модуля mod (модуль грузится), расширяющий base (описатель State); NIL — нет такого. *)
+		VAR m: Kernel.Module; t: Kernel.Type;
+	BEGIN
+		m := Kernel.ThisMod(mod); t := NIL;
+		IF m # NIL THEN t := Kernel.ThisType(m, typ) END;
+		IF (t # NIL) & ((t.id MOD 4 # 1) OR (t.id DIV 16 MOD 16 < 1) OR (t.base[0] # base)) THEN t := NIL END;
+		RETURN t
+	END StateType;
+
+	PROCEDURE ^ ThisStateBase (): Kernel.Type;
+
+	PROCEDURE RegisterKindByName* (IN mod, typ: ARRAY OF CHAR; OUT k: Kind; OUT res: INTEGER);
+	(** Вид с состоянием типа mod.typ без импорта модуля mod (модуль поведения, который заменяет Swap, ADR 0110): модуль
+		грузится по имени. Пост: res = ok — как RegisterKind; swapModule — модуль не загрузился или в нём нет типа typ,
+		расширяющего State; k = NIL. *)
+		VAR t: Kernel.Type;
+	BEGIN
+		k := NIL;
+		t := StateType(mod, typ, ThisStateBase());
+		IF t = NIL THEN res := swapModule; RETURN END;
+		SlowLock; RegisterKindT(t, k, res); SlowUnlock
+	END RegisterKindByName;
 
 	PROCEDURE SetStrategy* (k: Kind; strategy, maxFailures: INTEGER);
 	(** Надзор за детьми акторов вида k: стратегия и предел отказов ребёнка,
@@ -2391,17 +2440,17 @@ MODULE ActorV;
 		IF thCount = 0 THEN nextDl := -1 ELSE nextDl := TEAt(0).dl END
 	END PubDl;
 
-	PROCEDURE Swap (p, q: INTEGER);
+	PROCEDURE SwapTE (p, q: INTEGER);
 		VAR a, b: TEntry;
 	BEGIN
 		S.MOVE(S.VAL(S.ADDRESS, TEAt(p)), S.ADR(a), SIZE(TEntry)); S.MOVE(S.VAL(S.ADDRESS, TEAt(q)), S.ADR(b), SIZE(TEntry));
 		S.MOVE(S.ADR(b), S.VAL(S.ADDRESS, TEAt(p)), SIZE(TEntry)); S.MOVE(S.ADR(a), S.VAL(S.ADDRESS, TEAt(q)), SIZE(TEntry));
 		TSAt(b.slot).pos := p; TSAt(a.slot).pos := q
-	END Swap;
+	END SwapTE;
 
 	PROCEDURE Up (p: INTEGER);
 	BEGIN
-		WHILE (p > 0) & (TEAt((p - 1) DIV 2).dl > TEAt(p).dl) DO Swap(p, (p - 1) DIV 2); p := (p - 1) DIV 2 END
+		WHILE (p > 0) & (TEAt((p - 1) DIV 2).dl > TEAt(p).dl) DO SwapTE(p, (p - 1) DIV 2); p := (p - 1) DIV 2 END
 	END Up;
 
 	PROCEDURE Down (p: INTEGER);
@@ -2412,7 +2461,7 @@ MODULE ActorV;
 			IF (l < thCount) & (TEAt(l).dl < TEAt(m).dl) THEN m := l END;
 			IF (l + 1 < thCount) & (TEAt(l + 1).dl < TEAt(m).dl) THEN m := l + 1 END;
 			IF m = p THEN EXIT END;
-			Swap(p, m); p := m
+			SwapTE(p, m); p := m
 		END
 	END Down;
 
@@ -2461,7 +2510,7 @@ MODULE ActorV;
 		VAR p, q: INTEGER;
 	BEGIN
 		p := TSAt(s).pos; q := thCount - 1;
-		IF p # q THEN Swap(p, q) END;
+		IF p # q THEN SwapTE(p, q) END;
 		DEC(thCount);
 		IF p < thCount THEN Down(p); Up(p) END;
 		TSAt(s).what := sFree; TSAt(s).pos := tsFree; tsFree := s;
@@ -3785,6 +3834,197 @@ MODULE ActorV;
 		RETURN stopped
 	END Unclaim;
 
+	(* --- горячая замена кода вида (ADR 0110) ------------------------------------------------- *)
+
+	PROCEDURE Schema (t: Kernel.Type): OldField;
+	(* Пост: поля записи t по всем уровням расширения (имя, смещение, размер, отпечаток раскладки, форма). *)
+		VAR lev, j, i, a: INTEGER; b, st: Kernel.Type; obj: Kernel.Object; f, l: OldField; okk: BOOLEAN;
+	BEGIN
+		l := NIL; lev := t.id DIV 16 MOD 16;
+		FOR j := 0 TO lev DO
+			b := t.base[j];
+			FOR i := 0 TO b.fields.num - 1 DO
+				obj := S.VAL(Kernel.Object, S.ADR(b.fields.obj[i])); st := obj.struct;
+				NEW(f); Kernel.GetObjName(b.mod, obj, f.name); f.offs := obj.offs;
+				okk := TRUE; CalcStruct(st, 8, a, f.fp, okk); f.size := StructSize(st);
+				IF S.VAL(S.ADDRESS, st) DIV 256 = 0 THEN f.form := Lo(S.VAL(S.ADDRESS, st) MOD 256) ELSE f.form := 0 END;
+				f.next := l; l := f
+			END
+		END;
+		RETURN l
+	END Schema;
+
+	PROCEDURE ReadOld (f: OldField; a: S.ADDRESS; OUT o: Old);
+		VAR b: BYTE; sc: SHORTCHAR; ch: CHAR; si: SHORTINT; i: INTEGER; sr: SHORTREAL; set: SET;
+	BEGIN
+		o.form := f.form; o.int := 0; o.real := 0;
+		CASE f.form OF
+		| 1, 4: S.GET(a, b); o.int := b
+		| 2: S.GET(a, sc); o.int := ORD(sc)
+		| 3: S.GET(a, ch); o.int := ORD(ch)
+		| 5: S.GET(a, si); o.int := si
+		| 6: S.GET(a, i); o.int := i
+		| 7: S.GET(a, sr); o.real := sr
+		| 8: S.GET(a, o.real)
+		| 9: S.GET(a, set); o.int := ORD(set)
+		| 10: S.GET(a, o.int)
+		ELSE o.form := 0
+		END
+	END ReadOld;
+
+	PROCEDURE CallMigrate (VAR s: State; IN field: ARRAY OF CHAR; IN o: Old);
+	BEGIN
+		s.Migrate(field, o)
+	END CallMigrate;
+
+	PROCEDURE MigrateState (old, new: OldField; from, to: S.ADDRESS; t: Kernel.Type; oldSize: INTEGER);
+	(* Состояние по адресу from (поля old) — в нули по адресу to (поля new, тип t): то же имя и раскладка — байты поля;
+	   то же имя, другая раскладка — Migrate; поля, которых нет в new, отброшены. *)
+		VAR f, g: OldField; o: Old;
+	BEGIN
+		Zero(to, t.size);
+		IF mut2SwapByOffset IN mutations2 THEN S.MOVE(from, to, MIN(oldSize, t.size)); RETURN END;
+		f := new;
+		WHILE f # NIL DO
+			g := old; WHILE (g # NIL) & (g.name # f.name) DO g := g.next END;
+			IF g = NIL THEN (* новое поле — ноль *)
+			ELSIF (g.fp = f.fp) & (g.size = f.size) & (g.form = f.form) THEN
+				IF f.size > 0 THEN S.MOVE(from + g.offs, to + f.offs, f.size) END
+			ELSE
+				ReadOld(g, from + g.offs, o); CallMigrate(S.THISRECORD(to, S.VAL(S.ADDRESS, t)), f.name, o)
+			END;
+			f := f.next
+		END
+	END MigrateState;
+
+	PROCEDURE OtherKindUses (mod: Kernel.Module; skip: Kind): BOOLEAN;
+		VAR i: INTEGER; k: Kind;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF (k # skip) & (k # NIL) & (k.live > 0) & (k.typ.mod = mod) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END OtherKindUses;
+
+	PROCEDURE DescRefs (mod: Kernel.Module): BOOLEAN;
+	(* На описатель типа из mod ссылается вид или словарь типов писем (адрес описателя — ключ словаря). *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO IF (kinds[i] # NIL) & (kinds[i].typ.mod = mod) THEN RETURN TRUE END END;
+		FOR i := 1 TO nTypes - 1 DO IF (types[i] # NIL) & (types[i].typ.mod = mod) THEN RETURN TRUE END END;
+		RETURN FALSE
+	END DescRefs;
+
+	PROCEDURE ModuleInUse (mod: Kernel.Module; desc: BOOLEAN): BOOLEAN;
+	(* Сторож Kernel: desc = FALSE — тип состояния живой ячейки какого-либо вида из модуля mod (выгрузка запрещена);
+	   desc = TRUE — описатели типов mod ещё в таблицах ActorV (надгробие модуля держится). *)
+	BEGIN
+		IF desc THEN RETURN DescRefs(mod) END;
+		RETURN ~(mut2NoUnloadGuard IN mutations2) & OtherKindUses(mod, NIL)
+	END ModuleInUse;
+
+	PROCEDURE ReleaseClaims (k: Kind; gens: Ints; n: INTEGER);
+		VAR i: INTEGER; r: Ref; x: BOOLEAN;
+	BEGIN
+		FOR i := 0 TO n - 1 DO
+			IF gens[i] # 0 THEN r.node := 0; r.kind := k.id; r.i := i; r.gen := gens[i]; x := Unclaim(r, FALSE); gens[i] := 0 END
+		END
+	END ReleaseClaims;
+
+	PROCEDURE Quieten (k: Kind; timeoutMs: INTEGER; VAR gens: Ints; OUT n: INTEGER): BOOLEAN;
+	(* Тихая точка вида k: каждая занятая ячейка занята Claim (её обработчик не идёт и не начнётся), выдача ячеек под замком
+	   fl (Spawn вида ждёт). Письма копятся в ящиках. Пост: TRUE — так, gens[i] # 0 — поколение занятой ячейки i < n;
+	   FALSE — срок вышел, всё отпущено. *)
+		VAR i, x, g: INTEGER; deadline: LONGINT; all: BOOLEAN; r: Ref; ng: Ints;
+	BEGIN
+		n := 0;
+		IF ~par OR (mut2SwapNoQuiet IN mutations2) THEN LockAt(S.ADR(k.fl)); RETURN TRUE END;
+		deadline := Services.Ticks() + timeoutMs;
+		LOOP
+			IF k.hi > n THEN
+				NEW(ng, k.hi); FOR i := 0 TO n - 1 DO ng[i] := gens[i] END; gens := ng; n := k.hi
+			END;
+			all := TRUE;
+			FOR i := 0 TO n - 1 DO
+				g := CellOf(k, i).gen;
+				IF (gens[i] = 0) & ODD(g) THEN
+					r.node := 0; r.kind := k.id; r.i := i; r.gen := g; x := Claim(r);
+					IF x = 0 THEN gens[i] := g
+					ELSIF (x = 1) OR ODD(CellOf(k, i).gen) THEN all := FALSE	(* занят или останавливается *)
+					END
+				END
+			END;
+			IF all THEN
+				LockAt(S.ADR(k.fl));
+				IF k.hi = n THEN
+					i := 0; WHILE (i < n) & ((gens[i] # 0) OR ~ODD(CellOf(k, i).gen)) DO INC(i) END;
+					IF i = n THEN RETURN TRUE END
+				END;
+				UnlockAt(S.ADR(k.fl))
+			END;
+			IF Services.Ticks() >= deadline THEN ReleaseClaims(k, gens, n); RETURN FALSE END;
+			Yield
+		END
+	END Quieten;
+
+	PROCEDURE ThisStateBase (): Kernel.Type;
+	(* Описатель State: база уровня 0 типа состояния любого вида (State абстрактна, образца нет). *)
+	BEGIN
+		RETURN S.VAL(Kernel.Type, S.TYP(State))
+	END ThisStateBase;
+
+	PROCEDURE Swap* (k: Kind; IN newMod: ARRAY OF CHAR; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+	(** Горячая замена кода вида k (ADR 0110): тип состояния с тем же именем из модуля newMod, состояния живых ячеек
+		перенесены по именам полей (новое — ноль, удалённое отброшено, сменившее тип — State.Migrate), письма в ящиках,
+		таймеры, наблюдатели, имена и адреса (Ref) не меняются; прежний модуль выгружается. Тихая точка: в режиме нитей
+		каждая ячейка вида занимается (Claim) — ждём конца текущих обработчиков не дольше timeoutMs; рождение ячеек вида
+		ждёт. Модуль поведения (State, Receive) никто не импортирует; письма — в отдельном модуле договора.
+		Пред: k # NIL — 20; вызов не из Receive и не с рабочей нити — 22.
+		Пост: TRUE — замена сделана, res = ok или swapOldKept; FALSE — ничего не изменилось, res: swapBusy, swapModule
+		(в т. ч. newMod — имя прежнего модуля), swapInUse, hasPointers (указатели в прежнем или новом типе), noMemory. *)
+		VAR oldT, newT: Kernel.Type; oldM: Kernel.Module; on, tn: Kernel.Name; old, new: OldField;
+			gens: Ints; n, i, stride, oldStride, nch: INTEGER; nsts, osts: Addrs; c: Cell;
+	BEGIN
+		ASSERT(k # NIL, 20); ASSERT(~running & (WorkerIndex() < 0), 22);
+		IF k.heap THEN res := hasPointers; RETURN FALSE END;
+		oldT := k.typ; oldM := oldT.mod;
+		Kernel.GetModName(oldM, on); Kernel.GetTypeName(oldT, tn);
+		IF on = newMod THEN res := swapModule; RETURN FALSE END;
+		IF (oldM.refcnt > 0) OR OtherKindUses(oldM, k) THEN res := swapInUse; RETURN FALSE END;
+		newT := StateType(newMod, tn, oldT.base[0]);
+		IF newT = NIL THEN res := swapModule; RETURN FALSE END;
+		IF (newT.ptroffs[0] >= 0) OR (newT.ptroffs[1] >= 0) THEN res := hasPointers; RETURN FALSE END;
+		old := Schema(oldT); new := Schema(newT);
+		stride := (newT.size + 7) DIV 8 * 8; IF stride = 0 THEN stride := 8 END;
+		IF ~Quieten(k, timeoutMs, gens, n) THEN res := swapBusy; RETURN FALSE END;
+		nch := k.nch; NEW(nsts, LEN(k.sts)); NEW(osts, nch);
+		i := 0;
+		WHILE i < nch DO
+			nsts[i] := Map(Pages(chunkCells, stride));
+			IF nsts[i] = 0 THEN
+				WHILE i > 0 DO DEC(i); Unmap(nsts[i], Pages(chunkCells, stride)) END;
+				UnlockAt(S.ADR(k.fl)); ReleaseClaims(k, gens, n); res := noMemory; RETURN FALSE
+			END;
+			INC(i)
+		END;
+		oldStride := k.sstride;
+		FOR i := 0 TO k.hi - 1 DO
+			c := CellOf(k, i);
+			IF ODD(c.gen) THEN
+				MigrateState(old, new, StateAdr(k, i), nsts[i DIV chunkCells] + (i MOD chunkCells) * stride, newT, oldT.size)
+			END
+		END;
+		FOR i := 0 TO nch - 1 DO osts[i] := k.sts[i] END;
+		k.typ := newT; k.size := newT.size; k.sstride := stride;
+		FOR i := 0 TO nch - 1 DO k.sts[i] := nsts[i] END;
+		FOR i := 0 TO nch - 1 DO Unmap(osts[i], Pages(chunkCells, oldStride)) END;
+		UnlockAt(S.ADR(k.fl)); ReleaseClaims(k, gens, n);
+		Kernel.UnloadMod(oldM);
+		IF oldM.refcnt >= 0 THEN res := swapOldKept ELSE res := ok END;
+		RETURN TRUE
+	END Swap;
+
 	PROCEDURE NameHash (IN s: ARRAY OF CHAR): INTEGER;
 		VAR h, i: INTEGER;
 	BEGIN
@@ -3953,11 +4193,13 @@ MODULE ActorV;
 		tStopping := Learn(Kernel.TypeOf(sp), res); ASSERT(res = ok, 100);
 		tTerminated := Learn(Kernel.TypeOf(tm), res); ASSERT(res = ok, 100);
 		tTimeout := Learn(Kernel.TypeOf(to), res); ASSERT(res = ok, 100);
-		tDead := Learn(Kernel.TypeOf(dl), res); ASSERT(res = ok, 100)
+		tDead := Learn(Kernel.TypeOf(dl), res); ASSERT(res = ok, 100);
+		Kernel.AddUnloadGuard(ModuleInUse)
 	END Init;
 
 BEGIN
 	Init
 CLOSE
+	Kernel.RemoveUnloadGuard(ModuleInUse);
 	Detach
 END ActorV.
