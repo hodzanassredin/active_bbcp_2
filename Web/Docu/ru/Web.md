@@ -153,9 +153,10 @@ tab.Print(rFile, a, url, res);    (* /files/x%20y/7 *)
 ## 9. WebForm: формы поверх WebElm (ADR 0101)
 
 Форма — две части. `WebForm.Form` — описание (поля `Add`, правила `Required`, `MinLen`, `MaxLen`, `Range`, `Email`, `Same`, `MustCheck`,
-варианты списка `Option`, условия видимости `ShowWhen`/`Group`): строится один раз при старте, читается всеми сессиями. `WebForm.State` — состояние формы
+варианты списка `Option`, условия видимости `ShowWhen`/`AndWhen`/`OrWhen` и `Group`/`AndGroup`/`OrGroup`, зависимая проверка `Less`): строится один раз при старте, читается всеми сессиями. `WebForm.State` — состояние формы
 одной сессии, запись без указателей: поле модели `WebElm.Model`. В `Update` — `case s.Handle(form, m) OF hEdit, hSubmit` (форма занимает коды
-`base .. base + 32`: `base + i` — ввод в поле i, `base + 32` — отправка); в `View` — `s.Render(form, h)` и `s.WriteJson(form, j)`. Ошибки — по полям
+`base .. base + 128`: `base + i` — ввод в поле i, `base + 128` — отправка; до 128 полей); в `View` — `s.Render(form, h)` и `s.WriteJson(form, j)`. Ошибки — по полям
 (`s.err[i]`, видны, если поле трогали или форму отправляли), зависимость «проверка поля i читает поле j» (`Same`) перепроверяет i при вводе в j,
 скрытое поле не рисуется, не проверяется и не пишется в JSON. Ошибку, которую знает только актор, ставит `s.SetError`. Пример `ObxWebForm`
-(`ObxWebForm.Run`, http://127.0.0.1:8080/reg/); тесты `Web_devForm` (порчи `WebForm.mutations`), `Obx_devWebForm`.
+(`ObxWebForm.Run`, http://127.0.0.1:8080/reg/); тесты `Web_devForm` (порчи `WebForm.mutations`), `Obx_devWebForm`. Окно BlackBox из того же описания — `ObxWebFormWin.OpenRegistration` (ADR 0108, тест `Obx_devWebFormWin`).
+Разница видов вместо вида целиком — `app.SetDiff(TRUE)` до `Mount` (`WebElm`, ADR 0108): сервер шлёт общее начало и конец в байтах и новую середину.

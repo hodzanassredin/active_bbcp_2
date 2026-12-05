@@ -21,6 +21,15 @@ MODULE WebElm;
 	data-submit) шлёт событие с кодом; аргумент — data-arg, иначе значение элемента, у формы — значение первого
 	поля (поле очищается). Вид заменяет содержимое корня (innerHTML); фокус и выделение элемента с id сохраняются.
 
+	Diff (App.SetDiff, до Mount). Вместо вида целиком сервер шлёт разницу с прошлым видом, отправленным этой сессии:
+	«d<p> <s>» + перевод строки + середина (в SSE — события «d»/«D», та же полезная нагрузка), где p — байт общего
+	начала, s — байт общего конца, середина — новые байты между ними; браузер хранит прошлый вид байтами UTF-8 и
+	собирает новый как начало p + середина + конец s. Границы p и s — на границах знаков UTF-8. «D» — как «V»:
+	подтвердить. Первый вид сессии и вид, для которого разница не короче его самого, идут целиком («v»/«V»); в SSE
+	после вида с символом CR (его отбрасывает построчная отправка) основа сбрасывается и следующий вид идёт целиком.
+	Выигрыш — байты в сокете: вид формы с одним изменённым полем — десятки байт вместо килобайт; ноль выделений на
+	событие сохраняется (основа — буфер сессии, растёт только до прогрева).
+
 	Обратное давление. По умолчанию — слияние (conflate): обновление только помечает вид грязным и шлёт себе одно
 	письмо Render, поэтому пачка событий в ящике даёт один вид; если у соединения в выводе больше hiWater байт
 	(медленный клиент), вид откладывается на retryMs и рисуется один раз, когда вывод ушёл. Кредит — явно
@@ -50,6 +59,8 @@ MODULE WebElm;
 		mutStaleDue* = 2;		(** Due без сверки номера: Debounce пропускает каждое *)
 		mutAnyToken* = 3;		(** POST события без сверки жетона *)
 		mutNoBackpressure* = 4;	(** отставание вывода не проверяется *)
+		mutDiffByteCut* = 5;	(** Diff режет по байтам, не по границе знака UTF-8 *)
+		mutDiffNoBase* = 6;	(** Diff: основа не запоминается после вида целиком — разница не наступает *)
 
 		head = 8;			(* байт Event до arg *)
 		defHiWater = 65536; defRetryMs = 20;
@@ -85,6 +96,7 @@ MODULE WebElm;
 			kind: ActorV.Kind;
 			credit: INTEGER;	(* 0 — слияние *)
 			hiWater, retryMs: INTEGER;
+			diff: BOOLEAN;
 			title: ARRAY 64 OF SHORTCHAR;
 			prefix: ARRAY 64 OF SHORTCHAR;
 			page: Bytes; pageLen: INTEGER;
@@ -92,7 +104,9 @@ MODULE WebElm;
 			ep: WebWsServer.Endpoint;
 			sseSes: SseSes;
 			sessions-: INTEGER;	(** живых сессий *)
-			events-, refused-: INTEGER	(** событий принято; отвергнуто (жетон, разбор, письмо не принято) *)
+			events-, refused-: INTEGER;	(** событий принято; отвергнуто (жетон, разбор, письмо не принято) *)
+			fulls-, diffs-: INTEGER;	(** видов целиком; видов разницей (Diff) *)
+			sentBytes-, fullBytes-: LONGINT	(** байт вида отправлено; сколько было бы целиком *)
 		END;
 
 		Wsl = POINTER TO RECORD (WebWsServer.Listener) app: App END;
@@ -108,7 +122,8 @@ MODULE WebElm;
 			ref: ActorV.Ref;
 			ws: WebWsServer.Ws;
 			conn: WebServer.Conn;	(* поток SSE *)
-			token: INTEGER
+			token: INTEGER;
+			prev: Bytes; prevLen: INTEGER	(* последний отправленный вид (Diff); -1 — основы нет *)
 		END;
 
 		Slots = POINTER TO ARRAY OF Slot;
@@ -174,7 +189,7 @@ MODULE WebElm;
 			i := hi; INC(hi)
 		END;
 		slots[i].used := TRUE; slots[i].app := app; slots[i].next := -1;
-		slots[i].ws := NIL; slots[i].conn := NIL; ActorV.Clear(slots[i].ref);
+		slots[i].ws := NIL; slots[i].conn := NIL; ActorV.Clear(slots[i].ref); slots[i].prevLen := -1;
 		(* жетон: xorshift32; не криптостойкий, только против чужой сессии по ошибке *)
 		seed := ORD(BITS(seed) / BITS(ASH(seed, 13))); seed := ORD(BITS(seed) / BITS(ASH(seed, -17) MOD 32768));
 		seed := ORD(BITS(seed) / BITS(ASH(seed, 5)));
@@ -333,11 +348,75 @@ MODULE WebElm;
 
 	(* --- отправка вида ------------------------------------------------------------------------------- *)
 
-	PROCEDURE SendView (i: INTEGER; confirm: BOOLEAN);
-		(* view — в браузер сессии i: кадр WebSocket «v»/«V» + HTML или событие SSE *)
-		VAR n, pos, k, b: INTEGER; ok: BOOLEAN;
+	PROCEDURE Cont (b: INTEGER): BOOLEAN;
+		(* байт — продолжение знака UTF-8 (10xxxxxx) *)
+	BEGIN
+		RETURN (b >= 128) & (b < 192)
+	END Cont;
+
+	PROCEDURE Remember (i: INTEGER);
+		(* view — основа следующей разницы сессии i *)
+		VAR n, k, b: INTEGER; nb: Bytes; cr: BOOLEAN;
 	BEGIN
 		n := view.n;
+		IF (slots[i].prev = NIL) OR (LEN(slots[i].prev^) < n) THEN
+			k := 1024; WHILE k < n DO k := 2 * k END;
+			NEW(nb, k); slots[i].prev := nb
+		END;
+		cr := FALSE;
+		FOR k := 0 TO n - 1 DO
+			b := view.Byte(k); slots[i].prev[k] := S.VAL(BYTE, b);
+			IF b = 13 THEN cr := TRUE END
+		END;
+		IF cr & (slots[i].conn # NIL) THEN slots[i].prevLen := -1 ELSE slots[i].prevLen := n END
+	END Remember;
+
+	PROCEDURE SendDiff (i: INTEGER; confirm: BOOLEAN): BOOLEAN;
+		(* разница view с основой сессии i; FALSE — не короче вида: слать целиком *)
+		VAR n, m, p, q, pos, k, b, lines: INTEGER; ok: BOOLEAN;
+	BEGIN
+		n := view.n; m := slots[i].prevLen;
+		p := 0; WHILE (p < n) & (p < m) & (view.Byte(p) = slots[i].prev[p] MOD 256) DO INC(p) END;
+		IF ~(mutDiffByteCut IN mutations) THEN WHILE (p > 0) & (p < n) & Cont(view.Byte(p)) DO DEC(p) END END;
+		q := 0;
+		WHILE (q < n - p) & (q < m - p) & (view.Byte(n - 1 - q) = slots[i].prev[m - 1 - q] MOD 256) DO INC(q) END;
+		IF ~(mutDiffByteCut IN mutations) THEN WHILE (q > 0) & Cont(view.Byte(n - q)) DO DEC(q) END END;
+		IF n - p - q + 24 >= n THEN RETURN FALSE END;
+		lines := 0; FOR k := p TO n - q - 1 DO IF view.Byte(k) = 10 THEN INC(lines) END END;
+		Grow(n - p - q + 7 * lines + 64);
+		pos := 0;
+		IF slots[i].ws # NIL THEN
+			IF confirm THEN frame[0] := ORD("D") ELSE frame[0] := ORD("d") END;
+			pos := 1; PutNum(frame^, pos, p); frame[pos] := ORD(" "); INC(pos); PutNum(frame^, pos, q); frame[pos] := 10; INC(pos);
+			FOR k := p TO n - q - 1 DO frame[pos] := S.VAL(BYTE, view.Byte(k)); INC(pos) END;
+			slots[i].ws.SendBytes(frame^, 0, pos, FALSE)
+		ELSIF slots[i].conn # NIL THEN
+			IF confirm THEN ok := WebHttp.Put(frame^, pos, "event: D" + 0AX + "data: ")
+			ELSE ok := WebHttp.Put(frame^, pos, "event: d" + 0AX + "data: ") END;
+			PutNum(frame^, pos, p); frame[pos] := ORD(" "); INC(pos); PutNum(frame^, pos, q);
+			ok := WebHttp.Put(frame^, pos, 0AX + "data: ");
+			FOR k := p TO n - q - 1 DO
+				b := view.Byte(k);
+				IF b = 10 THEN ok := WebHttp.Put(frame^, pos, 0AX + "data: ")
+				ELSIF b # 13 THEN frame[pos] := S.VAL(BYTE, b); INC(pos) END
+			END;
+			frame[pos] := 10; frame[pos + 1] := 10; INC(pos, 2);
+			slots[i].conn.StreamWrite(frame^, 0, pos)
+		END;
+		INC(slots[i].app.sentBytes, pos);
+		RETURN TRUE
+	END SendDiff;
+
+	PROCEDURE SendView (i: INTEGER; confirm: BOOLEAN);
+		(* view — в браузер сессии i: кадр WebSocket «v»/«V» + HTML или событие SSE; с Diff — по возможности разницей *)
+		VAR n, pos, k, b: INTEGER; ok: BOOLEAN; app: App;
+	BEGIN
+		n := view.n; app := slots[i].app;
+		INC(app.fullBytes, n);
+		IF app.diff & (slots[i].prevLen >= 0) & SendDiff(i, confirm) THEN
+			INC(app.diffs); Remember(i); RETURN
+		END;
+		INC(app.fulls); INC(app.sentBytes, n + 1);
 		IF slots[i].ws # NIL THEN
 			Grow(n + 1);
 			IF confirm THEN frame[0] := ORD("V") ELSE frame[0] := ORD("v") END;
@@ -357,7 +436,8 @@ MODULE WebElm;
 			END;
 			frame[pos] := 10; frame[pos + 1] := 10; INC(pos, 2);
 			slots[i].conn.StreamWrite(frame^, 0, pos)
-		END
+		END;
+		IF app.diff & ~(mutDiffNoBase IN mutations) THEN Remember(i) END
 	END SendView;
 
 	(* --- актор сессии ------------------------------------------------------------------------------------ *)
@@ -462,7 +542,7 @@ MODULE WebElm;
 		VAR a: App; res: INTEGER;
 	BEGIN
 		NEW(a); ActorV.RegisterKind(sample, a.kind, res); ASSERT(res = ActorV.ok, 21);
-		a.hiWater := defHiWater; a.retryMs := defRetryMs; a.title := title$;
+		a.hiWater := defHiWater; a.retryMs := defRetryMs; a.title := title$; a.diff := FALSE;
 		RETURN a
 	END NewApp;
 
@@ -477,6 +557,12 @@ MODULE WebElm;
 	BEGIN
 		ASSERT(retryMs > 0, 20); a.hiWater := bytes; a.retryMs := retryMs
 	END SetHiWater;
+
+	PROCEDURE (a: App) SetDiff* (on: BOOLEAN), NEW;
+		(** Виды разницей с прошлым видом сессии (см. «Diff» в описании модуля). До Mount: страница несёт сценарий сборки. *)
+	BEGIN
+		a.diff := on
+	END SetDiff;
 
 	PROCEDURE (a: App) Broadcast* (IN m: ActorV.Msg): INTEGER, NEW;
 		(** Письмо m каждой живой сессии приложения (подписка: тик города, общий счётчик); число принявших. *)
@@ -529,6 +615,13 @@ MODULE WebElm;
 		Put(b, n, 'function ap(h){var a=document.activeElement,id=a&&a.id,s,e;');
 		Put(b, n, 'if(id){try{s=a.selectionStart;e=a.selectionEnd}catch(x){}}R.innerHTML=h;');
 		Put(b, n, 'if(id){var q=document.getElementById(id);if(q){q.focus();try{q.setSelectionRange(s,e)}catch(x){}}}}');
+		Put(b, n, 'var X=');
+		IF a.diff THEN Put(b, n, '1') ELSE Put(b, n, '0') END;
+		Put(b, n, ',E=new TextEncoder,D=new TextDecoder,P;');
+		Put(b, n, 'function got(c,t){var h,i,q,m,N,p,s;if(c=="v"||c=="V"){h=t;if(X)P=E.encode(h)}');
+		Put(b, n, 'else{i=t.indexOf("\n");q=t.substring(0,i).split(" ");m=E.encode(t.substring(i+1));p=+q[0];s=+q[1];');
+		Put(b, n, 'N=new Uint8Array(p+m.length+s);N.set(P.subarray(0,p));N.set(m,p);N.set(P.subarray(P.length-s),p+m.length);');
+		Put(b, n, 'P=N;h=D.decode(N)}ap(h);if(c=="V"||c=="D")snd("a")}');
 		Put(b, n, 'function snd(t){if(S){if(T)fetch(B+"ev",{method:"POST",body:T+" "+t})}else if(W&&W.readyState==1)W.send(t)}');
 		Put(b, n, 'function on(k,v){var el=v.target.closest("[data-"+k+"]");if(!el||!R.contains(el))return;');
 		Put(b, n, 'if(k=="submit")v.preventDefault();var g=el.getAttribute("data-arg");');
@@ -536,9 +629,9 @@ MODULE WebElm;
 		Put(b, n, 'else g=el.value===undefined?"":el.value}snd("e"+el.getAttribute("data-"+k)+" "+g)}');
 		Put(b, n, '["click","input","change","submit"].forEach(function(k){R.addEventListener(k,function(v){on(k,v)})});');
 		Put(b, n, 'if(S){var es=new EventSource(B+"sse");es.addEventListener("s",function(m){T=m.data});');
-		Put(b, n, 'es.addEventListener("v",function(m){ap(m.data)});es.addEventListener("V",function(m){ap(m.data);snd("a")})}');
+		Put(b, n, '["v","V","d","D"].forEach(function(c){es.addEventListener(c,function(m){got(c,m.data)})})}');
 		Put(b, n, 'else{W=new WebSocket((location.protocol=="https:"?"wss://":"ws://")+location.host+B+"ws");');
-		Put(b, n, 'W.onmessage=function(m){var d=m.data;ap(d.substring(1));if(d.charAt(0)=="V")snd("a")}}');
+		Put(b, n, 'W.onmessage=function(m){var d=m.data;got(d.charAt(0),d.substring(1))}}');
 		Put(b, n, '})()</script></body></html>');
 		a.page := b; a.pageLen := n
 	END BuildPage;
