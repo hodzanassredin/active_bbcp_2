@@ -40,9 +40,9 @@ Web_devHpack||passed 10|WebHpack|active
 Web_devH2|proc|passed 21|WebHttp Os WinOs WebServer WebHpack WebH2 Web_devH2Client|active
 Web_devH2Tls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebTls WebHpack WebH2 Web_devH2Client|active
 Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
-Web_devElm|proc|passed 17|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm|active
+Web_devElm|proc|passed 22|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm|active
 Obx_devWebElm|proc|passed 1|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm|active
-Web_devForm|proc|passed 13|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm|active
+Web_devForm|proc|passed 17|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm|active
 Obx_devWebForm|proc|passed 2|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm|active
 Kv_devBasic|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devTree|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active

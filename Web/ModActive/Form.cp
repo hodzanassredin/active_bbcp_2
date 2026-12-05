@@ -8,8 +8,9 @@ MODULE WebForm;
 	  MustCheck, Option, ShowWhen, Group) и дальше только читается: одно на все сессии приложения. Поле — номер
 	  (результат Add). Проверки — данные (вид правила и числа), не замыкания; зависимость «проверка поля i читает
 	  поле j» (Same) записывается как обратная связь rdep у j: изменили j — перепроверили i. Условная группа —
-	  условие видимости «поле ref (меньший номер) равно/не равно значению»; скрытое поле не рисуется, не
-	  проверяется и не попадает в JSON.
+	  условие видимости — до maxTerm членов «поле ref (меньший номер) равно/не равно значению», связанных И (AndWhen)
+	  или ИЛИ (OrWhen); скрытое поле не рисуется, не проверяется и не попадает в JSON; вложенная группа — условие
+	  внешней, добавленное через AndGroup к полям внутренней.
 	- State — состояние формы одной сессии, запись без указателей: поле записи модели WebElm.Model рядом с остальным
 	  состоянием. Значения (строка и число на поле), ошибки, множества «трогали / виден / с ошибкой», итог отправки.
 	  Init, Handle (событие WebElm: ввод в поле или отправка), Set (значение поля), SetError (ошибка, которую знает
@@ -28,7 +29,9 @@ MODULE WebForm;
 	IMPORT WebReply, WebElm;
 
 	CONST
-		maxField* = 32;		(** полей в форме (SET — 32 члена) *)
+		maxField* = 128;		(** полей в форме (множества — Bits, по 32 поля в слове) *)
+		words = maxField DIV 32;
+		maxTerm* = 4;			(** членов условия видимости *)
 		valLen* = 64;			(** байт значения поля вместе с 0X *)
 		maxOpt* = 8;			(** вариантов списка *)
 		maxRule* = 4;			(** правил на поле *)
@@ -37,11 +40,11 @@ MODULE WebForm;
 		text* = 0; int* = 1; check* = 2; select* = 3; password* = 4;
 
 		(** правила *)
-		rRequired* = 1; rMinLen* = 2; rMaxLen* = 3; rRange* = 4; rEmail* = 5; rSame* = 6; rMustCheck* = 7;
+		rRequired* = 1; rMinLen* = 2; rMaxLen* = 3; rRange* = 4; rEmail* = 5; rSame* = 6; rMustCheck* = 7; rLess* = 8;
 
 		(** коды ошибок поля; 0 — нет *)
 		ok* = 0; errRequired* = 1; errShort* = 2; errLong* = 3; errRange* = 4; errEmail* = 5; errSame* = 6;
-		errNotInt* = 7; errMust* = 8; errExternal* = 9;
+		errNotInt* = 7; errMust* = 8; errExternal* = 9; errLess* = 10;
 
 		(** условия видимости *)
 		eq* = 1; ne* = 2;
@@ -55,9 +58,15 @@ MODULE WebForm;
 		mutWrongDep* = 2;		(** перепроверяются поля, от которых зависит изменённое, а не зависящие от него *)
 		mutNoGate* = 3;			(** отправка принимается без проверки ошибок *)
 		mutHiddenChecked* = 4;	(** скрытые поля проверяются как видимые *)
+		mutOrAsAnd* = 5;		(** условие ИЛИ считается как И *)
+		mutHighFields* = 6;		(** поля с номером от 32 не проверяются (прежний предел формы) *)
 
 	TYPE
+		Bits = ARRAY words OF SET;	(* множество полей формы *)
+
 		Rule = RECORD kind, a, b, ref: INTEGER END;
+
+		Term = RECORD ref, op, val: INTEGER END;
 
 		Field = RECORD
 			name: ARRAY 24 OF SHORTCHAR;
@@ -65,8 +74,10 @@ MODULE WebForm;
 			kind: INTEGER;
 			nr: INTEGER;
 			rule: ARRAY maxRule OF Rule;
-			dep, rdep: SET;			(* dep — поля, которые читают правила этого; rdep — поля, чьи правила читают это *)
-			condRef, condOp, condVal: INTEGER;	(* условие видимости; condRef < 0 — всегда видно *)
+			dep, rdep: Bits;			(* dep — поля, которые читают правила этого; rdep — поля, чьи правила читают это *)
+			nc: INTEGER;				(* членов условия видимости; 0 — всегда видно *)
+			condAny: BOOLEAN;			(* члены связаны ИЛИ; иначе И *)
+			cond: ARRAY maxTerm OF Term;
 			nopt: INTEGER;
 			opt: ARRAY maxOpt OF ARRAY 32 OF SHORTCHAR
 		END;
@@ -83,7 +94,7 @@ MODULE WebForm;
 			num: ARRAY maxField OF INTEGER;	(* целое / 0,1 / номер варианта (-1 — нет) / длина текста *)
 			err-: ARRAY maxField OF INTEGER;	(** ошибка поля (коды err...) *)
 			ext: ARRAY maxField OF INTEGER;	(* внешняя ошибка актора *)
-			vis-, touched-, bad-, badNum: SET;	(** виден; трогали; с ошибкой *)
+			vis, touched, bad, badNum: Bits;	(* виден; трогали; с ошибкой; целое не разобрано *)
 			submitted-: BOOLEAN;			(** форму отправляли *)
 			valid-: BOOLEAN;				(** нет ошибок в видимых полях *)
 			accepted-: BOOLEAN;			(** последняя отправка принята (и после неё нет правок) *)
@@ -94,6 +105,47 @@ MODULE WebForm;
 		mutations*: SET;	(** порчи для тестов *)
 
 	(* --- вспомогательное ------------------------------------------------------------------------------ *)
+
+	PROCEDURE BIn (IN b: Bits; i: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN (i MOD 32) IN b[i DIV 32]
+	END BIn;
+
+	PROCEDURE BIncl (VAR b: Bits; i: INTEGER);
+	BEGIN
+		INCL(b[i DIV 32], i MOD 32)
+	END BIncl;
+
+	PROCEDURE BExcl (VAR b: Bits; i: INTEGER);
+	BEGIN
+		EXCL(b[i DIV 32], i MOD 32)
+	END BExcl;
+
+	PROCEDURE BClear (VAR b: Bits);
+		VAR w: INTEGER;
+	BEGIN
+		FOR w := 0 TO words - 1 DO b[w] := {} END
+	END BClear;
+
+	PROCEDURE BEmpty (IN b: Bits): BOOLEAN;
+		VAR w: INTEGER;
+	BEGIN
+		FOR w := 0 TO words - 1 DO IF b[w] # {} THEN RETURN FALSE END END;
+		RETURN TRUE
+	END BEmpty;
+
+	PROCEDURE BAdd (VAR a: Bits; IN b: Bits);
+		VAR w: INTEGER;
+	BEGIN
+		FOR w := 0 TO words - 1 DO a[w] := a[w] + b[w] END
+	END BAdd;
+
+	PROCEDURE BFirst (VAR b: Bits; n: INTEGER);
+		(* поля 0 .. n - 1 *)
+		VAR i: INTEGER;
+	BEGIN
+		BClear(b); FOR i := 0 TO n - 1 DO BIncl(b, i) END
+	END BFirst;
 
 	PROCEDURE Put (IN src: ARRAY OF SHORTCHAR; VAR dst: ARRAY OF SHORTCHAR);
 		(* копия с обрезкой по границе знака UTF-8 *)
@@ -162,8 +214,8 @@ MODULE WebForm;
 		ASSERT(f.n < maxField, 20); ASSERT((kind >= text) & (kind <= password), 21);
 		i := f.n; INC(f.n);
 		Put(name, f.field[i].name); Put(label, f.field[i].label);
-		f.field[i].kind := kind; f.field[i].nr := 0; f.field[i].dep := {}; f.field[i].rdep := {};
-		f.field[i].condRef := -1; f.field[i].condOp := 0; f.field[i].condVal := 0; f.field[i].nopt := 0
+		f.field[i].kind := kind; f.field[i].nr := 0; BClear(f.field[i].dep); BClear(f.field[i].rdep);
+		f.field[i].nc := 0; f.field[i].condAny := FALSE; f.field[i].nopt := 0
 	END Add;
 
 	PROCEDURE (VAR f: Form) Rule (i, kind, a, b, ref: INTEGER), NEW;
@@ -202,8 +254,17 @@ MODULE WebForm;
 	BEGIN
 		ASSERT((ref >= 0) & (ref < f.n) & (ref # i), 21);
 		f.Rule(i, rSame, 0, 0, ref);
-		INCL(f.field[i].dep, ref); INCL(f.field[ref].rdep, i)
+		BIncl(f.field[i].dep, ref); BIncl(f.field[ref].rdep, i)
 	END Same;
+
+	PROCEDURE (VAR f: Form) Less* (i, ref: INTEGER), NEW;
+		(** Число поля i меньше числа поля ref («с» раньше «по»); пустое поле не проверяется. Зависимость, как у Same:
+			изменили ref — перепроверить i. *)
+	BEGIN
+		ASSERT((ref >= 0) & (ref < f.n) & (ref # i), 21);
+		f.Rule(i, rLess, 0, 0, ref);
+		BIncl(f.field[i].dep, ref); BIncl(f.field[ref].rdep, i)
+	END Less;
 
 	PROCEDURE (VAR f: Form) MustCheck* (i: INTEGER), NEW;
 		(** Флажок должен быть отмечен (согласие). *)
@@ -218,13 +279,40 @@ MODULE WebForm;
 		k := f.field[i].nopt; INC(f.field[i].nopt); Put(label, f.field[i].opt[k])
 	END Option;
 
-	PROCEDURE (VAR f: Form) ShowWhen* (i, ref, op, val: INTEGER), NEW;
-		(** Поле i видно, когда число поля ref равно (op = eq) или не равно (ne) val. Число: целое, 0/1 флажка, номер
-			варианта (-1 — не выбран), длина текста. Пред: ref < i (порядок — как порядок вычисления) — 21. *)
+	PROCEDURE (VAR f: Form) Term (i, ref, op, val: INTEGER), NEW;
+		VAR k: INTEGER;
 	BEGIN
 		ASSERT((i >= 0) & (i < f.n), 20); ASSERT((ref >= 0) & (ref < i), 21); ASSERT((op = eq) OR (op = ne), 23);
-		f.field[i].condRef := ref; f.field[i].condOp := op; f.field[i].condVal := val
+		ASSERT(f.field[i].nc < maxTerm, 22);
+		k := f.field[i].nc; INC(f.field[i].nc);
+		f.field[i].cond[k].ref := ref; f.field[i].cond[k].op := op; f.field[i].cond[k].val := val
+	END Term;
+
+	PROCEDURE (VAR f: Form) ShowWhen* (i, ref, op, val: INTEGER), NEW;
+		(** Поле i видно, когда число поля ref равно (op = eq) или не равно (ne) val; заменяет прежнее условие. Число:
+			целое, 0/1 флажка, номер варианта (-1 — не выбран), длина текста. Пред: ref < i (порядок — как порядок
+			вычисления) — 21. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		f.field[i].nc := 0; f.field[i].condAny := FALSE;
+		f.Term(i, ref, op, val)
 	END ShowWhen;
+
+	PROCEDURE (VAR f: Form) AndWhen* (i, ref, op, val: INTEGER), NEW;
+		(** И ещё одно условие: поле i видно, когда верны все члены. Пред: до maxTerm членов — 22; И и ИЛИ в одном
+			условии не смешиваются — 24. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20); ASSERT(~f.field[i].condAny, 24);
+		f.Term(i, ref, op, val)
+	END AndWhen;
+
+	PROCEDURE (VAR f: Form) OrWhen* (i, ref, op, val: INTEGER), NEW;
+		(** ИЛИ ещё одно условие: поле i видно, когда верен хотя бы один член. Пред: те же, что у AndWhen. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20); ASSERT(f.field[i].condAny OR (f.field[i].nc < 2), 24);
+		f.Term(i, ref, op, val);
+		IF f.field[i].nc >= 2 THEN f.field[i].condAny := TRUE END
+	END OrWhen;
 
 	PROCEDURE (VAR f: Form) Group* (from, to, ref, op, val: INTEGER), NEW;
 		(** Условная группа: поля from .. to видны при условии ShowWhen(…, ref, op, val). *)
@@ -232,6 +320,63 @@ MODULE WebForm;
 	BEGIN
 		FOR i := from TO to DO f.ShowWhen(i, ref, op, val) END
 	END Group;
+
+	PROCEDURE (VAR f: Form) AndGroup* (from, to, ref, op, val: INTEGER), NEW;
+		(** К условию каждого поля from .. to добавлено И «поле ref …»: так задаётся вложенная группа (внутренняя
+			группа получает условие внешней). *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := from TO to DO f.AndWhen(i, ref, op, val) END
+	END AndGroup;
+
+	PROCEDURE (VAR f: Form) OrGroup* (from, to, ref, op, val: INTEGER), NEW;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := from TO to DO f.OrWhen(i, ref, op, val) END
+	END OrGroup;
+
+	(* --- чтение описания (для других видов: окно BlackBox) ----------------------------------------------- *)
+
+	PROCEDURE (IN f: Form) Kind* (i: INTEGER): INTEGER, NEW;
+		(** Вид поля (text, int, check, select, password). *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		RETURN f.field[i].kind
+	END Kind;
+
+	PROCEDURE (IN f: Form) Name* (i: INTEGER; OUT s: ARRAY OF SHORTCHAR), NEW;
+		(** id и ключ JSON поля. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		Put(f.field[i].name, s)
+	END Name;
+
+	PROCEDURE (IN f: Form) Label* (i: INTEGER; OUT s: ARRAY OF SHORTCHAR), NEW;
+		(** Подпись поля. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		Put(f.field[i].label, s)
+	END Label;
+
+	PROCEDURE (IN f: Form) Options* (i: INTEGER): INTEGER, NEW;
+		(** Вариантов списка. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		RETURN f.field[i].nopt
+	END Options;
+
+	PROCEDURE (IN f: Form) OptionLabel* (i, k: INTEGER; OUT s: ARRAY OF SHORTCHAR), NEW;
+		(** Подпись варианта k списка i. *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20); ASSERT((k >= 0) & (k < f.field[i].nopt), 21);
+		Put(f.field[i].opt[k], s)
+	END OptionLabel;
+
+	PROCEDURE (IN f: Form) SubmitLabel* (OUT s: ARRAY OF SHORTCHAR), NEW;
+		(** Подпись кнопки отправки. *)
+	BEGIN
+		Put(f.submit, s)
+	END SubmitLabel;
 
 	(* --- проверка ---------------------------------------------------------------------------------------- *)
 
@@ -248,9 +393,9 @@ MODULE WebForm;
 		(* ошибка поля i по текущим значениям: первое сработавшее правило, затем внешняя ошибка *)
 		VAR r, len: INTEGER; empty: BOOLEAN;
 	BEGIN
-		IF ~(i IN s.vis) & ~(mutHiddenChecked IN mutations) THEN RETURN ok END;
+		IF ~BIn(s.vis, i) & ~(mutHiddenChecked IN mutations) THEN RETURN ok END;
 		empty := s.Empty(f, i);
-		IF (f.field[i].kind = int) & (i IN s.badNum) THEN RETURN errNotInt END;
+		IF (f.field[i].kind = int) & BIn(s.badNum, i) THEN RETURN errNotInt END;
 		len := Chars(s.txt[i]);
 		FOR r := 0 TO f.field[i].nr - 1 DO
 			CASE f.field[i].rule[r].kind OF
@@ -262,56 +407,71 @@ MODULE WebForm;
 			| rEmail: IF ~empty & ~IsEmail(s.txt[i]) THEN RETURN errEmail END
 			| rSame: IF s.txt[i] # s.txt[f.field[i].rule[r].ref] THEN RETURN errSame END
 			| rMustCheck: IF s.num[i] # 1 THEN RETURN errMust END
+			| rLess:
+				IF ~empty & ~s.Empty(f, f.field[i].rule[r].ref) & (s.num[i] >= s.num[f.field[i].rule[r].ref]) THEN
+					RETURN errLess
+				END
 			ELSE
 			END
 		END;
 		RETURN s.ext[i]
 	END Eval;
 
-	PROCEDURE (VAR s: State) CheckSet (IN f: Form; todo: SET), NEW;
+	PROCEDURE (VAR s: State) CheckSet (IN f: Form; IN todo: Bits), NEW;
 		VAR i: INTEGER;
 	BEGIN
 		FOR i := 0 TO f.n - 1 DO
-			IF i IN todo THEN
+			IF BIn(todo, i) & ((i < 32) OR ~(mutHighFields IN mutations)) THEN
 				s.err[i] := s.Eval(f, i);
-				IF s.err[i] # ok THEN INCL(s.bad, i) ELSE EXCL(s.bad, i) END
+				IF s.err[i] # ok THEN BIncl(s.bad, i) ELSE BExcl(s.bad, i) END
 			END
 		END;
-		s.valid := s.bad = {}
+		s.valid := BEmpty(s.bad)
 	END CheckSet;
 
-	PROCEDURE (VAR s: State) Recalc (IN f: Form): SET, NEW;
-		(* видимость по условиям в порядке номеров; результат — поля, у которых она изменилась *)
-		VAR i, c, v: INTEGER; old: SET; hold: BOOLEAN;
+	PROCEDURE (VAR s: State) Holds (IN f: Form; i: INTEGER): BOOLEAN, NEW;
+		(* условие видимости поля i по уже вычисленным (меньшие номера) видимости и числам *)
+		VAR k, c, v: INTEGER; hold, t, any: BOOLEAN;
 	BEGIN
-		old := s.vis; s.vis := {};
-		FOR i := 0 TO f.n - 1 DO
-			c := f.field[i].condRef;
-			IF c < 0 THEN INCL(s.vis, i)
-			ELSIF c IN s.vis THEN
+		IF f.field[i].nc = 0 THEN RETURN TRUE END;
+		any := f.field[i].condAny & ~(mutOrAsAnd IN mutations);
+		hold := ~any;
+		FOR k := 0 TO f.field[i].nc - 1 DO
+			c := f.field[i].cond[k].ref;
+			IF ~BIn(s.vis, c) THEN t := FALSE
+			ELSE
 				v := s.num[c];
-				IF f.field[i].condOp = eq THEN hold := v = f.field[i].condVal ELSE hold := v # f.field[i].condVal END;
-				IF hold THEN INCL(s.vis, i) END
-			END
+				IF f.field[i].cond[k].op = eq THEN t := v = f.field[i].cond[k].val ELSE t := v # f.field[i].cond[k].val END
+			END;
+			IF any THEN hold := hold OR t ELSE hold := hold & t END
 		END;
-		RETURN old / s.vis
+		RETURN hold
+	END Holds;
+
+	PROCEDURE (VAR s: State) Recalc (IN f: Form; OUT changed: Bits), NEW;
+		(* видимость по условиям в порядке номеров; changed — поля, у которых она изменилась *)
+		VAR i, w: INTEGER; old: Bits;
+	BEGIN
+		old := s.vis; BClear(s.vis);
+		FOR i := 0 TO f.n - 1 DO IF s.Holds(f, i) THEN BIncl(s.vis, i) END END;
+		FOR w := 0 TO words - 1 DO changed[w] := old[w] / s.vis[w] END
 	END Recalc;
 
 	(* --- состояние формы ---------------------------------------------------------------------------------- *)
 
 	PROCEDURE (VAR s: State) Init* (IN f: Form), NEW;
 		(** Пустые значения (список — не выбран), проверка всех полей. *)
-		VAR i: INTEGER;
+		VAR i: INTEGER; ch, all: Bits;
 	BEGIN
 		FOR i := 0 TO maxField - 1 DO
 			s.txt[i, 0] := 0X; s.num[i] := 0; s.err[i] := ok; s.ext[i] := ok;
 			IF (i < f.n) & (f.field[i].kind = select) THEN s.num[i] := -1 END
 		END;
-		s.vis := {}; s.touched := {}; s.bad := {}; s.badNum := {};
+		BClear(s.vis); BClear(s.touched); BClear(s.bad); BClear(s.badNum);
 		s.submitted := FALSE; s.accepted := FALSE; s.submits := 0; s.rejects := 0; s.changes := 0;
 		IF f.n > 0 THEN
-			IF s.Recalc(f) = {} THEN END;
-			s.CheckSet(f, {0 .. f.n - 1})
+			s.Recalc(f, ch); BFirst(all, f.n);
+			s.CheckSet(f, all)
 		ELSE s.valid := TRUE END
 	END Init;
 
@@ -335,16 +495,28 @@ MODULE WebForm;
 	PROCEDURE (VAR s: State) Shown* (i: INTEGER): BOOLEAN, NEW;
 		(** Ошибка поля видна пользователю: поле трогали или форму отправляли. *)
 	BEGIN
-		RETURN (s.err[i] # ok) & ((i IN s.touched) OR s.submitted)
+		RETURN (s.err[i] # ok) & (BIn(s.touched, i) OR s.submitted)
 	END Shown;
+
+	PROCEDURE (VAR s: State) Visible* (i: INTEGER): BOOLEAN, NEW;
+		(** Поле видно: условие его группы верно. *)
+	BEGIN
+		RETURN BIn(s.vis, i)
+	END Visible;
+
+	PROCEDURE (VAR s: State) Bad* (i: INTEGER): BOOLEAN, NEW;
+		(** У поля есть ошибка (видна она пользователю или ещё нет). *)
+	BEGIN
+		RETURN BIn(s.bad, i)
+	END Bad;
 
 	PROCEDURE (VAR s: State) Set* (IN f: Form; i: INTEGER; IN val: ARRAY OF SHORTCHAR), NEW;
 		(** Значение поля i из текста (так оно приходит в событии); пересчёт видимости и проверка поля, зависимых и
 			полей, у которых видимость изменилась. Пред: i — поле формы — 20. *)
-		VAR todo: SET; v: INTEGER;
+		VAR todo, ch: Bits; v: INTEGER;
 	BEGIN
 		ASSERT((i >= 0) & (i < f.n), 20);
-		EXCL(s.badNum, i);
+		BExcl(s.badNum, i);
 		CASE f.field[i].kind OF
 		| check: IF val[0] = "1" THEN s.num[i] := 1 ELSE s.num[i] := 0 END; s.txt[i, 0] := 0X
 		| select:
@@ -354,31 +526,34 @@ MODULE WebForm;
 			Put(val, s.txt[i]);
 			IF s.txt[i, 0] = 0X THEN s.num[i] := 0
 			ELSIF ParseInt(s.txt[i], v) THEN s.num[i] := v
-			ELSE s.num[i] := 0; INCL(s.badNum, i) END
+			ELSE s.num[i] := 0; BIncl(s.badNum, i) END
 		ELSE
 			Put(val, s.txt[i]); s.num[i] := Chars(s.txt[i])
 		END;
-		s.ext[i] := ok; INCL(s.touched, i); INC(s.changes); s.accepted := FALSE;
-		todo := {i} + s.Recalc(f);
-		IF mutWrongDep IN mutations THEN todo := todo + f.field[i].dep
-		ELSIF ~(mutNoDep IN mutations) THEN todo := todo + f.field[i].rdep END;
+		s.ext[i] := ok; BIncl(s.touched, i); INC(s.changes); s.accepted := FALSE;
+		s.Recalc(f, todo); BIncl(todo, i);
+		IF mutWrongDep IN mutations THEN BAdd(todo, f.field[i].dep)
+		ELSIF ~(mutNoDep IN mutations) THEN BAdd(todo, f.field[i].rdep) END;
 		IF ~(mutNoCheck IN mutations) THEN s.CheckSet(f, todo) END
 	END Set;
 
 	PROCEDURE (VAR s: State) SetError* (IN f: Form; i, code: INTEGER), NEW;
 		(** Ошибка, которую знает только актор (внешняя: «имя занято»): снимается следующим вводом в поле. *)
+		VAR one: Bits;
 	BEGIN
 		ASSERT((i >= 0) & (i < f.n), 20);
-		s.ext[i] := code; INCL(s.touched, i); s.accepted := FALSE;
-		s.CheckSet(f, {i})
+		s.ext[i] := code; BIncl(s.touched, i); s.accepted := FALSE;
+		BClear(one); BIncl(one, i);
+		s.CheckSet(f, one)
 	END SetError;
 
 	PROCEDURE (VAR s: State) Submit* (IN f: Form): BOOLEAN, NEW;
 		(** Отправка: проверка всех полей, ошибки становятся видимы. TRUE — форма принята (нет ошибок). *)
+		VAR ch, all: Bits;
 	BEGIN
 		s.submitted := TRUE;
-		IF s.Recalc(f) = {} THEN END;
-		s.CheckSet(f, {0 .. f.n - 1});
+		s.Recalc(f, ch); BFirst(all, f.n);
+		s.CheckSet(f, all);
 		s.accepted := s.valid OR (mutNoGate IN mutations);
 		IF s.accepted THEN INC(s.submits) ELSE INC(s.rejects) END;
 		RETURN s.accepted
@@ -408,20 +583,34 @@ MODULE WebForm;
 		RETURN 0
 	END RuleArg;
 
-	PROCEDURE PutError (VAR h: WebReply.Html; IN f: Form; i, code: INTEGER);
+	PROCEDURE ErrorText* (IN f: Form; i, code: INTEGER; OUT s: ARRAY OF SHORTCHAR);
+		(** Текст ошибки поля i с кодом code (английский, как в виде страницы). *)
+		VAR n, k, m: INTEGER; d: ARRAY 12 OF SHORTCHAR;
 	BEGIN
 		CASE code OF
-		| errRequired: h.Text("required")
-		| errShort: h.Text("at least "); h.Int(RuleArg(f, i, rMinLen)); h.Text(" characters")
-		| errLong: h.Text("too long")
-		| errRange: h.Text("not in range")
-		| errEmail: h.Text("not an email address")
-		| errSame: h.Text("does not match")
-		| errNotInt: h.Text("not a number")
-		| errMust: h.Text("must be accepted")
-		| errExternal: h.Text("already taken")
-		ELSE h.Text("invalid")
+		| errRequired: s := "required"
+		| errShort:
+			n := RuleArg(f, i, rMinLen); k := 0; m := 1;
+			WHILE (n DIV m >= 10) & (m < 100000000) DO m := m * 10 END;
+			WHILE m > 0 DO d[k] := SHORT(CHR(48 + n DIV m MOD 10)); INC(k); m := m DIV 10 END;
+			d[k] := 0X;
+			s := "at least " + d + " characters"
+		| errLong: s := "too long"
+		| errRange: s := "not in range"
+		| errEmail: s := "not an email address"
+		| errSame: s := "does not match"
+		| errLess: s := "must be less"
+		| errNotInt: s := "not a number"
+		| errMust: s := "must be accepted"
+		| errExternal: s := "already taken"
+		ELSE s := "invalid"
 		END
+	END ErrorText;
+
+	PROCEDURE PutError (VAR h: WebReply.Html; IN f: Form; i, code: INTEGER);
+		VAR t: ARRAY 48 OF SHORTCHAR;
+	BEGIN
+		ErrorText(f, i, code, t); h.Text(t)
 	END PutError;
 
 	PROCEDURE (VAR s: State) DrawField (IN f: Form; i: INTEGER; VAR h: WebReply.Html), NEW;
@@ -466,7 +655,7 @@ MODULE WebForm;
 		VAR i: INTEGER;
 	BEGIN
 		h.Open("form"); h.AttrInt("data-submit", f.base + maxField); h.Attr("data-arg", "");
-		FOR i := 0 TO f.n - 1 DO IF i IN s.vis THEN s.DrawField(f, i, h) END END;
+		FOR i := 0 TO f.n - 1 DO IF BIn(s.vis, i) THEN s.DrawField(f, i, h) END END;
 		h.Open("p"); h.Open("button"); h.Attr("type", "submit"); h.Text(f.submit); h.Close; h.Close;
 		IF s.accepted THEN h.Open("p"); h.Attr("id", "form-ok"); h.Text("accepted"); h.Close
 		ELSIF s.submitted & ~s.valid THEN h.Open("p"); h.Attr("id", "form-bad"); h.Text("fix the errors"); h.Close END;
@@ -479,7 +668,7 @@ MODULE WebForm;
 	BEGIN
 		j.BeginObj;
 		FOR i := 0 TO f.n - 1 DO
-			IF i IN s.vis THEN
+			IF BIn(s.vis, i) THEN
 				j.Key(f.field[i].name);
 				CASE f.field[i].kind OF
 				| int: IF s.txt[i, 0] = 0X THEN j.Null ELSE j.Int(s.num[i]) END
