@@ -77,7 +77,8 @@ MODULE Kernel;
 		N = 128 DIV 16;	(* free lists *)
 
 		(* kernel flags in module desc *)
-		init = 16; dyn = 17; dll = 24; iptrs = 30; 
+		init = 16; dyn = 17; dll = 24; iptrs = 30; tombRef = 29;	(* tombRef: на описатели надгробия ссылается блок кучи (ADR 0110) *)
+		maxDescs = 1024;	(* блоков описателей модулей в таблице надгробий *) 
 		monoCluster = 25; (* memory model with only one huge heap cluster; used for .exe, not used for .dll *)
 
 		(* meta interface consts *)
@@ -345,6 +346,9 @@ MODULE Kernel;
 		ttotal: INTEGER;	(* current total size of BlackBox heap *)	(* committed heap size *)
 		(* total is used only in monocluster mode; it stands for the committed heap size; in monocluster mode, all of heap is in root. The committed size of root is root.size. So, total is not needed? *)
 		used: LONGINT;	(* bytes allocated on system heap *)
+		(* Надгробия (ADR 0110): блок описателей (Module + описатели типов) выгруженного модуля держится, пока на его
+		   типы ссылается блок кучи; descs — адрес и размер блока описателей каждого загруженного модуля. *)
+		descs: ARRAY maxDescs OF RECORD adr, size: INTEGER END; nDescs, tombs: INTEGER;
 		(* allocated <= used <= total. used = total when ~gradualCommit *)
 		finalizers: FList;
 		hotFinalizers: FList;
@@ -836,6 +840,39 @@ MODULE Kernel;
 		RETURN used + size > ms.dwTotalPhys
 	END HeapFull;*)
 
+	PROCEDURE RecordDesc (adr, size: INTEGER);
+	(* Блок описателей нового модуля — в таблицу надгробий; таблица полна — блок не освободится никогда (как раньше). *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nDescs) & (descs[i].adr # 0) DO INC(i) END;
+		IF i < maxDescs THEN
+			descs[i].adr := adr; descs[i].size := size; IF i = nDescs THEN INC(nDescs) END
+		END
+	END RecordDesc;
+
+	PROCEDURE FindDesc (mod: Module): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nDescs) & (descs[i].adr # S.VAL(S.ADDRESS, mod)) DO INC(i) END;
+		IF i = nDescs THEN i := -1 END;
+		RETURN i
+	END FindDesc;
+
+	PROCEDURE ClearTombRefs;
+		VAR m: Module;
+	BEGIN
+		m := modList;
+		WHILE m # NIL DO IF m.refcnt < 0 THEN EXCL(m.opts, tombRef) END; m := m.next END
+	END ClearTombRefs;
+
+	PROCEDURE TombRef (tag: S.ADDRESS);
+	(* Живой блок с тегом tag (без меток): модуль его типа выгружен — надгробие держится. *)
+		VAR t: Type; m: Module;
+	BEGIN
+		t := S.VAL(Type, tag - tag MOD 4); m := t.mod;
+		IF (m # NIL) & (m.refcnt < 0) THEN INCL(m.opts, tombRef) END
+	END TombRef;
+
 	PROCEDURE AllocModMem* (descSize, metaSize, codeSize, varSize: INTEGER;
 			VAR descAdr, metaAdr, codeAdr, varAdr: INTEGER): BOOLEAN;
 		VAR pageSize: INTEGER; res: BOOLEAN;
@@ -869,6 +906,7 @@ MODULE Kernel;
 			S.PUT(metaAdr, metaSize);
 			INC(metaAdr, SIZE(INTEGER))
 		END;
+		IF res THEN RecordDesc(descAdr, descSize) END;
 		RETURN res
 	END AllocModMem;
 
@@ -1398,6 +1436,7 @@ MODULE Kernel;
 				INC(i)
 			END;
 			mod.refcnt := -1;
+			IF FindDesc(mod) >= 0 THEN INC(tombs); EXCL(mod.opts, tombRef) END;
 			IF dyn IN mod.opts THEN	(* release memory *)
 				(* var *)
 					IF mod.dsize # 0 THEN InvalModMem(mod.dsize, mod.data) END;
@@ -1914,9 +1953,29 @@ MODULE Kernel;
 		blk.next := free[i]; free[i] := blk
 	END Insert;
 
+	PROCEDURE ReleaseTombs;
+	(* После полной сборки: надгробия, на типы которых не ссылается ни один блок кучи, освобождаются и выходят из modList. *)
+		VAR m, prev, next: Module; i: INTEGER;
+	BEGIN
+		prev := NIL; m := modList;
+		WHILE (m # NIL) & (tombs > 0) DO
+			next := m.next;
+			IF (m.refcnt < 0) & ~(tombRef IN m.opts) & (FindDesc(m) >= 0) THEN
+				i := FindDesc(m);
+				IF prev = NIL THEN modList := next ELSE prev.next := next END;
+				DEC(used, descs[i].size); DEC(tombs);
+				platform.DeallocateModMem(descs[i].adr, descs[i].size, TRUE);
+				descs[i].adr := 0; descs[i].size := 0
+			ELSE prev := m
+			END;
+			m := next
+		END
+	END ReleaseTombs;
+
 	PROCEDURE Sweep (dealloc: BOOLEAN);
 		VAR cluster, last, c: Cluster; blk, next: Block; fblk, b, t: FreeBlock; end, i: INTEGER;
 	BEGIN
+		IF tombs > 0 THEN ClearTombRefs END;
 		cluster := root; last := NIL; allocated := 0;
 		i := N;
 		REPEAT DEC(i); free[i] := sentinel UNTIL i = 0;
@@ -1932,6 +1991,7 @@ MODULE Kernel;
 						fblk := NIL
 					END;
 					DEC(S.VAL(INTEGER, blk.tag));	(* unmark *)
+					IF tombs > 0 THEN TombRef(S.VAL(S.ADDRESS, blk.tag)) END;
 					INC(allocated, S.VAL(INTEGER, next) - S.VAL(INTEGER, blk))
 				ELSIF fblk = NIL THEN
 					fblk := S.VAL(FreeBlock, blk)
@@ -1968,7 +2028,7 @@ MODULE Kernel;
 			MarkGlobals;
 			MarkLocals;
 			CheckFinalizers;
-			Sweep(TRUE);
+			Sweep(TRUE); ReleaseTombs;
 			CallFinalizers
 		END
 	END Collect;

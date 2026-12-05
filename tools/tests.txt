@@ -41,6 +41,8 @@ System_devTasksObj|proc|300|||active
 # Случайные расписания задач: модель буфера, инварианты монитора, сборщик.
 System_devTasksSim|proc slow|300|||active
 System_devUnloadGuard|proc|300|System_devUnloadGuardCode||active
+# Надгробия выгруженных модулей (ADR 0110): 1000 циклов загрузка/выгрузка без роста Kernel.Used и modList; живой объект держит надгробие.
+System_devTomb|proc|300|System_devTombHold System_devTombCode|
 # Каналы, выбор и их пропуск: очередь предложений, тайм-аут, отмена, срок.
 Async_devProtocol|proc|300|AsyncProto AsyncSelect AsyncChan||active
 Async_devCtxSleep|proc|600|AsyncSelect AsyncChan||active
@@ -80,6 +82,8 @@ Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal||active
 Actor_devVPersist|proc|300|ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal||active
 # Шаговый исполнитель ActorVSim (ADR 0105): шаг — одно письмо, след прогона по зерну, генератор.
 Actor_devVSim|proc|300|ActorV ActorVSim||active
+# Горячая замена кода вида ActorV.Swap и сторож выгрузки Kernel (ADR 0110): поля по имени, письма в ящиках, срок при висящем Receive; порчи SWAP_MUT=2..4.
+Actor_devSwap|proc|300|ActorV Os LinOs ActorVOs__Lin Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2||active
 # Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
 Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet||active
 # Напоминания виртуальных акторов (шаг 6, ADR 0050): корзины времени, подъём, «хотя бы раз», переезд; таймер After выгруженному; порчи VREMIND_MUT, VGRAIN_MUT=21, VNET_MUT=10.

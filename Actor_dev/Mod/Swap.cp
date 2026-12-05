@@ -1,0 +1,189 @@
+MODULE Actor_devSwap;
+(** Горячая замена кода вида ActorV.Swap и сторож выгрузки (ADR 0110).
+
+	Модули поведения Actor_devSwapV1/V2 тест не импортирует: вид регистрируется по имени (RegisterKindByName), письма —
+	из модуля договора Actor_devSwapMsg. Проверяется:
+	- добавили поле (первым, смещения сдвинулись) — состояние всех ячеек и письма в ящиках сохранились, новое поле — ноль,
+	  сменившее тип — через Migrate; прежний модуль выгружен;
+	- обратная замена — удалённое поле отброшено (ноль после возврата);
+	- Swap при зависшем Receive (режим нитей) отказывает по сроку, ничего не меняя; после отпускания — заменяет;
+	- Kernel.UnloadMod отказывает, пока живы ячейки вида; без ячеек — выгружает;
+	- отказы: прежнее имя модуля, нет модуля.
+	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
+	4 — сторож выгрузки молчит. *)
+
+	IMPORT Kernel, Services, ActorV, M := Actor_devSwapMsg, Os, UnitAssert;
+
+	CONST v1 = "Actor_devSwapV1"; v2 = "Actor_devSwapV2"; cells = 3;
+
+	VAR refs: ARRAY cells OF ActorV.Ref;
+
+	PROCEDURE Loaded (IN name: ARRAY OF CHAR): BOOLEAN;
+	BEGIN
+		RETURN Kernel.ThisLoadedMod(name) # NIL
+	END Loaded;
+
+	PROCEDURE Drain;
+		VAR n: INTEGER;
+	BEGIN
+		n := ActorV.Run(-1)
+	END Drain;
+
+	PROCEDURE NewKind (OUT k: ActorV.Kind);
+		VAR res: INTEGER;
+	BEGIN
+		ActorV.RegisterKindByName(v1, "State", k, res);
+		ASSERT(res = ActorV.ok, 100)
+	END NewKind;
+
+	PROCEDURE SpawnAll (k: ActorV.Kind);
+		VAR i: INTEGER; none: ActorV.Ref;
+	BEGIN
+		ActorV.Clear(none);
+		FOR i := 0 TO cells - 1 DO ASSERT(ActorV.Spawn(k, none, refs[i]), 101) END
+	END SpawnAll;
+
+	PROCEDURE StopAll;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO cells - 1 DO IF ActorV.Stop(refs[i]) THEN END END
+	END StopAll;
+
+	PROCEDURE Inc (IN r: ActorV.Ref; by: INTEGER);
+		VAR m: M.Inc;
+	BEGIN
+		m.by := by; ASSERT(ActorV.Tell(r, m), 102)
+	END Inc;
+
+	PROCEDURE Get (IN r: ActorV.Ref);
+		VAR m: M.Get;
+	BEGIN
+		M.version := 0; ASSERT(ActorV.Tell(r, m), 103); Drain
+	END Get;
+
+	PROCEDURE Setup*;
+		VAR n: LONGINT;
+	BEGIN
+		Drain;
+		n := Os.hook.EnvInt("SWAP_MUT");
+		IF n >= 0 THEN ActorV.mutations2 := {SHORT(n)} ELSE ActorV.mutations2 := {} END;
+		M.hold := 0; M.inHang := 0
+	END Setup;
+
+	PROCEDURE Teardown*;
+	BEGIN
+		M.hold := 0;
+		IF ActorV.Workers() > 0 THEN IF ActorV.Quiesce(5000) THEN END; ActorV.StopWorkers END;
+		StopAll; Drain;
+		ActorV.mutations2 := {}
+	END Teardown;
+
+	PROCEDURE TestAddFieldKeepsStateAndMail*;
+	(** V1 -> V2: счёт всех ячеек и письма в ящиках сохранились, новое поле — ноль, width — через Migrate. *)
+		VAR k: ActorV.Kind; i, res: INTEGER;
+	BEGIN
+		NewKind(k); SpawnAll(k);
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], 10 * (i + 1)) END;
+		Drain;
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], 1); Inc(refs[i], 2) END;	(* в ящиках, не разобраны *)
+		UnitAssert.True(ActorV.Mailbox(refs[0]) = 2, "два письма ждут");
+		UnitAssert.True(ActorV.Swap(k, v2, 1000, res), "замена сделана");
+		UnitAssert.True(res = ActorV.ok, "прежний модуль выгружен");
+		UnitAssert.True(~Loaded(v1), "V1 нет в мире");
+		FOR i := 0 TO cells - 1 DO UnitAssert.True(ActorV.Mailbox(refs[i]) = 2, "письма в ящике пережили замену") END;
+		UnitAssert.True(ActorV.Alive(refs[1]), "адрес прежний");
+		Drain;
+		FOR i := 0 TO cells - 1 DO
+			Get(refs[i]);
+			UnitAssert.True(M.version = 2, "отвечает новый код");
+			UnitAssert.True(M.count = 10 * (i + 1) + 3, "счёт сохранён и письма разобраны новым кодом");
+			UnitAssert.True(M.added = 2, "новое поле с нуля");
+			UnitAssert.True(M.width = 1001, "смена типа — Migrate")
+		END
+	END TestAddFieldKeepsStateAndMail;
+
+	PROCEDURE TestRemovedFieldDropped*;
+	(** V1 -> V2 -> V1: gone в V2 нет — после возврата ноль; счёт сохранён. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewKind(k); SpawnAll(k);
+		Inc(refs[0], 5); Inc(refs[0], 5); Drain;
+		Get(refs[0]); UnitAssert.True((M.version = 1) & (M.gone = 2), "V1 считает gone");
+		UnitAssert.True(ActorV.Swap(k, v2, 1000, res), "V1 -> V2");
+		UnitAssert.True(ActorV.Swap(k, v1, 1000, res), "V2 -> V1");
+		UnitAssert.True(res = ActorV.ok, "V2 выгружен");
+		Get(refs[0]);
+		UnitAssert.True(M.version = 1, "снова V1");
+		UnitAssert.True(M.count = 10, "счёт пережил две замены");
+		UnitAssert.True(M.gone = 0, "удалённое поле отброшено");
+		UnitAssert.True(M.width = 0, "сменившее тип без Migrate — ноль")
+	END TestRemovedFieldDropped;
+
+	PROCEDURE TestRefusals*;
+	(** Прежнее имя и несуществующий модуль: отказ, вид работает как был. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewKind(k); SpawnAll(k);
+		UnitAssert.True(~ActorV.Swap(k, v1, 1000, res) & (res = ActorV.swapModule), "прежнее имя");
+		UnitAssert.True(~ActorV.Swap(k, "Actor_devSwapNone", 1000, res) & (res = ActorV.swapModule), "нет модуля");
+		ActorV.RegisterKindByName("Actor_devSwapNone", "State", k, res);
+		UnitAssert.True((res = ActorV.swapModule) & (k = NIL), "вид по несуществующему имени");
+		Inc(refs[0], 7); Drain; Get(refs[0]);
+		UnitAssert.True((M.version = 1) & (M.count = 7), "вид работает")
+	END TestRefusals;
+
+	PROCEDURE TestProcUnloadGuard*;
+	(** Kernel.UnloadMod не выгружает модуль поведения, пока живы ячейки вида; без них — выгружает. *)
+		VAR k: ActorV.Kind; m: Kernel.Module;
+	BEGIN
+		NewKind(k); SpawnAll(k); Drain;
+		m := Kernel.ThisLoadedMod(v1);
+		UnitAssert.True((m # NIL) & (m.refcnt = 0), "V1 загружен и не импортирован");
+		Kernel.UnloadMod(m);
+		UnitAssert.True(Loaded(v1), "живые ячейки держат модуль");
+		Inc(refs[2], 4); Drain; Get(refs[2]);
+		UnitAssert.True((M.version = 1) & (M.count = 4), "ячейки работают");
+		StopAll; Drain;
+		UnitAssert.True(k.live = 0, "ячеек нет");
+		Kernel.UnloadMod(m);
+		UnitAssert.True(~Loaded(v1), "без ячеек модуль выгружен")
+	END TestProcUnloadGuard;
+
+	PROCEDURE WaitHang (on: INTEGER): BOOLEAN;
+		VAR t: LONGINT;
+	BEGIN
+		t := Services.Ticks() + 5000;
+		WHILE (M.inHang # on) & (Services.Ticks() < t) DO ActorV.Yield END;
+		RETURN M.inHang = on
+	END WaitHang;
+
+	PROCEDURE TestProcSwapBusyTimeout*;
+	(** Режим нитей: Receive висит — Swap отказывает по сроку, состояние и модуль прежние; отпустили — замена идёт. *)
+		VAR k: ActorV.Kind; res, i: INTEGER; h: M.Hang; t0: LONGINT;
+	BEGIN
+		NewKind(k);
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены");
+		SpawnAll(k);
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], i + 1) END;
+		UnitAssert.True(ActorV.Quiesce(5000), "разобрано");
+		M.hold := 1; UnitAssert.True(ActorV.Tell(refs[1], h), "письмо Hang");
+		UnitAssert.True(WaitHang(1), "обработчик висит");
+		Inc(refs[1], 100);	(* ждёт за висящим *)
+		t0 := Services.Ticks();
+		UnitAssert.True(~ActorV.Swap(k, v2, 200, res), "замена отвергнута");
+		UnitAssert.True(res = ActorV.swapBusy, "причина — срок");
+		UnitAssert.True(Services.Ticks() - t0 >= 200, "ждала срок");
+		UnitAssert.True(Loaded(v1), "V1 на месте");
+		M.hold := 0;
+		UnitAssert.True(WaitHang(0) & ActorV.Quiesce(5000), "отпущен");
+		UnitAssert.True(ActorV.Swap(k, v2, 5000, res) & (res = ActorV.ok), "без висящего — замена");
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], 1) END;
+		UnitAssert.True(ActorV.Quiesce(5000), "разобрано после замены");
+		IF ActorV.Quiesce(5000) THEN END; ActorV.StopWorkers;
+		Get(refs[1]);
+		UnitAssert.True((M.version = 2) & (M.count = 2 + 100 + 1) & (M.added = 1), "счёт и письмо за висящим сохранены");
+		Get(refs[0]);
+		UnitAssert.True((M.count = 2) & (M.added = 1), "соседняя ячейка")
+	END TestProcSwapBusyTimeout;
+
+END Actor_devSwap.

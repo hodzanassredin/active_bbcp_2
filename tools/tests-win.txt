@@ -5,6 +5,7 @@
 Unit_devMain||passed 7|Unit_devProbe Unit_devBadSetup Unit_devCyr|
 Dev_devOpenArr||passed 8||
 Dev_devPtrInit|proc|passed 7||
+System_devTomb|proc|passed 2|System_devTombHold System_devTombCode|
 Dev_devCFloatWin||passed 5|Dev_devCFloatWinUcrt Dev_devCFloatWinCrt|
 System_devWinTasks|proc|passed 5|Taskarch Tasks|active
 Async_devWinWorkers|proc|passed 4|AsyncWinSock AsyncWork WinAsyncWork|active
@@ -24,6 +25,7 @@ Crypto_devPRF||passed 4||active
 Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|active
 Actor_devVPersist|proc|passed 33|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal|active
 Actor_devVSim|proc|passed 6|ActorV ActorVSim|active
+Actor_devSwap|proc|passed 5|ActorV Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2|active
 Web_devHttp||passed 11|WebHttp|active
 Web_devServer|proc|passed 17|WebHttp Os WinOs WebServer WebStatic|active
 Web_devSse|proc|passed 4|WebHttp Os WinOs WebServer WebSse|active

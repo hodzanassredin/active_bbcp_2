@@ -49,6 +49,7 @@ Dev_devCCallVar||180
 Dev_devCFloat||180
 System_devCoTests|proc|300
 System_devUnloadGuard|proc|300
+System_devTomb|proc|300
 Async_devStm|proc|300
 Cas_devHash||180
 Cas_devStore||180
@@ -72,7 +73,7 @@ Async_devProtocol Async_devCtxSleep Async_devCtxChan Async_devIO Async_devChanne
 Async_devEvents
 Obx_devSun Raft_devSim
 Web_devHttp Web_devHpack Web_devH2 Web_devH2Tls Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor Web_devElm Web_devForm Web_devJson Web_devJsonPkg
-Cas_devBench Kv_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVPersist Actor_devVSim Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Raft_devVNode Raft_devVMembers Raft_devVNodeTcp Raft_devVPort Dev_devProfLin'
+Cas_devBench Kv_devBench Actor_devDense Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devVJournal Actor_devVPersist Actor_devVSim Actor_devSwap Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Raft_devVNode Raft_devVMembers Raft_devVNodeTcp Raft_devVPort Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {
@@ -157,6 +158,7 @@ compile_dev32() {
 			System_devCoTests System_devTasks \
 			Lin_devFiles Dev_devOpenArr Dev_devPtrInit Dev_devPushInt Dev_devCCallVar Dev_devCFloat \
 			System_devUnloadGuardCode System_devUnloadGuard \
+			System_devTombHold System_devTombCode System_devTomb \
 			AsyncProto AsyncSelect AsyncChan Async_devStm \
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \
 			Kv_devModel Kv_devBasic Kv_devTree Kv_devCrash Kv_devTasks \
