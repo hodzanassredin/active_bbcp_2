@@ -14,8 +14,10 @@ MODULE Raft_devVNet;
 
 	--TLS=1 --CERTDIR=<каталог> [--CNSA=1] [--VTLSMUT=<число>]: провод по TLS 1.3 (ActorVTls, ADR 0100); корень
 	CERTDIR/ca.pem, сертификат и ключ процесса — CERTDIR/ROLE.pem и .key; узлы службы ждут от соседей сертификатов
-	M<i> и L<i>. Список отозванных номеров — CERTDIR/revoked.txt; файл DIR/signal (сменилось содержимое) заставляет
-	перечитать сертификат и ключ процесса и список отозванных (ActorVTls.Signal, ADR 0103). При выходе процесс
+	M<i> и L<i>. Список отозванных номеров — CERTDIR/revoked.txt, CRL (PEM, RFC 5280; один или несколько списков
+	подряд) — CERTDIR/crl.pem; файл DIR/signal (сменилось содержимое) заставляет перечитать сертификат и ключ процесса,
+	список отозванных и CRL (ActorVTls.Signal, ADR 0103, 0111). Файл сертификата процесса может нести цепочку (лист и
+	промежуточный центр): центр узнаётся из неё и его CRL принимается. При выходе процесс
 	пишет ROLE.tls: проверенных и отвергнутых каналов, и ROLE.tls2: отвергнутых отзывом и смен сертификата;
 	по файлу DIR/dump счётчики пишутся, пока он есть. *)
 
@@ -108,6 +110,7 @@ MODULE Raft_devVNet;
 			ActorVTls.Load(a + "/ca.pem", a + "/" + role + ".pem", a + "/" + role + ".key", GetInt("CNSA", 0) # 0, sec, i);
 			ASSERT(i = ActorVTls.ok, 102);
 			ActorVTls.RevokeFile(sec, a + "/revoked.txt", i);	(* файла нет — список пуст; перечитывает Signal *)
+			ActorVTls.RevokeCrlFile(sec, a + "/crl.pem", i);	(* файла нет — CRL нет (badCrl); перечитывает Signal *)
 			T.Secure(w, sec)
 		END;
 		FOR i := 0 TO n - 1 DO

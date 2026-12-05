@@ -1492,16 +1492,19 @@ MODULE CryptoX509;
 		RETURN k
 	END ReadCrl;
 
-	PROCEDURE ReadPemCrl* (IN pem : ARRAY OF SHORTCHAR; VAR res : AO.SIGNED32): Crl;
-	(** Первый «-----BEGIN X509 CRL-----» текста PEM (размер не ограничен, в отличие от сертификата: список растёт
-		с числом отозванных). Пост: как у ReadCrl; нет блока — ErrMalformed. *)
+	PROCEDURE ReadPemCrlFrom* (IN pem : ARRAY OF SHORTCHAR; VAR from : AO.SIZE; VAR res : AO.SIGNED32): Crl;
+	(** Первый «-----BEGIN X509 CRL-----» текста PEM не раньше позиции from (размер не ограничен, в отличие от
+		сертификата: список растёт с числом отозванных); from сдвигается за прочитанный блок, так что повторные вызовы
+		читают подряд все списки текста (по списку на издателя). Пост: как у ReadCrl; нет блока — ErrMalformed,
+		from не меняется. *)
 		VAR start, stop, i, n : AO.SIZE; got : AO.SIGNED32; b64, der : POINTER TO ARRAY OF SHORTCHAR;
 	BEGIN
 		res := Ok;
-		IF ~FindPem(pem, 0, "-----BEGIN X509 CRL-----", start, stop) THEN
+		IF ~FindPem(pem, from, "-----BEGIN X509 CRL-----", start, stop) THEN
 			res := ErrMalformed;
 			RETURN NIL
 		END;
+		from := stop;
 		NEW(b64, stop - start + 1);
 		NEW(der, stop - start + 1);
 		n := 0;
@@ -1518,6 +1521,14 @@ MODULE CryptoX509;
 			RETURN NIL
 		END;
 		RETURN ReadCrl(der^, 0, got, res)
+	END ReadPemCrlFrom;
+
+	PROCEDURE ReadPemCrl* (IN pem : ARRAY OF SHORTCHAR; VAR res : AO.SIGNED32): Crl;
+	(** Первый «-----BEGIN X509 CRL-----» текста PEM. Пост: как у ReadPemCrlFrom с from = 0. *)
+		VAR from : AO.SIZE;
+	BEGIN
+		from := 0;
+		RETURN ReadPemCrlFrom(pem, from, res)
 	END ReadPemCrl;
 
 	PROCEDURE CheckCrl* (k : Crl; issuer : Certificate; flags : SET): AO.SIGNED32;
@@ -1846,6 +1857,41 @@ MODULE CryptoX509;
 		err := ErrUntrusted;
 		RETURN FALSE
 	END VerifyChain;
+
+	PROCEDURE ChainDates* (leaf, chain, rootsList : Certificate; now : Dates.DateTime; flags : SET): AO.SIGNED32;
+	(** Срок цепочки leaf на момент now: по пути, который проходит VerifyChain (лист, промежуточные из chain, до
+		сертификата из rootsList; срок самого корня, как и там, не сверяется), сверяются только notBefore и notAfter, без
+		подписей и имён. Для проверки живого соединения: цепочка уже проверена при рукопожатии, подписи не пересчитываются.
+		AllowOutdated снимает проверку. Пост: Ok, ErrNotYetValid, ErrExpired (первый сертификат пути вне срока);
+		путь не дошёл до корня — Ok (это дело VerifyChain, а не срока). *)
+		VAR current, issuer : Certificate; depth : AO.SIZE;
+	BEGIN
+		IF (leaf = NIL) OR (AllowOutdated IN flags) THEN
+			RETURN Ok
+		END;
+		current := leaf;
+		depth := 0;
+		WHILE (current # NIL) & (depth <= MaxChainDepth) DO
+			IF Dates.CompareDateTime(current.validity.notBefore, now) > 0 THEN
+				RETURN ErrNotYetValid
+			ELSIF Dates.CompareDateTime(now, current.validity.notAfter) > 0 THEN
+				RETURN ErrExpired
+			END;
+			IF InList(current, rootsList) THEN
+				RETURN Ok
+			END;
+			issuer := FindIssuer(current, chain);
+			IF issuer = NIL THEN
+				issuer := FindIssuer(current, rootsList)
+			END;
+			IF (issuer # NIL) & InList(issuer, rootsList) THEN
+				RETURN Ok
+			END;
+			current := issuer;
+			INC(depth)
+		END;
+		RETURN Ok
+	END ChainDates;
 
 	PROCEDURE ReadPemPrivateKey* (IN pem : ARRAY OF SHORTCHAR; VAR p, q, e : AosBigNumbers.BigNumber;
 			VAR res : AO.SIGNED32): BOOLEAN;

@@ -19,6 +19,10 @@
 #   tools/test-ants.sh --remote            # вторая «машина»: N6 вступает из второго сетевого пространства
 #   tools/test-ants.sh --rotate            # смена сертификата и ключа N0 без перезапуска, затем отзыв старого (включает --tls; ADR 0103)
 #   tools/test-ants.sh --revoke            # отзыв сертификата N2: остальные узлы рвут с ним связь (включает --tls)
+#   tools/test-ants.sh --revoke --crl        # отзыв N2 не списком номеров, а CRL корня: файл CERTDIR/crl.pem, сигнал (ADR 0111)
+#   tools/test-ants.sh --rotate --crl        # старый сертификат N0 отзывается CRL корня
+#   tools/test-ants.sh --revoke --ica        # узлы с сертификатами от промежуточного центра (в файле лист и центр), CRL выдаёт центр
+#   tools/test-ants.sh --revoke --ica --cnsa # то же с цепочкой P-384 (CNSA); CRL подписан ECDSA P-384
 #   tools/test-ants.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
 #   tools/test-ants.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)
 #   tools/test-ants.sh --revoke --mut noliverevoke # порча: живое соединение отозванного не рвётся (FAIL)
@@ -41,7 +45,7 @@ BB_KERNEL_DEFAULT=active
 need_active
 
 RUNS=1; ANTS=100000; HERDS=""; STEP=150; TICK=20; MUT=0; MUTNAME=""; KEEP=0; TLS=0; CNSA=0; REMOTE=0
-ROTATE=0; REVOKE=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}
+ROTATE=0; REVOKE=0; CRL=0; ICA=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--runs) RUNS="$2"; shift 2;;
@@ -56,6 +60,8 @@ while [ $# -gt 0 ]; do
 		--remote) REMOTE=1; shift;;
 		--rotate) ROTATE=1; TLS=1; shift;;
 		--revoke) REVOKE=1; TLS=1; shift;;
+		--crl) CRL=1; shift;;
+		--ica) ICA=1; CRL=1; shift;;
 		--mut)
 			MUTNAME="$2"
 			case "$2" in
@@ -68,12 +74,14 @@ while [ $# -gt 0 ]; do
 				noliverevoke) TLSMUT=16;;	# ActorVTls.mutNoLiveRevoke = 4
 				*) echo "test-ants: --mut adopt|food|nestadds|certswap|stolenkey|noswap|norevoke|noliverevoke" >&2; exit 2;;
 			esac; shift 2;;
-		-h|--help) sed -n '2,32p' "$0"; exit 0;;
+		-h|--help) sed -n '2,36p' "$0"; exit 0;;
 		*) echo "test-ants: неизвестный ключ $1" >&2; exit 2;;
 	esac
 done
 if [ -z "$HERDS" ]; then HERDS=$ANTS; [ "$HERDS" -gt 100 ] && HERDS=100; fi
 [ "$CNSA" = 1 ] && [ "$TLS" = 0 ] && { echo "test-ants: --cnsa — только с --tls" >&2; exit 2; }
+[ "$CRL" = 1 ] && [ "$ROTATE$REVOKE" = 00 ] && { echo "test-ants: --crl и --ica — только с --rotate или --revoke" >&2; exit 2; }
+[ "$ICA" = 1 ] && [ "$ROTATE" = 1 ] && { echo "test-ants: --ica — только с --revoke (смена сертификата идёт без цепочки)" >&2; exit 2; }
 if [ "$TLSMUT" != 0 ] && [ "$ROTATE$REVOKE" = 00 ]; then
 	echo "test-ants: --mut noswap|norevoke|noliverevoke — только с --rotate или --revoke" >&2; exit 2
 fi
@@ -103,7 +111,13 @@ certs() {
 		certswap) cp "$work/certs/N0.pem" "$work/certs/N2.pem"; cp "$work/certs/N0.key" "$work/certs/N2.key";;
 		stolenkey) cp "$work/certs/stolen-N2.key" "$work/certs/N2.key";;
 	esac
-	# Списки отозванных: их узлы читают только по сигналу, до него файла revoked.txt нет.
+	if [ "$CRL" = 1 ]; then EXTRA="$EXTRA --CRL=1"; fi
+	if [ "$ICA" = 1 ]; then
+		# узлы от промежуточного центра: сертификат — лист и центр; CRL выдаёт центр
+		for i in 0 1 2 3 4 5 6 7; do cp "$work/certs/i-N$i.pem" "$work/certs/N$i.pem"; cp "$work/certs/i-N$i.key" "$work/certs/N$i.key"; done
+		EXTRA="$EXTRA --ICA=1"
+	fi
+	# Списки отозванных: их узлы читают только по сигналу, до него файла revoked.txt (crl.pem) нет.
 	if [ "$ROTATE" = 1 ]; then
 		"$OPENSSL" x509 -in "$work/certs/N0.pem" -noout -serial | cut -d= -f2 > "$work/certs/revoke-old-N0.txt" 			|| { echo "test-ants: не прочитать номер N0.pem" >&2; exit 1; }
 		EXTRA="$EXTRA --ROTATE=1"
@@ -140,7 +154,7 @@ fi
 exec "$@"
 INNER
 
-echo "ants: прогонов $RUNS, муравьёв $ANTS, стад $HERDS, шаг $STEP мс${MUTNAME:+, порча $MUTNAME}$([ "$TLS" = 1 ] && echo ", TLS")$([ "$CNSA" = 1 ] && echo " CNSA")$([ "$REMOTE" = 1 ] && echo ", вторая машина")$([ "$ROTATE" = 1 ] && echo ", смена сертификата N0")$([ "$REVOKE" = 1 ] && echo ", отзыв N2")"
+echo "ants: прогонов $RUNS, муравьёв $ANTS, стад $HERDS, шаг $STEP мс${MUTNAME:+, порча $MUTNAME}$([ "$TLS" = 1 ] && echo ", TLS")$([ "$CNSA" = 1 ] && echo " CNSA")$([ "$REMOTE" = 1 ] && echo ", вторая машина")$([ "$ROTATE" = 1 ] && echo ", смена сертификата N0")$([ "$REVOKE" = 1 ] && echo ", отзыв N2")$([ "$ICA" = 1 ] && echo ", CRL центра" || { [ "$CRL" = 1 ] && echo ", CRL корня"; })"
 rc=0; run=0
 while [ "$run" -lt "$RUNS" ]; do
 	run=$((run + 1))

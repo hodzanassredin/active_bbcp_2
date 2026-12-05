@@ -18,7 +18,16 @@
 #   crl-empty.pem               — CRL корня без отозванных;
 #   crl-expired.pem             — CRL корня с истёкшим nextUpdate (отзывает первый узел);
 #   crl-foreign.pem             — CRL чужого корня (другой издатель) с первым узлом;
-#   crl-forged.pem              — CRL с именем издателя корня кластера, но подписью другого ключа.
+#   crl-forged.pem              — CRL с именем издателя корня кластера, но подписью другого ключа;
+#   crl-all.pem                 — CRL корня со всеми узлами (их первыми сертификатами <узел>.pem);
+#   ica.pem, ica.key            — промежуточный центр под корнем кластера (CA, pathlen 0, cRLSign) — только ECDSA;
+#   i-<узел>.pem, i-<узел>.key  — сертификат узла от ica: в файле лист, затем ica (его кладут как сертификат узла);
+#   crl-ica-<узел>.pem          — CRL ica с отозванным i-<узел>.pem; crl-ica-empty.pem — CRL ica без отозванных;
+#                                 crl-ica-x.pem — CRL ica с номером первого узла, выданного корнем (ничего не отзывает);
+#   ica-short.pem/.key, is-<узел>.pem/.key — центр на 10 лет и узел от него (лист на 100 лет: цепочка стареет раньше листа);
+#   rsa-ca/rsa-ica (.pem, .key) — корень и центр с RSA-2048 (подписи RSA), только P-256; rsa-<узел>.pem/.key — лист
+#                                 ECDSA от rsa-ica (в файле лист и rsa-ica); crl-rsa-<узел>.pem — CRL rsa-ica (подпись RSA);
+#                                 crl-rsa-ica.pem — CRL rsa-корня с центром rsa-ica.
 # Серийный номер сертификата для списка отозванных: openssl x509 -in <узел>.pem -noout -serial
 # Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA; с --slhdsa — SLH-DSA-SHA2-128s
 # (FIPS 205, RFC 9909; подпись чистая, без хеша: рукопожатие ActorVTls с ней подписывает схема slhdsa_sha2_128s, ADR 0109).
@@ -123,6 +132,58 @@ crl "$DIR/crl-expired.pem" "$DIR/ca.pem" "$DIR/ca.key" 20200101000000Z 202101010
 crl "$DIR/crl-foreign.pem" "$DIR/foreign-ca.pem" "$DIR/foreign-ca.key" "$NOW" 21261101000000Z "$DIR/$1.pem"
 root "$CA/forger.key" "$CA/forger.pem" "ActorV cluster root"
 crl "$DIR/crl-forged.pem" "$CA/forger.pem" "$CA/forger.key" "$NOW" 21261101000000Z "$DIR/$1.pem"
+crl "$DIR/crl-all.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z $(for n in "$@"; do echo "$DIR/$n.pem"; done)
+# --- промежуточный центр: узлы ведут к корню через ica, CRL выдаёт ica (ADR 0111) --------------------------
+if [ "$ALG" = ec ]; then
+	inter() {	# key pem cn ca cakey: центр второго уровня (CA, pathlen 0, cRLSign)
+		ext=$DIR/.ext.$$
+		key "$1"
+		"$OPENSSL" req -new -key "$1" -subj "/CN=$3" -out "$DIR/.csr.$$"
+		printf '%s\n' "basicConstraints=critical,CA:TRUE,pathlen:0" "keyUsage=critical,keyCertSign,cRLSign" > "$ext"
+		"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -CA "$4" -CAkey "$5" -CAcreateserial -days "${6:-36500}" $MDOPT \
+			-extfile "$ext" -out "$2" 2>/dev/null
+		rm -f "$ext" "$DIR/.csr.$$"
+	}
+	chainnode() {	# san key pem ica icakey метка: сертификат узла от ica, в файле — лист и затем ica
+		node "$1" "$2" "$CA/leaf-$6-$1.pem" "$4" "$5"
+		cat "$CA/leaf-$6-$1.pem" "$4" > "$3"
+	}
+	inter "$DIR/ica.key" "$DIR/ica.pem" "ActorV cluster intermediate" "$DIR/ca.pem" "$DIR/ca.key"
+	for n in "$@"; do
+		chainnode "$n" "$DIR/i-$n.key" "$DIR/i-$n.pem" "$DIR/ica.pem" "$DIR/ica.key" ica
+		crl "$DIR/crl-ica-$n.pem" "$DIR/ica.pem" "$DIR/ica.key" "$NOW" 21261101000000Z "$CA/leaf-ica-$n.pem"
+	done
+	crl "$DIR/crl-ica-empty.pem" "$DIR/ica.pem" "$DIR/ica.key" "$NOW" 21261101000000Z
+	# CRL ica с номером сертификата, выданного не ica, а корнем (первый узел): номер чужого издателя ничего не отзывает
+	crl "$DIR/crl-ica-x.pem" "$DIR/ica.pem" "$DIR/ica.key" "$NOW" 21261101000000Z "$DIR/$1.pem"
+	# центр с коротким сроком (10 лет) под листом на 100 лет: срок цепочки кончается раньше срока листа
+	inter "$DIR/ica-short.key" "$DIR/ica-short.pem" "ActorV cluster short intermediate" "$DIR/ca.pem" "$DIR/ca.key" 3650
+	for n in "$@"; do chainnode "$n" "$DIR/is-$n.key" "$DIR/is-$n.pem" "$DIR/ica-short.pem" "$DIR/ica-short.key" short; done
+	# цепочка с RSA-подписями (RSA-2048 корень и центр, лист ECDSA P-256): CRL центра подписан RSA
+	if [ "$CURVE" = prime256v1 ]; then
+		rsakey() { "$OPENSSL" genrsa 2048 2>/dev/null | "$OPENSSL" pkcs8 -topk8 -nocrypt -out "$1"; }
+		rsaca() {	# key pem cn ca cakey
+			ext=$DIR/.ext.$$
+			rsakey "$1"
+			"$OPENSSL" req -new -key "$1" -subj "/CN=$3" -out "$DIR/.csr.$$"
+			printf '%s\n' "basicConstraints=critical,CA:TRUE${6:-}" "keyUsage=critical,keyCertSign,cRLSign" > "$ext"
+			if [ -z "$4" ]; then
+				"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -signkey "$1" -days 36500 -sha256 -extfile "$ext" -out "$2" 2>/dev/null
+			else
+				"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -CA "$4" -CAkey "$5" -CAcreateserial -days 36500 -sha256 \
+					-extfile "$ext" -out "$2" 2>/dev/null
+			fi
+			rm -f "$ext" "$DIR/.csr.$$"
+		}
+		rsaca "$DIR/rsa-ca.key" "$DIR/rsa-ca.pem" "ActorV RSA root" ""
+		rsaca "$DIR/rsa-ica.key" "$DIR/rsa-ica.pem" "ActorV RSA intermediate" "$DIR/rsa-ca.pem" "$DIR/rsa-ca.key" ",pathlen:0"
+		for n in "$@"; do
+			chainnode "$n" "$DIR/rsa-$n.key" "$DIR/rsa-$n.pem" "$DIR/rsa-ica.pem" "$DIR/rsa-ica.key" rsa
+			crl "$DIR/crl-rsa-$n.pem" "$DIR/rsa-ica.pem" "$DIR/rsa-ica.key" "$NOW" 21261101000000Z "$CA/leaf-rsa-$n.pem"
+		done
+		crl "$DIR/crl-rsa-ica.pem" "$DIR/rsa-ca.pem" "$DIR/rsa-ca.key" "$NOW" 21261101000000Z "$DIR/rsa-ica.pem"
+	fi
+fi
 rm -rf "${CA:?}"
 rm -f "${DIR:?}"/*.srl
 echo "vtls-certs: $DIR, узлов $#"
