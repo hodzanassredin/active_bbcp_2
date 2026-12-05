@@ -36,6 +36,9 @@ Web_devWs||passed 9|WebWs|active
 Web_devWsServer|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer|active
 Web_devWsClient|proc|passed 6|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
 Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
+Web_devHpack||passed 10|WebHpack|active
+Web_devH2|proc|passed 21|WebHttp Os WinOs WebServer WebHpack WebH2 Web_devH2Client|active
+Web_devH2Tls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebTls WebHpack WebH2 Web_devH2Client|active
 Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
 Web_devElm|proc|passed 17|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm|active
 Obx_devWebElm|proc|passed 1|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm|active
