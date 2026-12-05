@@ -12,7 +12,8 @@ MODULE Actor_devVTls;
 	отказ от поддельного, чужого и просроченного CRL. Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
 	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
-	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, D := Actor_devVTlsData, UnitAssert;
+	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, CryptoSLHDSA,
+		D := Actor_devVTlsData, SD := Crypto_devX509SlhData, SH := Crypto_devSlhCerts, UnitAssert;
 
 	CONST
 		hybrid = 4588; p384kem = 4589; mlkem1024 = 514;	(* группы TLS *)
@@ -155,6 +156,46 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(0, Deliver(bName, 2), what + ": кадр не доставлен");
 		UnitAssert.True(ca.failed + cb.failed + wb.forged > 0, what + ": канал отвергнут")
 	END Refused;
+
+	PROCEDURE SlhNode (IN name: ARRAY OF SHORTCHAR; seed: INTEGER; root: SH.Bytes; rootSk: SH.Bytes;
+			VAR certPem, keyPem: POINTER TO ARRAY OF SHORTCHAR);
+	(* узел кластера с ключом SLH-DSA-SHA2-128s: сертификат (SAN — name) подписан ключом корня; ключ — PKCS#8 *)
+		VAR a, b, c: ARRAY 16 OF SHORTCHAR; pk, sk, der, cert: SH.Bytes; i: INTEGER; wr: POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		FOR i := 0 TO 15 DO a[i] := SHORT(CHR(i + seed)); b[i] := SHORT(CHR(i * 3 + seed)); c[i] := SHORT(CHR(i * 5 + seed)) END;
+		NEW(pk, 32); NEW(sk, 64);
+		UnitAssert.True(CryptoSLHDSA.KeyGenDet(0, a, b, c, pk^, sk^), "ключ узла создан");
+		cert := SH.Cert(name, "Cluster Root", name, 10 + seed, FALSE, SH.SpkiSlh(0, pk), 0, rootSk);
+		CryptoX509.DerToPem(cert^, LEN(cert^), "CERTIFICATE", certPem);
+		UnitAssert.True(CryptoX509.WriteDerSlhDsaPrivateKey(0, sk^, wr), "запись ключа узла");
+		NEW(der, LEN(wr^)); FOR i := 0 TO LEN(wr^) - 1 DO der[i] := wr[i] END;
+		CryptoX509.DerToPem(der^, LEN(der^), "PRIVATE KEY", keyPem)
+	END SlhNode;
+
+	PROCEDURE TestProcSlhDsa*;
+	(* узлы с сертификатами и ключами SLH-DSA-SHA2-128s под корнем на ключе RFC 9909: взаимная проверка по TLS 1.3,
+	   CertificateVerify подписан SLH-DSA с обеих сторон (ADR 0109); подпись в ПО занимает секунды, срок рукопожатия поднят *)
+		VAR der, spki, rootPk, rootSk, rootCert: SH.Bytes; set, res, i: INTEGER; sk: CryptoX509.SlhDsaKey;
+			aCert, aKey, bCert, bKey, rootPem: POINTER TO ARRAY OF SHORTCHAR; ca, cb: ActorVTls.Config; suite, g: INTEGER;
+	BEGIN
+		der := SH.Hex(SD.RfcKey); spki := SH.Hex(SD.RfcSpki);
+		UnitAssert.True(CryptoX509.ReadDerSlhDsaPrivateKey(der^, LEN(der^), set, sk, res), "ключ корня");
+		NEW(rootSk, LEN(sk^)); FOR i := 0 TO LEN(sk^) - 1 DO rootSk[i] := sk[i] END;
+		NEW(rootPk, 32); FOR i := 0 TO 31 DO rootPk[i] := spki[18 + i] END;
+		rootCert := SH.Cert("Cluster Root", "Cluster Root", "root", 1, TRUE, SH.SpkiSlh(0, rootPk), 0, rootSk);
+		CryptoX509.DerToPem(rootCert^, LEN(rootCert^), "CERTIFICATE", rootPem);
+		SlhNode("a", 1, rootPk, rootSk, aCert, aKey); SlhNode("b", 2, rootPk, rootSk, bCert, bKey);
+		ca := Cfg(rootPem^, aCert^, aKey^, FALSE); cb := Cfg(rootPem^, bCert^, bKey^, FALSE);
+		ca.handshakeMs := 180000; cb.handshakeMs := 180000;
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(3, Deliver("b", 3), "SLH-DSA: кадры дошли до Deliver");
+		UnitAssert.EqualInt(1, SHORT(wb.accepted), "SLH-DSA: соединение принято");
+		UnitAssert.EqualInt(0, SHORT(wb.refused + wb.forged), "SLH-DSA: не отвергнуто");
+		UnitAssert.EqualInt(1, SHORT(ca.ready), "SLH-DSA: клиент проверил сервер");
+		UnitAssert.EqualInt(1, SHORT(cb.ready), "SLH-DSA: сервер проверил клиента");
+		ActorVTls.Negotiated(ActorVNetTcp.PeerLink(wa, "b"), suite, g);
+		UnitAssert.EqualInt(hybrid, g, "SLH-DSA: гибрид X25519MLKEM768")
+	END TestProcSlhDsa;
 
 	PROCEDURE TestProcForeignRoot*;
 	(* клиент с сертификатом чужого корня: сервер его не принимает *)
