@@ -127,13 +127,13 @@ MODULE Obx_devWebForm;
 	END Open;
 
 	PROCEDURE TestRegistration*;
-		(* коды: base 100 + номер поля; отправка 132; «новая форма» 1 *)
+		(* коды: base 100 + номер поля; отправка 228; «новая форма» 1 *)
 	BEGIN
 		Open;
 		UnitAssert.True(Wait("<h2>Registration</h2>"), "первый вид");
 		UnitAssert.True(Has('id="f-name"') & Has('id="f-terms"') & ~Has('id="f-company"'), "поля; группа «компания» скрыта");
 		UnitAssert.True(~Has('class="err"') & ~Has('id="form-bad"'), "до ввода ошибок нет");
-		Ev("e132 ");
+		Ev("e228 ");
 		UnitAssert.True(Wait('id="form-bad"'), "пустая форма отвергнута");
 		UnitAssert.True(Has('id="e-name">required') & Has('id="e-email">required') & Has('id="e-terms">must be accepted'), "ошибки по полям");
 		Ev("e100 a");
@@ -148,10 +148,10 @@ MODULE Obx_devWebForm;
 		Ev("e104 secret13"); Ev("e105 1");
 		UnitAssert.True(Wait('id="f-company"') & Has('id="f-taxid"'), "тип «company» открыл группу");
 		UnitAssert.True(~Has('id="e-pass2"'), "повтор исправлен");
-		Ev("e132 ");
+		Ev("e228 ");
 		UnitAssert.True(Wait('id="e-company">required') & Has('id="e-taxid">required'), "поля группы проверены");
 		UnitAssert.True(~Has('id="welcome"'), "не принято");
-		Ev("e106 Acme <&>"); Ev("e107 7701"); Ev("e132 ");
+		Ev("e106 Acme <&>"); Ev("e107 7701"); Ev("e228 ");
 		UnitAssert.True(Wait('id="welcome">Welcome, anna! sent=1'), "принято целиком");
 		UnitAssert.True(Has('id="form-ok"') & Has('data-click="1"'), "итог приёма и кнопка новой формы");
 		Ev("e1");
@@ -165,12 +165,12 @@ MODULE Obx_devWebForm;
 		Open;
 		UnitAssert.True(Wait("<h2>Registration</h2>"), "первый вид");
 		Ev("e100 admin"); Ev("e101 a@b.cd"); Ev("e102 40"); Ev("e103 password1"); Ev("e104 password1"); Ev("e105 0"); Ev("e108 1");
-		Ev("e132 ");
+		Ev("e228 ");
 		UnitAssert.True(Wait('id="e-name">already taken'), "имя занято");
 		UnitAssert.True(~Has('id="welcome"') & Has('id="form-bad"'), "форма не принята");
 		Ev("e100 root");
 		UnitAssert.True(Wait('value="root"') & ~Has('id="e-name"') & ~Has('id="form-ok"'), "правка имени снимает ошибку");
-		Ev("e132 ");
+		Ev("e228 ");
 		UnitAssert.True(Wait('id="welcome">Welcome, root!'), "другое имя принято")
 	END TestExternalError;
 

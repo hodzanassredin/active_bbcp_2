@@ -12,7 +12,7 @@ MODULE Web_devForm;
 		fName = 0; fEmail = 1; fAge = 2; fPass = 3; fPass2 = 4; fType = 5; fCompany = 6; fTerms = 7;
 
 	VAR
-		form: WebForm.Form;
+		form, big: WebForm.Form;
 		body: WebReply.Body;
 
 	PROCEDURE Build;
@@ -91,7 +91,7 @@ MODULE Web_devForm;
 		UnitAssert.EqualInt(WebForm.ok, s.err[fPass2], "повтор верен");
 		s.Set(form, fPass, "another1");
 		UnitAssert.EqualInt(WebForm.errSame, s.err[fPass2], "пароль изменён — повтор расходится");
-		UnitAssert.True(fPass2 IN s.bad, "и в множестве ошибок");
+		UnitAssert.True(s.Bad(fPass2), "и в множестве ошибок");
 		s.Set(form, fPass2, "another1");
 		UnitAssert.EqualInt(WebForm.ok, s.err[fPass2], "повтор снова верен");
 		UnitAssert.EqualInt(WebForm.ok, s.err[fPass], "пароль не тронут зависимостью")
@@ -102,17 +102,17 @@ MODULE Web_devForm;
 		VAR s: WebForm.State;
 	BEGIN
 		s.Init(form); Fill(s);
-		UnitAssert.True(~(fCompany IN s.vis), "группа скрыта, пока тип не выбран «firm»");
+		UnitAssert.True(~(s.Visible(fCompany)), "группа скрыта, пока тип не выбран «firm»");
 		UnitAssert.True(s.Submit(form), "скрытое обязательное поле не мешает");
 		s.Set(form, fType, "1");
-		UnitAssert.True(fCompany IN s.vis, "группа открылась");
+		UnitAssert.True(s.Visible(fCompany), "группа открылась");
 		UnitAssert.EqualInt(WebForm.errRequired, s.err[fCompany], "открытое поле проверено сразу");
 		UnitAssert.True(~s.accepted, "правка сняла признак «принято»");
 		UnitAssert.True(~s.Submit(form), "открытое пустое поле блокирует");
 		s.Set(form, fCompany, "Acme");
 		UnitAssert.True(s.Submit(form), "заполнено — принято");
 		s.Set(form, fType, "0");
-		UnitAssert.True(~(fCompany IN s.vis) & (s.err[fCompany] = WebForm.ok), "группа закрылась, ошибка снята")
+		UnitAssert.True(~(s.Visible(fCompany)) & (s.err[fCompany] = WebForm.ok), "группа закрылась, ошибка снята")
 	END GroupScenario;
 
 	PROCEDURE GateScenario;
@@ -127,6 +127,77 @@ MODULE Web_devForm;
 		UnitAssert.True(s.Submit(form), "верная форма принята");
 		UnitAssert.EqualInt(1, s.submits, "приём посчитан")
 	END GateScenario;
+
+	PROCEDURE Name (n: INTEGER; OUT s: ARRAY OF SHORTCHAR);
+		(* «f<n>» *)
+	BEGIN
+		s[0] := "f"; s[1] := SHORT(CHR(48 + n DIV 100 MOD 10)); s[2] := SHORT(CHR(48 + n DIV 10 MOD 10));
+		s[3] := SHORT(CHR(48 + n MOD 10)); s[4] := 0X
+	END Name;
+
+	PROCEDURE BuildBig;
+		(* 100 полей: 33 и 95 — целые («с» меньше «по»), 64 и 99 обязательны, 80 видно при длине поля 5 равной 3 *)
+		VAR i: INTEGER; nm: ARRAY 8 OF SHORTCHAR;
+	BEGIN
+		big.Init(200, "Go");
+		FOR i := 0 TO 99 DO
+			Name(i, nm);
+			IF (i = 33) OR (i = 95) THEN big.Add(nm, "Num", WebForm.int, i) ELSE big.Add(nm, "Txt", WebForm.text, i) END
+		END;
+		big.Required(64); big.Required(99); big.Less(33, 95); big.ShowWhen(80, 5, WebForm.eq, 3); big.Required(80)
+	END BuildBig;
+
+	PROCEDURE BigScenario;
+		(* формы больше 32 полей: ошибки, видимость и зависимость в старших словах множеств *)
+		VAR s: WebForm.State; h: WebReply.Html; j: WebReply.Json;
+	BEGIN
+		BuildBig;
+		s.Init(big);
+		UnitAssert.EqualInt(WebForm.errRequired, s.err[99], "обязательное поле 99");
+		UnitAssert.True(s.Bad(99) & s.Bad(64), "оба старших поля с ошибкой");
+		UnitAssert.True(~s.Visible(80), "поле 80 скрыто");
+		s.Set(big, 99, "x"); UnitAssert.True(~s.Bad(99), "поле 99 исправлено");
+		UnitAssert.True(~s.Submit(big), "поле 64 пусто — не принято");
+		s.Set(big, 64, "y"); UnitAssert.True(s.Submit(big), "принято");
+		s.Set(big, 5, "abc");
+		UnitAssert.True(s.Visible(80) & (s.err[80] = WebForm.errRequired), "поле 80 открылось и проверено");
+		s.Set(big, 80, "z"); UnitAssert.True(s.Submit(big), "принято с полем 80");
+		s.Set(big, 95, "3"); s.Set(big, 33, "5");
+		UnitAssert.EqualInt(WebForm.errLess, s.err[33], "«с» не меньше «по»");
+		s.Set(big, 95, "9");
+		UnitAssert.EqualInt(WebForm.ok, s.err[33], "«по» изменили — «с» перепроверено через слово множества");
+		UnitAssert.True(s.Submit(big), "принято");
+		body.Reset(); h.Init(body); s.Render(big, h); h.CloseAll;
+		UnitAssert.True((body.Find('id="f-f099"') > 0) & (body.Find('<form data-submit="328"') = 0), "вид содержит поле 99, отправка — база + maxField");
+		body.Reset(); j.Init(body); s.WriteJson(big, j);
+		UnitAssert.True((body.Find('"f099":"x"') > 0) & (body.Find('"f033":5') > 0), "JSON с полями из старших слов")
+	END BigScenario;
+
+	PROCEDURE CondScenario;
+		(* условия из нескольких полей: И, ИЛИ, вложенная цепочка *)
+		VAR f: WebForm.Form; s: WebForm.State; i: INTEGER;
+	BEGIN
+		f.Init(300, "Ok");
+		f.Add("a", "A", WebForm.select, i); f.Option(i, "x"); f.Option(i, "y"); f.Option(i, "z");
+		f.Add("b", "B", WebForm.check, i);
+		f.Add("c", "C", WebForm.text, i); f.Required(i); f.ShowWhen(i, 0, WebForm.eq, 1); f.AndWhen(i, 1, WebForm.eq, 1);
+		f.Add("d", "D", WebForm.text, i); f.ShowWhen(i, 0, WebForm.eq, 0); f.OrWhen(i, 1, WebForm.eq, 1);
+		f.Add("e", "E", WebForm.text, i); f.ShowWhen(i, 1, WebForm.eq, 1);
+		f.Add("g", "G", WebForm.text, i); f.Required(i); f.ShowWhen(i, 4, WebForm.ne, 0);
+		s.Init(f);
+		UnitAssert.True(~s.Visible(2) & ~s.Visible(3), "ничего не выбрано — c и d скрыты");
+		s.Set(f, 0, "1"); UnitAssert.True(~s.Visible(2) & ~s.Visible(3), "a=1, b=0: И не выполнено, ИЛИ не выполнено");
+		s.Set(f, 1, "1"); UnitAssert.True(s.Visible(2) & s.Visible(3), "a=1, b=1: И выполнено, ИЛИ по второму члену");
+		s.Set(f, 0, "0"); UnitAssert.True(~s.Visible(2), "a=0: И не выполнено");
+		UnitAssert.True(s.Visible(3), "a=0, b=1: ИЛИ выполнено");
+		s.Set(f, 1, "0"); UnitAssert.True(s.Visible(3), "a=0, b=0: ИЛИ — по первому члену");
+		s.Set(f, 0, "2"); UnitAssert.True(~s.Visible(3), "a=2, b=0: ИЛИ не выполнено");
+		s.Set(f, 1, "1");
+		UnitAssert.True(s.Visible(4) & ~s.Visible(5), "e видно, g скрыто, пока e пусто");
+		s.Set(f, 4, "xx"); UnitAssert.True(s.Visible(5) & (s.err[5] = WebForm.errRequired), "g открылось и проверено");
+		s.Set(f, 1, "0"); UnitAssert.True(~s.Visible(4) & ~s.Visible(5), "e скрыто — вложенное g скрыто следом");
+		UnitAssert.EqualInt(WebForm.ok, s.err[5], "ошибка скрытого g снята")
+	END CondScenario;
 
 	PROCEDURE Scenarios;
 	BEGIN
@@ -170,6 +241,14 @@ MODULE Web_devForm;
 	BEGIN GroupScenario
 	END TestGroup;
 
+	PROCEDURE TestMoreThan32Fields*;
+	BEGIN BigScenario
+	END TestMoreThan32Fields;
+
+	PROCEDURE TestMultiFieldConditions*;
+	BEGIN CondScenario
+	END TestMultiFieldConditions;
+
 	PROCEDURE TestSubmitGate*;
 	BEGIN GateScenario
 	END TestSubmitGate;
@@ -209,7 +288,7 @@ MODULE Web_devForm;
 	BEGIN
 		s.Init(form); body.Reset(); h.Init(body); s.Render(form, h); h.CloseAll;
 		UnitAssert.True(~h.bad, "разметка закрыта");
-		UnitAssert.True(body.Find('<form data-submit="42" data-arg="">') = 0, "форма отправляется целиком, пустой аргумент");
+		UnitAssert.True(body.Find('<form data-submit="138" data-arg="">') = 0, "форма отправляется целиком, пустой аргумент");
 		UnitAssert.True((body.Find('id="f-name"') > 0) & (body.Find('data-input="10"') > 0), "поле имени");
 		UnitAssert.True(body.Find('id="f-company"') < 0, "скрытая группа не нарисована");
 		UnitAssert.True(body.Find('class="err"') < 0, "нетронутые поля без ошибок");
@@ -282,6 +361,14 @@ MODULE Web_devForm;
 	PROCEDURE TestMutHiddenChecked*;
 	BEGIN UnitAssert.True(Red(WebForm.mutHiddenChecked, GroupScenario), "проверка скрытого поля ловится")
 	END TestMutHiddenChecked;
+
+	PROCEDURE TestMutOrAsAnd*;
+	BEGIN UnitAssert.True(Red(WebForm.mutOrAsAnd, CondScenario), "ИЛИ как И ловится")
+	END TestMutOrAsAnd;
+
+	PROCEDURE TestMutHighFields*;
+	BEGIN UnitAssert.True(Red(WebForm.mutHighFields, BigScenario), "непроверка полей от 32 ловится")
+	END TestMutHighFields;
 
 BEGIN
 	body := WebReply.NewBody(4096)

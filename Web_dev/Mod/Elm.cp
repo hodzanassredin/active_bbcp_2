@@ -26,12 +26,15 @@ MODULE Web_devElm;
 			rx: POINTER TO ARRAY OF BYTE;
 			n, pos: INTEGER;		(* принято; разобрано (WebSocket) *)
 			frames, confirm: INTEGER;	(* кадров вида; из них «V» *)
-			last: POINTER TO ARRAY OF BYTE; lastLen: INTEGER	(* последний вид без первой буквы *)
+			last: POINTER TO ARRAY OF BYTE; lastLen: INTEGER;	(* последний вид без первой буквы (разница уже применена) *)
+			tmp: POINTER TO ARRAY OF BYTE;
+			diffs, badCut: INTEGER	(* кадров «d»/«D»; из них с границей не по знаку UTF-8 *)
 		END;
 
 	VAR
 		srv: WebServer.Server;
-		app, credApp: WebElm.App;
+		app, credApp, diffApp: WebElm.App;
+		pfx: ARRAY 8 OF SHORTCHAR;	(* префикс приложения для SseOpen и Post *)
 		a, b, ev: Cli;
 		sample: Counter;
 		bigLine: ARRAY 65 OF SHORTCHAR;
@@ -90,8 +93,8 @@ MODULE Web_devElm;
 
 	PROCEDURE Init (VAR c: Cli);
 	BEGIN
-		c.s := NIL; c.n := 0; c.pos := 0; c.frames := 0; c.confirm := 0; c.lastLen := 0;
-		IF c.rx = NIL THEN NEW(c.rx, rxCap); NEW(c.last, rxCap) END
+		c.s := NIL; c.n := 0; c.pos := 0; c.frames := 0; c.confirm := 0; c.lastLen := 0; c.diffs := 0; c.badCut := 0;
+		IF c.rx = NIL THEN NEW(c.rx, rxCap); NEW(c.last, rxCap); NEW(c.tmp, rxCap) END
 	END Init;
 
 	PROCEDURE Connect (VAR c: Cli): BOOLEAN;
@@ -136,7 +139,7 @@ MODULE Web_devElm;
 
 	PROCEDURE Frames (VAR c: Cli);
 		(* целые кадры сервера (без маски) от c.pos; текст — вид; разобранное сдвигается к началу *)
-		VAR p, hl, len, op, i: INTEGER;
+		VAR p, hl, len, op, i, k, cut, tail, m: INTEGER;
 	BEGIN
 		LOOP
 			p := c.pos;
@@ -151,9 +154,26 @@ MODULE Web_devElm;
 			END;
 			IF c.n - p < hl + len THEN EXIT END;
 			IF (op = WebWs.opText) & (len > 0) THEN
-				INC(c.frames); IF c.rx[p + hl] = ORD("V") THEN INC(c.confirm) END;
-				FOR i := 1 TO len - 1 DO c.last[i - 1] := c.rx[p + hl + i] END;
-				c.lastLen := len - 1
+				INC(c.frames);
+				IF (c.rx[p + hl] = ORD("d")) OR (c.rx[p + hl] = ORD("D")) THEN
+					(* «d<p> <s>» LF середина: новый вид = начало p + середина + конец s прошлого вида *)
+					INC(c.diffs); IF c.rx[p + hl] = ORD("D") THEN INC(c.confirm) END;
+					k := p + hl + 1; cut := 0; tail := 0;
+					WHILE c.rx[k] # ORD(" ") DO cut := cut * 10 + c.rx[k] - ORD("0"); INC(k) END; INC(k);
+					WHILE c.rx[k] # 10 DO tail := tail * 10 + c.rx[k] - ORD("0"); INC(k) END; INC(k);
+					m := p + hl + len - k;
+					FOR i := 0 TO cut - 1 DO c.tmp[i] := c.last[i] END;
+					FOR i := 0 TO m - 1 DO c.tmp[cut + i] := c.rx[k + i] END;
+					FOR i := 0 TO tail - 1 DO c.tmp[cut + m + i] := c.last[c.lastLen - tail + i] END;
+					IF (m > 0) & ((c.rx[k] MOD 256) DIV 64 = 2) THEN INC(c.badCut) END;
+					IF (m > 0) & (tail > 0) & ((c.tmp[cut + m] MOD 256) DIV 64 = 2) THEN INC(c.badCut) END;
+					c.lastLen := cut + m + tail;
+					FOR i := 0 TO c.lastLen - 1 DO c.last[i] := c.tmp[i] END
+				ELSE
+					IF c.rx[p + hl] = ORD("V") THEN INC(c.confirm) END;
+					FOR i := 1 TO len - 1 DO c.last[i - 1] := c.rx[p + hl + i] END;
+					c.lastLen := len - 1
+				END
 			END;
 			c.pos := p + hl + len
 		END;
@@ -235,6 +255,8 @@ MODULE Web_devElm;
 		srv := WebServer.NewServer();
 		app := WebElm.NewApp(sample, "counter <test>"); WebElm.Mount(srv, "/c/", app);
 		credApp := WebElm.NewApp(sample, "credit"); credApp.SetCredit(2); WebElm.Mount(srv, "/k/", credApp);
+		diffApp := WebElm.NewApp(sample, "diff"); diffApp.SetDiff(TRUE); WebElm.Mount(srv, "/df/", diffApp);
+		pfx := "/c/";
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		Init(a); Init(b); Init(ev)
 	END Setup;
@@ -344,7 +366,7 @@ MODULE Web_devElm;
 		VAR p, k, t0: INTEGER;
 	BEGIN
 		UnitAssert.True(Connect(c), "клиент SSE");
-		SendS(c, "GET /c/sse HTTP/1.1" + crlf + "Host: t" + crlf + crlf);
+		SendS(c, "GET " + pfx + "sse HTTP/1.1" + crlf + "Host: t" + crlf + crlf);
 		t0 := 0; p := -1;
 		WHILE (p < 0) & (t0 < 300) DO Pump(2); Read(c); p := SseFind(c, "event: v" + 0AX, 0); INC(t0) END;
 		UnitAssert.True(p >= 0, "первый вид SSE");
@@ -361,7 +383,7 @@ MODULE Web_devElm;
 	BEGIN
 		ev.n := 0;
 		n := 0; WHILE body[n] # 0X DO INC(n) END;
-		SendS(ev, "POST /c/ev HTTP/1.1" + crlf + "Host: t" + crlf + "Content-Length: ");
+		SendS(ev, "POST " + pfx + "ev HTTP/1.1" + crlf + "Host: t" + crlf + "Content-Length: ");
 		num[0] := SHORT(CHR(48 + n DIV 100 MOD 10)); num[1] := SHORT(CHR(48 + n DIV 10 MOD 10));
 		num[2] := SHORT(CHR(48 + n MOD 10)); num[3] := 0X;
 		SendS(ev, num + crlf + crlf); SendS(ev, body);
@@ -435,6 +457,42 @@ MODULE Web_devElm;
 		UnitAssert.True(SseTail(a, "n=60 ", 10000), "итог после чтения")
 	END BackpressureScenario;
 
+	PROCEDURE DiffScenario;
+		(* Diff: после первого вида целиком идут разницы; браузер (клиент теста) собирает тот же вид; границы — на знаках UTF-8;
+		   в сокет уходит в разы меньше, чем целыми видами *)
+		VAR i: INTEGER; t: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		Open(a, "/df/ws");
+		UnitAssert.EqualInt(0, a.diffs, "первый вид — целиком");
+		Ev(a, "e5 20"); UnitAssert.True(WaitView(a, "n=1 ", 2000), "большой вид");
+		FOR i := 2 TO 4 DO Ev(a, "e1"); Drain(a, 15) END;
+		UnitAssert.True(WaitView(a, "n=4 ", 2000), "три нажатия — вид собран из разниц");
+		UnitAssert.True(a.diffs >= 3, "разницы пошли");
+		t := "e2 x..y"; t[4] := 0D0X; t[5] := 096X; t[6] := "y"; t[7] := 0X;
+		Ev(a, t); Drain(a, 15);
+		t[5] := 097X; Ev(a, t); Drain(a, 15);
+		t := "t=x"; t[3] := 0D0X; t[4] := 097X; t[5] := "y"; t[6] := ";"; t[7] := 0X;
+		UnitAssert.True(Has(a, t), "знак с общим ведущим байтом заменён целиком");
+		UnitAssert.EqualInt(0, a.badCut, "середина и конец начинаются на границе знака");
+		UnitAssert.True(Has(a, "n=4 ") & (a.lastLen > 1000), "вид цел");
+		UnitAssert.True(diffApp.diffs >= 5, "счётчик разниц приложения");
+		UnitAssert.True(diffApp.sentBytes * 3 < diffApp.fullBytes, "в сокет ушло меньше трети от видов целиком")
+	END DiffScenario;
+
+	PROCEDURE DiffSseScenario;
+		(* Diff по SSE: событие «d» с «p s» и серединой по строкам data: *)
+		VAR ses, tok: ARRAY 16 OF SHORTCHAR; st, i: INTEGER;
+	BEGIN
+		pfx := "/df/";
+		SseOpen(a, ses, tok);
+		UnitAssert.True(Connect(ev), "клиент POST");
+		Post(ses + " " + tok + " e5 20", st); UnitAssert.EqualInt(204, st, "большой вид");
+		FOR i := 1 TO 3 DO Post(ses + " " + tok + " e1", st); Pump(10) END;
+		UnitAssert.True(SseView(a, "event: d" + 0AX + "data: ", 2000), "событие d");
+		Drain(a, 30);
+		UnitAssert.True(diffApp.diffs >= 3, "разницами ушли нажатия после большого вида")
+	END DiffSseScenario;
+
 	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
 		(* сценарий при порче m обязан дать провал *)
 		VAR st: UnitAssert.State; red: BOOLEAN;
@@ -486,6 +544,31 @@ MODULE Web_devElm;
 	PROCEDURE TestBackpressure*;
 	BEGIN BackpressureScenario
 	END TestBackpressure;
+
+	PROCEDURE TestDiff*;
+	BEGIN DiffScenario
+	END TestDiff;
+
+	PROCEDURE TestDiffSse*;
+	BEGIN DiffSseScenario
+	END TestDiffSse;
+
+	PROCEDURE TestDiffNoAllocations*;
+		(* разницы после прогрева не выделяют: основа — буфер сессии *)
+		VAR i: INTEGER; a0, a1: LONGINT;
+	BEGIN
+		Open(a, "/df/ws");
+		Ev(a, "e5 20");
+		FOR i := 1 TO 30 DO Ev(a, "e1"); Drain(a, 1) END;
+		Drain(a, 20);
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 120 DO Ev(a, "e1"); Drain(a, 1) END;
+		Drain(a, 20);
+		a1 := Kernel.AllocCount();
+		UnitAssert.True(WaitView(a, "n=151 ", 2000), "все события дошли");
+		UnitAssert.True(a.diffs > 20, "виды шли разницами");
+		UnitAssert.EqualInt(0, a1 - a0, "ноль выделений на событие с Diff")
+	END TestDiffNoAllocations;
 
 	PROCEDURE TestPage*;
 		VAR t0: INTEGER;
@@ -551,6 +634,14 @@ MODULE Web_devElm;
 	PROCEDURE TestMutNoBackpressure*;
 	BEGIN UnitAssert.True(Red(WebElm.mutNoBackpressure, BackpressureScenario), "вывод без давления ловится")
 	END TestMutNoBackpressure;
+
+	PROCEDURE TestMutDiffByteCut*;
+	BEGIN UnitAssert.True(Red(WebElm.mutDiffByteCut, DiffScenario), "разрез знака UTF-8 ловится")
+	END TestMutDiffByteCut;
+
+	PROCEDURE TestMutDiffNoBase*;
+	BEGIN UnitAssert.True(Red(WebElm.mutDiffNoBase, DiffScenario), "Diff без основы ловится")
+	END TestMutDiffNoBase;
 
 BEGIN
 	bigLine := "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
