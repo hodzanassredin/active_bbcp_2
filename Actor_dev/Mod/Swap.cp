@@ -10,7 +10,7 @@ MODULE Actor_devSwap;
 	- Kernel.UnloadMod отказывает, пока живы ячейки вида; без ячеек — выгружает;
 	- отказы: прежнее имя модуля, нет модуля.
 	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
-	4 — сторож выгрузки молчит. *)
+	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112). *)
 
 	IMPORT Kernel, Services, ActorV, M := Actor_devSwapMsg, Os, UnitAssert;
 
@@ -72,7 +72,7 @@ MODULE Actor_devSwap;
 
 	PROCEDURE Teardown*;
 	BEGIN
-		M.hold := 0;
+		M.hold := 0; ActorV.SetReceiveLimit(0);
 		IF ActorV.Workers() > 0 THEN IF ActorV.Quiesce(5000) THEN END; ActorV.StopWorkers END;
 		StopAll; Drain;
 		ActorV.mutations2 := {}
@@ -185,5 +185,35 @@ MODULE Actor_devSwap;
 		Get(refs[0]);
 		UnitAssert.True((M.count = 2) & (M.added = 1), "соседняя ячейка")
 	END TestProcSwapBusyTimeout;
+
+	PROCEDURE TestProcHungReceive*;
+	(** Сторож времени Receive (ADR 0112): одна рабочая нить висит в Receive дольше срока — сторож замечает, запускает
+		нить на смену (письма других акторов разбираются), висящий актор откажет по надзору, когда обработчик вернётся. *)
+		VAR k: ActorV.Kind; i, w0, f0: INTEGER; h: M.Hang; g: M.Get; t: LONGINT;
+	BEGIN
+		NewKind(k);
+		UnitAssert.True(ActorV.StartWorkers(1), "нить запущена");
+		w0 := ActorV.Workers(); ActorV.SetReceiveLimit(100);
+		SpawnAll(k);
+		Inc(refs[0], 1);
+		UnitAssert.True(ActorV.Quiesce(5000), "разобрано");
+		f0 := ActorV.Failures(refs[1]);
+		M.hold := 1; UnitAssert.True(ActorV.Tell(refs[1], h), "письмо Hang");
+		UnitAssert.True(WaitHang(1), "обработчик висит");
+		Inc(refs[0], 5);	(* единственная нить висит: разобрать его может только нить на смену *)
+		t := Services.Ticks() + 5000;
+		WHILE (ActorV.hungs = 0) & (Services.Ticks() < t) DO i := ActorV.WatchHung(); ActorV.Yield END;
+		UnitAssert.True(ActorV.hungs > 0, "зависший Receive замечен");
+		UnitAssert.True(ActorV.Hung(refs[1]), "актор помечен");
+		UnitAssert.True(ActorV.Workers() = w0 + 1, "нить на смену");
+		M.version := 0; UnitAssert.True(ActorV.Tell(refs[0], g), "письмо Get");
+		t := Services.Ticks() + 5000;
+		WHILE (M.version = 0) & (Services.Ticks() < t) DO ActorV.Yield END;
+		UnitAssert.True((M.version = 1) & (M.count = 6), "соседний актор разобран новой нитью");
+		M.hold := 0;
+		UnitAssert.True(WaitHang(0) & ActorV.Quiesce(5000), "отпущен");
+		UnitAssert.True(ActorV.Failures(refs[1]) = f0 + 1, "отказ по надзору");
+		UnitAssert.True(~ActorV.Hung(refs[1]), "метка снята")
+	END TestProcHungReceive;
 
 END Actor_devSwap.

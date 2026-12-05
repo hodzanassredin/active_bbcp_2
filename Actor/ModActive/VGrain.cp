@@ -1536,6 +1536,18 @@ MODULE ActorVGrain;
 
 	(* --- виды ------------------------------------------------------------------------- *)
 
+	PROCEDURE ModuleInUse (mod: Kernel.Module; desc: BOOLEAN): BOOLEAN;
+	(* Сторож выгрузки Kernel (ADR 0112): вид виртуальных акторов не закрывается, а активация зовёт Handle в коде модуля
+	   сохраняемой части — модуль сохраняемой или временной части вида не выгружается (desc = FALSE) и держит
+	   надгробие (desc = TRUE). Пассивные акторы не держат ячеек ActorV, поэтому сторожа ActorV тут мало. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO
+			IF (kinds[i] # NIL) & ((kinds[i].typ.mod = mod) OR (kinds[i].ttyp.mod = mod)) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END ModuleInUse;
+
 	PROCEDURE RegisterKindX (IN name: ARRAY OF CHAR; IN sample: State; IN temp: Temp; store: Store; OUT k: Kind; OUT res: INTEGER);
 	(** Новый вид виртуальных акторов. name — имя вида в хранилище (ключи
 		разных видов не пересекаются); sample — тип сохраняемой части, temp —
@@ -2670,9 +2682,12 @@ MODULE ActorVGrain;
 		rscr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(rscr # 0, 101);
 		ActorV.RegisterKind(askSample, askKind, res); ASSERT(res = ActorV.ok, 100);
 		ActorV.RegisterKind(relaySample, relayKind, res); ASSERT(res = ActorV.ok, 100);
-		escr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(escr # 0, 101)
+		escr := Map(Pages(ActorV.maxMsg, 1)); ASSERT(escr # 0, 101);
+		Kernel.AddUnloadGuard(ModuleInUse)
 	END Init;
 
 BEGIN
 	Init
+CLOSE
+	Kernel.RemoveUnloadGuard(ModuleInUse)
 END ActorVGrain.

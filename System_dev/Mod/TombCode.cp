@@ -5,8 +5,9 @@ MODULE System_devTombCode;
 	IMPORT H := System_devTombHold;
 
 	TYPE T = POINTER TO RECORD x: INTEGER END;
+		R* = RECORD a*: INTEGER END;	(* для Meta-элементов System_devTomb *)
 
-	VAR t: T;
+	VAR t: T; v*: INTEGER;
 
 BEGIN
 	IF H.make THEN NEW(t); t.x := 7; H.keep := t END

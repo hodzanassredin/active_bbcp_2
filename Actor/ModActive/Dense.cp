@@ -681,8 +681,23 @@ MODULE ActorDense;
 		res := ok
 	END Load;
 
+	PROCEDURE ModuleInUse (mod: Kernel.Module; desc: BOOLEAN): BOOLEAN;
+	(* Сторож выгрузки Kernel (ADR 0112): открытый вид с типом состояния из mod держит и код mod (Spawn и Run зовут его
+	   Receive), и описатели — выгрузка отвергается до Close вида (desc = FALSE), надгробие держится (desc = TRUE). *)
+		VAR i: INTEGER; k: Kind;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF (k # NIL) & (k.typ.mod = mod) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END ModuleInUse;
+
 BEGIN
 	NEW(kinds, 16); nKinds := 1;
 	maxBytes := MAX(INTEGER);
-	IF SIZE(S.ADDRESS) = 8 THEN maxBytes := maxBytes * 65536 END
+	IF SIZE(S.ADDRESS) = 8 THEN maxBytes := maxBytes * 65536 END;
+	Kernel.AddUnloadGuard(ModuleInUse)
+CLOSE
+	Kernel.RemoveUnloadGuard(ModuleInUse)
 END ActorDense.

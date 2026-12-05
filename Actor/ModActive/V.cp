@@ -122,6 +122,7 @@ MODULE ActorV;
 		mut2SwapNoQuiet* = 2;	(** 34: Swap не занимает ячейки и не ждёт обработчиков (нет тихой точки) *)
 		mut2SwapByOffset* = 3;	(** 35: Swap переносит состояние байтами по смещению, а не полями по имени *)
 		mut2NoUnloadGuard* = 4;	(** 36: сторож выгрузки молчит — модуль с живыми ячейками вида выгружается *)
+		mut2NoHungWatch* = 5;	(** 37: сторож времени Receive молчит — зависший обработчик не замечен, нить не заменена *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -168,6 +169,7 @@ MODULE ActorV;
 		cellBytes = 64;
 		page = 4096;
 		cancelTrap = 127;
+		hungTrap* = 126;	(** отказ актора, чей Receive превысил срок SetReceiveLimit (ADR 0112) *)
 
 		(* флаги ячейки *)
 		fReady = 0; fRunning = 1; fStopping = 2;
@@ -323,7 +325,8 @@ MODULE ActorV;
 			curRef: Ref;
 			sent, done, seed: INTEGER;	(* письма в ящики и разобранные, по модулю 2^30; ПСЧ выбора жертвы *)
 			lastC, bufC: Cell; bufKid, bufI, bufHead, bufTail, bufN: INTEGER;	(* пачка: письма подряд одному получателю, ещё не в ящике (стек, новые первыми); bufN писем держат inflight ячейки *)
-			cHead, cCnt: ARRAY nClasses OF INTEGER	(* запас блоков по классам *)
+			cHead, cCnt: ARRAY nClasses OF INTEGER;	(* запас блоков по классам *)
+			inRecv, rt0, hung: INTEGER	(* сторож времени Receive (ADR 0112): идёт Receive; его начало, мс mod ms30; превысил срок *)
 		END;
 		W = POINTER [untagged] TO WorkerRec;
 
@@ -417,6 +420,9 @@ MODULE ActorV;
 		mu: PMutex; cv: PCond;
 		nextDl: LONGINT;	(* срок ближайшего таймера (подсказка рабочим нитям; читается без замка) *)
 		steals-, parts-: LONGINT;	(** краж работы; запусков рабочих нитей *)
+		recvLimit: INTEGER;	(* срок Receive, мс; 0 — сторож выключен (ADR 0112) *)
+		hungs-, replaced-: INTEGER;	(** зависших Receive замечено; рабочих нитей запущено им на смену *)
+		watchLock: INTEGER;
 
 		(* профиль акторов (ADR 0086): выключен — на письмо одна проверка profOn *)
 		profOn: BOOLEAN;
@@ -3166,8 +3172,11 @@ MODULE ActorV;
 				IF dbg # NIL THEN dbg(evRecv, w.curRef, b.from, b.mtype, 0) END;
 				prof := profOn;
 				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
+				IF recvLimit > 0 THEN w.hung := 0; w.rt0 := SHORT(Services.Ticks() MOD ms30); w.inRecv := 1 END;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				w.inRecv := 0;
+				IF w.hung # 0 THEN w.hung := 0; HALT(hungTrap) END;	(* превысил срок: отказ по надзору, как трап в Receive *)
 				IF prof THEN Account(w.idx + 1, k.id, NowNs() - t0, dl, qlen) END;
 				w.lastC := NIL;
 				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
@@ -3229,6 +3238,7 @@ MODULE ActorV;
 	(* Трап в Receive на нити w (siglongjmp из OnWorkerTrap): письмо потеряно, актор отказал — решает надзор, как в Run. *)
 		VAR k: Kind; i, gen, h: INTEGER; c: Cell; stopping: BOOLEAN; none: Ref;
 	BEGIN
+		w.inRecv := 0; w.hung := 0;
 		IF w.curKid = 0 THEN RETURN END;
 		IF dbg # NIL THEN Clear(none); dbg(evTrap, w.curRef, none, 0, Kernel.err) END;
 		IF w.bufN > 0 THEN FlushBuf(w) END;
@@ -3265,6 +3275,71 @@ MODULE ActorV;
 		END
 	END OnWorkerTrap;
 
+	PROCEDURE ^ WorkerMain (arg: S.ADDRESS);
+
+	PROCEDURE Replace (): BOOLEAN;
+	(* Нить на смену зависшей (ADR 0112): новая запись с номером nw и новая нить ОС. Зависшая остаётся в wrk: её очередь
+	   крадут остальные, а вернувшись из Receive, она работает дальше. Пред: watchLock взят. *)
+		VAR a: S.ADDRESS; i, n: INTEGER;
+	BEGIN
+		n := nw;
+		IF (n >= maxW) OR (quitting # 0) THEN RETURN FALSE END;
+		a := Map(wBytes); IF a = 0 THEN RETURN FALSE END;
+		wrk[n] := S.VAL(W, a); wrk[n].idx := n; wrk[n].seed := 12345 + 7919 * n;
+		FOR i := 0 TO 127 DO wneg[i] := 0 END;	(* новая нить ОС могла получить адрес нити, записанной «не рабочей» *)
+		nw := n + 1;	(* до запуска: MyW новой нити ищет её запись среди первых nw *)
+		IF ~VOs.hook.Start(WorkerMain, a, threads[n]) THEN nw := n; wrk[n] := NIL; Unmap(a, wBytes); RETURN FALSE END;
+		INC(created); INC(parts);
+		RETURN TRUE
+	END Replace;
+
+	PROCEDURE WatchHung* (): INTEGER;
+	(** Сторож времени Receive (ADR 0112): рабочая нить, чей Receive идёт дольше срока SetReceiveLimit, помечается
+		зависшей — её актор откажет по надзору, когда обработчик вернётся (трап hungTrap: письмо потеряно, решает
+		стратегия родителя), а на смену запускается новая рабочая нить (до maxW). Код обработчика не прерывается: отменить
+		нить посреди Receive безопасно нельзя (замки, куча, состояние ячейки). Зовут рабочие нити (при таймерах и без
+		работы) и Quiesce; можно звать с любой нити.
+		Пост: зависших нитей замечено этим вызовом. *)
+		VAR i, n, now, x: INTEGER; w: W;
+	BEGIN
+		n := 0;
+		IF ~par OR (recvLimit <= 0) OR (mut2NoHungWatch IN mutations2) THEN RETURN 0 END;
+		now := SHORT(Services.Ticks() MOD ms30);
+		i := 0;
+		WHILE i < nw DO
+			w := wrk[i];
+			IF (w # NIL) & (w.inRecv # 0) & (w.hung = 0) & ((now - w.rt0) MOD ms30 > recvLimit) THEN
+				IF Xchg(S.ADR(w.hung), 1) = 0 THEN
+					INC(n); x := Xadd(S.ADR(hungs), 1);
+					IF Xchg(S.ADR(watchLock), 1) = 0 THEN
+						IF Replace() THEN x := Xadd(S.ADR(replaced), 1) END;
+						watchLock := 0
+					END
+				END
+			END;
+			INC(i)
+		END;
+		RETURN n
+	END WatchHung;
+
+	PROCEDURE SetReceiveLimit* (ms: INTEGER);
+	(** Срок одного Receive в режиме нитей, мс; 0 — сторож выключен (по умолчанию). Пред: ms >= 0 — 20. *)
+	BEGIN
+		ASSERT(ms >= 0, 20); recvLimit := ms
+	END SetReceiveLimit;
+
+	PROCEDURE Hung* (IN r: Ref): BOOLEAN;
+	(** Пост: Receive актора r идёт дольше срока и замечен сторожем (WatchHung); актор откажет, когда обработчик вернётся. *)
+		VAR i: INTEGER; w: W;
+	BEGIN
+		IF ~par THEN RETURN FALSE END;
+		FOR i := 0 TO nw - 1 DO
+			w := wrk[i];
+			IF (w # NIL) & (w.hung # 0) & (w.inRecv # 0) & Same(w.curRef, r) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Hung;
+
 	PROCEDURE WorkerLoop (arg: S.ADDRESS);
 	(* Разбор писем на рабочей нити; выходит по quitting. Точка отката (Guard) — снаружи. *)
 		VAR w: W; kid, i, idle, x, tick: INTEGER; k: Kind; got: BOOLEAN;
@@ -3284,6 +3359,7 @@ MODULE ActorV;
 			IF ((tick = 0) OR ~got) & (nextDl >= 0) & (Services.Ticks() >= nextDl) & TrySlow() THEN
 				FireTimers; SlowUnlock
 			END;
+			IF ((tick = 0) OR ~got) & (recvLimit > 0) THEN x := WatchHung() END;
 			IF ~got THEN
 				Park(w, idle); IF idle < 1000000 THEN INC(idle) END
 			END
@@ -3359,6 +3435,7 @@ MODULE ActorV;
 				IF InFlight() = 0 THEN RETURN TRUE END
 			END;
 			IF Services.Ticks() - t0 >= timeoutMs THEN RETURN FALSE END;
+			IF recvLimit > 0 THEN r := WatchHung() END;
 			VOs.hook.Yield
 		END
 	END Quiesce;
