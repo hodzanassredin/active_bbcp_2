@@ -132,8 +132,18 @@ MODULE Actor_devVGrainPar;
 		VG.IdOf(acc, base + key, id); RETURN VG.With(id, v)
 	END WithK;
 
+	PROCEDURE EnvMut (): SET;
+	(* Порча ActorVGrain из переменной среды VGRAIN_MUT (номер; нет — без порчи), как в Actor_devVGrain. *)
+		VAR n: LONGINT;
+	BEGIN
+		n := Os.hook.EnvInt("VGRAIN_MUT");
+		IF n < 0 THEN RETURN {} END;
+		RETURN {SHORT(n)}
+	END EnvMut;
+
 	PROCEDURE Start (workers: INTEGER);
 	BEGIN
+		VG.mutations := EnvMut();
 		IF workers > 0 THEN UnitAssert.True(ActorV.StartWorkers(workers), "нити запущены") END
 	END Start;
 

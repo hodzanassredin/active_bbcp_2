@@ -101,6 +101,7 @@ MODULE ActorVGrain;
 		mutNoTail* = 22;	(** перезапуск журнального актора — только снимок, без хвоста журнала *)
 		mutSplitBit* = 23;	(** деление куска таблицы ключей идёт не по тому биту хеша: ключи уходят не в свой кусок *)
 		mutSegEdge* = 24;	(** адресация таблицы ключей: последнее место куска — это его первое место *)
+		mutClaimLeak* = 25;	(** письмо с подъёмом (LocTell): поднятая ячейка не отпускается после письма — Started и письмо не разбираются *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
@@ -447,14 +448,19 @@ MODULE ActorVGrain;
 		ActorV.AtomicInc(n)
 	END CntL;
 
+	PROCEDURE BufTake (i: INTEGER): INTEGER;
+	(* BufLock с готовым номером буфера нити i = BI() (ADR 0106). *)
+	BEGIN
+		IF i = 0 THEN ext.Lock END;
+		IF (bufs[i] = NIL) OR (LEN(bufs[i]) < bufNeed) THEN NEW(bufs[i], bufNeed) END;
+		RETURN i
+	END BufTake;
+
 	PROCEDURE BufLock (): INTEGER;
 	(* Буфер снимка этой нити — в её распоряжение до BufUnlock (внешняя нить делит буфер с такими же — под замком ext).
 	   Пост: номер буфера нити (BI) — его передают дальше, а не спрашивают номер нити снова (ADR 0097). *)
-		VAR i: INTEGER;
 	BEGIN
-		i := BI(); IF i = 0 THEN ext.Lock END;
-		IF (bufs[i] = NIL) OR (LEN(bufs[i]) < bufNeed) THEN NEW(bufs[i], bufNeed) END;
-		RETURN i
+		RETURN BufTake(BI())
 	END BufLock;
 
 	PROCEDURE BufUnlock (bi: INTEGER);
@@ -974,8 +980,16 @@ MODULE ActorVGrain;
 	(* Таблица ключей вида — Chunks (см. выше): запись TabRec, вида нет, занятость — gen. *)
 
 	PROCEDURE ShardOf (key: LONGINT): INTEGER;
+	(* Шард ключа — старшие биты произведения слов ключа на нечётные константы (умножение INTEGER по модулю 2^32), без
+	   деления LONGINT: шард считается на каждый Tell, подъём и выгрузку по нескольку раз (ADR 0106). Раскладка по шардам
+	   живёт только в памяти процесса. *)
+		VAR lo, hi, x: INTEGER;
 	BEGIN
-		RETURN SHORT(((key MOD 1048573) * 31 + (key DIV 1048573) MOD 1048573) MOD nShards)
+		S.GET(S.ADR(key), lo); S.GET(S.ADR(key) + 4, hi);
+		x := lo * (-1640531535) + hi * (-2048144789);	(* 9E3779B1H, 85EBCA6BH *)
+		x := ORD(BITS(x) / BITS(ASH(x, -16)));
+		x := x * (-1640531535);
+		RETURN ASH(x, -26) MOD nShards
 	END ShardOf;
 
 	PROCEDURE TAt (k: Kind; p: INTEGER): TE;
@@ -1027,15 +1041,18 @@ MODULE ActorVGrain;
 		RETURN res0
 	END TReserve;
 
-	PROCEDURE TPublish (k: Kind; p: INTEGER; key: LONGINT; i, gen: INTEGER);
-	(* Запись p (после TReserve и TFind) получает ячейку: читатель видит её целиком. *)
-		VAR e: TE; sh: INTEGER;
+	PROCEDURE TPublishH (k: Kind; key: LONGINT; h, i, gen: INTEGER);
+	(* Запись ключа получает ячейку (после TReserve): поиск места и запись — под одним спин-замком шарда, читатель видит
+	   запись целиком (ADR 0106). *)
+		VAR e: TE; sh, q: INTEGER; found: BOOLEAN;
 	BEGIN
-		sh := p DIV shardSpan;
+		sh := ShardOf(key);
 		ActorV.SpinLock(tlock[sh * 16]);
-		e := TAt(k, p); e.key := key; e.i := i; e.gen := gen; k.tab[sh].Added(p MOD shardSpan);
+		found := FindH(k.tab[sh], 0, key, h, q);
+		e := S.VAL(TE, k.tab[sh].At(q)); e.key := key; e.i := i; e.gen := gen;
+		IF ~found THEN k.tab[sh].Added(q) END;
 		ActorV.SpinUnlock(tlock[sh * 16])
-	END TPublish;
+	END TPublishH;
 
 	PROCEDURE TRemove (k: Kind; p: INTEGER);
 		VAR sh: INTEGER;
@@ -1362,6 +1379,14 @@ MODULE ActorVGrain;
 		RETURN res0
 	END Save;
 
+	PROCEDURE SaveB (bi: INTEGER; k: Kind; key: LONGINT; IN r: ActorV.Ref; own, stop: BOOLEAN; p: INTEGER): BOOLEAN;
+	(* Save с готовым номером буфера нити bi = BI() (ADR 0106). *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		bi := BufTake(bi); res0 := SaveX(bi, k, key, r, own, stop, p); BufUnlock(bi);
+		RETURN res0
+	END SaveB;
+
 	PROCEDURE ConvertOld (c: Converter; IN old: State; VAR s: State): BOOLEAN;
 	BEGIN
 		RETURN c.Convert(old, s)
@@ -1472,7 +1497,7 @@ MODULE ActorVGrain;
 		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		g := Journaled(k);
 		IF ~(m IS ActorV.Started) & ~(m IS ActorV.Stopping) & ~g THEN
-			sd.last := k.clock;
+			IF sd.last # k.clock THEN sd.last := k.clock END;	(* строка боковой записи остаётся общей для чтения (ADR 0106) *)
 			id.kind := k.id; id.pad := 0; id.key := sd.key;
 			Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
 			IF (fPass IN BITS(sd.flags)) & (sd.gen = self.gen) THEN AfterLetterSh(k, self, sd, m) END;
@@ -1494,12 +1519,16 @@ MODULE ActorVGrain;
 			ELSE sd.flags := ORD(BITS(sd.flags) + {fUp})
 			END
 		END;
-		sd.last := k.clock;
+		IF sd.last # k.clock THEN sd.last := k.clock END;
 		id.kind := k.id; id.pad := 0; id.key := sd.key;
 		Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
 		IF tail & (sd.gen = self.gen) & ActorV.Alive(self) THEN ReplayTail(k, self, sd) END;	(* после Started, как при подъёме *)
 		IF m IS ActorV.Stopping THEN
-			sl[ShardOf(sd.key)].Lock; Forget(k, self, sd); sl[ShardOf(sd.key)].Unlock
+			(* Выгрузка (Retire) обнулила sd.gen до отпускания ячейки: забывать нечего, и замок шарда не берётся — его строка
+			   не уходит к рабочей нити на каждую выгрузку (ADR 0106). sd.gen = self.gen (остановка не выгрузкой) — как прежде. *)
+			IF sd.gen = self.gen THEN
+				sl[ShardOf(sd.key)].Lock; Forget(k, self, sd); sl[ShardOf(sd.key)].Unlock
+			END
 		ELSIF ~(m IS ActorV.Started) & (sd.gen = self.gen) THEN AfterLetterSh(k, self, sd, m)
 		END;
 		IF g THEN gl.Unlock END
@@ -1648,10 +1677,11 @@ MODULE ActorVGrain;
 		IF ActorV.Stop(r) THEN END
 	END Abort;
 
-	PROCEDURE Activate (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	PROCEDURE Activate (k: Kind; key: LONGINT; h: INTEGER; keep: BOOLEAN; OUT r: ActorV.Ref): BOOLEAN;
 	(* h = Hash(key, 0). Под замком шарда ключа (а журнальный вид — и общим). Новая ячейка занята (SpawnClaimed) до конца подготовки:
-		Started её нити не видят, пока состояние, боковая запись и запись таблицы не готовы. *)
-		VAR none: ActorV.Ref; sd: Side; p, len, bi: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
+		Started её нити не видят, пока состояние, боковая запись и запись таблицы не готовы. keep — ячейка остаётся занятой
+		после TRUE: вызывающий кладёт письмо и сам зовёт ActorV.Unclaim (ADR 0106). *)
+		VAR none: ActorV.Ref; sd: Side; len, bi: INTEGER; ld: Loader; got, okl, okq: BOOLEAN;
 	BEGIN
 		(* Снимок читается до ячейки (чужой ячейку отдаёт сразу) один раз: буфер нити держится до заполнения состояния
 		   (ADR 0097). *)
@@ -1672,23 +1702,31 @@ MODULE ActorVGrain;
 			END
 		END;
 		BufUnlock(bi);
-		IF TFindH(k, key, h, p) THEN END;
-		TPublish(k, p, key, r.i, r.gen);
+		TPublishH(k, key, h, r.i, r.gen);
 		CntI(k.active, 1); CntL(k.activations);
-		okq := ActorV.Unclaim(r, FALSE);
+		IF ~keep THEN okq := ActorV.Unclaim(r, FALSE) END;
 		RETURN TRUE
 	END Activate;
 
-	PROCEDURE LocateH (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
-	(* h = Hash(key, 0). *)
-		VAR p: INTEGER;
+	PROCEDURE LocateK (k: Kind; key: LONGINT; h: INTEGER; keep: BOOLEAN; OUT r: ActorV.Ref; OUT claimed: BOOLEAN): BOOLEAN;
+	(* h = Hash(key, 0). keep — поднятая здесь ячейка остаётся занятой (claimed = TRUE), см. Activate. *)
+		VAR p: INTEGER; res0: BOOLEAN;
 	BEGIN
+		claimed := FALSE;
 		IF TFindH(k, key, h, p) THEN
 			EntryRef(k, p, r);
 			IF ActorV.Alive(r) THEN RETURN TRUE END;
 			TRemove(k, p)	(* актор остановлен (Stop, надзор): поднимется новый *)
 		END;
-		RETURN Activate(k, key, h, r)
+		res0 := Activate(k, key, h, keep, r); claimed := res0 & keep;
+		RETURN res0
+	END LocateK;
+
+	PROCEDURE LocateH (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	(* h = Hash(key, 0). *)
+		VAR claimed: BOOLEAN;
+	BEGIN
+		RETURN LocateK(k, key, h, FALSE, r, claimed)
 	END LocateH;
 
 	PROCEDURE LocateX (k: Kind; key: LONGINT; OUT r: ActorV.Ref): BOOLEAN;
@@ -1706,14 +1744,17 @@ MODULE ActorVGrain;
 
 	PROCEDURE LocTell (k: Kind; key: LONGINT; h: INTEGER; IN m: ActorV.Msg): BOOLEAN;
 	(* Письмо ключу с подъёмом (h = Hash(key, 0)); поиск и письмо — под замком шарда: выгрузка не вклинится между ними. *)
-		VAR r: ActorV.Ref; sh: INTEGER; res0: BOOLEAN;
+		VAR r: ActorV.Ref; sh: INTEGER; res0, claimed, okq: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key); sl[sh].Lock;
-		res0 := LocateH(k, key, h, r);
+		(* Поднятая ячейка занята до письма: Started и письмо встают в очередь нити одним Schedule (Unclaim), и нить не
+		   разбирает Started, пока главная нить кладёт письмо в тот же ящик (ADR 0106). *)
+		res0 := LocateK(k, key, h, TRUE, r, claimed);
 		IF res0 THEN
 			res0 := ActorV.Tell(r, m);
 			IF ~res0 THEN lastRes := refused END
 		END;
+		IF claimed & ~(mutClaimLeak IN mutations) THEN okq := ActorV.Unclaim(r, FALSE) END;
 		sl[sh].Unlock;
 		RETURN res0
 	END LocTell;
@@ -1877,14 +1918,34 @@ MODULE ActorVGrain;
 
 	(* --- выгрузка ---------------------------------------------------------------------- *)
 
-	PROCEDURE PassivateAt (k: Kind; p: INTEGER; own: BOOLEAN): BOOLEAN;
-	(* own — выгружается актор, чей обработчик идёт (отложенное Passivate(self)). *)
+	PROCEDURE PassivateAtB (bi: INTEGER; k: Kind; p: INTEGER; own: BOOLEAN): BOOLEAN;
+	(* own — выгружается актор, чей обработчик идёт (отложенное Passivate(self)); bi = BI() (ADR 0106). *)
 		VAR e: TE; r: ActorV.Ref; key: LONGINT;
 	BEGIN
-		e := TAt(k, p); EntryRef(k, p, r); key := e.key;
+		e := TAt(k, p); RefOf(k, e.i, e.gen, r); key := e.key;
 		IF ~ActorV.Alive(r) THEN TRemove(k, p); RETURN FALSE END;
-		RETURN Save(k, key, r, own, TRUE, p)
+		RETURN SaveB(bi, k, key, r, own, TRUE, p)
+	END PassivateAtB;
+
+	PROCEDURE PassivateAt (k: Kind; p: INTEGER; own: BOOLEAN): BOOLEAN;
+	BEGIN
+		RETURN PassivateAtB(BI(), k, p, own)
 	END PassivateAt;
+
+	PROCEDURE PassivateXB (bi: INTEGER; IN id: Id; h: INTEGER): BOOLEAN;
+	(* PassivateX с готовыми номером буфера нити bi = BI() и хешем h = Hash(id.key, 0): признак «занят» — в saveBusyT[bi]
+	   (ADR 0106). *)
+		VAR k: Kind; p, i: INTEGER; sd: Side;
+	BEGIN
+		saveBusyT[bi] := FALSE; k := KindOf(id);
+		IF (k = NIL) OR ~TFindH(k, id.key, h, p) THEN RETURN FALSE END;
+		i := TAt(k, p).i;
+		IF InSelf(k, i) & ~(mutPassNow IN mutations) THEN
+			sd := SideOf(k, i); sd.flags := ORD(BITS(sd.flags) + {fPass});
+			RETURN TRUE
+		END;
+		RETURN PassivateAtB(bi, k, p, FALSE)
+	END PassivateXB;
 
 	PROCEDURE PassivateX (IN id: Id): BOOLEAN;
 	(** Выгрузка: снимок (вид с хранилищем) и остановка ячейки; письма,
@@ -1894,25 +1955,18 @@ MODULE ActorVGrain;
 		изменения обработчика.
 		Пост: TRUE — выгружен или выгрузка отложена; FALSE — не поднят или
 		хранилище отказало (lastRes = storeFailed). *)
-		VAR k: Kind; p: INTEGER; sd: Side;
 	BEGIN
-		SetBusy(FALSE); k := KindOf(id);
-		IF (k = NIL) OR ~TFind(k, id.key, p) THEN RETURN FALSE END;
-		IF InSelf(k, TAt(k, p).i) & ~(mutPassNow IN mutations) THEN
-			sd := SideOf(k, TAt(k, p).i); sd.flags := ORD(BITS(sd.flags) + {fPass});
-			RETURN TRUE
-		END;
-		RETURN PassivateAt(k, p, FALSE)
+		RETURN PassivateXB(BI(), id, Hash(id.key, 0))
 	END PassivateX;
 
 	PROCEDURE Passivate* (IN id: Id): BOOLEAN;
 	(** Как PassivateX, под замком шарда ключа (режим нитей, ADR 0079). Актор занят письмом на другой нити — ждёт вне
 		замка (до retryMax уступок процессора), потом FALSE. *)
-		VAR res0, busy, g: BOOLEAN; n: INTEGER; k: Kind;
+		VAR res0, busy, g: BOOLEAN; n, bi, h: INTEGER; k: Kind;
 	BEGIN
-		n := 0; k := KindOf(id);
+		n := 0; k := KindOf(id); bi := BI(); h := Hash(id.key, 0);
 		LOOP
-			g := KeyEnter(k, id.key); res0 := PassivateX(id); busy := Busy(); KeyLeave(g, id.key);
+			g := KeyEnter(k, id.key); res0 := PassivateXB(bi, id, h); busy := saveBusyT[bi]; KeyLeave(g, id.key);
 			IF ~res0 & busy & ~ActorV.Running() & (n < retryMax) THEN INC(n); ActorV.Yield ELSE EXIT END
 		END;
 		RETURN res0
