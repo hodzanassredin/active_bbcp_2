@@ -847,3 +847,13 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Модуль Os: делегаты LinOs/WinOs (не Os__Lin), перенос LinThreads/LinNative в Lin/ModActive — согласовано.
 - 04.12 (решил сам по правилу владельца «решай сам»): интерфейс RaftVNode, RaftVMembers (+purgeAfter, purges), RaftVNodeTcp, RaftVLog утверждён — старые сценарии перенесены (ADR 0096-raft). Непереносимое (ActorPersist, ActorSim «функция зерна», мосты ActorGrain) удаляется вместе со старым поколением.
 - 04.12 (решил сам, ветка persist, ADR 0105): `ActorVPersist` — событие-запись без указателей (кадр: имя типа + `ActorV.Pack`), состояние — `State` с `Config` (журнал, поток, `snapEvery`, `fresh`) через `SpawnWith`; ответ журнала — письмо `Written`; откуда пришла команда — `Origin`, ответ в `Persisted` через `Reply`; снимок — тоже `Event` (`Snapshot(VAR f)`/`Restore`). `ActorVSim` — `Run(1)` + след прогона (`SetDebugHook`) + 31-битный `Rand`; симуляции времени нет. Версий кадров нет.
+
+## 05.12.2026 — долг ADR 0097/0098: главная нить в серии «выгрузка и подъём» (ветка grainperf, ADR 0106)
+
+**Решения (решил сам):**
+- Причина — не ожидание рабочих (`Quiesce` 1–10 %), а строки кеша, общие с рабочими нитями, и лишняя работа главной
+  нити: деления в `ShardOf`, замок шарда на каждом `Stopping`, `Unclaim` до письма, `BI()` трижды на выгрузку.
+- Взято: `ShardOf` умножением; `Stopping` без замка шарда при `sd.gen # self.gen`; письмо в ещё занятую ячейку и
+  один `Unclaim` (порча 25 `mutClaimLeak`); номер буфера и хеш один раз на выгрузку; `TPublishH` под одним замком.
+- Не взято: `prefetchw` ячейки до замка шарда при выгрузке — замер хуже (N=8 416 против 518).
+- Итог: N=8 465 -> 518 тыс./с, процессор главной нити −10…16 %. Долг: `QPush`/`WakeSleepers` и разреженная таблица ключей.
