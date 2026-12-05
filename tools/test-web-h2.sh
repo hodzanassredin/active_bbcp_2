@@ -1,0 +1,34 @@
+#!/bin/sh
+# HTTP/2 нашего WebServer (Web_devH2Serve.Serve, ALPN h2 в CryptoTLS) против curl и openssl s_client.
+#
+#   BB_KERNEL=active tools/iso.sh tools/test-web-h2.sh
+set -u
+. "$(dirname "$0")/env.sh"
+[ -x "$INTERP" ] || { echo "test-web-h2: нет $INTERP" >&2; exit 2; }
+command -v curl >/dev/null && command -v openssl >/dev/null || { echo "SKIP test-web-h2: нужны curl и openssl"; exit 0; }
+curl --version | grep -q nghttp2 || { echo "SKIP test-web-h2: curl без HTTP/2"; exit 0; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebServer WebTls WebHpack WebH2 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
+TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
+FAILS=0
+check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
+P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+( echo Web_devH2Serve.Serve; sleep 60 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &
+SPID=$!
+i=0; while ! grep -q ready "$TMP/srv.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+U="https://localhost:$P"; R="--resolve localhost:$P:127.0.0.1 -k -s"
+out=$(curl $R --http2 -w ' %{http_version}' "$U/hello" 2>&1)
+[ "$out" = "Hello h2 2" ] && check "curl --http2 /hello (HTTP/2)" ok || check "curl --http2 /hello" bad "$out"
+out=$(curl $R --http1.1 -w ' %{http_version}' "$U/hello" 2>&1)
+[ "$out" = "Hello h2 1.1" ] && check "curl --http1.1 /hello (откат по ALPN)" ok || check "curl --http1.1" bad "$out"
+out=$(curl $R --http2 -I "$U/hello" 2>&1 | head -1 | tr -d '\r')
+[ "$out" = "HTTP/2 200 " ] && check "curl --http2 HEAD" ok || check "curl HEAD" bad "$out"
+out=$(curl $R --http2 -o /dev/null -w '%{http_code}' "$U/nothere" 2>&1)
+[ "$out" = "404" ] && check "curl --http2 404" ok || check "curl 404" bad "$out"
+head -c 300000 /dev/urandom > "$TMP/up.bin"
+curl $R --http2 --data-binary @"$TMP/up.bin" -H 'Content-Type: application/octet-stream' -o "$TMP/down.bin" "$U/echo"
+cmp -s "$TMP/up.bin" "$TMP/down.bin" && check "curl --http2 POST 300 КБ, эхо" ok || check "curl POST 300 КБ" bad "не совпало"
+out=$(curl $R --http2 "$U/big" | wc -c)
+[ "$out" = "1000000" ] && check "curl --http2 загрузка 1 МБ" ok || check "curl big" bad "$out"
+out=$(curl $R --http2 --parallel --parallel-immediate -w '%{http_version} ' "$U/hello" "$U/hello" "$U/hello" "$U/hello" 2>&1)
+[ "$out" = "Hello h2Hello h2Hello h2Hello h2 2 2 2 2 " ] || [ "$(echo "$out" | grep -o 'Hello h2' | wc -l)" = 4 ] && check "curl --parallel: 4 запроса одним соединением" ok || check "curl parallel" bad "$out"
+[ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

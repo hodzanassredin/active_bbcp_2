@@ -1,0 +1,924 @@
+MODULE WebH2;
+(** HTTP/2 (RFC 9113) для WebServer: кадры, потоки, управление потоком, HPACK (WebHpack). Переход на h2 — по ALPN
+	(WebTls.Wrapper.IsH2) через WebServer.H2Starter; прямого h2c нет.
+
+	Поток HTTP/2 идёт теми же обработчиками, что и соединение HTTP/1.1. Запрос потока собирается целиком
+	(заголовки, тело), переписывается в текст HTTP/1.1 (с «connection: close»), и для него заводится
+	виртуальное соединение WebServer (Server.NewVirtual) без сокета: оно читает запрос из потока Pipe и пишет
+	ответ HTTP/1.1 тоже в Pipe. Pipe разбирает ответ (строка состояния, заголовки, тело по Content-Length,
+	chunked или до закрытия) и кодирует его кадрами HEADERS и DATA с учётом окон. Поэтому Handler, WebChain,
+	WebReply, WebStatic, SSE работают без изменений. Ограничения: запрос обслуживается после целого тела
+	(как и в HTTP/1.1 WebServer); Server Push не делается; приоритеты принимаются и игнорируются; кодировщик
+	HPACK не пользуется динамической таблицей; CONNECT и расширенный CONNECT (WebSocket по h2) не поддержаны.
+
+	Одна нить: разделяемые буферы модуля (поля заголовков, блок ответа) не защищены. *)
+
+	IMPORT S := SYSTEM, CommStreams, WebHttp, WebHpack, WebServer;
+
+	CONST
+		(* типы кадров *)
+		tData = 0; tHeaders = 1; tPriority = 2; tRst = 3; tSettings = 4; tPush = 5; tPing = 6; tGoaway = 7;
+		tWindow = 8; tCont = 9;
+		(* флаги *)
+		flEnd = 1; flAck = 1; flEndHdr = 4; flPadded = 8; flPrio = 32;
+		(* коды ошибок *)
+		eNone* = 0; eProto* = 1; eInternal* = 2; eFlow* = 3; eStreamClosed* = 5; eFrameSize* = 6; eRefused* = 7;
+		eCancel* = 8; eCompression* = 9; eCalm* = 11;
+
+		maxStreams* = 100;		(* одновременных потоков (SETTINGS_MAX_CONCURRENT_STREAMS) *)
+		frameMax = 16384;			(* наибольший кадр, который принимаем (значение по умолчанию) *)
+		hbMax = 65536;			(* блок заголовков вместе с CONTINUATION *)
+		hdrList* = 16384;			(* SETTINGS_MAX_HEADER_LIST_SIZE: больше — 431 *)
+		outHigh = 262144;			(* вывод соединения выше этого — потоки ждут сокет *)
+		outLow = 65536;
+		maxResets = 1000;			(* RST_STREAM от клиента за соединение: больше — ENHANCE_YOUR_CALM *)
+		winMax = 7FFFFFFFH;
+
+		(* состояние потока *)
+		stOpen = 0; stRemoteClosed = 1;
+		(* разбор ответа HTTP/1.1 *)
+		pHead = 0; pLen = 1; pChunk = 2; pClose = 3; pDone = 4;
+
+	TYPE
+		Buf = POINTER TO ARRAY OF BYTE;
+
+		Session* = POINTER TO RECORD (WebServer.Session)
+			conn: WebServer.Conn;
+			srv: WebServer.Server;
+			fb: ARRAY 9 + frameMax OF BYTE;		(* кадр, собираемый из входящих байтов *)
+			fbLen: INTEGER;
+			ob: ARRAY 9 + frameMax OF BYTE;		(* кадр на отправку *)
+			preface: INTEGER;						(* сколько байтов приглашения клиента ещё ждём *)
+			dec: WebHpack.Decoder;
+			hb: Buf; hbLen: INTEGER;				(* блок заголовков в сборке *)
+			hbStream, hbFlags: INTEGER;
+			streams: ARRAY maxStreams OF Pipe;
+			nstreams: INTEGER;
+			lastId: INTEGER;						(* наибольший номер потока клиента *)
+			peerInit: LONGINT;					(* SETTINGS_INITIAL_WINDOW_SIZE клиента *)
+			peerMax: INTEGER;					(* SETTINGS_MAX_FRAME_SIZE клиента *)
+			sendWin, recvWin: LONGINT;
+			recvPend: INTEGER;
+			gone: BOOLEAN;						(* новые потоки не принимаем (GOAWAY) *)
+			dying: BOOLEAN;
+			waitOut: BOOLEAN;					(* потоки ждут, пока уйдёт вывод *)
+			resets: INTEGER
+		END;
+
+		Pipe = POINTER TO RECORD (CommStreams.Stream)
+			sess: Session;
+			id: INTEGER;
+			state: INTEGER;
+			dead: BOOLEAN;						(* поток закончен или сброшен: записи не нужны *)
+			vc: WebServer.Conn;
+			(* запрос: строка и заголовки, затем строка Content-Length, затем тело *)
+			hd: Buf; hdLen, hdPos: INTEGER;
+			cl: ARRAY 48 OF BYTE; clLen, clPos: INTEGER;
+			body: Buf; bodyLen, bodyPos: INTEGER;
+			clWant: INTEGER;						(* Content-Length запроса; -1 — не было *)
+			isHead: BOOLEAN;
+			needCl: BOOLEAN;
+			recvWin: LONGINT; recvPend: INTEGER;
+			(* ответ *)
+			sendWin: LONGINT;
+			phase: INTEGER;
+			left: LONGINT;						(* осталось тела (Content-Length или кусок chunked) *)
+			cs, csz: INTEGER;					(* автомат chunked *)
+			hbuf: Buf; hbufLen: INTEGER;		(* заголовок ответа, пришедший частями *)
+			blocked: BOOLEAN
+		END;
+
+		Starter* = POINTER TO RECORD (WebServer.H2Starter) srv: WebServer.Server END;
+
+	VAR
+		fields: WebHpack.Fields;			(* поля декодированного блока: один блок за раз *)
+		hout: ARRAY 32768 OF BYTE;			(* блок заголовков ответа на кодирование *)
+		fieldsReady: BOOLEAN;
+		pref: ARRAY 32 OF CHAR;			(* приглашение клиента, 24 байта *)
+
+	PROCEDURE^ (p: Pipe) Unread (): INTEGER, NEW;
+
+	(* --- байты ---------------------------------------------------------------------------- *)
+
+	PROCEDURE Put32 (VAR b: ARRAY OF BYTE; pos, v: INTEGER);
+	BEGIN
+		b[pos] := S.VAL(BYTE, ASH(v, -24) MOD 256); b[pos + 1] := S.VAL(BYTE, ASH(v, -16) MOD 256);
+		b[pos + 2] := S.VAL(BYTE, ASH(v, -8) MOD 256); b[pos + 3] := S.VAL(BYTE, v MOD 256)
+	END Put32;
+
+	PROCEDURE Get32 (IN b: ARRAY OF BYTE; pos: INTEGER): INTEGER;
+		(* 31 бит: старший бит (R) отбрасывается *)
+	BEGIN
+		RETURN (((b[pos] MOD 128) * 256 + b[pos + 1] MOD 256) * 256 + b[pos + 2] MOD 256) * 256 + b[pos + 3] MOD 256
+	END Get32;
+
+	PROCEDURE IsTchar (b: INTEGER): BOOLEAN;
+	BEGIN
+		IF ((b >= 48) & (b <= 57)) OR ((b >= 97) & (b <= 122)) OR ((b >= 65) & (b <= 90)) THEN RETURN TRUE END;
+		CASE b OF
+			33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126: RETURN TRUE
+		ELSE RETURN FALSE END
+	END IsTchar;
+
+	PROCEDURE Is (IN b: ARRAY OF BYTE; beg, len: INTEGER; IN s: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (i < len) & (s[i] # 0X) DO
+			IF b[beg + i] MOD 256 # ORD(s[i]) THEN RETURN FALSE END;
+			INC(i)
+		END;
+		RETURN (i = len) & (s[i] = 0X)
+	END Is;
+
+	(* --- отправка кадров ------------------------------------------------------------------------ *)
+
+	PROCEDURE (s: Session) Send (typ, flags, sid, n: INTEGER), NEW;
+		(* кадр с полезной нагрузкой ob[9, 9+n) уже собран *)
+	BEGIN
+		s.ob[0] := S.VAL(BYTE, ASH(n, -16) MOD 256); s.ob[1] := S.VAL(BYTE, ASH(n, -8) MOD 256);
+		s.ob[2] := S.VAL(BYTE, n MOD 256); s.ob[3] := S.VAL(BYTE, typ); s.ob[4] := S.VAL(BYTE, flags);
+		Put32(s.ob, 5, sid);
+		s.conn.PutRaw(s.ob, 0, 9 + n)
+	END Send;
+
+	PROCEDURE (s: Session) SendRst (sid, code: INTEGER), NEW;
+	BEGIN
+		Put32(s.ob, 9, code); s.Send(tRst, 0, sid, 4)
+	END SendRst;
+
+	PROCEDURE (s: Session) SendWindow (sid, inc: INTEGER), NEW;
+	BEGIN
+		Put32(s.ob, 9, inc); s.Send(tWindow, 0, sid, 4)
+	END SendWindow;
+
+	PROCEDURE (s: Session) SendSettings, NEW;
+		(* наши параметры: число потоков и предел списка заголовков; остальное — по умолчанию *)
+	BEGIN
+		s.ob[9] := 0; s.ob[10] := 3; Put32(s.ob, 11, maxStreams);
+		s.ob[15] := 0; s.ob[16] := 6; Put32(s.ob, 17, hdrList);
+		s.Send(tSettings, 0, 0, 12)
+	END SendSettings;
+
+	PROCEDURE (s: Session) QuickReply (sid, status: INTEGER), NEW;
+		(* ответ без тела одним HEADERS: 413, 431 *)
+		VAR pos: INTEGER; num: ARRAY 8 OF SHORTCHAR; ok: BOOLEAN;
+	BEGIN
+		num[0] := SHORT(CHR(48 + status DIV 100)); num[1] := SHORT(CHR(48 + status DIV 10 MOD 10));
+		num[2] := SHORT(CHR(48 + status MOD 10)); num[3] := 0X;
+		pos := 9;
+		ok := WebHpack.EncodeStr(s.ob, pos, ":status", num) & WebHpack.EncodeStr(s.ob, pos, "content-length", "0");
+		IF ok THEN s.Send(tHeaders, flEndHdr + flEnd, sid, pos - 9) END
+	END QuickReply;
+
+	(* --- таблица потоков ------------------------------------------------------------------------- *)
+
+	PROCEDURE (s: Session) Find (id: INTEGER): Pipe, NEW;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO s.nstreams - 1 DO
+			IF s.streams[i].id = id THEN RETURN s.streams[i] END
+		END;
+		RETURN NIL
+	END Find;
+
+	PROCEDURE (s: Session) Unlist (p: Pipe), NEW;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO s.nstreams - 1 DO
+			IF s.streams[i] = p THEN
+				s.streams[i] := s.streams[s.nstreams - 1]; s.streams[s.nstreams - 1] := NIL; DEC(s.nstreams);
+				RETURN
+			END
+		END
+	END Unlist;
+
+	PROCEDURE (s: Session) Release (p: Pipe), NEW;
+		(* поток закончен нормально: освободить место; виртуальное соединение закроется само *)
+	BEGIN
+		IF p.dead THEN RETURN END;
+		p.dead := TRUE;
+		s.Unlist(p);
+		IF (s.nstreams = 0) & ~s.dying THEN
+			IF s.gone THEN s.conn.CloseAfterFlush ELSE s.conn.Idle(TRUE) END
+		END
+	END Release;
+
+	PROCEDURE (s: Session) Drop (p: Pipe), NEW;
+		(* поток отменён или сброшен: закрыть виртуальное соединение (его ответ больше не нужен) *)
+		VAR vc: WebServer.Conn;
+	BEGIN
+		s.Release(p);
+		vc := p.vc; p.vc := NIL;
+		IF vc # NIL THEN vc.Close END
+	END Drop;
+
+	PROCEDURE (s: Session) ConnError (code: INTEGER), NEW;
+		(* ошибка соединения: GOAWAY, потоки закрыть, соединение закрыть после вывода *)
+		VAR i: INTEGER;
+	BEGIN
+		IF s.dying THEN RETURN END;
+		Put32(s.ob, 9, s.lastId); Put32(s.ob, 13, code);
+		s.Send(tGoaway, 0, 0, 8);
+		s.dying := TRUE;
+		WHILE s.nstreams > 0 DO s.Drop(s.streams[s.nstreams - 1]) END;
+		s.conn.CloseAfterFlush
+	END ConnError;
+
+	PROCEDURE (s: Session) StreamError (sid, code: INTEGER), NEW;
+		VAR p: Pipe;
+	BEGIN
+		s.SendRst(sid, code);
+		p := s.Find(sid);
+		IF p # NIL THEN s.Drop(p) END
+	END StreamError;
+
+	(* --- запрос потока: чтение из Pipe -------------------------------------------------------------- *)
+
+	PROCEDURE (p: Pipe) Unread (): INTEGER, NEW;
+	BEGIN
+		RETURN (p.hdLen - p.hdPos) + (p.clLen - p.clPos) + (p.bodyLen - p.bodyPos)
+	END Unread;
+
+	PROCEDURE (p: Pipe) ReadBytes* (VAR x: ARRAY OF BYTE; beg, len: INTEGER; OUT read: INTEGER);
+		VAR k: INTEGER;
+	BEGIN
+		read := 0;
+		WHILE (read < len) & (p.hdPos < p.hdLen) DO
+			x[beg + read] := p.hd[p.hdPos]; INC(p.hdPos); INC(read)
+		END;
+		WHILE (read < len) & (p.clPos < p.clLen) DO
+			x[beg + read] := p.cl[p.clPos]; INC(p.clPos); INC(read)
+		END;
+		k := p.bodyLen - p.bodyPos;
+		IF k > len - read THEN k := len - read END;
+		IF k > 0 THEN
+			S.MOVE(S.ADR(p.body[p.bodyPos]), S.ADR(x[beg + read]), k);
+			INC(p.bodyPos, k); INC(read, k)
+		END
+	END ReadBytes;
+
+	PROCEDURE (p: Pipe) RemoteAdr* (): CommStreams.Adr;
+	BEGIN
+		RETURN p.sess.conn.Adr()
+	END RemoteAdr;
+
+	PROCEDURE (p: Pipe) IsConnected* (): BOOLEAN;
+	BEGIN
+		RETURN ~p.dead
+	END IsConnected;
+
+	(* --- ответ: HTTP/1.1 из виртуального соединения в кадры ------------------------------------------- *)
+
+	PROCEDURE (s: Session) SendBlock (sid, hl: INTEGER; endStream: BOOLEAN), NEW;
+		(* блок заголовков hout[0, hl) кадрами HEADERS (+ CONTINUATION), если не помещается в кадр *)
+		VAR pos, n, typ, fl, i: INTEGER;
+	BEGIN
+		pos := 0; typ := tHeaders;
+		REPEAT
+			n := hl - pos; IF n > s.peerMax THEN n := s.peerMax END;
+			IF n > frameMax THEN n := frameMax END;
+			FOR i := 0 TO n - 1 DO s.ob[9 + i] := hout[pos + i] END;
+			INC(pos, n);
+			fl := 0;
+			IF pos = hl THEN fl := flEndHdr END;
+			IF (typ = tHeaders) & endStream THEN fl := fl + flEnd END;
+			s.Send(typ, fl, sid, n);
+			typ := tCont
+		UNTIL pos >= hl
+	END SendBlock;
+
+	PROCEDURE (s: Session) Finish (p: Pipe; code: INTEGER), NEW;
+		(* виртуальное соединение закрылось: дослать конец потока или сбросить поток *)
+	BEGIN
+		IF p.dead THEN RETURN END;
+		IF ~s.dying THEN
+			IF p.phase = pClose THEN s.Send(tData, flEnd, p.id, 0)
+			ELSIF p.phase # pDone THEN s.SendRst(p.id, code) END
+		END;
+		s.Release(p)
+	END Finish;
+
+	PROCEDURE (p: Pipe) Close*;
+	BEGIN
+		IF ~p.dead THEN p.vc := NIL; p.sess.Finish(p, eInternal) END
+	END Close;
+
+	PROCEDURE ParseUInt (IN b: ARRAY OF BYTE; beg, len: INTEGER; OUT v: LONGINT): BOOLEAN;
+		VAR i, d: INTEGER;
+	BEGIN
+		v := 0;
+		IF (len = 0) OR (len > 12) THEN RETURN FALSE END;
+		FOR i := beg TO beg + len - 1 DO
+			d := b[i] MOD 256 - 48;
+			IF (d < 0) OR (d > 9) THEN RETURN FALSE END;
+			v := v * 10 + d
+		END;
+		RETURN TRUE
+	END ParseUInt;
+
+	PROCEDURE (p: Pipe) EmitHead (IN h: ARRAY OF BYTE; b, e: INTEGER): BOOLEAN, NEW;
+		(* заголовок ответа HTTP/1.1 h[b, e): HEADERS; FALSE — не разобран, поток сбросить *)
+		VAR s: Session; i, ls, le, colon, vs, ve, nl, hl, k, status: INTEGER; nb: ARRAY 128 OF BYTE; num: ARRAY 4 OF SHORTCHAR;
+			cl: LONGINT; chunked, noBody, ok: BOOLEAN;
+	BEGIN
+		s := p.sess;
+		IF (e - b < 12) OR ~Is(h, b, 9, "HTTP/1.1 ") THEN RETURN FALSE END;
+		status := 0;
+		FOR i := 9 TO 11 DO
+			k := h[b + i] MOD 256 - 48;
+			IF (k < 0) OR (k > 9) THEN RETURN FALSE END;
+			status := status * 10 + k
+		END;
+		num[0] := SHORT(CHR(48 + status DIV 100)); num[1] := SHORT(CHR(48 + status DIV 10 MOD 10));
+		num[2] := SHORT(CHR(48 + status MOD 10)); num[3] := 0X;
+		hl := 0; cl := -1; chunked := FALSE;
+		IF ~WebHpack.EncodeStr(hout, hl, ":status", num) THEN RETURN FALSE END;
+		(* пропустить строку состояния *)
+		i := b;
+		WHILE (i < e) & (h[i] # 10) DO INC(i) END;
+		INC(i);
+		WHILE i < e - 2 DO
+			ls := i;
+			WHILE (i < e) & (h[i] # 13) DO INC(i) END;
+			le := i; i := i + 2;
+			colon := ls;
+			WHILE (colon < le) & (h[colon] # 58) DO INC(colon) END;
+			IF colon < le THEN
+				nl := colon - ls;
+				vs := colon + 1; ve := le;
+				WHILE (vs < ve) & ((h[vs] = 32) OR (h[vs] = 9)) DO INC(vs) END;
+				WHILE (ve > vs) & ((h[ve - 1] = 32) OR (h[ve - 1] = 9)) DO DEC(ve) END;
+				IF nl <= LEN(nb) THEN
+					FOR k := 0 TO nl - 1 DO nb[k] := S.VAL(BYTE, WebHttp.Low(h[ls + k])) END;
+					IF Is(nb, 0, nl, "content-length") THEN
+						IF ~ParseUInt(h, vs, ve - vs, cl) THEN RETURN FALSE END;
+						ok := WebHpack.Encode(hout, hl, nb, 0, nl, h, vs, ve - vs)
+					ELSIF Is(nb, 0, nl, "transfer-encoding") THEN
+						chunked := WebHttp.HasToken(h, vs, ve - vs, "chunked")
+					ELSIF Is(nb, 0, nl, "connection") OR Is(nb, 0, nl, "keep-alive") OR Is(nb, 0, nl, "upgrade")
+							OR Is(nb, 0, nl, "proxy-connection") THEN
+						(* заголовки соединения в HTTP/2 запрещены *)
+					ELSIF ~WebHpack.Encode(hout, hl, nb, 0, nl, h, vs, ve - vs) THEN RETURN FALSE END
+				END
+			END
+		END;
+		noBody := p.isHead OR (status = 204) OR (status = 304) OR (status DIV 100 = 1);
+		IF noBody OR (~chunked & (cl = 0)) THEN
+			p.phase := pDone
+		ELSIF chunked THEN p.phase := pChunk; p.cs := 0; p.csz := 0
+		ELSIF cl > 0 THEN p.phase := pLen; p.left := cl
+		ELSE p.phase := pClose END;
+		s.SendBlock(p.id, hl, p.phase = pDone);
+		IF p.phase = pDone THEN s.Release(p) END;
+		RETURN TRUE
+	END EmitHead;
+
+	PROCEDURE (p: Pipe) SendData (IN x: ARRAY OF BYTE; beg, len: INTEGER; last: BOOLEAN), NEW;
+		(* один кадр DATA, len не больше peerMax *)
+		VAR s: Session; i: INTEGER;
+	BEGIN
+		s := p.sess;
+		IF len > 0 THEN S.MOVE(S.ADR(x[beg]), S.ADR(s.ob[9]), len) END;
+		IF last THEN s.Send(tData, flEnd, p.id, len) ELSE s.Send(tData, 0, p.id, len) END;
+		DEC(p.sendWin, len); DEC(s.sendWin, len)
+	END SendData;
+
+	PROCEDURE (p: Pipe) Allow (want: INTEGER): INTEGER, NEW;
+		(* сколько из want байт тела можно отправить сейчас: окна потока и соединения, кадр, очередь вывода *)
+		VAR s: Session; n: LONGINT;
+	BEGIN
+		s := p.sess;
+		IF s.conn.Pending() > outHigh THEN s.waitOut := TRUE; p.blocked := TRUE; RETURN 0 END;
+		n := want;
+		IF n > p.sendWin THEN n := p.sendWin END;
+		IF n > s.sendWin THEN n := s.sendWin END;
+		IF n > s.peerMax THEN n := s.peerMax END;
+		IF n > frameMax THEN n := frameMax END;
+		IF n <= 0 THEN p.blocked := TRUE; RETURN 0 END;
+		RETURN SHORT(n)
+	END Allow;
+
+	PROCEDURE (p: Pipe) Chunked (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT used: INTEGER), NEW;
+		(* тело chunked: куски в DATA, служебные байты съедаются; used — сколько байтов x обработано *)
+		VAR i, n, c, d: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (i < len) & (p.phase = pChunk) DO
+			c := x[beg + i] MOD 256;
+			CASE p.cs OF
+				0: (* размер куска *)
+					IF c = 13 THEN p.cs := 1
+					ELSE
+						d := -1;
+						IF (c >= 48) & (c <= 57) THEN d := c - 48
+						ELSIF (c >= 97) & (c <= 102) THEN d := c - 87
+						ELSIF (c >= 65) & (c <= 70) THEN d := c - 55 END;
+						IF (d >= 0) & (p.csz < 100000000) THEN p.csz := p.csz * 16 + d END
+					END;
+					INC(i)
+			| 1: (* LF после размера *)
+					INC(i);
+					IF p.csz = 0 THEN p.cs := 5 ELSE p.cs := 2; p.left := p.csz END
+			| 2: (* данные куска *)
+					n := len - i; IF n > p.left THEN n := SHORT(p.left) END;
+					n := p.Allow(n);
+					IF n = 0 THEN used := i; RETURN END;
+					p.SendData(x, beg + i, n, FALSE);
+					INC(i, n); DEC(p.left, n);
+					IF p.left = 0 THEN p.cs := 3 END
+			| 3: INC(i); p.cs := 4	(* CR после куска *)
+			| 4: INC(i); p.cs := 0; p.csz := 0	(* LF после куска *)
+			| 5: INC(i); p.cs := 6	(* CR после нулевого куска *)
+			| 6: (* LF: конец тела *)
+					INC(i);
+					p.sess.Send(tData, flEnd, p.id, 0);
+					p.phase := pDone
+			END
+		END;
+		used := i
+	END Chunked;
+
+	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
+		VAR s: Session; i, e, n, k, from: INTEGER; hbn: Buf; found: BOOLEAN;
+	BEGIN
+		s := p.sess; written := 0;
+		IF p.dead THEN written := len; RETURN END;
+		WHILE (written < len) & ~p.dead DO
+			CASE p.phase OF
+				pHead:
+					from := beg + written; e := beg + len;
+					IF p.hbufLen = 0 THEN
+						(* заголовок целиком в этом куске? *)
+						i := from; found := FALSE;
+						WHILE (i + 3 < e) & ~found DO
+							IF (x[i] = 13) & (x[i + 1] = 10) & (x[i + 2] = 13) & (x[i + 3] = 10) THEN found := TRUE ELSE INC(i) END
+						END;
+						IF found THEN
+							IF ~p.EmitHead(x, from, i + 4) THEN s.Finish(p, eInternal); written := len; RETURN END;
+							INC(written, i + 4 - from)
+						ELSE
+							(* часть заголовка: копим *)
+							IF len - written > 16384 THEN s.Finish(p, eInternal); written := len; RETURN END;
+							NEW(p.hbuf, 16384); p.hbufLen := 0;
+							S.MOVE(S.ADR(x[from]), S.ADR(p.hbuf[0]), len - written);
+							p.hbufLen := len - written; written := len
+						END
+					ELSE
+						(* дописывать по байту, пока не найдём CRLFCRLF *)
+						found := FALSE;
+						WHILE (written < len) & ~found DO
+							IF p.hbufLen >= LEN(p.hbuf^) THEN s.Finish(p, eInternal); written := len; RETURN END;
+							p.hbuf[p.hbufLen] := x[beg + written]; INC(p.hbufLen); INC(written);
+							IF (p.hbufLen >= 4) & (p.hbuf[p.hbufLen - 4] = 13) & (p.hbuf[p.hbufLen - 3] = 10)
+								& (p.hbuf[p.hbufLen - 2] = 13) & (p.hbuf[p.hbufLen - 1] = 10) THEN found := TRUE END
+						END;
+						IF found THEN
+							hbn := p.hbuf; n := p.hbufLen; p.hbuf := NIL; p.hbufLen := 0;
+							IF ~p.EmitHead(hbn^, 0, n) THEN s.Finish(p, eInternal); written := len; RETURN END
+						END
+					END
+			| pLen, pClose:
+					n := len - written;
+					IF (p.phase = pLen) & (n > p.left) THEN n := SHORT(p.left) END;
+					k := p.Allow(n);
+					IF k = 0 THEN RETURN END;
+					IF p.phase = pLen THEN
+						DEC(p.left, k);
+						p.SendData(x, beg + written, k, p.left = 0);
+						IF p.left = 0 THEN p.phase := pDone; s.Release(p) END
+					ELSE
+						p.SendData(x, beg + written, k, FALSE)
+					END;
+					INC(written, k)
+			| pChunk:
+					p.Chunked(x, beg + written, len - written, n);
+					INC(written, n);
+					IF p.phase = pDone THEN s.Release(p)
+					ELSIF n = 0 THEN RETURN END
+			| pDone:
+					written := len
+			END
+		END
+	END WriteBytes;
+
+	(* --- запрос: из заголовков HTTP/2 в текст HTTP/1.1 --------------------------------------------------- *)
+
+	PROCEDURE Synth (p: Pipe; VAR f: WebHpack.Fields; OUT status: INTEGER): BOOLEAN;
+		(* Проверка заголовков запроса (RFC 9113, 8.2–8.3) и запись запроса HTTP/1.1 в p.hd.
+			FALSE: status = 0 — ошибка протокола (сбросить поток), 431 — список слишком велик. *)
+		VAR i, im, isch, ip, ia, ih, nb, nl, vb, vl, k, total, pos, ncookie: INTEGER; seenRegular, ok: BOOLEAN;
+			b: Buf; cl: LONGINT;
+	BEGIN
+		status := 0;
+		im := -1; isch := -1; ip := -1; ia := -1; ih := -1; seenRegular := FALSE; total := 0; ncookie := 0; p.clWant := -1;
+		FOR i := 0 TO f.n - 1 DO
+			nb := f.nb[i]; nl := f.nl[i]; vb := f.vb[i]; vl := f.vl[i];
+			INC(total, nl + vl + 32);
+			IF nl = 0 THEN RETURN FALSE END;
+			FOR k := 0 TO vl - 1 DO
+				IF (f.buf[vb + k] = 0) OR (f.buf[vb + k] = 10) OR (f.buf[vb + k] = 13) THEN RETURN FALSE END
+			END;
+			IF f.buf[nb] = 58 THEN
+				IF seenRegular THEN RETURN FALSE END;
+				IF Is(f.buf^, nb, nl, ":method") THEN IF im >= 0 THEN RETURN FALSE END; im := i
+				ELSIF Is(f.buf^, nb, nl, ":scheme") THEN IF isch >= 0 THEN RETURN FALSE END; isch := i
+				ELSIF Is(f.buf^, nb, nl, ":path") THEN IF ip >= 0 THEN RETURN FALSE END; ip := i
+				ELSIF Is(f.buf^, nb, nl, ":authority") THEN IF ia >= 0 THEN RETURN FALSE END; ia := i
+				ELSE RETURN FALSE END
+			ELSE
+				seenRegular := TRUE;
+				FOR k := 0 TO nl - 1 DO
+					IF ~IsTchar(f.buf[nb + k] MOD 256) OR ((f.buf[nb + k] >= 65) & (f.buf[nb + k] <= 90)) THEN RETURN FALSE END
+				END;
+				IF Is(f.buf^, nb, nl, "connection") OR Is(f.buf^, nb, nl, "keep-alive")
+						OR Is(f.buf^, nb, nl, "proxy-connection") OR Is(f.buf^, nb, nl, "transfer-encoding")
+						OR Is(f.buf^, nb, nl, "upgrade") THEN RETURN FALSE END;
+				IF Is(f.buf^, nb, nl, "te") & ~Is(f.buf^, vb, vl, "trailers") THEN RETURN FALSE END;
+				IF Is(f.buf^, nb, nl, "content-length") THEN
+					IF ~ParseUInt(f.buf^, vb, vl, cl) OR (cl > 1000000000) THEN RETURN FALSE END;
+					IF (p.clWant >= 0) & (p.clWant # cl) THEN RETURN FALSE END;
+					p.clWant := SHORT(cl)
+				ELSIF Is(f.buf^, nb, nl, "host") THEN IF ih < 0 THEN ih := i END
+				ELSIF Is(f.buf^, nb, nl, "cookie") THEN INC(ncookie) END
+			END
+		END;
+		IF (im < 0) OR (isch < 0) OR (ip < 0) THEN RETURN FALSE END;
+		IF (f.nl[im] = 0) OR (f.vl[ip] = 0) OR (f.vl[isch] = 0) THEN RETURN FALSE END;
+		IF Is(f.buf^, f.vb[im], f.vl[im], "CONNECT") THEN RETURN FALSE END;
+		FOR k := 0 TO f.vl[im] - 1 DO IF ~IsTchar(f.buf[f.vb[im] + k] MOD 256) THEN RETURN FALSE END END;
+		IF (f.buf[f.vb[ip]] # 47) & ~Is(f.buf^, f.vb[ip], f.vl[ip], "*") THEN RETURN FALSE END;
+		FOR k := 0 TO f.vl[ip] - 1 DO
+			IF (f.buf[f.vb[ip] + k] MOD 256 <= 32) OR (f.buf[f.vb[ip] + k] = 127) THEN RETURN FALSE END
+		END;
+		IF ia >= 0 THEN
+			FOR k := 0 TO f.vl[ia] - 1 DO
+				IF (f.buf[f.vb[ia] + k] MOD 256 <= 32) OR (f.buf[f.vb[ia] + k] = 127) THEN RETURN FALSE END
+			END
+		END;
+		IF total > hdrList THEN status := 431; RETURN FALSE END;
+		p.isHead := Is(f.buf^, f.vb[im], f.vl[im], "HEAD");
+		p.needCl := Is(f.buf^, f.vb[im], f.vl[im], "POST") OR Is(f.buf^, f.vb[im], f.vl[im], "PUT")
+			OR Is(f.buf^, f.vb[im], f.vl[im], "PATCH");
+		(* запрос HTTP/1.1 *)
+		NEW(b, total + f.vl[im] + f.vl[ip] + 128);
+		pos := 0;
+		ok := WebHttp.PutBytes(b^, pos, f.buf^, f.vb[im], f.vl[im]) & WebHttp.Put(b^, pos, " ")
+			& WebHttp.PutBytes(b^, pos, f.buf^, f.vb[ip], f.vl[ip]) & WebHttp.Put(b^, pos, " HTTP/1.1")
+			& WebHttp.PutCrlf(b^, pos) & WebHttp.Put(b^, pos, "host: ");
+		IF ia >= 0 THEN ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, f.vb[ia], f.vl[ia])
+		ELSIF ih >= 0 THEN ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, f.vb[ih], f.vl[ih])
+		ELSE ok := ok & WebHttp.Put(b^, pos, "-") END;
+		ok := ok & WebHttp.PutCrlf(b^, pos);
+		FOR i := 0 TO f.n - 1 DO
+			nb := f.nb[i]; nl := f.nl[i];
+			IF (f.buf[nb] # 58) & ~Is(f.buf^, nb, nl, "host") & ~Is(f.buf^, nb, nl, "cookie")
+					& ~Is(f.buf^, nb, nl, "content-length") & ~Is(f.buf^, nb, nl, "expect") THEN
+				ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, nb, nl) & WebHttp.Put(b^, pos, ": ")
+					& WebHttp.PutBytes(b^, pos, f.buf^, f.vb[i], f.vl[i]) & WebHttp.PutCrlf(b^, pos)
+			END
+		END;
+		IF ncookie > 0 THEN
+			(* крошки cookie склеиваются через «; » (RFC 9113, 8.2.3) *)
+			ok := ok & WebHttp.Put(b^, pos, "cookie: ");
+			k := 0;
+			FOR i := 0 TO f.n - 1 DO
+				IF Is(f.buf^, f.nb[i], f.nl[i], "cookie") THEN
+					IF k > 0 THEN ok := ok & WebHttp.Put(b^, pos, "; ") END;
+					ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, f.vb[i], f.vl[i]);
+					INC(k)
+				END
+			END;
+			ok := ok & WebHttp.PutCrlf(b^, pos)
+		END;
+		ok := ok & WebHttp.Put(b^, pos, "connection: close") & WebHttp.PutCrlf(b^, pos);
+		IF ~ok THEN status := 431; RETURN FALSE END;
+		p.hd := b; p.hdLen := pos; p.hdPos := 0;
+		RETURN TRUE
+	END Synth;
+
+	PROCEDURE (s: Session) Run (p: Pipe), NEW;
+		(* запрос потока собран: виртуальное соединение гонит его через обработчик *)
+		VAR vc: WebServer.Conn; before, k: INTEGER;
+	BEGIN
+		vc := s.srv.NewVirtual(p);
+		p.vc := vc;
+		k := 0;
+		REPEAT
+			before := p.Unread();
+			vc.Pump;
+			INC(k)
+		UNTIL p.dead OR (p.Unread() = 0) OR (p.Unread() = before) OR (k > 100000)
+	END Run;
+
+	PROCEDURE (s: Session) Complete (p: Pipe), NEW;
+		(* получен END_STREAM запроса *)
+		VAR pos: INTEGER; ok: BOOLEAN;
+	BEGIN
+		p.state := stRemoteClosed;
+		IF (p.clWant >= 0) & (p.clWant # p.bodyLen) THEN s.StreamError(p.id, eProto); RETURN END;
+		pos := 0;
+		IF (p.bodyLen > 0) OR p.needCl THEN
+			ok := WebHttp.Put(p.cl, pos, "content-length: ") & WebHttp.PutInt(p.cl, pos, p.bodyLen)
+				& WebHttp.PutCrlf(p.cl, pos)
+		END;
+		ok := WebHttp.PutCrlf(p.cl, pos);
+		p.clLen := pos; p.clPos := 0;
+		s.Run(p)
+	END Complete;
+
+	(* --- блок заголовков --------------------------------------------------------------------------- *)
+
+	PROCEDURE (s: Session) Open (sid: INTEGER; endStream: BOOLEAN), NEW;
+		(* новый поток по декодированным заголовкам fields *)
+		VAR p: Pipe; status: INTEGER;
+	BEGIN
+		s.lastId := sid;
+		IF s.gone OR (s.nstreams >= maxStreams) THEN s.SendRst(sid, eRefused); RETURN END;
+		NEW(p); p.sess := s; p.id := sid; p.state := stOpen; p.phase := pHead;
+		p.sendWin := s.peerInit; p.recvWin := 65535;
+		IF ~Synth(p, fields, status) THEN
+			IF status = 431 THEN s.QuickReply(sid, 431); s.SendRst(sid, eNone) ELSE s.SendRst(sid, eProto) END;
+			RETURN
+		END;
+		s.streams[s.nstreams] := p; INC(s.nstreams);
+		s.conn.Idle(FALSE);
+		IF endStream THEN s.Complete(p) END
+	END Open;
+
+	PROCEDURE (s: Session) BlockDone, NEW;
+		VAR sid, res: INTEGER; p: Pipe; endStream: BOOLEAN;
+	BEGIN
+		sid := s.hbStream; endStream := ODD(s.hbFlags); s.hbStream := 0;
+		fields.Clear;
+		res := s.dec.Decode(s.hb^, 0, s.hbLen, fields);
+		IF res # WebHpack.ok THEN s.ConnError(eCompression); RETURN END;
+		p := s.Find(sid);
+		IF p # NIL THEN
+			(* заключительные поля (trailers): только с END_STREAM; их содержимое не нужно *)
+			IF (p.state # stOpen) OR ~endStream THEN s.StreamError(sid, eProto) ELSE s.Complete(p) END
+		ELSIF sid <= s.lastId THEN
+			s.ConnError(eStreamClosed)
+		ELSE
+			s.Open(sid, endStream)
+		END
+	END BlockDone;
+
+	(* --- обработка кадров ----------------------------------------------------------------------------- *)
+
+	PROCEDURE (s: Session) Wake, NEW;
+		(* окно или очередь освободились: продвинуть ждавшие потоки *)
+		VAR i, n: INTEGER; p: Pipe; list: ARRAY maxStreams OF Pipe;
+	BEGIN
+		n := 0;
+		FOR i := 0 TO s.nstreams - 1 DO
+			p := s.streams[i];
+			IF p.blocked THEN p.blocked := FALSE; list[n] := p; INC(n) END
+		END;
+		FOR i := 0 TO n - 1 DO
+			p := list[i];
+			IF ~p.dead & (p.vc # NIL) & ~s.dying THEN p.vc.Pump END
+		END
+	END Wake;
+
+	PROCEDURE (s: Session) OnData (flags, sid, len: INTEGER), NEW;
+		VAR pad, p0, dl, k: INTEGER; p: Pipe; nb: Buf;
+	BEGIN
+		IF sid = 0 THEN s.ConnError(eProto); RETURN END;
+		p0 := 9; dl := len; pad := 0;
+		IF flags DIV flPadded MOD 2 = 1 THEN
+			IF len < 1 THEN s.ConnError(eFrameSize); RETURN END;
+			pad := s.fb[9] MOD 256; p0 := 10; dl := len - 1;
+			IF pad > dl THEN s.ConnError(eProto); RETURN END;
+			dl := dl - pad
+		END;
+		(* окно соединения занимает весь кадр, с отступом *)
+		DEC(s.recvWin, len);
+		IF s.recvWin < 0 THEN s.ConnError(eFlow); RETURN END;
+		INC(s.recvPend, len);
+		IF s.recvPend >= 16384 THEN
+			s.SendWindow(0, s.recvPend); INC(s.recvWin, s.recvPend); s.recvPend := 0
+		END;
+		p := s.Find(sid);
+		IF p = NIL THEN
+			IF sid > s.lastId THEN s.ConnError(eProto) ELSE s.SendRst(sid, eStreamClosed) END;
+			RETURN
+		END;
+		IF p.state # stOpen THEN s.StreamError(sid, eStreamClosed); RETURN END;
+		DEC(p.recvWin, len);
+		IF p.recvWin < 0 THEN s.StreamError(sid, eFlow); RETURN END;
+		IF dl > 0 THEN
+			IF p.bodyLen + dl > s.srv.maxBody THEN
+				s.QuickReply(sid, 413); s.SendRst(sid, eNone); s.Drop(p); RETURN
+			END;
+			IF p.body = NIL THEN
+				k := 4096; IF (p.clWant > k) & (p.clWant <= s.srv.maxBody) THEN k := p.clWant END;
+				IF k < dl THEN k := dl END;
+				NEW(p.body, k)
+			ELSIF p.bodyLen + dl > LEN(p.body^) THEN
+				k := LEN(p.body^) * 2; IF k < p.bodyLen + dl THEN k := p.bodyLen + dl END;
+				NEW(nb, k); S.MOVE(S.ADR(p.body[0]), S.ADR(nb[0]), p.bodyLen); p.body := nb
+			END;
+			S.MOVE(S.ADR(s.fb[p0]), S.ADR(p.body[p.bodyLen]), dl);
+			INC(p.bodyLen, dl)
+		END;
+		IF flags DIV flEnd MOD 2 = 1 THEN
+			s.Complete(p)
+		ELSE
+			INC(p.recvPend, len);
+			IF p.recvPend >= 16384 THEN
+				s.SendWindow(sid, p.recvPend); INC(p.recvWin, p.recvPend); p.recvPend := 0
+			END
+		END
+	END OnData;
+
+	PROCEDURE (s: Session) OnHeaders (flags, sid, len: INTEGER), NEW;
+		VAR pad, p0, e: INTEGER;
+	BEGIN
+		IF (sid = 0) OR ~ODD(sid) THEN s.ConnError(eProto); RETURN END;
+		p0 := 9; e := 9 + len; pad := 0;
+		IF flags DIV flPadded MOD 2 = 1 THEN
+			IF len < 1 THEN s.ConnError(eFrameSize); RETURN END;
+			pad := s.fb[9] MOD 256; INC(p0)
+		END;
+		IF flags DIV flPrio MOD 2 = 1 THEN INC(p0, 5) END;
+		IF p0 + pad > e THEN s.ConnError(eProto); RETURN END;
+		s.hbStream := sid; s.hbFlags := flags; s.hbLen := 0;
+		IF e - pad - p0 > LEN(s.hb^) THEN s.ConnError(eCalm); RETURN END;
+		S.MOVE(S.ADR(s.fb[p0]), S.ADR(s.hb[0]), e - pad - p0);
+		s.hbLen := e - pad - p0;
+		IF flags DIV flEndHdr MOD 2 = 1 THEN s.BlockDone END
+	END OnHeaders;
+
+	PROCEDURE (s: Session) OnCont (flags, sid, len: INTEGER), NEW;
+	BEGIN
+		IF (s.hbStream = 0) OR (sid # s.hbStream) THEN s.ConnError(eProto); RETURN END;
+		IF s.hbLen + len > LEN(s.hb^) THEN s.ConnError(eCalm); RETURN END;
+		S.MOVE(S.ADR(s.fb[9]), S.ADR(s.hb[s.hbLen]), len);
+		INC(s.hbLen, len);
+		IF flags DIV flEndHdr MOD 2 = 1 THEN s.BlockDone END
+	END OnCont;
+
+	PROCEDURE (s: Session) OnSettings (flags, sid, len: INTEGER), NEW;
+		VAR i, id, v, k: INTEGER; delta: LONGINT; p: Pipe;
+	BEGIN
+		IF sid # 0 THEN s.ConnError(eProto); RETURN END;
+		IF flags DIV flAck MOD 2 = 1 THEN
+			IF len # 0 THEN s.ConnError(eFrameSize) END;
+			RETURN
+		END;
+		IF len MOD 6 # 0 THEN s.ConnError(eFrameSize); RETURN END;
+		FOR i := 0 TO len DIV 6 - 1 DO
+			k := 9 + 6 * i;
+			id := (s.fb[k] MOD 256) * 256 + s.fb[k + 1] MOD 256;
+			v := (((s.fb[k + 2] MOD 256) * 256 + s.fb[k + 3] MOD 256) * 256 + s.fb[k + 4] MOD 256) * 256 + s.fb[k + 5] MOD 256;
+			IF id = 2 THEN
+				IF (v < 0) OR (v > 1) THEN s.ConnError(eProto); RETURN END
+			ELSIF id = 4 THEN
+				IF v < 0 THEN s.ConnError(eFlow); RETURN END;	(* больше 2^31-1 *)
+				delta := v - s.peerInit; s.peerInit := v;
+				FOR k := 0 TO s.nstreams - 1 DO
+					p := s.streams[k];
+					p.sendWin := p.sendWin + delta;
+					IF p.sendWin > winMax THEN s.ConnError(eFlow); RETURN END
+				END;
+				s.Wake
+			ELSIF id = 5 THEN
+				IF (v < 16384) OR (v > 16777215) THEN s.ConnError(eProto); RETURN END;
+				IF v > frameMax THEN v := frameMax END;
+				s.peerMax := v
+			END
+		END;
+		s.Send(tSettings, flAck, 0, 0)
+	END OnSettings;
+
+	PROCEDURE (s: Session) OnWindow (sid, len: INTEGER), NEW;
+		VAR inc: INTEGER; p: Pipe;
+	BEGIN
+		IF len # 4 THEN s.ConnError(eFrameSize); RETURN END;
+		inc := Get32(s.fb, 9);
+		IF sid = 0 THEN
+			IF inc = 0 THEN s.ConnError(eProto); RETURN END;
+			s.sendWin := s.sendWin + inc;
+			IF s.sendWin > winMax THEN s.ConnError(eFlow); RETURN END;
+			s.Wake
+		ELSE
+			p := s.Find(sid);
+			IF inc = 0 THEN s.StreamError(sid, eProto); RETURN END;
+			IF p # NIL THEN
+				p.sendWin := p.sendWin + inc;
+				IF p.sendWin > winMax THEN s.StreamError(sid, eFlow); RETURN END;
+				IF p.blocked & (p.vc # NIL) THEN p.blocked := FALSE; p.vc.Pump END
+			ELSIF sid > s.lastId THEN s.ConnError(eProto) END
+		END
+	END OnWindow;
+
+	PROCEDURE (s: Session) OnFrame, NEW;
+		(* кадр целиком в fb *)
+		VAR typ, flags, sid, len: INTEGER; p: Pipe;
+	BEGIN
+		len := ((s.fb[0] MOD 256) * 256 + s.fb[1] MOD 256) * 256 + s.fb[2] MOD 256;
+		typ := s.fb[3] MOD 256; flags := s.fb[4] MOD 256; sid := Get32(s.fb, 5);
+		IF (s.hbStream # 0) & (typ # tCont) THEN s.ConnError(eProto); RETURN END;
+		CASE typ OF
+			tData: s.OnData(flags, sid, len)
+		| tHeaders: s.OnHeaders(flags, sid, len)
+		| tPriority:
+				IF sid = 0 THEN s.ConnError(eProto) ELSIF len # 5 THEN s.StreamError(sid, eFrameSize) END
+		| tRst:
+				IF sid = 0 THEN s.ConnError(eProto)
+				ELSIF len # 4 THEN s.ConnError(eFrameSize)
+				ELSE
+					p := s.Find(sid);
+					IF p # NIL THEN s.Drop(p)
+					ELSIF sid > s.lastId THEN s.ConnError(eProto) END;
+					INC(s.resets);
+					IF s.resets > maxResets THEN s.ConnError(eCalm) END
+				END
+		| tSettings: s.OnSettings(flags, sid, len)
+		| tPush: s.ConnError(eProto)
+		| tPing:
+				IF sid # 0 THEN s.ConnError(eProto)
+				ELSIF len # 8 THEN s.ConnError(eFrameSize)
+				ELSIF flags DIV flAck MOD 2 = 0 THEN
+					S.MOVE(S.ADR(s.fb[9]), S.ADR(s.ob[9]), 8); s.Send(tPing, flAck, 0, 8)
+				END
+		| tGoaway:
+				IF sid # 0 THEN s.ConnError(eProto)
+				ELSIF len < 8 THEN s.ConnError(eFrameSize)
+				ELSE
+					s.gone := TRUE;
+					IF s.nstreams = 0 THEN s.conn.CloseAfterFlush END
+				END
+		| tWindow: s.OnWindow(sid, len)
+		| tCont: s.OnCont(flags, sid, len)
+		ELSE (* неизвестный тип: пропускаем *)
+		END
+	END OnFrame;
+
+	PROCEDURE (s: Session) Data* (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER);
+		VAR i, e, k, need, flen: INTEGER;
+	BEGIN
+		s.conn.Batch(TRUE);
+		i := beg; e := beg + len;
+		WHILE (i < e) & ~s.dying DO
+			IF s.preface > 0 THEN
+				IF x[i] MOD 256 # ORD(pref[24 - s.preface]) THEN s.ConnError(eProto)
+				ELSE DEC(s.preface); INC(i) END
+			ELSE
+				IF s.fbLen < 9 THEN need := 9 - s.fbLen ELSE
+					flen := ((s.fb[0] MOD 256) * 256 + s.fb[1] MOD 256) * 256 + s.fb[2] MOD 256;
+					need := 9 + flen - s.fbLen
+				END;
+				k := e - i; IF k > need THEN k := need END;
+				IF k > 0 THEN S.MOVE(S.ADR(x[i]), S.ADR(s.fb[s.fbLen]), k); INC(s.fbLen, k); INC(i, k) END;
+				IF s.fbLen >= 9 THEN
+					flen := ((s.fb[0] MOD 256) * 256 + s.fb[1] MOD 256) * 256 + s.fb[2] MOD 256;
+					IF flen > frameMax THEN s.ConnError(eFrameSize)
+					ELSIF s.fbLen = 9 + flen THEN
+						s.OnFrame; s.fbLen := 0
+					END
+				END
+			END
+		END;
+		s.conn.Batch(FALSE)
+	END Data;
+
+	PROCEDURE (s: Session) Flushed* (c: WebServer.Conn);
+		(* вывод ушёл в сокет: потоки, ждавшие очередь, продолжают *)
+	BEGIN
+		IF s.waitOut & (c.Pending() < outLow) THEN s.waitOut := FALSE; s.Wake END
+	END Flushed;
+
+	PROCEDURE (s: Session) Closed* (c: WebServer.Conn);
+	BEGIN
+		s.dying := TRUE;
+		WHILE s.nstreams > 0 DO s.Drop(s.streams[s.nstreams - 1]) END
+	END Closed;
+
+	(* --- переход соединения на h2 -------------------------------------------------------------------------- *)
+
+	PROCEDURE (h: Starter) Start* (c: WebServer.Conn);
+		VAR s: Session;
+	BEGIN
+		IF ~fieldsReady THEN fields.Init(hbMax); fieldsReady := TRUE END;
+		NEW(s); s.conn := c; s.srv := h.srv;
+		s.preface := 24; s.peerInit := 65535; s.peerMax := 16384; s.sendWin := 65535; s.recvWin := 65535;
+		NEW(s.hb, hbMax);
+		s.dec.Init(WebHpack.tableMax);
+		s.SendSettings;
+		c.Upgrade(s);
+		c.Idle(TRUE)
+	END Start;
+
+	PROCEDURE Install* (srv: WebServer.Server);
+		(** HTTP/2 на сервере srv: соединения с ALPN h2 (WebTls) идут сюда. Контекст TLS предлагает протоколы
+			через CryptoTLS.Context.SetAlpn("h2,http/1.1"). До Listen. *)
+		VAR h: Starter;
+	BEGIN
+		NEW(h); h.srv := srv; srv.SetH2(h)
+	END Install;
+
+BEGIN
+	pref := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX
+END WebH2.

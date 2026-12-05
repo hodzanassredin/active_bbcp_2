@@ -19,6 +19,12 @@ MODULE WebTls;
 	VAR
 		buf: POINTER TO ARRAY OF BYTE;	(* общий буфер сокета: нить одна *)
 
+	PROCEDURE (s: Stream) Alpn* (OUT proto: ARRAY OF SHORTCHAR), NEW;
+		(** Согласованный протокол ALPN (пусто — не согласован). *)
+	BEGIN
+		s.ses.Alpn(proto)
+	END Alpn;
+
 	PROCEDURE (s: Stream) Flush (): BOOLEAN, NEW;
 		(* вывести очередь в сокет; TRUE — очередь пуста *)
 		VAR n, w: INTEGER;
@@ -103,6 +109,18 @@ MODULE WebTls;
 		NEW(s); s.raw := raw; s.ses := CryptoTLSPush.NewServer(w.ctx);
 		RETURN s
 	END Wrap;
+
+	PROCEDURE (w: Wrapper) IsH2* (s: CommStreams.Stream): BOOLEAN;
+		(* ALPN этого соединения — h2 (контекст предложил «h2» через CryptoTLS.Context.SetAlpn) *)
+		VAR proto: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		WITH s: Stream DO
+			s.ses.Alpn(proto);
+			RETURN proto = "h2"
+		ELSE
+			RETURN FALSE
+		END
+	END IsH2;
 
 	PROCEDURE NewClient* (raw: CommStreams.Stream; ctx: CryptoTLS.Context; IN name: ARRAY OF SHORTCHAR;
 			timeoutMs: LONGINT; OUT s: CommStreams.Stream): BOOLEAN;

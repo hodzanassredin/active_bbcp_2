@@ -53,6 +53,9 @@ MODULE WebServer;
 
 		StreamWrap* = POINTER TO ABSTRACT RECORD END;	(* оборачивает принятый сокет (TLS): точка расширения *)
 
+		(** Переход соединения на HTTP/2, когда ALPN согласовал h2 (StreamWrap.IsH2): Start зовёт c.Upgrade. *)
+		H2Starter* = POINTER TO ABSTRACT RECORD END;
+
 		(** Источник тела: сервер берёт куски по мере того, как сокет принимает. *)
 		Source* = POINTER TO ABSTRACT RECORD END;
 
@@ -83,6 +86,8 @@ MODULE WebServer;
 			closeAfter: BOOLEAN;
 			replied: BOOLEAN;
 			inHandler: BOOLEAN;
+			virt: BOOLEAN;			(* поток HTTP/2: сокета нет, запрос и ответ идут через CommStreams.Stream сессии *)
+			alpnDone: BOOLEAN;		(* протокол по ALPN уже проверен *)
 			chunked: BOOLEAN;		(* потоковый ответ с кусками *)
 			src: Source;
 			srcLeft: LONGINT;		(* сколько ещё взять из src; -1 — до eof *)
@@ -108,9 +113,11 @@ MODULE WebServer;
 			l: CommStreams.Listener;
 			lw: LWaiter;
 			wrap: StreamWrap;
+			h2: H2Starter;
 			lfd: INTEGER;
 			conns-: INTEGER;
-			maxConns, maxLine, maxHeader, maxBody: INTEGER;
+			maxConns, maxLine: INTEGER;
+			maxHeader-, maxBody-: INTEGER;
 			idleMs, ioMs: LONGINT;
 			routes: ARRAY maxRoutes OF Route;
 			nroutes: INTEGER;
@@ -142,8 +149,19 @@ MODULE WebServer;
 	(** Запрос разобран; тело (если есть) целиком в c.w.in[c.w.bodyBeg, bodyBeg+bodyLen).
 		Ответить: c.Reply, либо c.Defer и ответить позже. *)
 
+	PROCEDURE (w: StreamWrap) IsH2* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
+	(** ALPN этого соединения согласовал h2 (s — поток, созданный Wrap). По умолчанию — нет. *)
+	BEGIN
+		RETURN FALSE
+	END IsH2;
+
+	PROCEDURE (h: H2Starter) Start* (c: Conn), NEW, ABSTRACT;
+	(** Соединение c согласовало h2: взять его под HTTP/2 (c.Upgrade(сессия)); байты клиента, уже принятые, пойдут сессии. *)
+
 	PROCEDURE (s: Session) Data* (c: Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
 	PROCEDURE (s: Session) Closed* (c: Conn), NEW, EMPTY;
+	PROCEDURE (s: Session) Flushed* (c: Conn), NEW, EMPTY;
+	(** Весь накопленный вывод ушёл в сокет (после Upgrade): сессия может писать дальше. *)
 
 	PROCEDURE (s: Source) Fill* (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER;
 			OUT eof: BOOLEAN), NEW, ABSTRACT;
@@ -230,6 +248,12 @@ MODULE WebServer;
 		IF s # NIL THEN s.Release END
 	END DropSrc;
 
+	PROCEDURE (c: Conn) Arm (ev: SET), NEW;
+		(* ждать готовности сокета; у виртуального соединения (поток HTTP/2) сокета нет — его будит сессия *)
+	BEGIN
+		IF ~c.virt THEN Poller.Add(c.fd, ev, c) END
+	END Arm;
+
 	(* --- закрытие -------------------------------------------------------------------- *)
 
 	PROCEDURE (c: Conn) Close*, NEW;
@@ -237,7 +261,7 @@ MODULE WebServer;
 		VAR ses: Session;
 	BEGIN
 		IF c.state = sClosed THEN RETURN END;
-		Poller.Remove(c);
+		IF ~c.virt THEN Poller.Remove(c) END;
 		c.srv.Unlink(c);
 		ses := c.session; c.session := NIL;
 		c.state := sClosed;
@@ -471,6 +495,27 @@ MODULE WebServer;
 		IF ~c.inHandler THEN c.Pump END
 	END PutRaw;
 
+	PROCEDURE (c: Conn) Batch* (on: BOOLEAN), NEW;
+		(** Копить вывод без сброса в сокет (PutRaw, Reply не зовут Pump), пока on: сессия разбирает пачку кадров, а
+			сервер сбросит вывод после неё. *)
+	BEGIN
+		c.inHandler := on
+	END Batch;
+
+	PROCEDURE (c: Conn) Idle* (on: BOOLEAN), NEW;
+		(** Соединение сессии без дела: on — отсчитывать тайм-аут простоя (по истечении закрыть), off — не закрывать. *)
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		IF on THEN c.srv.Touch(c, lstIdle) ELSE c.srv.Unlink(c) END
+	END Idle;
+
+	PROCEDURE (c: Conn) Adr* (): CommStreams.Adr, NEW;
+		(** Адрес собеседника (NIL — закрыто). *)
+	BEGIN
+		IF c.s = NIL THEN RETURN NIL END;
+		RETURN c.s.RemoteAdr()
+	END Adr;
+
 	PROCEDURE (c: Conn) Pending* (): INTEGER, NEW;
 		(** Байт ответа в буфере вывода, ещё не записанных в сокет (0 — всё ушло или соединение закрыто): мера
 			отставания медленного клиента для обратного давления потока или сессии. *)
@@ -493,7 +538,7 @@ MODULE WebServer;
 				ELSE
 					IF ~c.s.IsConnected() THEN c.Close; RETURN FALSE END;
 					c.srv.Touch(c, lstBusy);
-					Poller.Add(c.fd, Poller.Out, c);
+					c.Arm(Poller.Out);
 					RETURN FALSE
 				END
 			END;
@@ -612,6 +657,14 @@ MODULE WebServer;
 		IF w = NIL THEN RETURN FALSE END;
 		IF (c.state = sIdle) OR (c.state = sHead) THEN
 			IF w.inEnd = w.inBeg THEN RETURN FALSE END;
+			IF ~c.alpnDone THEN
+				(* первый ввод на соединении: ALPN мог согласовать h2 — дальше идут кадры, а не запросы *)
+				c.alpnDone := TRUE;
+				IF (srv.h2 # NIL) & (srv.wrap # NIL) & srv.wrap.IsH2(c.s) THEN
+					c.inHandler := TRUE; srv.h2.Start(c); c.inHandler := FALSE;
+					RETURN TRUE
+				END
+			END;
 			IF c.state = sIdle THEN w.req.Reset; c.state := sHead; srv.Touch(c, lstBusy) END;
 			w.req.Parse(w.in^, w.inBeg, w.inEnd, srv.maxLine, srv.maxHeader, res);
 			IF res = WebHttp.more THEN RETURN FALSE END;
@@ -680,12 +733,12 @@ MODULE WebServer;
 			(* срок уже стоит с начала запроса; не продлеваем на каждый байт *)
 			IF c.list = lstNone THEN c.srv.Touch(c, lstBusy) END
 		END;
-		Poller.Add(c.fd, Poller.In, c)
+		c.Arm(Poller.In)
 	END Park;
 
 	PROCEDURE (c: Conn) Pump*, NEW;
 		(** Продвинуть соединение: сбросить вывод, разобрать ввод, прочитать сокет. *)
-		VAR loops, k: INTEGER; w: Work; any: BOOLEAN;
+		VAR loops, k: INTEGER; w: Work; any, produced: BOOLEAN;
 	BEGIN
 		loops := 0;
 		LOOP
@@ -694,7 +747,7 @@ MODULE WebServer;
 			IF c.state = sClosed THEN RETURN END;
 			IF c.closeAfter THEN c.Close; RETURN END;
 			IF c.state = sDeferred THEN
-				Poller.Add(c.fd, Poller.In, c); RETURN
+				c.Arm(Poller.In); RETURN
 			END;
 			IF c.state = sStream THEN
 				(* клиент в потоке не шлёт; читаем, чтобы заметить закрытие *)
@@ -702,27 +755,44 @@ MODULE WebServer;
 					w := c.w; k := w.inBeg; w.inBeg := w.inEnd;	(* сначала съесть: Data может вызвать Pump вложенно *)
 					IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END
 				END;
-				IF c.state # sClosed THEN Poller.Add(c.fd, Poller.In, c) END;
+				IF c.state # sClosed THEN c.Arm(Poller.In) END;
 				RETURN
 			END;
 			IF c.state = sUpgraded THEN
 				w := c.w;
 				IF (w # NIL) & (w.inEnd > w.inBeg) & (c.session # NIL) THEN
-					k := w.inBeg; w.inBeg := w.inEnd; c.session.Data(c, w.in^, k, w.inEnd - k)
+					k := w.inBeg; w.inBeg := w.inEnd; c.session.Data(c, w.in^, k, w.inEnd - k);
+					IF c.state = sClosed THEN RETURN END;
+					IF ~c.Flush() THEN RETURN END
 				END;
 				IF c.state = sClosed THEN RETURN END;
+				IF c.session # NIL THEN
+					(* сессия дописывает вывод, пока он уходит в сокет: новый вывод — повторить *)
+					REPEAT
+						c.inHandler := TRUE; c.session.Flushed(c); c.inHandler := FALSE;
+						IF c.state = sClosed THEN RETURN END;
+						produced := c.Pending() > 0;
+						IF ~c.Flush() THEN RETURN END
+					UNTIL ~produced
+				END;
+				IF c.state = sClosed THEN RETURN END;
+				IF c.closeAfter THEN c.Close; RETURN END;
 				IF ~c.ReadMore() THEN
 					IF c.state # sClosed THEN
 						w := c.w;	(* простаивающая сессия отдаёт буферы: миллион тихих WebSocket не держит по 24 КБ *)
 						IF (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) & (c.src = NIL) THEN c.srv.PutWork(w); c.w := NIL END;
-						Poller.Add(c.fd, Poller.In, c)
+						c.Arm(Poller.In)
 					END;
 					RETURN
 				END;
 				w := c.w; k := w.inBeg; w.inBeg := w.inEnd;
 				IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END;
+				IF c.state = sClosed THEN RETURN END;
+				IF ~c.Flush() THEN RETURN END;
+				IF c.closeAfter THEN c.Close; RETURN END;
 				INC(loops);
-				IF loops > 8 THEN Poller.Add(c.fd, Poller.In, c); RETURN END
+				(* TLS мог принять больше, чем отдал за раз: остаток в сеансе событием сокета не будится, читаем до пустого *)
+				IF loops > 64 THEN c.Arm(Poller.In); RETURN END
 			ELSE
 				any := c.Process();
 				IF c.state = sClosed THEN RETURN END;
@@ -732,7 +802,7 @@ MODULE WebServer;
 						RETURN
 					END;
 					INC(loops);
-					IF loops > 8 THEN Poller.Add(c.fd, Poller.In, c); RETURN END
+					IF loops > 8 THEN c.Arm(Poller.In); RETURN END
 				ELSIF (c.w # NIL) & (c.w.outLen >= highWater) THEN
 					(* вывод вырос: сбросить до следующего разбора (начало цикла) *)
 				END
@@ -774,7 +844,7 @@ MODULE WebServer;
 				NEW(c); c.srv := srv; c.s := s; c.fd := s.Handle(); c.state := sIdle;
 				SetNoDelay(c.fd);
 				srv.Touch(c, lstIdle);
-				Poller.Add(c.fd, Poller.In, c)
+				c.Arm(Poller.In)
 			END;
 			INC(i);
 			IF i >= batch THEN EXIT END
@@ -843,6 +913,12 @@ MODULE WebServer;
 	BEGIN srv.log := log
 	END SetLog;
 
+	PROCEDURE (srv: Server) SetH2* (h: H2Starter), NEW;
+		(** HTTP/2: соединение, чей ALPN (StreamWrap.IsH2) — h2, переходит к h.Start. До Listen. *)
+	BEGIN
+		srv.h2 := h
+	END SetH2;
+
 	PROCEDURE (srv: Server) SetWrap* (w: StreamWrap), NEW;
 		(** Принятые соединения оборачиваются w.Wrap (HTTPS: WebTls). До Listen. *)
 	BEGIN
@@ -862,6 +938,17 @@ MODULE WebServer;
 		Services.DoLater(ta, Services.Ticks() + Services.resolution DIV 2);
 		RETURN TRUE
 	END Listen;
+
+	PROCEDURE (srv: Server) NewVirtual* (s: CommStreams.Stream): Conn, NEW;
+		(** Виртуальное соединение без сокета: запрос читается из s, ответ (HTTP/1.1 с Connection: close) пишется в s.
+			Так поток HTTP/2 идёт теми же обработчиками, что и соединение HTTP/1.1. Продвигает его c.Pump — когда в s
+			появился запрос, место для ответа или закрытие. Закрывается само, когда ответ записан (запрос обязан нести «connection: close»). *)
+		VAR c: Conn;
+	BEGIN
+		NEW(c); c.srv := srv; c.s := s; c.fd := -1; c.state := sIdle; c.virt := TRUE; c.alpnDone := TRUE;
+		INC(srv.conns);
+		RETURN c
+	END NewVirtual;
 
 	PROCEDURE (srv: Server) Port* (): INTEGER, NEW;
 		VAR a: CommStreams.Adr; i, p: INTEGER;

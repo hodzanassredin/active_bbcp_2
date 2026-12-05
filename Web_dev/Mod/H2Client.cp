@@ -1,0 +1,375 @@
+MODULE Web_devH2Client;
+(** Клиент HTTP/2 для тестов WebH2: кадры вручную поверх любого CommStreams.Stream (сырой TCP или TLS).
+	Ожидание — через idle (тест гонит сервер главным циклом или ждёт сокет в задаче). Результаты по потокам —
+	в массивах по номеру (sid - 1) DIV 2: статус, заголовки строкой «имя: значение|…», тело, RST_STREAM. *)
+
+	IMPORT S := SYSTEM, Kernel, CommStreams, WebHpack;
+
+	CONST
+		maxS* = 128;
+		bodyCap* = 1100000;
+		bodyStreams* = 8;
+		rxCap = 2 * 1024 * 1024;
+
+		tData = 0; tHeaders = 1; tRst = 3; tSettings = 4; tPing = 6; tGoaway = 7; tWindow = 8; tCont = 9;
+
+	TYPE
+		Idle* = PROCEDURE (ms: INTEGER);
+
+	VAR
+		cs-: CommStreams.Stream;
+		idle*: Idle;
+		rx: ARRAY rxCap OF BYTE;
+		rxLen, rxPos: INTEGER;
+		dec: WebHpack.Decoder;
+		fl: WebHpack.Fields;
+		scratch: ARRAY 20000 OF BYTE;
+		(* что пришло *)
+		status*: ARRAY maxS OF INTEGER;
+		hdrs*: ARRAY maxS OF ARRAY 1024 OF CHAR;
+		ended*: ARRAY maxS OF BOOLEAN;
+		rst*: ARRAY maxS OF INTEGER;			(* -1 — не было *)
+		bodyLen*: ARRAY maxS OF INTEGER;
+		dataFrames*: ARRAY maxS OF INTEGER;
+		bodies*: POINTER TO ARRAY OF BYTE;
+		goaway*, goawayLast*: INTEGER;			(* -1 — не было *)
+		settingsSeen*, settingsAcks*, pings*: INTEGER;
+		srvStreams*: INTEGER;
+		headersEndStream*: ARRAY maxS OF BOOLEAN;	(* END_STREAM на самом HEADERS *)
+		(* окна отправки клиента и политика приёма *)
+		sendWin: LONGINT;
+		sWin: ARRAY maxS OF LONGINT;
+		peerInit: LONGINT;
+		auto*: BOOLEAN;							(* отвечать WINDOW_UPDATE на принятые DATA *)
+		recvStream: ARRAY maxS OF INTEGER;
+		recvConn: INTEGER;
+		hdrsDone*: INTEGER;
+
+	PROCEDURE Reset*;
+		VAR i: INTEGER;
+	BEGIN
+		rxLen := 0; rxPos := 0; dec.Init(4096); fl.Clear;
+		FOR i := 0 TO maxS - 1 DO
+			status[i] := 0; hdrs[i] := ""; ended[i] := FALSE; rst[i] := -1; bodyLen[i] := 0; dataFrames[i] := 0;
+			headersEndStream[i] := FALSE; sWin[i] := 65535; recvStream[i] := 0
+		END;
+		goaway := -1; goawayLast := -1; settingsSeen := 0; settingsAcks := 0; pings := 0; srvStreams := 0;
+		sendWin := 65535; peerInit := 65535; auto := TRUE; recvConn := 0; hdrsDone := 0
+	END Reset;
+
+	PROCEDURE Put32 (VAR b: ARRAY OF BYTE; pos, v: INTEGER);
+	BEGIN
+		b[pos] := S.VAL(BYTE, ASH(v, -24) MOD 256); b[pos + 1] := S.VAL(BYTE, ASH(v, -16) MOD 256);
+		b[pos + 2] := S.VAL(BYTE, ASH(v, -8) MOD 256); b[pos + 3] := S.VAL(BYTE, v MOD 256)
+	END Put32;
+
+	PROCEDURE WriteAll (IN b: ARRAY OF BYTE; n: INTEGER);
+		VAR k, w, tries: INTEGER;
+	BEGIN
+		k := 0; tries := 0;
+		WHILE (k < n) & (tries < 20000) DO
+			cs.WriteBytes(b, k, n - k, w); INC(k, w);
+			IF w = 0 THEN
+				IF ~cs.IsConnected() THEN RETURN END;
+				INC(tries); idle(1)
+			END
+		END
+	END WriteAll;
+
+	PROCEDURE Raw* (IN b: ARRAY OF BYTE; n: INTEGER);
+	BEGIN
+		WriteAll(b, n)
+	END Raw;
+
+	PROCEDURE Frame* (typ, flags, sid: INTEGER; IN p: ARRAY OF BYTE; n: INTEGER);
+		(* кадр с нагрузкой p[0, n) *)
+		VAR f: ARRAY 9 + 16384 OF BYTE; i: INTEGER;
+	BEGIN
+		f[0] := S.VAL(BYTE, ASH(n, -16) MOD 256); f[1] := S.VAL(BYTE, ASH(n, -8) MOD 256); f[2] := S.VAL(BYTE, n MOD 256);
+		f[3] := S.VAL(BYTE, typ); f[4] := S.VAL(BYTE, flags); Put32(f, 5, sid);
+		FOR i := 0 TO n - 1 DO f[9 + i] := p[i] END;
+		WriteAll(f, 9 + n)
+	END Frame;
+
+	PROCEDURE Settings* (id, v: INTEGER);
+		VAR p: ARRAY 6 OF BYTE;
+	BEGIN
+		p[0] := 0; p[1] := S.VAL(BYTE, id); Put32(p, 2, v);
+		Frame(tSettings, 0, 0, p, 6)
+	END Settings;
+
+	PROCEDURE Open* (s: CommStreams.Stream; sendPreface: BOOLEAN);
+		VAR pre: ARRAY 32 OF BYTE; i: INTEGER; t: ARRAY 25 OF CHAR; e: ARRAY 1 OF BYTE;
+	BEGIN
+		cs := s; Reset;
+		IF bodies = NIL THEN NEW(bodies, bodyStreams * bodyCap) END;
+		fl.Init(70000);
+		IF sendPreface THEN
+			t := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX;
+			FOR i := 0 TO 23 DO pre[i] := S.VAL(BYTE, ORD(t[i])) END;
+			WriteAll(pre, 24);
+			Frame(tSettings, 0, 0, e, 0)
+		END
+	END Open;
+
+	PROCEDURE Block* (sid: INTEGER; IN hdr: ARRAY OF BYTE; n: INTEGER; flags: INTEGER);
+		(* готовый блок заголовков одним кадром HEADERS *)
+	BEGIN
+		Frame(tHeaders, flags, sid, hdr, n)
+	END Block;
+
+	PROCEDURE Encode* (IN spec: ARRAY OF SHORTCHAR; VAR out: ARRAY OF BYTE; OUT n: INTEGER);
+		(** Блок заголовков из строки «имя=значение|имя=значение»; имя может начинаться с «:» (его «=» не разделитель). *)
+		VAR i, k, vs: INTEGER; ok: BOOLEAN; nm, vl: ARRAY 1024 OF SHORTCHAR;
+	BEGIN
+		n := 0; i := 0;
+		WHILE spec[i] # 0X DO
+			k := 0; WHILE (spec[i] # "=") OR (k = 0) DO nm[k] := spec[i]; INC(k); INC(i) END; nm[k] := 0X; INC(i);
+			vs := 0; WHILE (spec[i] # "|") & (spec[i] # 0X) DO vl[vs] := spec[i]; INC(vs); INC(i) END; vl[vs] := 0X;
+			IF spec[i] = "|" THEN INC(i) END;
+			ok := WebHpack.EncodeStr(out, n, nm, vl)
+		END
+	END Encode;
+
+	PROCEDURE Custom* (sid: INTEGER; IN spec: ARRAY OF SHORTCHAR; endStream: BOOLEAN);
+		(** HEADERS с заголовками из spec без добавлений (в том числе неверными). *)
+		VAR n: INTEGER;
+	BEGIN
+		Encode(spec, scratch, n);
+		IF endStream THEN Frame(tHeaders, 5, sid, scratch, n) ELSE Frame(tHeaders, 4, sid, scratch, n) END
+	END Custom;
+
+	PROCEDURE Split* (sid: INTEGER; IN spec: ARRAY OF SHORTCHAR; first: INTEGER; endStream: BOOLEAN);
+		(** Блок заголовков в HEADERS (первые first байт) и CONTINUATION (остальное). *)
+		VAR n: INTEGER; rest: ARRAY 20000 OF BYTE; i: INTEGER;
+	BEGIN
+		Encode(spec, scratch, n);
+		IF endStream THEN Frame(tHeaders, 1, sid, scratch, first) ELSE Frame(tHeaders, 0, sid, scratch, first) END;
+		FOR i := first TO n - 1 DO rest[i - first] := scratch[i] END;
+		Frame(tCont, 4, sid, rest, n - first)
+	END Split;
+
+	PROCEDURE Request* (sid: INTEGER; IN method, path, extra: ARRAY OF SHORTCHAR; endStream: BOOLEAN);
+		(** HEADERS: :method :scheme :path :authority и extra («имя=значение|…», имена в нижнем регистре). *)
+		VAR spec: ARRAY 2048 OF SHORTCHAR;
+	BEGIN
+		spec := ":method=" + method + "|:scheme=https|:path=" + path + "|:authority=h2.test";
+		IF extra # "" THEN spec := spec + "|" + extra END;
+		Custom(sid, spec, endStream)
+	END Request;
+
+	PROCEDURE U32 (p: INTEGER): INTEGER;
+		(* 31 бит, старший байт — по модулю 128 *)
+	BEGIN
+		RETURN (((rx[p] MOD 128) * 256 + rx[p + 1] MOD 256) * 256 + rx[p + 2] MOD 256) * 256 + rx[p + 3] MOD 256
+	END U32;
+
+	PROCEDURE Parse;
+		(* разобрать принятые кадры *)
+		VAR len, typ, flags, sid, idx, p0, e, pad, i, res, k, id, v, at: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR;
+			ack: ARRAY 8 OF BYTE; ee: ARRAY 1 OF BYTE; line: ARRAY 1024 OF CHAR;
+	BEGIN
+		WHILE rxLen - rxPos >= 9 DO
+			len := ((rx[rxPos] MOD 256) * 256 + rx[rxPos + 1] MOD 256) * 256 + rx[rxPos + 2] MOD 256;
+			IF rxLen - rxPos < 9 + len THEN RETURN END;
+			typ := rx[rxPos + 3] MOD 256; flags := rx[rxPos + 4] MOD 256;
+			sid := U32(rxPos + 5);
+			p0 := rxPos + 9; e := p0 + len;
+			idx := (sid - 1) DIV 2; IF (sid = 0) OR (idx >= maxS) THEN idx := 0 END;
+			CASE typ OF
+				tSettings:
+					IF flags MOD 2 = 1 THEN INC(settingsAcks)
+					ELSE
+						INC(settingsSeen);
+						FOR i := 0 TO len DIV 6 - 1 DO
+							k := p0 + 6 * i; id := (rx[k] MOD 256) * 256 + rx[k + 1] MOD 256;
+							v := U32(k + 2);
+							IF id = 3 THEN srvStreams := v END
+						END;
+						Frame(tSettings, 1, 0, ee, 0)
+					END
+			| tHeaders, tCont:
+					pad := 0; k := p0;
+					IF (typ = tHeaders) & (flags DIV 8 MOD 2 = 1) THEN pad := rx[k] MOD 256; INC(k) END;
+					IF (typ = tHeaders) & (flags DIV 32 MOD 2 = 1) THEN INC(k, 5) END;
+					fl.Clear;
+					res := dec.Decode(rx, k, e - pad - k, fl);
+					IF res = WebHpack.ok THEN
+						line := "";
+						FOR i := 0 TO fl.n - 1 DO
+							fl.Get(i, nm, vl);
+							IF nm = ":status" THEN
+								status[idx] := 0; k := 0;
+								WHILE vl[k] # 0X DO status[idx] := status[idx] * 10 + ORD(vl[k]) - 48; INC(k) END
+							ELSE
+								IF line # "" THEN line := line + "|" END;
+								line := line + nm$ + ": " + vl$
+							END
+						END;
+						hdrs[idx] := line$;
+						INC(hdrsDone);
+						IF flags DIV 1 MOD 2 = 1 THEN ended[idx] := TRUE; headersEndStream[idx] := TRUE END
+					END
+			| tData:
+					pad := 0; k := p0;
+					IF flags DIV 8 MOD 2 = 1 THEN pad := rx[k] MOD 256; INC(k) END;
+					INC(dataFrames[idx]);
+					IF idx < bodyStreams THEN
+						FOR i := k TO e - pad - 1 DO
+							IF bodyLen[idx] < bodyCap THEN
+								at := idx * bodyCap + bodyLen[idx]; bodies[at] := rx[i]; INC(bodyLen[idx])
+							END
+						END
+					ELSE INC(bodyLen[idx], e - pad - k) END;
+					IF flags MOD 2 = 1 THEN ended[idx] := TRUE
+					ELSIF auto & (len > 0) THEN
+						INC(recvStream[idx], len); INC(recvConn, len);
+						IF recvStream[idx] >= 8192 THEN
+							Put32(ack, 0, recvStream[idx]); Frame(tWindow, 0, sid, ack, 4); recvStream[idx] := 0
+						END
+					END;
+					IF auto & (len > 0) & (recvConn >= 8192) THEN Put32(ack, 0, recvConn); Frame(tWindow, 0, 0, ack, 4); recvConn := 0 END
+			| tRst:
+					rst[idx] := U32(p0)
+			| tPing:
+					IF flags MOD 2 = 1 THEN INC(pings) END
+			| tGoaway:
+					goawayLast := U32(p0);
+					goaway := U32(p0 + 4)
+			| tWindow:
+					v := U32(p0);
+					IF sid = 0 THEN INC(sendWin, v) ELSE INC(sWin[idx], v) END
+			ELSE
+			END;
+			rxPos := e
+		END
+	END Parse;
+
+	PROCEDURE Poll*;
+		(* прочитать, что пришло, и разобрать *)
+		VAR n: INTEGER;
+	BEGIN
+		IF rxPos > 0 THEN
+			IF rxPos < rxLen THEN S.MOVE(S.ADR(rx[rxPos]), S.ADR(rx[0]), rxLen - rxPos) END;
+			DEC(rxLen, rxPos); rxPos := 0
+		END;
+		cs.ReadBytes(rx, rxLen, rxCap - rxLen, n);
+		IF n > 0 THEN INC(rxLen, n) END;
+		Parse
+	END Poll;
+
+	PROCEDURE Wait* (ms: INTEGER);
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := Kernel.Time();
+		REPEAT idle(2); Poll UNTIL Kernel.Time() - t0 >= ms
+	END Wait;
+
+	PROCEDURE Until* (sid: INTEGER; ms: INTEGER): BOOLEAN;
+		(* ждать конца потока sid *)
+		VAR t0: LONGINT; idx: INTEGER;
+	BEGIN
+		idx := (sid - 1) DIV 2; t0 := Kernel.Time();
+		WHILE ~ended[idx] & (rst[idx] < 0) & (goaway < 0) & (Kernel.Time() - t0 < ms) DO idle(2); Poll END;
+		RETURN ended[idx]
+	END Until;
+
+	PROCEDURE UntilCond* (what: INTEGER; ms: INTEGER): BOOLEAN;
+		(* 0 — GOAWAY, 1 — SETTINGS сервера, 2 — подтверждение наших SETTINGS, 3 — PING-ACK *)
+		VAR t0: LONGINT;
+		PROCEDURE Ok (): BOOLEAN;
+		BEGIN
+			CASE what OF
+				0: RETURN goaway >= 0
+			| 1: RETURN settingsSeen > 0
+			| 2: RETURN settingsAcks > 0
+			| 3: RETURN pings > 0
+			ELSE RETURN FALSE END
+		END Ok;
+	BEGIN
+		t0 := Kernel.Time();
+		WHILE ~Ok() & (Kernel.Time() - t0 < ms) DO idle(2); Poll END;
+		RETURN Ok()
+	END UntilCond;
+
+	PROCEDURE UntilRst* (sid: INTEGER; ms: INTEGER): BOOLEAN;
+		VAR t0: LONGINT; idx: INTEGER;
+	BEGIN
+		idx := (sid - 1) DIV 2; t0 := Kernel.Time();
+		WHILE (rst[idx] < 0) & (goaway < 0) & (Kernel.Time() - t0 < ms) DO idle(2); Poll END;
+		RETURN rst[idx] >= 0
+	END UntilRst;
+
+	PROCEDURE Body* (sid: INTEGER; VAR s: ARRAY OF CHAR);
+		(* тело потока строкой (первые LEN-1 байт) *)
+		VAR idx, i, n: INTEGER;
+	BEGIN
+		idx := (sid - 1) DIV 2; n := bodyLen[idx];
+		IF n > LEN(s) - 1 THEN n := LEN(s) - 1 END;
+		IF idx >= bodyStreams THEN s[0] := 0X; RETURN END;
+		FOR i := 0 TO n - 1 DO s[i] := CHR(bodies[idx * bodyCap + i] MOD 256) END;
+		s[n] := 0X
+	END Body;
+
+	PROCEDURE SendBody* (sid: INTEGER; IN data: ARRAY OF BYTE; n: INTEGER; last: BOOLEAN): BOOLEAN;
+		(** DATA с учётом окон сервера (ждёт WINDOW_UPDATE); FALSE — не дождались. *)
+		VAR idx, k, i, sent: INTEGER; t0: LONGINT; buf: ARRAY 16384 OF BYTE; w: LONGINT;
+	BEGIN
+		idx := (sid - 1) DIV 2; sent := 0; t0 := Kernel.Time();
+		LOOP
+			IF sent >= n THEN EXIT END;
+			w := sendWin; IF sWin[idx] < w THEN w := sWin[idx] END;
+			k := n - sent; IF k > 16384 THEN k := 16384 END;
+			IF k > w THEN k := SHORT(w) END;
+			IF k > 0 THEN
+				FOR i := 0 TO k - 1 DO buf[i] := data[sent + i] END;
+				IF last & (sent + k = n) THEN Frame(tData, 1, sid, buf, k) ELSE Frame(tData, 0, sid, buf, k) END;
+				DEC(sendWin, k); DEC(sWin[idx], k); INC(sent, k)
+			ELSE
+				IF Kernel.Time() - t0 > 8000 THEN RETURN FALSE END;
+				idle(2); Poll
+			END
+		END;
+		IF (n = 0) & last THEN Frame(tData, 1, sid, buf, 0) END;
+		RETURN TRUE
+	END SendBody;
+
+	PROCEDURE SetWindow* (v: INTEGER);
+		(** SETTINGS_INITIAL_WINDOW_SIZE клиента (его приёмные окна потоков). *)
+	BEGIN
+		Settings(4, v)
+	END SetWindow;
+
+	PROCEDURE WindowUpdate* (sid, inc: INTEGER);
+		VAR p: ARRAY 4 OF BYTE;
+	BEGIN
+		Put32(p, 0, inc); Frame(tWindow, 0, sid, p, 4)
+	END WindowUpdate;
+
+	PROCEDURE Rst* (sid, code: INTEGER);
+		VAR p: ARRAY 4 OF BYTE;
+	BEGIN
+		Put32(p, 0, code); Frame(tRst, 0, sid, p, 4)
+	END Rst;
+
+	PROCEDURE Ping* (v: INTEGER);
+		VAR p: ARRAY 8 OF BYTE; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO 7 DO p[i] := S.VAL(BYTE, v + i) END;
+		Frame(tPing, 0, 0, p, 8)
+	END Ping;
+
+	PROCEDURE Closed* (ms: INTEGER): BOOLEAN;
+		(* сервер закрыл соединение *)
+		VAR t0: LONGINT; n: INTEGER; b: ARRAY 64 OF BYTE;
+	BEGIN
+		t0 := Kernel.Time();
+		WHILE Kernel.Time() - t0 < ms DO
+			idle(2);
+			cs.ReadBytes(b, 0, 64, n);
+			IF (n = 0) & ~cs.IsConnected() THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Closed;
+
+END Web_devH2Client.
