@@ -4,15 +4,21 @@ MODULE Web_devReload;
 	MODULE, код в Web_dev/Code/ReloadAppB): ответ обработчика меняется, сессия WebElm по открытому WebSocket сохраняет
 	модель и считает кодом v2, открытый поток SSE держит v1 до закрытия. Порчи: забытый CLOSE
 	(Web_devReloadNoClose) и CLOSE, снявший не всё (Web_devReloadHalf), ловятся сторожем; WebServer.mutations краснеют.
+	ADR 0117: откат неудачной замены сессий под живым сервером (Web_devReloadRb: модель держит процедуру прежнего
+	кода — swapDesc; маршрут и сессия остаются на v1, временного имени нет); три приложения WebElm в одном модуле
+	(Web_devReloadMulti) — сессии двух видов переносятся одним SwapKinds; свой Listener на Endpoint фреймворка
+	(Web_devReloadWsl) держит модуль, пока маршрут в таблице или открыт WebSocket.
 	Клиенты — сырые потоки, ведомые тем же главным циклом, что сервер и последовательный исполнитель ActorV. *)
 
-	IMPORT S := SYSTEM, Kernel, CommStreams, CommTCP, Poller, ActorV, WebServer, WebWs, WebReload, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, CommStreams, CommTCP, Poller, ActorV, WebServer, WebWs, WebElm, WebReload, UnitAssert;
 
 	CONST
 		rxCap = 65536;
 		crlf = 0DX + 0AX;
 		app = "Web_devReloadApp"; appFile = "Web_devReloadAppB";
 		noClose = "Web_devReloadNoClose"; half = "Web_devReloadHalf";
+		rb = "Web_devReloadRb"; rbFile = "Web_devReloadRbB";
+		multi = "Web_devReloadMulti"; multiFile = "Web_devReloadMultiB"; wsl = "Web_devReloadWsl";
 
 	TYPE
 		Cli = RECORD
@@ -23,7 +29,7 @@ MODULE Web_devReload;
 
 	VAR
 		srv: WebServer.Server;
-		ws, sse, get: Cli;
+		ws, ws2, sse, get: Cli;
 
 	PROCEDURE Pump (ms: INTEGER);
 		VAR t0: LONGINT;
@@ -105,6 +111,15 @@ MODULE Web_devReload;
 		RETURN ok
 	END Get;
 
+	PROCEDURE OpenWsP (VAR c: Cli; IN path, first: ARRAY OF SHORTCHAR);
+	BEGIN
+		UnitAssert.True(Connect(c), "клиент WebSocket");
+		SendS(c, "GET " + path + " HTTP/1.1" + crlf + "Host: t" + crlf + "Upgrade: websocket" + crlf
+			+ "Connection: Upgrade" + crlf + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" + crlf
+			+ "Sec-WebSocket-Version: 13" + crlf + crlf);
+		UnitAssert.True(Wait(c, first, 2000), "первый вид")
+	END OpenWsP;
+
 	PROCEDURE OpenWs (VAR c: Cli; IN path: ARRAY OF SHORTCHAR);
 	BEGIN
 		UnitAssert.True(Connect(c), "клиент WebSocket");
@@ -132,21 +147,36 @@ MODULE Web_devReload;
 		IF (m # NIL) & (m.refcnt = 0) THEN Kernel.UnloadMod(m) END
 	END Unload;
 
+	PROCEDURE UnloadTemps (IN name: ARRAY OF CHAR);
+		(* версии под временным именем name~…, оставленные порчей отката (TestProc одного модуля — один процесс) *)
+		VAR m: Kernel.Module; n: Kernel.Name; i: INTEGER;
+	BEGIN
+		m := Kernel.modList;
+		WHILE m # NIL DO
+			IF m.refcnt = 0 THEN
+				Kernel.GetModName(m, n);
+				i := 0; WHILE (name[i] # 0X) & (n[i] = name[i]) DO INC(i) END;
+				IF (name[i] = 0X) & (n[i] = "~") THEN Kernel.UnloadMod(m) END
+			END;
+			m := m.next
+		END
+	END UnloadTemps;
+
 	PROCEDURE Setup*;
 	BEGIN
-		WebServer.mutations := {};
+		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {};
 		srv := WebServer.NewServer(); WebServer.SetMain(srv);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
-		ws.s := NIL; sse.s := NIL; get.s := NIL
+		ws.s := NIL; ws2.s := NIL; sse.s := NIL; get.s := NIL
 	END Setup;
 
 	PROCEDURE Teardown*;
 		VAR i: INTEGER;
 	BEGIN
-		Close(ws); Close(sse); Close(get); Pump(30);
+		Close(ws); Close(ws2); Close(sse); Close(get); Pump(30);
 		i := 0; WHILE (WebReload.Poll() > 0) & (i < 100) DO Pump(5); INC(i) END;
-		WebServer.mutations := {};
-		Unload(app); Unload(noClose); Unload(half);
+		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {};
+		UnloadTemps(rb); Unload(app); Unload(noClose); Unload(half); Unload(rb); Unload(multi); Unload(wsl);
 		IF srv # NIL THEN srv.CloseAll; Pump(30); srv := NIL END
 	END Teardown;
 
@@ -201,7 +231,97 @@ MODULE Web_devReload;
 		END
 	END NoCloseScenario;
 
+	PROCEDURE NoTemp (IN name: ARRAY OF CHAR): BOOLEAN;
+		(* среди загруженных нет временного имени name~… *)
+		VAR m: Kernel.Module; n: Kernel.Name; i: INTEGER;
+	BEGIN
+		m := Kernel.modList;
+		WHILE m # NIL DO
+			IF m.refcnt >= 0 THEN
+				Kernel.GetModName(m, n);
+				i := 0; WHILE (name[i] # 0X) & (n[i] = name[i]) DO INC(i) END;
+				IF (name[i] = 0X) & (n[i] = "~") THEN RETURN FALSE END
+			END;
+			m := m.next
+		END;
+		RETURN TRUE
+	END NoTemp;
+
+	PROCEDURE RollbackScenario;
+		(* ADR 0117: замена сессий отказывает — новая версия выгружена, маршрут и сессия на v1 *)
+		VAR old: Kernel.Module; done: BOOLEAN;
+	BEGIN
+		old := Kernel.ThisMod(rb);
+		UnitAssert.True(old # NIL, "v1 загружен");
+		UnitAssert.True(Get("/rb/hello", "rb1"), "ответ v1");
+		OpenWsP(ws, "/rb/e/ws", "n=0 rb1;");
+		Ev(ws, "e1"); UnitAssert.True(Wait(ws, "n=1 rb1;", 2000), "сессия v1: +1");
+		done := WebReload.Reload(rb, rbFile, 2000);
+		UnitAssert.True(~done, "перезагрузка отвергнута");
+		UnitAssert.EqualInt(WebReload.swapFailed, WebReload.res, "причина — замена сессий");
+		UnitAssert.EqualInt(ActorV.swapDesc, WebReload.swapRes, "Swap: процедура прежнего кода в модели");
+		UnitAssert.True(Kernel.ThisLoadedMod(rb) = old, "под именем модуля — v1");
+		UnitAssert.True(NoTemp(rb), "новая версия выгружена");
+		UnitAssert.True(Get("/rb/hello", "rb1"), "маршрут вернулся к v1");
+		ws.n := 0; Ev(ws, "e1");
+		UnitAssert.True(Wait(ws, "n=2 rb1;", 2000), "сессия жива и считает кодом v1");
+		UnitAssert.EqualInt(0, WebElm.PendingSwaps(), "ожиданий замены нет")
+	END RollbackScenario;
+
+	PROCEDURE MultiScenario;
+		(* ADR 0117: три приложения в модуле, сессии двух видов — одна замена *)
+		VAR old, m: Kernel.Module;
+	BEGIN
+		old := Kernel.ThisMod(multi);
+		UnitAssert.True(old # NIL, "v1 загружен");
+		OpenWsP(ws, "/m/a/ws", "a n=0 m1;");
+		Ev(ws, "e1"); UnitAssert.True(Wait(ws, "a n=1 m1;", 2000), "сессия A v1");
+		OpenWsP(ws2, "/m/c/ws", "c n=0 m1;");
+		Ev(ws2, "e1"); UnitAssert.True(Wait(ws2, "c n=2 m1;", 2000), "сессия C v1");
+		UnitAssert.True(WebReload.Reload(multi, multiFile, 2000), "перезагрузка");
+		UnitAssert.EqualInt(WebReload.done, WebReload.res, "v1 выгружен");
+		m := Kernel.ThisLoadedMod(multi);
+		UnitAssert.True((m # NIL) & (m # old), "под именем модуля — v2");
+		ws.n := 0; Ev(ws, "e1");
+		UnitAssert.True(Wait(ws, "a n=11 m2;", 2000), "сессия A: модель сохранена, код v2");
+		ws2.n := 0; Ev(ws2, "e1");
+		UnitAssert.True(Wait(ws2, "c n=22 m2;", 2000), "сессия C: модель сохранена, код v2");
+		UnitAssert.True(Get("/m/b/", "mb"), "приложение B на своём маршруте")
+	END MultiScenario;
+
+	PROCEDURE WslScenario;
+		(* ADR 0117: свой Listener на Endpoint фреймворка держит модуль *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := Kernel.ThisMod(wsl);
+		UnitAssert.True(m # NIL, "модуль загружен");
+		OpenWsP(ws, "/w", "hi wsl");
+		Kernel.UnloadMod(m);
+		UnitAssert.True(Kernel.ThisLoadedMod(wsl) # NIL, "маршрут со своим Listener: выгрузки нет");
+		UnitAssert.True(WebServer.refused = "/w", "отказ с именем маршрута");
+		IF srv.Unhandle("/w", srv.Handler("/w")) THEN END;
+		IF Kernel.ThisLoadedMod(wsl) # NIL THEN
+			Kernel.UnloadMod(m);
+			UnitAssert.True(Kernel.ThisLoadedMod(wsl) # NIL, "открытый WebSocket со своим Listener: выгрузки нет");
+			Close(ws); Pump(30);
+			Kernel.UnloadMod(m);
+			UnitAssert.True(Kernel.ThisLoadedMod(wsl) = NIL, "без маршрута и соединения — выгружен")
+		END
+	END WslScenario;
+
 	(* --- тесты ------------------------------------------------------------------------------------------- *)
+
+	PROCEDURE TestProcRollback*;
+	BEGIN RollbackScenario
+	END TestProcRollback;
+
+	PROCEDURE TestProcMultiApps*;
+	BEGIN MultiScenario
+	END TestProcMultiApps;
+
+	PROCEDURE TestProcOwnListener*;
+	BEGIN WslScenario
+	END TestProcOwnListener;
 
 	PROCEDURE TestProcReload*;
 	BEGIN ReloadScenario
@@ -259,6 +379,32 @@ MODULE Web_devReload;
 		UnitAssert.Restore(st);
 		RETURN red
 	END Red;
+
+	PROCEDURE RedA (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		(* порча ActorV.mutations2 *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		Teardown; Setup;
+		UnitAssert.Save(st); UnitAssert.Reset;
+		ActorV.mutations2 := {m};
+		sc;
+		ActorV.mutations2 := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END RedA;
+
+	PROCEDURE TestProcMutNoRollback*;
+	BEGIN UnitAssert.True(RedA(ActorV.mut2SwapSameNoRollback, RollbackScenario), "откат без выгрузки новой версии ловится")
+	END TestProcMutNoRollback;
+
+	PROCEDURE TestProcMutKindsFirst*;
+	BEGIN UnitAssert.True(RedA(ActorV.mut2SwapKindsFirst, MultiScenario), "замена одного вида из модуля ловится")
+	END TestProcMutKindsFirst;
+
+	PROCEDURE TestProcMutNoDelegate*;
+	BEGIN UnitAssert.True(Red(WebServer.mutNoDelegate, WslScenario), "Listener без Delegates ловится")
+	END TestProcMutNoDelegate;
 
 	PROCEDURE TestProcMutRouteAppend*;
 	BEGIN UnitAssert.True(Red(WebServer.mutRouteAppend, ReloadScenario), "замена маршрута не на месте ловится")

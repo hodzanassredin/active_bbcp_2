@@ -53,6 +53,17 @@ MODULE WebWsServer;
 	PROCEDURE (l: Listener) Message* (ws: Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN), NEW, EMPTY;
 	PROCEDURE (l: Listener) Closed* (ws: Ws), NEW, EMPTY;
 
+	PROCEDURE (ep: Endpoint) Delegates* (mod: Kernel.Module): BOOLEAN;
+	(* слушатель — код приложения: сторож выгрузки WebServer держит его модуль (ADR 0117) *)
+	BEGIN
+		RETURN (ep.l # NIL) & (Kernel.TypeOf(ep.l^).mod = mod)
+	END Delegates;
+
+	PROCEDURE (ws: Ws) Delegates* (mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN (ws.ep # NIL) & ws.ep.Delegates(mod)
+	END Delegates;
+
 	PROCEDURE B (x: INTEGER): BYTE;
 	BEGIN RETURN S.VAL(BYTE, x)
 	END B;
