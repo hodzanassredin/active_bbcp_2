@@ -30,12 +30,23 @@ MODULE ActorVTls;
 
 	Срок сертификата (ADR 0104): CryptoTLS проверяет notBefore и notAfter каждого сертификата цепочки второй стороны
 	при рукопожатии (CryptoX509.VerifyChain); рукопожатие с истёкшим или ещё не начавшимся сертификатом обрывается
-	(failed), канал не открывается. Срок собственного сертификата узла не проверяется до рукопожатия: узел с истёкшим
-	сертификатом работает, пока соседи не откажут; Rotate подставляет новый.
+	(failed), канал не открывается. Срок собственного сертификата узла — ниже (ADR 0118); Rotate подставляет новый.
 
 	Срок на живом соединении (ADR 0111): проверенное соединение раз в expiryMs сверяет срок цепочки второй стороны
 	с часами хоста (CryptoX509.ChainDates, без подписей и выделений); истёкший сертификат рвёт соединение (счётчик
-	expired, входит в failed). Срок собственного сертификата не сверяется: его сверяет вторая сторона.
+	expired, входит в failed).
+
+	Срок собственного сертификата (ADR 0118): узел сверяет срок своей цепочки (лист и центры из файла) тем же
+	ChainDates при открытии канала (Client, Server) и раз в expiryMs на живом. Вышел срок — канал не открывается или
+	рвётся (ownExpired, входит в failed; why называет причину): вторая сторона отказала бы так же, а узел с часами,
+	ушедшими вперёд, иначе не знал бы, почему соседи его не принимают. Открытый канал держит сертификат, с которым
+	открыт; Rotate подставляет новый для новых каналов. Порча mutNoOwnExpiry (11).
+
+	Центры цепочки (ADR 0118): отзыв сверяется у каждого звена проверенного пути второй стороны (лист и все
+	промежуточные центры, CryptoX509.ChainPath), а не только у листа: номер центра в CRL его издателя (корня или
+	вышестоящего центра) отвергает всю цепочку под ним, при рукопожатии и на живом соединении. Глубина — SetMaxDepth
+	(по умолчанию 8 центров между листом и корнем, предел CryptoX509); глубже — отказ tooDeep. Подпись, срок и pathLen
+	каждого звена проверяет CryptoX509.VerifyChain. Порчи mutNoCaRevoke (9), mutNoDepthLimit (10).
 
 	CRL (RevokeCrl, RevokeCrlFile; ADR 0104, 0111): список отзыва (PEM, RFC 5280) разбирается CryptoX509, проверяется —
 	издатель среди корней Config или промежуточных центров (AddIssuers; цепочка собственного сертификата узла в Load,
@@ -62,6 +73,8 @@ MODULE ActorVTls;
 		maxSerial = 32;	(* байт номера; номер сертификата — до 20 *)
 		maxList = 1048576;
 		maxIssuers = 16;	(* промежуточных центров Config *)
+		maxPath = 10;	(* звеньев пути проверенной цепочки: лист и до девяти центров (предел CryptoX509 — восемь центров между листом и корнем) *)
+		defDepth = 8;	(* промежуточных центров в цепочке второй стороны по умолчанию (SetMaxDepth) *)
 		expiryMs = 250;	(* как часто живое соединение сверяет срок цепочки *)
 		signalMs = 100;	(* как часто Signal смотрит файл *)
 		(** порчи для тестов *)
@@ -74,6 +87,9 @@ MODULE ActorVTls;
 		mutNoCrlCheck* = 6;	(** CRL принимается без проверки подписи и срока *)
 		mutNoLiveExpiry* = 7;	(** срок проверяется только при рукопожатии: живое соединение с истёкшим сертификатом не рвётся *)
 		mutCrlAnyIssuer* = 8;	(** номер из CRL отзывает сертификат любого издателя, а не только выданный этим издателем *)
+		mutNoCaRevoke* = 9;	(** отзыв проверяется только у листа: отозванный промежуточный центр цепочки не мешает *)
+		mutNoDepthLimit* = 10;	(** SetMaxDepth не действует: глубина цепочки второй стороны ограничена только CryptoX509 *)
+		mutNoOwnExpiry* = 11;	(** срок собственного сертификата узла не сверяется (ни при открытии, ни на живом соединении) *)
 
 	TYPE
 		Serial = RECORD n: INTEGER; b: ARRAY maxSerial OF SHORTCHAR END;
@@ -91,10 +107,15 @@ MODULE ActorVTls;
 			listed-: INTEGER;	(** номеров в списке отозванных (файл и Revoke) *)
 			crlListed-: INTEGER;	(** номеров, пришедших из CRL (сверх listed; по всем издателям) *)
 			expired-: LONGINT;	(** живых каналов, порванных истёкшим сроком сертификата (входят в failed) *)
+			ownExpired-, tooDeep-: LONGINT;	(** каналов не открыто или порвано: собственный сертификат вышел из срока; цепочка второй стороны глубже предела (входят в failed) *)
+			why-: ARRAY 64 OF CHAR;	(** причина последнего отказа из ownExpired, expired, revoked, tooDeep *)
+			skewDays*: INTEGER;	(** только для тестов: сдвиг часов этого узла в днях *)
+			maxDepth: INTEGER;
 			issuerCount-: INTEGER;	(** промежуточных центров, которым верит Config (AddIssuers) *)
 			crlUpdates-, crlFailed-: LONGINT;	(** CRL принято; отвергнуто *)
 			ctx: CryptoTLS.Context;
 			roots, issuers: CryptoX509.Certificate;	(* корни Config и промежуточные центры: ими проверяется CRL *)
+			own: CryptoX509.Certificate;	(* собственный сертификат узла с цепочкой из файла: лист, затем центры *)
 			crls: CrlSets; crlFile: ARRAY pathLen OF CHAR;
 			pq, pqSet: BOOLEAN;
 			files: BOOLEAN; root, cert, key, revFile: ARRAY pathLen OF CHAR;
@@ -108,7 +129,9 @@ MODULE ActorVTls;
 			client, verified, failed, eof: BOOLEAN;
 			expect, peer: ARRAY nameLen OF CHAR;
 			serial: Serial; seen: INTEGER;
-			peerCert: CryptoX509.Certificate; iss: Name; issLen: INTEGER; lookAt: LONGINT;
+			path: ARRAY maxPath OF CryptoX509.Certificate; ser: ARRAY maxPath OF Serial; pathN: INTEGER;	(* проверенный путь второй стороны *)
+			own: CryptoX509.Certificate;	(* собственный сертификат на момент открытия *)
+			peerCert: CryptoX509.Certificate; lookAt: LONGINT;
 			born: LONGINT;
 			io: ARRAY ioCap OF BYTE
 		END;
@@ -133,7 +156,7 @@ MODULE ActorVTls;
 	PROCEDURE Fresh (cnsa: BOOLEAN): Config;
 		VAR c: Config;
 	BEGIN
-		NEW(c); c.cnsa := cnsa; c.handshakeMs := 10000; c.ctx := NewCtx(c);
+		NEW(c); c.cnsa := cnsa; c.handshakeMs := 10000; c.maxDepth := defDepth; c.ctx := NewCtx(c);
 		RETURN c
 	END Fresh;
 
@@ -246,7 +269,7 @@ MODULE ActorVTls;
 		c := Fresh(cnsa); res := FillFiles(c.ctx, root, cert, key);
 		IF res = ok THEN
 			c.roots := RootsOfFile(root);
-			IF Slurp(cert, b) THEN Learn(c, b^) END
+			IF Slurp(cert, b) THEN Learn(c, b^); c.own := RootsOf(b^) END
 		END;
 		IF res # ok THEN c := NIL
 		ELSIF (LEN(root$) < pathLen) & (LEN(cert$) < pathLen) & (LEN(key$) < pathLen) THEN
@@ -258,7 +281,7 @@ MODULE ActorVTls;
 	(** Как Load, но корень, сертификат и ключ — текст PEM (Rotate недоступен, есть RotatePem). *)
 	BEGIN
 		c := Fresh(cnsa); res := FillPem(c.ctx, root, cert, key);
-		IF res # ok THEN c := NIL ELSE c.roots := RootsOf(root); Learn(c, cert) END
+		IF res # ok THEN c := NIL ELSE c.roots := RootsOf(root); Learn(c, cert); c.own := RootsOf(cert) END
 	END LoadPem;
 
 	PROCEDURE Match (IN certPem, keyPem: ARRAY OF SHORTCHAR): BOOLEAN;
@@ -291,7 +314,7 @@ MODULE ActorVTls;
 	BEGIN
 		IF res # ok THEN INC(c.rotateFailed)
 		ELSE
-			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx; c.roots := roots; Learn(c, cert) END;
+			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx; c.roots := roots; Learn(c, cert); c.own := RootsOf(cert) END;
 			INC(c.rotations)
 		END
 	END Install;
@@ -321,6 +344,16 @@ MODULE ActorVTls;
 		IF (res = ok) & ~Match(cert, key) THEN res := badKey END;
 		Install(c, ctx, RootsOf(root), cert, res)
 	END RotatePem;
+
+	PROCEDURE SetMaxDepth* (c: Config; n: INTEGER);
+	(** Предел глубины цепочки второй стороны: не больше n промежуточных центров между листом и корнем Config (0 — только
+		сертификаты, выданные корнем). По умолчанию 8 — предел CryptoX509; больше 8 не задать (n ограничивается 0..8).
+		Цепочка глубже отвергается после рукопожатия (tooDeep, failed). Действует на соединения, у которых рукопожатие ещё не
+		проверено. *)
+	BEGIN
+		IF n < 0 THEN n := 0 ELSIF n > defDepth THEN n := defDepth END;
+		c.maxDepth := n
+	END SetMaxDepth;
 
 	PROCEDURE SetPqHybrid* (c: Config; on: BOOLEAN);
 	(** Гибрид X25519MLKEM768 вне режима CNSA: по умолчанию включён; выключенный — X25519. До первого соединения. *)
@@ -637,23 +670,82 @@ MODULE ActorVTls;
 	END Fail;
 
 	PROCEDURE Reject (l: Link);
-	(* отвергнут отзывом *)
+	(* отвергнут отзывом (сертификат второй стороны или центр её цепочки) *)
 	BEGIN
-		IF ~l.failed THEN INC(l.c.revoked) END;
+		IF ~l.failed THEN INC(l.c.revoked); l.c.why := "сертификат второй стороны или её центра отозван" END;
 		Fail(l)
 	END Reject;
 
+	PROCEDURE Today (c: Config; OUT d: Dates.DateTime);
+	(* часы хоста; только для тестов — сдвиг clockSkewDays на всех узлах и skewDays на этом; без выделений *)
+	BEGIN
+		Dates.NowInto(d);
+		IF clockSkewDays # 0 THEN Dates.AddDays(d, clockSkewDays) END;
+		IF c.skewDays # 0 THEN Dates.AddDays(d, c.skewDays) END
+	END Today;
+
+	PROCEDURE OwnExpired (c: Config; own: CryptoX509.Certificate): BOOLEAN;
+	(* собственный сертификат узла с цепочкой из его файла вышел из срока (или ещё не начался) *)
+		VAR d: Dates.DateTime;
+	BEGIN
+		IF (own = NIL) OR (mutNoOwnExpiry IN mutations) THEN RETURN FALSE END;
+		Today(c, d);
+		RETURN CryptoX509.ChainDates(own, own, c.roots, d, {}) # CryptoX509.Ok
+	END OwnExpired;
+
+	PROCEDURE FailOwn (l: Link);
+	(* канал рвётся или не открывается: срок собственного сертификата узла вышел; вторая сторона отказала бы так же *)
+	BEGIN
+		IF ~l.failed THEN
+			INC(l.c.ownExpired); l.c.why := "срок собственного сертификата узла вышел"
+		END;
+		Fail(l)
+	END FailOwn;
+
+	PROCEDURE Trace (l: Link; cert: CryptoX509.Certificate): BOOLEAN;
+	(* путь проверенной цепочки второй стороны (лист и промежуточные центры до корня Config) с номерами сертификатов и
+	   проверка предела глубины; FALSE — канал отвергнут (причина учтена) *)
+		VAR i, n: INTEGER;
+	BEGIN
+		IF ~CryptoX509.ChainPath(cert, cert, l.c.roots, l.path, n) THEN
+			IF n >= LEN(l.path) THEN INC(l.c.tooDeep); l.c.why := "цепочка второй стороны слишком глубока" END;
+			Fail(l); RETURN FALSE
+		END;
+		IF n = 0 THEN l.path[0] := cert; n := 1 END;
+		IF (n - 1 > l.c.maxDepth) & ~(mutNoDepthLimit IN mutations) THEN
+			INC(l.c.tooDeep); l.c.why := "цепочка второй стороны глубже предела"; Fail(l); RETURN FALSE
+		END;
+		FOR i := 0 TO n - 1 DO
+			IF ~SerialOf(l.path[i], l.ser[i]) THEN Fail(l); RETURN FALSE END
+		END;
+		l.pathN := n; l.serial := l.ser[0];
+		RETURN TRUE
+	END Trace;
+
+	PROCEDURE PathListed (l: Link): BOOLEAN;
+	(* номер сертификата второй стороны или любого центра её цепочки в списке отозванных или в CRL своего издателя *)
+		VAR i, last: INTEGER;
+	BEGIN
+		last := l.pathN - 1;
+		IF mutNoCaRevoke IN mutations THEN last := 0 END;
+		FOR i := 0 TO last DO
+			IF Listed(l.c, l.ser[i], l.path[i].issuerRaw, l.path[i].issuerLen) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END PathListed;
+
 	PROCEDURE LiveExpiry (l: Link);
-	(* проверенное соединение: раз в expiryMs срок цепочки второй стороны сверяется с часами хоста; без выделений *)
+	(* проверенное соединение: раз в expiryMs срок цепочки второй стороны и собственной цепочки узла сверяется с часами
+	   хоста; без выделений *)
 		VAR now: LONGINT; d: Dates.DateTime;
 	BEGIN
 		now := Os.hook.NowMs();
 		IF now - l.lookAt < expiryMs THEN RETURN END;
 		l.lookAt := now;
-		Dates.NowInto(d);
-		IF clockSkewDays # 0 THEN Dates.AddDays(d, clockSkewDays) END;
+		Today(l.c, d);
 		IF CryptoX509.ChainDates(l.peerCert, l.peerCert, l.c.roots, d, {}) # CryptoX509.Ok THEN
-			INC(l.c.expired); Fail(l)
+			INC(l.c.expired); l.c.why := "срок сертификата второй стороны вышел"; Fail(l)
+		ELSIF OwnExpired(l.c, l.own) THEN FailOwn(l)
 		END
 	END LiveExpiry;
 
@@ -666,7 +758,7 @@ MODULE ActorVTls;
 		IF l.verified THEN
 			IF l.seen # l.c.gen THEN
 				l.seen := l.c.gen;
-				IF ~(mutNoLiveRevoke IN mutations) & ~(mutNoRevoke IN mutations) & Listed(l.c, l.serial, l.iss, l.issLen) THEN
+				IF ~(mutNoLiveRevoke IN mutations) & ~(mutNoRevoke IN mutations) & PathListed(l) THEN
 					Reject(l)
 				END
 			END;
@@ -686,9 +778,8 @@ MODULE ActorVTls;
 		ELSIF ~FirstName(cert, l.peer) THEN Fail(l); RETURN
 		END;
 		IF l.c.cnsa & ~l.s.Cnsa() THEN Fail(l); RETURN END;
-		IF ~SerialOf(cert, l.serial) THEN Fail(l); RETURN END;
-		l.iss := cert.issuerRaw; l.issLen := cert.issuerLen;
-		IF ~(mutNoRevoke IN mutations) & Listed(l.c, l.serial, l.iss, l.issLen) THEN Reject(l); RETURN END;
+		IF ~Trace(l, cert) THEN RETURN END;
+		IF ~(mutNoRevoke IN mutations) & PathListed(l) THEN Reject(l); RETURN END;
 		l.peerCert := cert; l.lookAt := Os.hook.NowMs();
 		l.seen := l.c.gen; l.verified := TRUE; INC(l.c.ready)
 	END Check;
@@ -765,7 +856,8 @@ MODULE ActorVTls;
 	PROCEDURE NewLink (c: Config; client: BOOLEAN): Link;
 		VAR l: Link;
 	BEGIN
-		NEW(l); l.c := c; l.client := client; l.born := Os.hook.NowMs();
+		NEW(l); l.c := c; l.client := client; l.born := Os.hook.NowMs(); l.own := c.own;
+		IF OwnExpired(c, l.own) THEN FailOwn(l) END;	(* свой срок вышел: соединение не открывается, вторая сторона всё равно откажет *)
 		RETURN l
 	END NewLink;
 

@@ -13,6 +13,7 @@
 #   tools/test-raftv-net.sh --rotate --crl   # старые сертификаты всех процессов отзываются CRL корня
 #   tools/test-raftv-net.sh --revoke --ica   # сертификаты от промежуточного центра (в файле лист и центр), CRL выдаёт центр
 #   tools/test-raftv-net.sh --revoke --ica --tls --cnsa  # то же с цепочкой P-384 (CNSA)
+#   tools/test-raftv-net.sh --ica-node       # P1 — от промежуточного центра, прочие от корня; CRL корня отзывает сам центр (ADR 0118)
 #   tools/test-raftv-net.sh --rotate --mut noswap       # порча: новый сертификат не подхвачен (FAIL)
 #   tools/test-raftv-net.sh --revoke --mut norevoke     # порча: отзыв не проверяется (FAIL)
 #   tools/test-raftv-net.sh --revoke --mut noliverevoke # порча: живое соединение отозванного не рвётся (FAIL)
@@ -31,7 +32,7 @@ BB_KERNEL_DEFAULT=active
 need_active
 
 BATCHES=10; KEEP=0; TLS=0; CNSA=0; MUT=; BASE=7400; LBASE=7410; N=3
-ROTATE=0; REVOKE=0; CRL=0; ICA=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}; ROLES="M0 M1 M2 L0 L1 L2 P0 P1 J0"
+ROTATE=0; REVOKE=0; CRL=0; ICA=0; ICAN=0; TLSMUT=0; OPENSSL=${OPENSSL:-openssl}; ROLES="M0 M1 M2 L0 L1 L2 P0 P1 J0"
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--batches) BATCHES=$2; shift 2;;
@@ -43,6 +44,7 @@ while [ $# -gt 0 ]; do
 		--revoke) REVOKE=1; TLS=1; shift;;
 		--crl) CRL=1; shift;;
 		--ica) ICA=1; CRL=1; shift;;
+		--ica-node) ICAN=1; REVOKE=1; TLS=1; CRL=1; shift;;
 		*) echo "test-raftv-net: неизвестный ключ $1" >&2; exit 2;;
 	esac
 done
@@ -50,7 +52,7 @@ done
 if [ -z "${RV_IN_NS:-}" ]; then
 	exec unshare -rn env RV_IN_NS=1 "$0" --batches "$BATCHES" $([ "$KEEP" = 1 ] && echo --keep) \
 		$([ "$TLS" = 1 ] && echo --tls) $([ "$CNSA" = 1 ] && echo --cnsa) $([ -n "$MUT" ] && echo --mut "$MUT") \
-		$([ "$ROTATE" = 1 ] && echo --rotate) $([ "$REVOKE" = 1 ] && echo --revoke) $([ "$CRL" = 1 ] && echo --crl) $([ "$ICA" = 1 ] && echo --ica)
+		$([ "$ROTATE" = 1 ] && echo --rotate) $([ "$REVOKE" = 1 ] && echo --revoke) $([ "$CRL" = 1 ] && echo --crl) $([ "$ICA" = 1 ] && echo --ica) $([ "$ICAN" = 1 ] && echo --ica-node)
 fi
 ip link set lo up 2>/dev/null || true
 
@@ -74,11 +76,12 @@ if [ "$TLS" = 1 ]; then
 		noswap) TLSMUT=4;;		# ActorVTls.mutNoSwap = 2
 		norevoke) TLSMUT=8;;		# ActorVTls.mutNoRevoke = 3
 		noliverevoke) TLSMUT=16;;	# ActorVTls.mutNoLiveRevoke = 4
+		nocarevoke) TLSMUT=512;;	# ActorVTls.mutNoCaRevoke = 9: отзыв центра не проверяется (с --ica-node ожидается FAIL)
 		"") ;;
-		*) echo "test-raftv-net: --mut certswap|stolenkey|noswap|norevoke|noliverevoke" >&2; exit 2;;
+		*) echo "test-raftv-net: --mut certswap|stolenkey|noswap|norevoke|noliverevoke|nocarevoke" >&2; exit 2;;
 	esac
 	if [ "$TLSMUT" != 0 ] && [ "$ROTATE$REVOKE" = 00 ]; then
-		echo "test-raftv-net: --mut noswap|norevoke|noliverevoke — только с --rotate или --revoke" >&2; exit 2
+		echo "test-raftv-net: --mut noswap|norevoke|noliverevoke|nocarevoke — только с --rotate или --revoke" >&2; exit 2
 	fi
 	[ "$TLSMUT" != 0 ] && EXTRA="$EXTRA --VTLSMUT=$TLSMUT"
 	[ "$CRL" = 1 ] && [ "$ROTATE$REVOKE" = 00 ] && { echo "test-raftv-net: --crl и --ica — только с --rotate или --revoke" >&2; exit 2; }
@@ -86,6 +89,10 @@ if [ "$TLS" = 1 ]; then
 	if [ "$ICA" = 1 ]; then
 		# сертификаты от промежуточного центра: в файле лист и центр; CRL выдаёт центр
 		for r in $ROLES J1; do cp "$work/certs/i-$r.pem" "$work/certs/$r.pem"; cp "$work/certs/i-$r.key" "$work/certs/$r.key"; done
+	fi
+	if [ "$ICAN" = 1 ]; then
+		# один узел (P1) от промежуточного центра, прочие от корня: отзыв самого центра исключает только P1
+		cp "$work/certs/i-P1.pem" "$work/certs/P1.pem"; cp "$work/certs/i-P1.key" "$work/certs/P1.key"
 	fi
 	# Списки отозванных: процессы читают CERTDIR/revoked.txt и crl.pem только по сигналу, до него файлов нет.
 	if [ "$ROTATE" = 1 ]; then
@@ -165,7 +172,8 @@ if [ "$ROTATE" = 1 ]; then
 	echo "raftv-net: сертификаты всех процессов сменены, старые номера отозваны"
 fi
 if [ "$REVOKE" = 1 ]; then
-	if [ "$ICA" = 1 ]; then mv "$work/certs/crl-ica-P1.pem" "$work/certs/crl.pem"
+	if [ "$ICAN" = 1 ]; then mv "$work/certs/crl-root-ica.pem" "$work/certs/crl.pem"
+	elif [ "$ICA" = 1 ]; then mv "$work/certs/crl-ica-P1.pem" "$work/certs/crl.pem"
 	elif [ "$CRL" = 1 ]; then mv "$work/certs/crl-P1.pem" "$work/certs/crl.pem"
 	else mv "$work/certs/revoke-P1.txt" "$work/certs/revoked.txt"; fi
 	echo 1 > "$work/signal"; touch "$work/dump"

@@ -23,7 +23,15 @@ FILES = [("Root", "ca.pem"), ("ACert", "a.pem"), ("AKey", "a.key"), ("BCert", "b
          ("ICCert", "i-c.pem"), ("ICKey", "i-c.key"), ("CrlIcaA", "crl-ica-a.pem"), ("CrlIcaB", "crl-ica-b.pem"),
          ("CrlIcaC", "crl-ica-c.pem"), ("CrlIcaEmpty", "crl-ica-empty.pem"), ("CrlIcaX", "crl-ica-x.pem"),
          # центр на 10 лет и узел b от него: срок цепочки кончается раньше срока листа
-         ("ISBCert", "is-b.pem"), ("ISBKey", "is-b.key")]
+         ("ISBCert", "is-b.pem"), ("ISBKey", "is-b.key"),
+         # CRL корня с самим центром ica (отзыв центра); цепочка глубже двух уровней корень -> IcaL1 -> IcaL2 -> лист J (в файле лист, IcaL2,
+         # IcaL1), CRL корня с IcaL1, CRL IcaL1 с IcaL2, CRL IcaL2 (с листом b и пустой); PL — нарушен pathlen, JF — звено подписано чужим
+         # ключом, JS — центр на 10 лет, JE — центр с истёкшим сроком (ADR 0118)
+         ("CrlRootIca", "crl-root-ica.pem"), ("IcaL1", "ica-l1.pem"), ("IcaL2", "ica-l2.pem"),
+         ("JACert", "j-a.pem"), ("JAKey", "j-a.key"), ("JBCert", "j-b.pem"), ("JBKey", "j-b.key"),
+         ("CrlRootL1", "crl-root-l1.pem"), ("CrlL1L2", "crl-l1-l2.pem"), ("CrlL2B", "crl-l2-b.pem"), ("CrlL2Empty", "crl-l2-empty.pem"),
+         ("PLBCert", "pl-b.pem"), ("PLBKey", "pl-b.key"), ("JFBCert", "jf-b.pem"), ("JFBKey", "jf-b.key"),
+         ("JSBCert", "js-b.pem"), ("JSBKey", "js-b.key"), ("JEBCert", "je-b.pem"), ("JEBKey", "je-b.key")]
 
 
 # только P-256: сертификаты узлов с несвоевременным сроком (AExpired, AFuture, BExpired, BFuture) и CRL корня (CrlA/B/C — отзыв узла;
@@ -36,7 +44,9 @@ EXTRA = [("AExpiredCert", "a-expired.pem"), ("AExpiredKey", "a-expired.key"), ("
          # цепочка с RSA-подписями (RSA-корень, RSA-центр, лист ECDSA); CRL центра подписан RSA
          ("RsaRoot", "rsa-ca.pem"), ("RsaIca", "rsa-ica.pem"), ("RsaACert", "rsa-a.pem"), ("RsaAKey", "rsa-a.key"),
          ("RsaBCert", "rsa-b.pem"), ("RsaBKey", "rsa-b.key"), ("CrlRsaA", "crl-rsa-a.pem"), ("CrlRsaB", "crl-rsa-b.pem"),
-         ("CrlRsaIca", "crl-rsa-ica.pem")]
+         ("CrlRsaIca", "crl-rsa-ica.pem"),
+         # девять (KB) и восемь (K8B) промежуточных центров под корнем (предел глубины): лист и центры снизу вверх в файле
+         ("KBCert", "k-b.pem"), ("KBKey", "k-b.key"), ("K8BCert", "k8-b.pem"), ("K8BKey", "k8-b.key")]
 
 
 def consts(d, suffix, files=FILES):
@@ -59,7 +69,8 @@ def main():
            "\tдля смены сертификата без перезапуска; сертификаты a и b с истёкшим и не наступившим сроком (AExpired, AFuture, BExpired, BFuture) и CRL корня",
            "\t(Crl*: отзыв узла, пустой, истёкший, чужой издатель, подделанная подпись) только для P-256. Промежуточный центр",
            "\tIca, узлы от него (IA, IB, IC; в файле лист и Ica) и CRL центра (CrlIca, CrlIcaEmpty) — для P-256 и P-384; цепочка с RSA-подписями",
-           "\t(Rsa и CrlRsa с суффиксами) — только P-256. Сгенерировано",
+           "\t(Rsa и CrlRsa с суффиксами) — только P-256. Отзыв центра корнем (CrlRootIca), цепочка корень, IcaL1, IcaL2, лист (J*; PL, JF, JS, JE —",
+           "\tнарушенный pathlen, чужая подпись звена, короткий и истёкший срок центра), девять центров подряд (KB, P-256). Сгенерировано",
            "\tActor_dev/Vectors/make-vtls-data.py (tools/vtls-certs.sh); ключи тестовые. *)",
            "", "\tCONST"]
     with tempfile.TemporaryDirectory() as t:
