@@ -71,7 +71,9 @@ MODULE WebServer;
 			bodyBeg-, bodyLen-: INTEGER;
 			bodyOut: INTEGER;
 			extra: ARRAY 1024 OF BYTE;	(* дополнительные заголовки ответа *)
-			extraLen: INTEGER
+			extraLen: INTEGER;
+			trail: ARRAY 512 OF BYTE;	(* заключительные поля потокового ответа (AddTrailer) *)
+			trailLen: INTEGER
 		END;
 
 		Conn* = POINTER TO RECORD (Poller.Waiter)
@@ -114,6 +116,7 @@ MODULE WebServer;
 			lw: LWaiter;
 			wrap: StreamWrap;
 			h2: H2Starter;
+			h2cUp, h2cPrior: BOOLEAN;	(* h2c без TLS: по Upgrade и по приглашению клиента *)
 			lfd: INTEGER;
 			conns-: INTEGER;
 			maxConns, maxLine: INTEGER;
@@ -142,6 +145,7 @@ MODULE WebServer;
 
 	VAR
 		scratch: ARRAY 16384 OF BYTE;	(* чтение сокета во временный буфер не нужно: читаем в in *)
+		h2pref: ARRAY 32 OF SHORTCHAR;	(* приглашение клиента HTTP/2, 24 байта *)
 
 	(* --- абстрактные методы ---------------------------------------------------- *)
 
@@ -157,6 +161,18 @@ MODULE WebServer;
 
 	PROCEDURE (h: H2Starter) Start* (c: Conn), NEW, ABSTRACT;
 	(** Соединение c согласовало h2: взять его под HTTP/2 (c.Upgrade(сессия)); байты клиента, уже принятые, пойдут сессии. *)
+
+	PROCEDURE (h: H2Starter) Upgrade* (c: Conn): BOOLEAN, NEW, EXTENSIBLE;
+	(** h2c по Upgrade (RFC 7540, 3.2): запрос c целиком разобран и несёт «Upgrade: h2c» и «HTTP2-Settings». TRUE — ответ 101
+		записан, запрос стал потоком 1 и соединение отдано HTTP/2; FALSE — запрос идёт обработчику как обычный HTTP/1.1. *)
+	BEGIN
+		RETURN FALSE
+	END Upgrade;
+
+	PROCEDURE (h: H2Starter) Drain* , NEW, EXTENSIBLE;
+	(** Server.Stop: сообщить каждому соединению HTTP/2 о закрытии (GOAWAY), не обрывая начатые потоки. *)
+	BEGIN
+	END Drain;
 
 	PROCEDURE (s: Session) Data* (c: Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
 	PROCEDURE (s: Session) Closed* (c: Conn), NEW, EMPTY;
@@ -187,7 +203,7 @@ MODULE WebServer;
 		ELSE
 			NEW(w); w.in := NewBuf(inInit); w.out := NewBuf(outInit)
 		END;
-		w.inBeg := 0; w.inEnd := 0; w.outLen := 0; w.outSent := 0; w.extraLen := 0;
+		w.inBeg := 0; w.inEnd := 0; w.outLen := 0; w.outSent := 0; w.extraLen := 0; w.trailLen := 0;
 		w.bodyBeg := 0; w.bodyLen := 0; w.bodyOut := 0;
 		w.req.Reset;
 		RETURN w
@@ -306,6 +322,33 @@ MODULE WebServer;
 		ok := WebHttp.Put(w.extra, w.extraLen, name) & WebHttp.Put(w.extra, w.extraLen, ": ")
 			& WebHttp.Put(w.extra, w.extraLen, value) & WebHttp.PutCrlf(w.extra, w.extraLen)
 	END AddHeader;
+
+	PROCEDURE (c: Conn) AddTrailer* (IN name, value: ARRAY OF SHORTCHAR), NEW;
+		(** Заключительное поле потокового ответа (после BeginStream, до StreamEnd): уйдёт после нулевого куска (HTTP/1.1,
+			chunked) или заключительным HEADERS (HTTP/2). У ответа с длиной и у HTTP/1.0 полей нет — вызов ничего не делает. *)
+		VAR w: Work; ok: BOOLEAN;
+	BEGIN
+		IF (c.state # sStream) OR ~c.chunked THEN RETURN END;
+		w := c.w;
+		ok := WebHttp.Put(w.trail, w.trailLen, name) & WebHttp.Put(w.trail, w.trailLen, ": ")
+			& WebHttp.Put(w.trail, w.trailLen, value) & WebHttp.PutCrlf(w.trail, w.trailLen)
+	END AddTrailer;
+
+	PROCEDURE (c: Conn) Interim* (status: INTEGER), NEW;
+		(** Промежуточный ответ 1xx (100, 102, 103; не 101) до окончательного: строка состояния и поля, добавленные AddHeader,
+			потом пустая строка. HTTP/1.0 их не получает. До Reply/BeginStream. *)
+		VAR w: Work; ok: BOOLEAN;
+	BEGIN
+		IF (c.state = sClosed) OR c.replied OR (status < 100) OR (status > 199) OR (status = 101) THEN RETURN END;
+		w := c.w;
+		IF w.req.minor = 0 THEN w.extraLen := 0; RETURN END;
+		IF ~c.Reserve(64 + w.extraLen) THEN RETURN END;
+		w := c.w;
+		ok := WebHttp.PutStatusLine(w.out^, w.outLen, status);
+		IF w.extraLen > 0 THEN ok := WebHttp.PutBytes(w.out^, w.outLen, w.extra, 0, w.extraLen); w.extraLen := 0 END;
+		ok := WebHttp.PutCrlf(w.out^, w.outLen);
+		IF ~c.inHandler THEN c.Pump END
+	END Interim;
 
 	PROCEDURE (c: Conn) PutHead (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR; clen: LONGINT;
 			chunked: BOOLEAN), NEW;
@@ -458,8 +501,14 @@ MODULE WebServer;
 	BEGIN
 		IF c.state # sStream THEN RETURN END;
 		IF c.chunked THEN
-			IF c.Reserve(8) THEN IF WebHttp.Put(c.w.out^, c.w.outLen, "0") & WebHttp.PutCrlf(c.w.out^, c.w.outLen)
-				& WebHttp.PutCrlf(c.w.out^, c.w.outLen) THEN END END
+			IF c.Reserve(8 + c.w.trailLen) THEN
+				IF WebHttp.Put(c.w.out^, c.w.outLen, "0") & WebHttp.PutCrlf(c.w.out^, c.w.outLen) THEN END;
+				IF c.w.trailLen > 0 THEN
+					IF WebHttp.PutBytes(c.w.out^, c.w.outLen, c.w.trail, 0, c.w.trailLen) THEN END;
+					c.w.trailLen := 0
+				END;
+				IF WebHttp.PutCrlf(c.w.out^, c.w.outLen) THEN END
+			END
 		END;
 		IF c.state = sClosed THEN RETURN END;
 		c.session := NIL;
@@ -648,6 +697,34 @@ MODULE WebServer;
 		RETURN FALSE
 	END ReadMore;
 
+	PROCEDURE H2Preface (IN b: ARRAY OF BYTE; beg, end: INTEGER): INTEGER;
+		(* начало соединения — приглашение клиента HTTP/2 («PRI * HTTP/2.0» CRLF CRLF «SM» CRLF CRLF)? 0 — нет, 1 — совпало
+		   всё, что пришло, но байтов меньше 24, 2 — приглашение целиком *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (i < 24) & (beg + i < end) DO
+			IF b[beg + i] MOD 256 # ORD(h2pref[i]) THEN RETURN 0 END;
+			INC(i)
+		END;
+		IF i = 24 THEN RETURN 2 ELSE RETURN 1 END
+	END H2Preface;
+
+	PROCEDURE (c: Conn) WantsH2c (): BOOLEAN, NEW;
+		(* запрос просит h2c (RFC 7540, 3.2): HTTP/1.1, «Upgrade: h2c», «Connection» с upgrade и http2-settings, один HTTP2-Settings *)
+		VAR w: Work; b, n, i, k: INTEGER;
+	BEGIN
+		w := c.w;
+		IF (w.req.minor # 1) OR ~w.req.Header(w.in^, "upgrade", b, n) OR ~WebHttp.NameIs(w.in^, b, n, "h2c") THEN RETURN FALSE END;
+		IF ~w.req.Header(w.in^, "connection", b, n) OR ~WebHttp.HasToken(w.in^, b, n, "upgrade")
+				OR ~WebHttp.HasToken(w.in^, b, n, "http2-settings") THEN RETURN FALSE END;
+		k := 0;
+		FOR i := 0 TO w.req.nh - 1 DO
+			IF WebHttp.NameIs(w.in^, w.req.hnBeg[i], w.req.hnLen[i], "http2-settings") THEN INC(k) END
+		END;
+		RETURN k = 1
+	END WantsH2c;
+
 	PROCEDURE (c: Conn) ProcessOne (): BOOLEAN, NEW;
 		(* разобрать и обслужить один запрос из входного буфера; TRUE — продвинулись *)
 		VAR w: Work; srv: Server; res, used, hres: INTEGER; h: Handler; matched: BOOLEAN;
@@ -659,11 +736,22 @@ MODULE WebServer;
 			IF w.inEnd = w.inBeg THEN RETURN FALSE END;
 			IF ~c.alpnDone THEN
 				(* первый ввод на соединении: ALPN мог согласовать h2 — дальше идут кадры, а не запросы *)
-				c.alpnDone := TRUE;
 				IF (srv.h2 # NIL) & (srv.wrap # NIL) & srv.wrap.IsH2(c.s) THEN
+					c.alpnDone := TRUE;
 					c.inHandler := TRUE; srv.h2.Start(c); c.inHandler := FALSE;
 					RETURN TRUE
-				END
+				END;
+				IF srv.h2cPrior & (srv.h2 # NIL) THEN
+					(* h2c с приглашением клиента: соединение начинается с «PRI * HTTP/2.0» *)
+					res := H2Preface(w.in^, w.inBeg, w.inEnd);
+					IF res = 1 THEN RETURN FALSE END;		(* начало совпало, байтов ещё мало *)
+					IF res = 2 THEN
+						c.alpnDone := TRUE;
+						c.inHandler := TRUE; srv.h2.Start(c); c.inHandler := FALSE;
+						RETURN TRUE
+					END
+				END;
+				c.alpnDone := TRUE
 			END;
 			IF c.state = sIdle THEN w.req.Reset; c.state := sHead; srv.Touch(c, lstBusy) END;
 			w.req.Parse(w.in^, w.inBeg, w.inEnd, srv.maxLine, srv.maxHeader, res);
@@ -690,6 +778,10 @@ MODULE WebServer;
 			w.bodyLen := w.bodyOut - w.bodyBeg;
 			(* запрос целый: обработчик *)
 			c.state := sServing; c.replied := FALSE; c.inHandler := TRUE;
+			IF srv.h2cUp & (srv.h2 # NIL) & ~c.virt & c.WantsH2c() & srv.h2.Upgrade(c) THEN
+				c.inHandler := FALSE;
+				RETURN TRUE
+			END;
 			srv.Route(c, h, matched);
 			IF h = NIL THEN
 				IF matched THEN c.ReplyStr(405, "text/plain", "Method Not Allowed")
@@ -919,6 +1011,13 @@ MODULE WebServer;
 		srv.h2 := h
 	END SetH2;
 
+	PROCEDURE (srv: Server) SetH2c* (upgrade, prior: BOOLEAN), NEW;
+		(** h2c без TLS (после SetH2): upgrade — по заголовкам «Upgrade: h2c» и «HTTP2-Settings» запроса HTTP/1.1; prior —
+			по приглашению клиента «PRI * HTTP/2.0» в начале соединения. По умолчанию выключены. До Listen. *)
+	BEGIN
+		srv.h2cUp := upgrade; srv.h2cPrior := prior
+	END SetH2c;
+
 	PROCEDURE (srv: Server) SetWrap* (w: StreamWrap), NEW;
 		(** Принятые соединения оборачиваются w.Wrap (HTTPS: WebTls). До Listen. *)
 	BEGIN
@@ -974,8 +1073,12 @@ MODULE WebServer;
 			Poller.Remove(srv.lw);
 			srv.l.Close
 		END;
+		IF srv.h2 # NIL THEN srv.h2.Drain END;	(* GOAWAY: соединения HTTP/2 доделывают начатые потоки *)
 		c := srv.idleHead;
-		WHILE c # NIL DO c.Close; c := srv.idleHead END
+		WHILE c # NIL DO
+			IF c.closeAfter THEN srv.Touch(c, lstBusy) ELSE c.Close END;	(* закроется само, когда сбросит GOAWAY *)
+			c := srv.idleHead
+		END
 	END Stop;
 
 	PROCEDURE (srv: Server) Stopped* (): BOOLEAN, NEW;
@@ -1007,4 +1110,6 @@ MODULE WebServer;
 	BEGIN RETURN c.w.req.Header(c.w.in^, name, beg, len)
 	END HeaderValue;
 
+BEGIN
+	h2pref := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX
 END WebServer.

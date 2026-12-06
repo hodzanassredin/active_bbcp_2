@@ -5,10 +5,10 @@ MODULE Web_devH2Serve;
 
 	VAR srv: WebServer.Server;
 
-	PROCEDURE Serve*;
+	PROCEDURE Start (plain: BOOLEAN);
 		VAR name: ARRAY 16 OF SHORTCHAR; p: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER;
 	BEGIN
-		srv := Web_devH2Tls.NewServer();
+		IF plain THEN srv := Web_devH2Tls.NewPlain() ELSE srv := Web_devH2Tls.NewServer() END;
 		name := "WEB_PORT";
 		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
 		addr := "18443";
@@ -17,6 +17,17 @@ MODULE Web_devH2Serve;
 		END;
 		IF srv.Listen(addr) THEN Console.WriteStr("Web_devH2Serve: ready"); Console.WriteLn
 		ELSE Console.WriteStr("Web_devH2Serve: нет listener"); Console.WriteLn END
+	END Start;
+
+	PROCEDURE Serve*;
+	BEGIN
+		Start(FALSE)
 	END Serve;
+
+	PROCEDURE ServeClear*;
+		(** Сервер h2c без TLS (WEB_PORT). *)
+	BEGIN
+		Start(TRUE)
+	END ServeClear;
 
 END Web_devH2Serve.
