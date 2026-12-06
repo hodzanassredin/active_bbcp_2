@@ -14,12 +14,17 @@ MODULE Actor_devSwap;
 	  пересвязаны, цепочка зовёт новый код; описатель типа, которого в новом модуле нет (Rx3.Twice), — отказ swapDesc (ADR 0113).
 	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
 	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112), 6 — нет пересвязки ссылок, 7 — сторож
-	ссылок молчит (ADR 0113). *)
+	ссылок молчит (ADR 0113), 8 — замена тем же именем не передаёт имя, 9 — отказ замены тем же именем не выгружает
+	новую версию (ADR 0115).
+	Замена модулем с тем же именем (ADR 0115): Actor_devSwapSame v1 (SwapSame.cp) и v2 (SwapSameB.cp, код в
+	Actor_dev/Code/SwapSameB) — v2 грузится StdLoader.ThisModAs под временным именем, пока v1 жив; успех — v2 под
+	прежним именем, v1 выгружен, импортёр, загруженный после, видит v2; отказ (v1 импортирован) — всё как было. *)
 
-	IMPORT Kernel, Services, ActorV, M := Actor_devSwapMsg, Os, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Services, ActorV, M := Actor_devSwapMsg, Os, StdLoader, UnitAssert;
 
 	CONST v1 = "Actor_devSwapV1"; v2 = "Actor_devSwapV2"; cells = 3;
 		rx1 = "Actor_devSwapRx1"; rx2 = "Actor_devSwapRx2"; rx3 = "Actor_devSwapRx3";
+		same = "Actor_devSwapSame"; sameFile = "Actor_devSwapSameB"; sameTmp = "Actor_devSwapSame~2"; sameUse = "Actor_devSwapSameUse";
 
 	VAR refs: ARRAY cells OF ActorV.Ref;
 
@@ -285,5 +290,79 @@ MODULE Actor_devSwap;
 		Inc(refs[0], 1); Drain; Get(refs[0]);
 		UnitAssert.True((M.version = 3) & (M.count = 12) & (M.added = 2), "вид работает прежним кодом")
 	END TestRxMissingTypeRefused;
+
+	PROCEDURE UseVersion (): INTEGER;
+	(* Импортёр Actor_devSwapSame грузится сейчас и отвечает версией, которую увидел при загрузке. *)
+		VAR m: Kernel.Module; v: INTEGER;
+	BEGIN
+		m := Kernel.ThisMod(sameUse);
+		IF m = NIL THEN RETURN -1 END;
+		S.GET(Kernel.ThisObject(m, "version").offs + m.varBase, v);
+		RETURN v
+	END UseVersion;
+
+	PROCEDURE DropUse;
+	(* TestProc одного модуля идут в одном процессе: импортёр выгружается, чтобы не держать версию для следующего. *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := Kernel.ThisLoadedMod(sameUse);
+		IF m # NIL THEN Kernel.UnloadMod(m) END
+	END DropUse;
+
+	PROCEDURE TestProcSameNameSwap*;
+	(** Actor_devSwapSame v1 -> v2 (тот же модуль, другой файл кода): v2 загружена под временным именем, пока v1 жив;
+		после Swap под именем модуля — v2 (её запись в modList), временного имени нет, v1 выгружен; состояние и письма
+		сохранены, новое поле — ноль; импортёр, загруженный после, видит v2. *)
+		VAR k: ActorV.Kind; i, res: INTEGER; old, new: Kernel.Module;
+	BEGIN
+		NewRxKind(same, k); SpawnAll(k);
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], i + 1) END;
+		Drain;
+		Inc(refs[0], 10);	(* в ящике, не разобрано *)
+		old := Kernel.ThisLoadedMod(same);
+		new := StdLoader.ThisModAs(same, sameFile, sameTmp);
+		UnitAssert.True((new # NIL) & (StdLoader.res = Kernel.done), "v2 загружена под временным именем");
+		IF new = NIL THEN RETURN END;
+		UnitAssert.True((new # old) & (Kernel.ThisLoadedMod(same) = old), "под именем модуля пока v1");
+		UnitAssert.True(StdLoader.ThisModAs(same, sameFile, sameTmp) = NIL, "временное имя занято");
+		UnitAssert.True(ActorV.Swap(k, sameTmp, 1000, res), "замена сделана");
+		UnitAssert.True(res = ActorV.ok, "v1 выгружена");
+		UnitAssert.True(Kernel.ThisLoadedMod(same) = new, "под именем модуля — v2");
+		UnitAssert.True(~Loaded(sameTmp), "временного имени нет");
+		UnitAssert.True(ActorV.Mailbox(refs[0]) = 1, "письмо в ящике пережило замену");
+		Kernel.Collect;
+		Drain;
+		FOR i := 0 TO cells - 1 DO
+			Get(refs[i]);
+			UnitAssert.True(M.version = 2, "отвечает v2");
+			IF i = 0 THEN UnitAssert.True((M.count = 11) & (M.added = 1), "счёт сохранён, письмо из ящика — v2")
+			ELSE UnitAssert.True((M.count = i + 1) & (M.added = 0), "счёт сохранён, новое поле — ноль")
+			END
+		END;
+		UnitAssert.True(UseVersion() = 2, "импортёр, загруженный после, видит v2");
+		DropUse
+	END TestProcSameNameSwap;
+
+	PROCEDURE TestProcSameNameRollback*;
+	(** Отказ замены тем же именем (v1 импортирован — swapInUse): v2 под временным именем выгружена, под именем модуля —
+		v1, вид работает кодом v1. *)
+		VAR k: ActorV.Kind; res: INTEGER; old, new: Kernel.Module; done: BOOLEAN;
+	BEGIN
+		NewRxKind(same, k); SpawnAll(k);
+		Inc(refs[1], 5); Drain;
+		old := Kernel.ThisLoadedMod(same);
+		UnitAssert.True(UseVersion() = 1, "импортёр держит v1");
+		new := StdLoader.ThisModAs(same, sameFile, sameTmp);
+		UnitAssert.True(new # NIL, "v2 загружена под временным именем");
+		done := ActorV.Swap(k, sameTmp, 1000, res);
+		UnitAssert.True(~done & (res = ActorV.swapInUse), "отказ: v1 импортирован");
+		IF done THEN RETURN END;
+		UnitAssert.True(~Loaded(sameTmp), "v2 выгружена");
+		UnitAssert.True(Kernel.ThisLoadedMod(same) = old, "под именем модуля — v1");
+		UnitAssert.True(old.refcnt = 1, "v1 жив и импортирован");
+		Inc(refs[1], 1); Drain; Get(refs[1]);
+		UnitAssert.True((M.version = 1) & (M.count = 6), "вид работает кодом v1");
+		DropUse
+	END TestProcSameNameRollback;
 
 END Actor_devSwap.

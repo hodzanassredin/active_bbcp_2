@@ -131,6 +131,8 @@ MODULE ActorV;
 		mut2NoHungWatch* = 5;	(** 37: сторож времени Receive молчит — зависший обработчик не замечен, нить не заменена *)
 		mut2SwapNoRelink* = 6;	(** 38: Swap не пересвязывает описатели и адреса в состоянии (сторож их отвергает) *)
 		mut2SwapNoRefGuard* = 7;	(** 39: Swap не проверяет, что в состоянии не осталось ссылок на прежний модуль *)
+		mut2SwapSameNoRename* = 8;	(** 40: замена тем же именем не передаёт имя: новый модуль остаётся под временным (ADR 0115) *)
+		mut2SwapSameNoRollback* = 9;	(** 41: отказ замены тем же именем не выгружает новый модуль под временным именем *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -4184,7 +4186,59 @@ MODULE ActorV;
 		RETURN S.VAL(Kernel.Type, S.TYP(State))
 	END ThisStateBase;
 
+	PROCEDURE SameNameTemp (IN on, newMod: ARRAY OF CHAR): BOOLEAN;
+	(* newMod — временное имя второй версии модуля on (StdLoader.ThisModAs): on + "~" + что угодно. *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (on[i] # 0X) & (newMod[i] = on[i]) DO INC(i) END;
+		RETURN (on[i] = 0X) & (newMod[i] = "~")
+	END SameNameTemp;
+
+	PROCEDURE PutModName (m: Kernel.Module; IN n: Kernel.Utf8Name);
+	(* Имя записи модуля в modList с конца к началу: Kernel.ThisLoadedMod без замка видит прежнее имя до последней
+	   записи байта (первый различающийся байт пишется последним), а не смесь. *)
+		VAR i: INTEGER; a: S.ADDRESS;
+	BEGIN
+		a := S.ADR(m.name); i := 0; WHILE n[i] # 0X DO INC(i) END;
+		WHILE i >= 0 DO S.PUT(a + i, n[i]); DEC(i) END
+	END PutModName;
+
+	PROCEDURE TakeName (newM, oldM: Kernel.Module);
+	(* Замена тем же именем (ADR 0115): новый модуль берёт имя прежнего, прежний — временное имя нового. Новый в modList
+	   раньше прежнего (зарегистрирован позже), поэтому ThisLoadedMod(имя) сразу находит его. *)
+		VAR on, tn: Kernel.Utf8Name;
+	BEGIN
+		on := oldM.name; tn := newM.name;
+		PutModName(newM, on); PutModName(oldM, tn)
+	END TakeName;
+
+	PROCEDURE DropTemp (IN newMod: ARRAY OF CHAR);
+	(* Откат замены тем же именем: новая версия под временным именем выгружается, если её никто не держит. *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := Kernel.ThisLoadedMod(newMod);
+		IF (m # NIL) & (m.refcnt = 0) THEN Kernel.UnloadMod(m) END
+	END DropTemp;
+
+	PROCEDURE ^ SwapIn (k: Kind; IN newMod: ARRAY OF CHAR; same: BOOLEAN; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+
 	PROCEDURE Swap* (k: Kind; IN newMod: ARRAY OF CHAR; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+	(** Горячая замена кода вида k (ADR 0110): тип состояния с тем же именем из модуля newMod. Подробно — SwapIn.
+		Замена модулем с тем же именем (ADR 0115): новая версия модуля M загружена StdLoader.ThisModAs под временным
+		именем newMod = M + "~" + суффикс, пока прежний M жив. Успех — новый модуль получает имя M (импортёры,
+		загружаемые после, видят его), прежний — временное имя и выгружается (надгробие); отказ — новый модуль под
+		временным именем выгружается (если его никто не импортирует), прежний M работает как был. *)
+		VAR on: Kernel.Name; same, done: BOOLEAN;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		Kernel.GetModName(k.typ.mod, on);
+		same := SameNameTemp(on, newMod);
+		done := SwapIn(k, newMod, same, timeoutMs, res);
+		IF ~done & same & ~(mut2SwapSameNoRollback IN mutations2) THEN DropTemp(newMod) END;
+		RETURN done
+	END Swap;
+
+	PROCEDURE SwapIn (k: Kind; IN newMod: ARRAY OF CHAR; same: BOOLEAN; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
 	(** Горячая замена кода вида k (ADR 0110): тип состояния с тем же именем из модуля newMod, состояния живых ячеек
 		перенесены по именам полей (новое — ноль, удалённое отброшено, сменившее тип — State.Migrate), письма в ящиках,
 		таймеры, наблюдатели, имена и адреса (Ref) не меняются; прежний модуль выгружается. Тихая точка: в режиме нитей
@@ -4243,10 +4297,11 @@ MODULE ActorV;
 		FOR i := 0 TO nch - 1 DO k.sts[i] := nsts[i] END;
 		FOR i := 0 TO nch - 1 DO Unmap(osts[i], Pages(chunkCells, oldStride)) END;
 		UnlockAt(S.ADR(k.fl)); ReleaseClaims(k, gens, n);
+		IF same & ~(mut2SwapSameNoRename IN mutations2) THEN TakeName(newT.mod, oldM) END;
 		Kernel.UnloadMod(oldM);
 		IF oldM.refcnt >= 0 THEN res := swapOldKept ELSE res := ok END;
 		RETURN TRUE
-	END Swap;
+	END SwapIn;
 
 	PROCEDURE NameHash (IN s: ARRAY OF CHAR): INTEGER;
 		VAR h, i: INTEGER;

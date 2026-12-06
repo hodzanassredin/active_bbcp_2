@@ -86,8 +86,8 @@ Actor_devVJournal|proc|300|ActorV ActorVGrain ActorJournal ActorVJournal||active
 Actor_devVPersist|proc|300|ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal||active
 # Шаговый исполнитель ActorVSim (ADR 0105): шаг — одно письмо, след прогона по зерну, генератор.
 Actor_devVSim|proc|300|ActorV ActorVSim||active
-# Горячая замена кода вида ActorV.Swap и сторож выгрузки Kernel (ADR 0110): поля по имени, письма в ящиках, срок при висящем Receive; порчи SWAP_MUT=2..4.
-Actor_devSwap|proc|300|ActorV ActorRx Os LinOs ActorVOs__Lin Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3||active
+# Горячая замена кода вида ActorV.Swap и сторож выгрузки Kernel (ADR 0110): поля по имени, письма в ящиках, срок при висящем Receive; порчи SWAP_MUT=2..9; замена модулем с тем же именем (ADR 0115): вторая версия — токен B=A (tools/env.sh, compile_alt).
+Actor_devSwap|proc|300|ActorV ActorRx Os LinOs ActorVOs__Lin Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3 Actor_devSwapSame Actor_devSwapSameUse Actor_devSwapSameB=Actor_devSwapSame||active
 # Сеть виртуальных акторов: маршрут, кадр, рукопожатие, переезд (ADR 0049).
 Actor_devVNet|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet||active
 # Напоминания виртуальных акторов (шаг 6, ADR 0050): корзины времени, подъём, «хотя бы раз», переезд; таймер After выгруженному; порчи VREMIND_MUT, VGRAIN_MUT=21, VNET_MUT=10.

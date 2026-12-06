@@ -22,6 +22,7 @@ MODULE StdLoader;
 		cyclicImport = Kernel.cyclicImport;
 		noMem = Kernel.noMem;
 		descNotFound = -1;
+		asTaken* = -2;	(** ThisModAs: имя as пустое, равно name, занято загруженным модулем или длиннее Kernel.Utf8Name *)
 
 		OFdir = "Code";
 		SYSdir = "System";
@@ -38,6 +39,8 @@ MODULE StdLoader;
 		ModSpec = POINTER TO RECORD
 			next, link, imp: ModSpec;
 			name: Name;
+			fname: Name;	(* имя-путь файла кода ("" — по name); ThisModAs *)
+			as: Kernel.Utf8Name;	(* имя записи модуля при регистрации ("" — name); ThisModAs *)
 			file: Files.File;
 			mod: Kernel.Module;
 			hs, ds, ms, cs, vs: INTEGER; (* headSize, descSize, metaSize, codeSize, dataSize *)
@@ -107,6 +110,43 @@ MODULE StdLoader;
 		RETURN f
 	END ThisObjFile;
 	
+	PROCEDURE FileOf (mod: ModSpec): Files.File;
+	BEGIN
+		IF mod.fname # "" THEN RETURN ThisObjFile(mod.fname) ELSE RETURN ThisObjFile(mod.name) END
+	END FileOf;
+
+	PROCEDURE ToUtf8 (IN in: ARRAY OF CHAR; OUT out: Kernel.Utf8Name): BOOLEAN;
+	(* UTF-8 имени; FALSE — не помещается. *)
+		VAR i, j, c: INTEGER;
+	BEGIN
+		i := 0; j := 0;
+		WHILE (i < LEN(in)) & (in[i] # 0X) DO
+			c := ORD(in[i]);
+			IF c < 80H THEN
+				IF j + 1 >= LEN(out) THEN RETURN FALSE END;
+				out[j] := SHORT(CHR(c)); INC(j)
+			ELSIF c < 800H THEN
+				IF j + 2 >= LEN(out) THEN RETURN FALSE END;
+				out[j] := SHORT(CHR(0C0H + c DIV 64)); out[j + 1] := SHORT(CHR(80H + c MOD 64)); INC(j, 2)
+			ELSE
+				IF j + 3 >= LEN(out) THEN RETURN FALSE END;
+				out[j] := SHORT(CHR(0E0H + c DIV 4096)); out[j + 1] := SHORT(CHR(80H + c DIV 64 MOD 64));
+				out[j + 2] := SHORT(CHR(80H + c MOD 64)); INC(j, 3)
+			END;
+			INC(i)
+		END;
+		out[j] := 0X;
+		RETURN TRUE
+	END ToUtf8;
+
+	PROCEDURE SetName (m: Kernel.Module; IN n: Kernel.Utf8Name);
+	(* Имя записи модуля до регистрации (модуль ещё не в modList). *)
+		VAR i: INTEGER; a: S.ADDRESS;
+	BEGIN
+		a := S.ADR(m.name); i := 0;
+		REPEAT S.PUT(a + i, n[i]); INC(i) UNTIL n[i - 1] = 0X
+	END SetName;
+
 	PROCEDURE RWord (VAR x: INTEGER);
 		VAR b: BYTE; y: INTEGER;
 	BEGIN
@@ -212,11 +252,11 @@ MODULE StdLoader;
 	PROCEDURE ReadHeader (mod: ModSpec);
 		VAR n, p: INTEGER; name: Name; imp, last: ModSpec;
 	BEGIN
-		mod.file := ThisObjFile(mod.name);
+		mod.file := FileOf(mod);
 		IF (mod.file = NIL) & (mod.link # NIL) THEN
 			(* try closing importing obj file *)
 			mod.link.file.Close; mod.link.file := NIL;
-			mod.file := ThisObjFile(mod.name)
+			mod.file := FileOf(mod)
 		END;
 		IF mod.file # NIL THEN
 			inp := mod.file.NewReader(inp);
@@ -248,7 +288,7 @@ MODULE StdLoader;
 		VAR imptab, x, fp, ofp, opt, a: INTEGER;
 			name: Name; dp, mp, cp: BlockPtr; imp: ModSpec; obj: Kernel.Object;
 	BEGIN
-		IF mod.file = NIL THEN mod.file := ThisObjFile(mod.name) END;
+		IF mod.file = NIL THEN mod.file := FileOf(mod) END;
 		inp := mod.file.NewReader(inp);
 		IF inp # NIL THEN
 			inp.SetPos(mod.hs);
@@ -359,10 +399,13 @@ MODULE StdLoader;
 			i := i.next
 		END;
 		IF res = done THEN
-			mod.mod := Kernel.ThisLoadedMod(mod.name); (* guaranties uniqueness *)
+			IF mod.fname = "" THEN mod.mod := Kernel.ThisLoadedMod(mod.name) (* guaranties uniqueness *)
+			ELSE mod.mod := NIL	(* ThisModAs: вторая версия имени, прежняя загружена *)
+			END;
 			IF mod.mod = NIL THEN
 				ReadModule(mod);
 				IF res = done THEN
+					IF mod.as # "" THEN SetName(mod.mod, mod.as) END;	(* до RegisterMod: ThisLoadedMod(name) нового не видит *)
 					Kernel.RegisterMod(mod.mod);
 					res := done
 				END
@@ -393,6 +436,28 @@ MODULE StdLoader;
 		h.object := object$;
 		RETURN m
 	END ThisMod;
+
+	PROCEDURE ThisModAs* (IN name, file, as: ARRAY OF CHAR): Kernel.Module;
+	(** Вторая версия модуля name, пока прежняя загружена (горячая замена тем же именем, ActorV.Swap, ADR 0115). Код —
+		из файла, найденного по имени-пути file так же, как файл модуля по имени (<Sub>/Code/<Rest>, иначе System/Code);
+		в файле должен быть модуль name. Модуль регистрируется под именем as (его видит Kernel.ThisLoadedMod(as), а
+		ThisLoadedMod(name) — по-прежнему прежнюю версию) и инициализируется; импорты — как у ThisMod. Переименование
+		в name — дело того, кто заменяет (ActorV.Swap). Пост: # NIL — res = done; NIL — res: asTaken, fileNotFound (нет
+		файла или в нём другой модуль), прочие — как у Kernel.ThisMod (importing, imported, object). *)
+		VAR m: Kernel.Module; ms: ModSpec; n: Kernel.Utf8Name;
+	BEGIN
+		importing := ""; imported := ""; object := ""; res := done;
+		IF (as = "") OR (as = name) OR (file = "") OR ~ToUtf8(as, n) OR (Kernel.ThisLoadedMod(as) # NIL) THEN
+			res := asTaken; imported := as$; RETURN NIL
+		END;
+		NEW(ms); ms.link := NIL; ms.name := name$; ms.fname := file$; ms.as := n;
+		LoadMod(ms);
+		m := ms.mod; inp := NIL;
+		IF (res = done) & (m # NIL) THEN m := Kernel.ThisLoadedMod(as)	(* тело модуля *)
+		ELSE m := NIL
+		END;
+		RETURN m
+	END ThisModAs;
 
 	PROCEDURE Init;
 		VAR h: Hook;

@@ -78,7 +78,7 @@ while IFS='|' read -r mod marks expect deps kern; do
 $mod|$marks|$expect"
 done < "$WINLIST"
 CMDS=""
-for m in $COMPILE; do CMDS="${CMDS}DevCompiler64.CompileThis $m\n"; done
+for m in $(alt_plain $COMPILE); do CMDS="${CMDS}DevCompiler64.CompileThis $m\n"; done
 printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\n${CMDS}DevLibrarian.DisableDevLib\n" \
 	| timeout 600 "$DEV0" >"$OUT/unit-build.log" 2>&1 || {
 		echo "test-win64: компиляция тестов не удалась:" >&2
@@ -86,6 +86,8 @@ printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FI
 grep -qE 'error:|not found|~TRAP|[0-9]+ error[s]? detected|one error' "$OUT/unit-build.log" && {
 	echo "test-win64: ошибки тестов:" >&2
 	grep -nE 'error:|not found|~TRAP|[0-9]+ error|one error' "$OUT/unit-build.log" | head -20 >&2; exit 1; }
+# Вторые версии модулей (токены B=A, ADR 0115) — после основной компиляции.
+compile_alt DevCompiler64 "$OUT" "$MOD64_FILTER" $COMPILE || { echo "test-win64: вторые версии модулей не собрались" >&2; exit 1; }
 
 # 3. Консольный PE и подсистема console.
 printf "DevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevLinker1.LinkPeExe64 '$OUT/blackbox-console.exe' := Kernel+ WinKernel Files WinFiles StdLoader WinIntInit\$\nDevLibrarian.DisableDevLib\n" \
