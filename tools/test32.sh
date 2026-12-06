@@ -162,7 +162,7 @@ compile_dev32() {
 			AsyncProto AsyncSelect AsyncChan Async_devStm \
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \
 			Kv_devModel Kv_devBasic Kv_devTree Kv_devCrash Kv_devTasks \
-			$SHARED_DEV; do
+			$(alt_plain $SHARED_DEV); do
 			std_ok "$m" || continue
 			echo "DevCompiler.CompileThis $m"
 		done
@@ -190,6 +190,9 @@ compile_dev32() {
 		rm -f "$log" "$log.cmd"; return 1
 	fi
 	rm -f "$log" "$log.cmd"
+	# Вторые версии модулей (токены B=A, ADR 0115) — после основной компиляции.
+	_alt=""; for m in $SHARED_DEV; do case "$m" in *=*) std_ok "$m" && _alt="$_alt $m";; esac; done
+	compile_alt DevCompiler "$INSTALL" "$MOD_FILTER" $_alt
 }
 compile_dev32 || exit 1
 
