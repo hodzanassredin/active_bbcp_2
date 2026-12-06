@@ -11,7 +11,7 @@ MODULE Actor_devSwapMsg;
 
 	VAR
 		version*, count*, gone*, added*: INTEGER;	(** отчёт последнего Get *)
-		width*: LONGINT;
+		width*, nx*, ny*: LONGINT;	(** nx, ny — вложенная запись nest (ADR 0113) *)
 		hold*, inHang*: INTEGER;
 
 	PROCEDURE Held* (): BOOLEAN;

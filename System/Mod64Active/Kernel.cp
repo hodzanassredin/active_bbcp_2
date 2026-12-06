@@ -2069,6 +2069,16 @@ MODULE Kernel;
 		RETURN (m # NIL) & (m.refcnt >= 0)
 	END TypeLive;
 
+	PROCEDURE DescRange* (m: Module; OUT adr: S.ADDRESS; OUT size: INTEGER);
+	(** Блок описателей (запись Module и описатели типов) загруженного динамического модуля m: адрес и размер; size = 0 —
+		блока нет в таблице (модуль статический или таблица полна). m не разыменуется. Горячая замена ищет по диапазону
+		ссылки на описатели прежнего модуля (ADR 0113). *)
+		VAR i: INTEGER;
+	BEGIN
+		adr := 0; size := 0; i := FindDesc(m);
+		IF i >= 0 THEN adr := descs[i].adr; size := descs[i].size END
+	END DescRange;
+
 	PROCEDURE ThisLoadedMod* (IN name: ARRAY OF CHAR): Module;
 	(** loaded modules only *)
 		VAR res: INTEGER; n: Utf8Name; m: Module;

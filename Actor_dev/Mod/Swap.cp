@@ -8,13 +8,18 @@ MODULE Actor_devSwap;
 	- обратная замена — удалённое поле отброшено (ноль после возврата);
 	- Swap при зависшем Receive (режим нитей) отказывает по сроку, ничего не меняя; после отпускания — заменяет;
 	- Kernel.UnloadMod отказывает, пока живы ячейки вида; без ячеек — выгружает;
-	- отказы: прежнее имя модуля, нет модуля.
+	- отказы: прежнее имя модуля, нет модуля;
+	- вложенная запись другой раскладки переносится по полям, сменившее тип вложенное поле — Migrate("nest.x") (ADR 0113);
+	- цепочка ActorRx в состоянии (Actor_devSwapRx1 -> Rx2): адреса записей состояния и описатели типов модуля поведения
+	  пересвязаны, цепочка зовёт новый код; описатель типа, которого в новом модуле нет (Rx3.Twice), — отказ swapDesc (ADR 0113).
 	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
-	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112). *)
+	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112), 6 — нет пересвязки ссылок, 7 — сторож
+	ссылок молчит (ADR 0113). *)
 
 	IMPORT Kernel, Services, ActorV, M := Actor_devSwapMsg, Os, UnitAssert;
 
 	CONST v1 = "Actor_devSwapV1"; v2 = "Actor_devSwapV2"; cells = 3;
+		rx1 = "Actor_devSwapRx1"; rx2 = "Actor_devSwapRx2"; rx3 = "Actor_devSwapRx3";
 
 	VAR refs: ARRAY cells OF ActorV.Ref;
 
@@ -215,5 +220,70 @@ MODULE Actor_devSwap;
 		UnitAssert.True(ActorV.Failures(refs[1]) = f0 + 1, "отказ по надзору");
 		UnitAssert.True(~ActorV.Hung(refs[1]), "метка снята")
 	END TestProcHungReceive;
+
+	PROCEDURE TestNestedRecordByFields*;
+	(** V1 -> V2: вложенная запись nest сменила раскладку (z новое первым, x стало LONGINT) — y перенесён по имени,
+		x — через Migrate("nest.x") (ADR 0113). *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewKind(k); SpawnAll(k);
+		Inc(refs[0], 5); Inc(refs[0], 6); Drain;
+		Get(refs[0]); UnitAssert.True((M.version = 1) & (M.nx = 7) & (M.ny = 11), "V1 считает nest");
+		UnitAssert.True(ActorV.Swap(k, v2, 1000, res) & (res = ActorV.ok), "замена сделана");
+		Get(refs[0]);
+		UnitAssert.True(M.version = 2, "отвечает V2");
+		UnitAssert.True(M.ny = 11, "вложенное поле перенесено по имени");
+		UnitAssert.True(M.nx = 107, "вложенное поле другого типа — Migrate(nest.x)");
+		Inc(refs[0], 1); Drain; Get(refs[0]);
+		UnitAssert.True(M.ny = 12, "новый код пишет во вложенное поле")
+	END TestNestedRecordByFields;
+
+	PROCEDURE NewRxKind (IN mod: ARRAY OF CHAR; OUT k: ActorV.Kind);
+		VAR res: INTEGER;
+	BEGIN
+		ActorV.RegisterKindByName(mod, "State", k, res);
+		ASSERT(res = ActorV.ok, 104)
+	END NewRxKind;
+
+	PROCEDURE TestRxChainRelinked*;
+	(** Состояние с цепочкой ActorRx: цепочка держит адреса записей состояния (преобразователь, буфер, наблюдатель) и их
+		описатели из модуля поведения. Rx1 -> Rx2 (смещения сдвинуты, Double утраивает): адреса перенесены в новое место
+		по полям, описатели — в типы Rx2; после сборки мусора (надгробие Rx1 освобождено) цепочка зовёт код Rx2. *)
+		VAR k: ActorV.Kind; i, res: INTEGER;
+	BEGIN
+		NewRxKind(rx1, k); SpawnAll(k); Drain;
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], i + 1) END;
+		Drain;
+		Get(refs[1]); UnitAssert.True((M.version = 1) & (M.count = 4) & (M.added = 1) & (M.gone = 0), "Rx1 удваивает");
+		UnitAssert.True(ActorV.Swap(k, rx2, 1000, res), "замена сделана");
+		UnitAssert.True(res = ActorV.ok, "Rx1 выгружен");
+		UnitAssert.True(~Loaded(rx1), "Rx1 нет в мире");
+		Kernel.Collect;
+		FOR i := 0 TO cells - 1 DO Inc(refs[i], 1) END;
+		Drain;
+		FOR i := 0 TO cells - 1 DO
+			Get(refs[i]);
+			UnitAssert.True(M.version = 2, "отвечает Rx2");
+			UnitAssert.True(M.added = 2, "счёт писем сохранён");
+			UnitAssert.True(M.count = 2 * (i + 1) + 3, "цепочка зовёт новый преобразователь, сумма наблюдателя сохранена")
+		END
+	END TestRxChainRelinked;
+
+	PROCEDURE TestRxMissingTypeRefused*;
+	(** Rx3 -> Rx2: описатель Rx3.Twice по имени в Rx2 не найти — отказ swapDesc с видом refOldType, ничего не
+		изменилось, Rx3 работает. *)
+		VAR k: ActorV.Kind; res: INTEGER; done: BOOLEAN;
+	BEGIN
+		NewRxKind(rx3, k); SpawnAll(k); Drain;
+		Inc(refs[0], 5); Drain;
+		done := ActorV.Swap(k, rx2, 1000, res);
+		UnitAssert.True(~done & (res = ActorV.swapDesc), "отказ: ссылка на описатель без пары");
+		IF done THEN RETURN END;
+		UnitAssert.True(ActorV.swapRefKind = ActorV.refOldType, "вид ссылки — описатель типа");
+		UnitAssert.True(ActorV.swapRefOffs >= 0, "смещение слова");
+		UnitAssert.True(Loaded(rx3), "Rx3 на месте");
+		Inc(refs[0], 1); Drain; Get(refs[0]);
+		UnitAssert.True((M.version = 3) & (M.count = 12) & (M.added = 2), "вид работает прежним кодом")
+	END TestRxMissingTypeRefused;
 
 END Actor_devSwap.
