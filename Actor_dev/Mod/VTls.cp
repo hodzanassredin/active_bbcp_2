@@ -10,7 +10,8 @@ MODULE Actor_devVTls;
 	истёкший и ещё не начавшийся сертификат любой из сторон обрывает рукопожатие, Rotate не принимает сертификат вне
 	срока. CRL: разбор, проверка издателя, подписи и срока, отзыв по CRL при рукопожатии и на живом соединении,
 	отказ от поддельного, чужого и просроченного CRL. Срок на живом соединении, CRL промежуточного центра (подписи
-	ECDSA P-256, RSA и ECDSA P-384 в режиме CNSA) и несколько CRL в одном тексте (ADR 0111). Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
+	ECDSA P-256, RSA и ECDSA P-384 в режиме CNSA) и несколько CRL в одном тексте (ADR 0111). Отзыв самого промежуточного центра, цепочки корень, центр, центр, лист (подпись, срок, pathLen
+	звена, предел глубины), срок собственного сертификата при открытии и на живом соединении (ADR 0118). Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
 	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
 	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, CryptoSLHDSA,
@@ -869,5 +870,267 @@ MODULE Actor_devVTls;
 		PollBoth(20);
 		UnitAssert.EqualInt(1, SHORT(ca.revoked), "файл CRL центра: живое соединение отозвано")
 	END TestProcCrlIcaFile;
+
+	(* --- отзыв промежуточного центра, глубокие цепочки, срок собственного сертификата (ADR 0118) ----------- *)
+
+	PROCEDURE TestProcCrlRevokesIca*;
+	(* CRL корня с номером самого центра: цепочки узлов от центра отвергаются при рукопожатии; пока список не заменён
+	   пустым — и новые соединения; узлы, выданные корнем, не затронуты *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.IBCert, D.IBKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlRootIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр отозван: CRL корня принят");
+		UnitAssert.EqualInt(1, ca.crlListed, "центр отозван: в списке один номер (центр)");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "центр отозван: узел от центра не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "центр отозван: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр отозван: пустой CRL корня принят");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "центр возвращён: узел от центра принят")
+	END TestProcCrlRevokesIca;
+
+	PROCEDURE TestProcCrlRevokesIcaOthers*;
+	(* CRL корня с центром не трогает узлы, выданные самим корнем *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlRootIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр отозван, прочие целы: CRL принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "центр отозван, прочие целы: узел от корня принят");
+		UnitAssert.EqualInt(0, SHORT(ca.revoked + cb.revoked), "центр отозван, прочие целы: отзывов нет")
+	END TestProcCrlRevokesIcaOthers;
+
+	PROCEDURE TestProcCrlRevokesIcaLive*;
+	(* соединение с узлом от центра открыто; пришёл CRL корня с центром: соединение рвётся, новое не открывается *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.IBCert, D.IBKey, FALSE);
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "живой отзыв центра: кадры дошли");
+		ActorVTls.RevokeCrl(ca, D.CrlRootIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "живой отзыв центра: CRL принят");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "живой отзыв центра: соединение отозвано");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "живой отзыв центра: новое соединение не открывается")
+	END TestProcCrlRevokesIcaLive;
+
+	PROCEDURE TestProcCrlRevokesIcaClient*;
+	(* сервер b (от корня) получил CRL корня с центром; клиент a от центра отвергается на стороне сервера *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.IACert, D.IAKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		ActorVTls.RevokeCrl(cb, D.CrlRootIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр клиента отозван: CRL принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "центр клиента отозван: кадры не дошли");
+		UnitAssert.EqualInt(1, SHORT(cb.revoked), "центр клиента отозван: сервер отверг клиента как отозванного")
+	END TestProcCrlRevokesIcaClient;
+
+	PROCEDURE TestProcCrlRevokesIcaCnsa*;
+	(* то же в режиме CNSA: цепочка P-384, CRL корня подписан ECDSA P-384 *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root384, D.ACert384, D.AKey384, TRUE); cb := Cfg(D.Root384, D.IBCert384, D.IBKey384, TRUE);
+		ActorVTls.RevokeCrl(ca, D.CrlRootIca384, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "CNSA, центр отозван: CRL принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "CNSA, центр отозван: узел от центра не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "CNSA, центр отозван: отказ учтён как отзыв")
+	END TestProcCrlRevokesIcaCnsa;
+
+	PROCEDURE TestProcCrlRevokesIcaRsa*;
+	(* цепочка с RSA-подписями: CRL RSA-корня отзывает RSA-центр, узлы от него отвергаются *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.RsaRoot, D.RsaACert, D.RsaAKey, FALSE); cb := Cfg(D.RsaRoot, D.RsaBCert, D.RsaBKey, FALSE);
+		ActorVTls.RevokeCrl(ca, D.CrlRsaIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA, центр отозван: CRL принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "RSA, центр отозван: узел от центра не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "RSA, центр отозван: отказ учтён как отзыв")
+	END TestProcCrlRevokesIcaRsa;
+
+	PROCEDURE Deep (VAR ca, cb: ActorVTls.Config; IN what: ARRAY OF CHAR);
+	(* ca — узел a от корня, знает оба центра цепочки (AddIssuers); cb — узел b: корень, IcaL1, IcaL2, лист *)
+		VAR res: INTEGER; both: ARRAY 4096 OF SHORTCHAR;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.JBCert, D.JBKey, FALSE);
+		UnitAssert.EqualInt(2, cb.issuerCount, what + ": узел b узнал оба центра из своей цепочки");
+		both := D.IcaL2 + D.IcaL1;
+		ActorVTls.AddIssuers(ca, both, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, what + ": центры приняты");
+		UnitAssert.EqualInt(2, ca.issuerCount, what + ": два центра")
+	END Deep;
+
+	PROCEDURE TestProcIcaDeep*;
+	(* корень, IcaL1, IcaL2, лист: рукопожатие в обе стороны, у узла b — сервер, затем клиент *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		Deep(ca, cb, "глубокая цепочка");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "глубокая цепочка: узел b как сервер");
+		UnitAssert.EqualInt(1, SHORT(ca.ready), "глубокая цепочка: клиент проверил сервер");
+		UnitAssert.EqualInt(1, SHORT(cb.ready), "глубокая цепочка: сервер проверил клиента");
+		ca := Cfg(D.Root, D.JACert, D.JAKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "глубокая цепочка: узел a как клиент");
+		UnitAssert.EqualInt(1, SHORT(cb.ready), "глубокая цепочка: сервер проверил клиента с глубокой цепочкой")
+	END TestProcIcaDeep;
+
+	PROCEDURE TestProcCrlDeepLeaf*;
+	(* CRL нижнего центра (IcaL2) отзывает лист узла b *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		Deep(ca, cb, "лист глубокой цепочки");
+		ActorVTls.RevokeCrl(ca, D.CrlL2B, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "лист глубокой цепочки: CRL нижнего центра принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "лист глубокой цепочки: отозванный узел не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "лист глубокой цепочки: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlL2Empty, res);
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "лист глубокой цепочки: после пустого CRL принят")
+	END TestProcCrlDeepLeaf;
+
+	PROCEDURE TestProcCrlDeepMiddle*;
+	(* CRL верхнего центра (IcaL1) отзывает нижний (IcaL2): узел b отвергается, при рукопожатии и на живом соединении *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		Deep(ca, cb, "средний центр");
+		ActorVTls.RevokeCrl(ca, D.CrlL1L2, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "средний центр: CRL IcaL1 принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "средний центр: узел под отозванным IcaL2 не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "средний центр: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlL2Empty, res);
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "средний центр: после замены списка узел принят");
+		ActorVTls.RevokeCrl(ca, D.CrlL1L2, res);
+		PollBoth(20);
+		UnitAssert.EqualInt(2, SHORT(ca.revoked), "средний центр: живое соединение отозвано (второй отзыв)")
+	END TestProcCrlDeepMiddle;
+
+	PROCEDURE TestProcCrlDeepTop*;
+	(* CRL корня отзывает верхний центр (IcaL1): отвергается вся цепочка под ним *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		Deep(ca, cb, "верхний центр");
+		ActorVTls.RevokeCrl(ca, D.CrlRootL1, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "верхний центр: CRL корня принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "верхний центр: узел под отозванным IcaL1 не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "верхний центр: отказ учтён как отзыв")
+	END TestProcCrlDeepTop;
+
+	PROCEDURE TestProcIcaDeepBadLinks*;
+	(* звено цепочки не годится: нарушен pathlen, подпись чужого ключа, истёкший срок центра — рукопожатие обрывается *)
+		VAR ca: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Refused(ca, Cfg(D.Root, D.PLBCert, D.PLBKey, FALSE), "b", "pathlen нарушен");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "pathlen нарушен: клиент не принял сервер");
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Reopen(ca, Cfg(D.Root, D.JFBCert, D.JFBKey, FALSE), "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "подпись звена чужим ключом: кадры не дошли");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "подпись звена чужим ключом: клиент не принял сервер");
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Reopen(ca, Cfg(D.Root, D.JEBCert, D.JEBKey, FALSE), "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "центр истёк: кадры не дошли");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "центр истёк: клиент не принял сервер")
+	END TestProcIcaDeepBadLinks;
+
+	PROCEDURE TestProcIcaDepthLimit*;
+	(* предел глубины CryptoX509: восемь промежуточных центров допустимы, девять — нет *)
+		VAR ca: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Pair(ca, Cfg(D.Root, D.K8BCert, D.K8BKey, FALSE), "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "восемь центров: кадры дошли");
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		Reopen(ca, Cfg(D.Root, D.KBCert, D.KBKey, FALSE), "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "девять центров: кадры не дошли");
+		UnitAssert.EqualInt(0, SHORT(ca.ready), "девять центров: клиент не принял сервер")
+	END TestProcIcaDepthLimit;
+
+	PROCEDURE TestProcMaxDepth*;
+	(* SetMaxDepth: узел a не принимает цепочку глубже одного центра; цепочка с одним центром проходит, с двумя — нет *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); ActorVTls.SetMaxDepth(ca, 1);
+		Pair(ca, Cfg(D.Root, D.IBCert, D.IBKey, FALSE), "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "предел 1: цепочка с одним центром принята");
+		cb := Cfg(D.Root, D.JBCert, D.JBKey, FALSE);
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "предел 1: цепочка с двумя центрами отвергнута");
+		UnitAssert.EqualInt(1, SHORT(ca.tooDeep), "предел 1: отказ учтён как слишком глубокая цепочка");
+		UnitAssert.True(ca.why # "", "предел 1: причина названа");
+		ActorVTls.SetMaxDepth(ca, 0);
+		Reopen(ca, Cfg(D.Root, D.BCert, D.BKey, FALSE), "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "предел 0: узел от корня принят");
+		Reopen(ca, Cfg(D.Root, D.IBCert, D.IBKey, FALSE), "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "предел 0: цепочка с центром отвергнута");
+		ActorVTls.SetMaxDepth(ca, 8);
+		Reopen(ca, Cfg(D.Root, D.JBCert, D.JBKey, FALSE), "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "предел 8: цепочка с двумя центрами принята")
+	END TestProcMaxDepth;
+
+	PROCEDURE TestProcExpiryLiveDeep*;
+	(* средний центр трёхуровневой цепочки истёк на живом соединении (часы ушли на 11 лет), лист и корень в сроке *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.JSBCert, D.JSBKey, FALSE);
+		ExpiryRun(ca, cb, 4000, "живой срок среднего центра");
+		UnitAssert.EqualInt(1, SHORT(ca.expired), "живой срок среднего центра: клиент оборвал соединение")
+	END TestProcExpiryLiveDeep;
+
+	PROCEDURE TestProcOwnExpiredServer*;
+	(* у узла b (сервер) собственный сертификат истёк: он не открывает соединение сам и называет причину *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BExpiredCert, D.BExpiredKey, FALSE);
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "свой срок сервера: кадры не дошли");
+		UnitAssert.EqualInt(1, SHORT(cb.ownExpired), "свой срок сервера: отказ учтён как собственный срок");
+		UnitAssert.True(cb.why # "", "свой срок сервера: причина названа");
+		UnitAssert.EqualInt(0, SHORT(cb.ready + ca.ready), "свой срок сервера: рукопожатий нет")
+	END TestProcOwnExpiredServer;
+
+	PROCEDURE TestProcOwnExpiredClient*;
+	(* у узла a (клиент) собственный сертификат истёк: соединение не открывается, причина названа *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.AExpiredCert, D.AExpiredKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "свой срок клиента: кадры не дошли");
+		UnitAssert.True(ca.ownExpired >= 1, "свой срок клиента: отказ учтён как собственный срок");
+		UnitAssert.True(ca.why # "", "свой срок клиента: причина названа");
+		UnitAssert.EqualInt(0, SHORT(cb.ready + ca.ready), "свой срок клиента: рукопожатий нет")
+	END TestProcOwnExpiredClient;
+
+	PROCEDURE TestProcOwnExpiryLive*;
+	(* часы узла b ушли на 11 лет: собственная цепочка b (центр на 10 лет) истекла, у a всё в сроке; b рвёт живое соединение сам,
+	   новых не открывает, пока не сменит сертификат (Rotate) *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.ISBCert, D.ISBKey, FALSE);
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "свой срок на ходу: кадры дошли");
+		cb.skewDays := 4000;
+		Os.hook.SleepUs(400000);
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(cb.ownExpired), "свой срок на ходу: узел b оборвал соединение по своему сроку");
+		UnitAssert.True(cb.why # "", "свой срок на ходу: причина названа");
+		UnitAssert.EqualInt(0, SHORT(ca.expired), "свой срок на ходу: у a срок b в порядке");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "свой срок на ходу: новое соединение не открывается");
+		UnitAssert.EqualInt(2, SHORT(cb.ownExpired), "свой срок на ходу: второй отказ учтён");
+		ActorVTls.RotatePem(cb, D.Root, D.BNextCert, D.BNextKey, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "свой срок на ходу: смена сертификата принята");
+		Reopen(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "свой срок на ходу: после смены сертификата соединение открывается")
+	END TestProcOwnExpiryLive;
 
 END Actor_devVTls.

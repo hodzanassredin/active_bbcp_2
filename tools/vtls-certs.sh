@@ -159,6 +159,75 @@ if [ "$ALG" = ec ]; then
 	# центр с коротким сроком (10 лет) под листом на 100 лет: срок цепочки кончается раньше срока листа
 	inter "$DIR/ica-short.key" "$DIR/ica-short.pem" "ActorV cluster short intermediate" "$DIR/ca.pem" "$DIR/ca.key" 3650
 	for n in "$@"; do chainnode "$n" "$DIR/is-$n.key" "$DIR/is-$n.pem" "$DIR/ica-short.pem" "$DIR/ica-short.key" short; done
+	# CRL корня с центром ica: отзыв самого промежуточного центра (цепочки узлов i-<узел> отвергаются целиком)
+	crl "$DIR/crl-root-ica.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z "$DIR/ica.pem"
+	# цепочка глубже двух уровней (ADR 0118): корень -> ica-l1 (pathlen 1) -> ica-l2 (pathlen 0) -> лист j-<узел>;
+	# в файле узла лист, ica-l2, ica-l1
+	inter2() {	# key pem cn ca cakey pathlen [дней]: центр с pathlen (пусто — без ограничения)
+		ext=$DIR/.ext.$$
+		key "$1"
+		"$OPENSSL" req -new -key "$1" -subj "/CN=$3" -out "$DIR/.csr.$$"
+		printf '%s\n' "basicConstraints=critical,CA:TRUE${6:+,pathlen:$6}" "keyUsage=critical,keyCertSign,cRLSign" > "$ext"
+		"$OPENSSL" x509 -req -in "$DIR/.csr.$$" -CA "$4" -CAkey "$5" -CAcreateserial -days "${7:-36500}" $MDOPT \
+			-extfile "$ext" -out "$2" 2>/dev/null
+		rm -f "$ext" "$DIR/.csr.$$"
+	}
+	inter2 "$DIR/ica-l1.key" "$DIR/ica-l1.pem" "ActorV cluster L1" "$DIR/ca.pem" "$DIR/ca.key" 1
+	inter2 "$DIR/ica-l2.key" "$DIR/ica-l2.pem" "ActorV cluster L2" "$DIR/ica-l1.pem" "$DIR/ica-l1.key" 0
+	chain3() {	# san key pem метка ica2 ica2key файлы...: лист от ica2; в файле лист, затем перечисленные центры
+		node "$1" "$2" "$CA/leaf-$4-$1.pem" "$5" "$6"
+		leaf=$CA/leaf-$4-$1.pem; out=$3; shift 6
+		cat "$leaf" "$@" > "$out"
+	}
+	for n in "$@"; do
+		chain3 "$n" "$DIR/j-$n.key" "$DIR/j-$n.pem" l2 "$DIR/ica-l2.pem" "$DIR/ica-l2.key" "$DIR/ica-l2.pem" "$DIR/ica-l1.pem"
+		crl "$DIR/crl-l2-$n.pem" "$DIR/ica-l2.pem" "$DIR/ica-l2.key" "$NOW" 21261101000000Z "$CA/leaf-l2-$n.pem"
+	done
+	crl "$DIR/crl-l2-empty.pem" "$DIR/ica-l2.pem" "$DIR/ica-l2.key" "$NOW" 21261101000000Z
+	crl "$DIR/crl-root-l1.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z "$DIR/ica-l1.pem"	# отзыв ica-l1 корнем
+	crl "$DIR/crl-l1-l2.pem" "$DIR/ica-l1.pem" "$DIR/ica-l1.key" "$NOW" 21261101000000Z "$DIR/ica-l2.pem"	# отзыв ica-l2 центром ica-l1
+	# pathlen: ica-pl0 (pathlen 0) -> ica-pl0-sub (CA) -> лист pl-<узел>: между листом и ica-pl0 стоит центр, pathlen 0 нарушен
+	inter2 "$DIR/ica-pl0.key" "$DIR/ica-pl0.pem" "ActorV cluster PL0" "$DIR/ca.pem" "$DIR/ca.key" 0
+	inter2 "$DIR/ica-pl0-sub.key" "$DIR/ica-pl0-sub.pem" "ActorV cluster PL0 sub" "$DIR/ica-pl0.pem" "$DIR/ica-pl0.key" ""
+	for n in "$@"; do
+		chain3 "$n" "$DIR/pl-$n.key" "$DIR/pl-$n.pem" pl "$DIR/ica-pl0-sub.pem" "$DIR/ica-pl0-sub.key" "$DIR/ica-pl0-sub.pem" "$DIR/ica-pl0.pem"
+	done
+	# подпись звена: ica-l2f назван как ica-l2, но подписан чужим ключом (не ключом ica-l1); лист jf-<узел> честно от ica-l2f
+	root "$CA/forger1.key" "$CA/forger1.pem" "ActorV cluster L1"
+	inter2 "$DIR/ica-l2f.key" "$DIR/ica-l2f.pem" "ActorV cluster L2" "$CA/forger1.pem" "$CA/forger1.key" 0
+	for n in "$@"; do
+		chain3 "$n" "$DIR/jf-$n.key" "$DIR/jf-$n.pem" l2f "$DIR/ica-l2f.pem" "$DIR/ica-l2f.key" "$DIR/ica-l2f.pem" "$DIR/ica-l1.pem"
+	done
+	# срок звена: ica-l2s (10 лет) -> лист js-<узел> на 100 лет; ica-l2e вышел в 2021 -> лист je-<узел>
+	inter2 "$DIR/ica-l2s.key" "$DIR/ica-l2s.pem" "ActorV cluster L2s" "$DIR/ica-l1.pem" "$DIR/ica-l1.key" 0 3650
+	ext=$DIR/.ext.$$
+	key "$DIR/ica-l2e.key"
+	"$OPENSSL" req -new -key "$DIR/ica-l2e.key" -subj "/CN=ActorV cluster L2e" -out "$DIR/.csr.$$"
+	printf '%s\n' "basicConstraints=critical,CA:TRUE,pathlen:0" "keyUsage=critical,keyCertSign,cRLSign" > "$ext"
+	"$OPENSSL" ca -batch -config "$CA/ca.cnf" -cert "$DIR/ica-l1.pem" -keyfile "$DIR/ica-l1.key" -in "$DIR/.csr.$$" \
+		-startdate 20200101000000Z -enddate 20210101000000Z -extfile "$ext" -notext -out "$DIR/ica-l2e.pem" 2>/dev/null
+	rm -f "$ext" "$DIR/.csr.$$"
+	for n in "$@"; do
+		chain3 "$n" "$DIR/js-$n.key" "$DIR/js-$n.pem" l2s "$DIR/ica-l2s.pem" "$DIR/ica-l2s.key" "$DIR/ica-l2s.pem" "$DIR/ica-l1.pem"
+		chain3 "$n" "$DIR/je-$n.key" "$DIR/je-$n.pem" l2e "$DIR/ica-l2e.pem" "$DIR/ica-l2e.key" "$DIR/ica-l2e.pem" "$DIR/ica-l1.pem"
+	done
+	# предел глубины: корень -> ica-d1 -> ... -> ica-d9 (без pathlen) -> лист k-<узел>; в файле лист и центры снизу вверх; k8-<узел> — тот же путь
+	# до ica-d8 (восемь центров)
+	prev=$DIR/ca.pem; prevkey=$DIR/ca.key; up=""
+	for i in 1 2 3 4 5 6 7 8 9; do
+		inter2 "$CA/d$i.key" "$CA/d$i.pem" "ActorV deep $i" "$prev" "$prevkey" ""
+		prev=$CA/d$i.pem; prevkey=$CA/d$i.key; up="$CA/d$i.pem $up"
+		if [ "$i" = 8 ]; then	# восемь центров — последняя допустимая глубина: лист k8-<узел>
+			for n in "$@"; do
+				node "$n" "$DIR/k8-$n.key" "$CA/leaf-k8-$n.pem" "$prev" "$prevkey"
+				cat "$CA/leaf-k8-$n.pem" $up > "$DIR/k8-$n.pem"
+			done
+		fi
+	done
+	for n in "$@"; do
+		node "$n" "$DIR/k-$n.key" "$CA/leaf-k-$n.pem" "$prev" "$prevkey"
+		cat "$CA/leaf-k-$n.pem" $up > "$DIR/k-$n.pem"
+	done
 	# цепочка с RSA-подписями (RSA-2048 корень и центр, лист ECDSA P-256): CRL центра подписан RSA
 	if [ "$CURVE" = prime256v1 ]; then
 		rsakey() { "$OPENSSL" genrsa 2048 2>/dev/null | "$OPENSSL" pkcs8 -topk8 -nocrypt -out "$1"; }

@@ -1893,6 +1893,39 @@ MODULE CryptoX509;
 		RETURN Ok
 	END ChainDates;
 
+	PROCEDURE ChainPath* (leaf, chain, rootsList : Certificate; VAR path : ARRAY OF Certificate;
+			VAR n : AO.SIGNED32): BOOLEAN;
+	(** Путь цепочки leaf — тот же, что проходит VerifyChain: лист и промежуточные центры из chain, пока издатель не окажется в
+		rootsList; сам корень в path не входит, лист из rootsList даёт пустой путь. Для проверки отзыва каждого звена; подписей,
+		сроков и имён не проверяет, память не выделяет. Пост: TRUE — путь дошёл до корня и уместился в path, n звеньев записано
+		(path[0] — лист); FALSE — не дошёл до корня, длиннее MaxChainDepth или не поместился (n — сколько записано). *)
+		VAR current, issuer : Certificate; depth : AO.SIZE;
+	BEGIN
+		n := 0;
+		current := leaf;
+		depth := 0;
+		WHILE (current # NIL) & (depth <= MaxChainDepth) DO
+			IF InList(current, rootsList) THEN
+				RETURN TRUE
+			END;
+			IF n >= LEN(path) THEN
+				RETURN FALSE
+			END;
+			path[n] := current;
+			INC(n);
+			issuer := FindIssuer(current, chain);
+			IF issuer = NIL THEN
+				issuer := FindIssuer(current, rootsList)
+			END;
+			IF (issuer # NIL) & InList(issuer, rootsList) THEN
+				RETURN TRUE
+			END;
+			current := issuer;
+			INC(depth)
+		END;
+		RETURN FALSE
+	END ChainPath;
+
 	PROCEDURE ReadPemPrivateKey* (IN pem : ARRAY OF SHORTCHAR; VAR p, q, e : AosBigNumbers.BigNumber;
 			VAR res : AO.SIGNED32): BOOLEAN;
 		CONST
