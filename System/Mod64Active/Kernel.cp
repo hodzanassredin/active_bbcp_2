@@ -2522,6 +2522,15 @@ MODULE Kernel;
 			END;
 			t := mod.term; mod.term := NIL;
 			IF t # NIL THEN t() END;	(* terminate module *)
+			(* Повторный опрос сторожей после CLOSE (ADR 0116): регистрация, которую CLOSE не снял (маршрут WebServer
+			   и т. п.), дала бы висячий код. Модуль остаётся загруженным (CLOSE отработал, term = NIL). *)
+			IF (t # NIL) & Guarded(mod) THEN
+				IF platform # NIL THEN
+					platform.String("Kernel.UnloadMod: registrations left after CLOSE, not unloaded");
+					platform.Ln
+				END;
+				RETURN
+			END;
 			i := 0;
 			WHILE i < mod.nofptrs DO	(* release global pointers *)
 				ap := S.VAL(AnyRef, mod.varBase + mod.ptrs[i]); ap.p := NIL; INC(i)

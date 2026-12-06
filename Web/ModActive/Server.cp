@@ -17,7 +17,14 @@ MODULE WebServer;
 	(408), запись (закрыть). Graceful Stop: слушатель закрыт, простаивающие
 	соединения закрыты, занятые доделываются.
 
-	Один процесс, одна нить: Server и Conn трогает только главная нить. *)
+	Один процесс, одна нить: Server и Conn трогает только главная нить.
+
+	Горячая перезагрузка (ADR 0116). Модуль приложения ставит маршруты в теле (Handle) и снимает в CLOSE
+	(Unhandle со своим обработчиком). Handle с тем же префиксом и exact заменяет обработчик на месте (одной записью
+	главной нитью между запросами, без окна 404) и помнит прежний (prev): Unhandle нового возвращает прежний (откат),
+	Unhandle прежнего только забывает его (прежняя версия выгружается). Сторож выгрузки (Kernel.AddUnloadGuard):
+	модуль не выгружается, пока его обработчик ведёт поток (SSE, WebSocket, туннель h2, отложенный ответ), и пока
+	его обработчик в таблице маршрутов, а CLOSE уже отработал или его нет (забытый CLOSE). Причина отказа — refused. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp,
 		Os, Strings;
@@ -42,6 +49,10 @@ MODULE WebServer;
 		batch = 256;			(* принятий за один вызов *)
 
 		allMethods* = {0..7};
+
+		(** порчи — только для тестов (mutations) *)
+		mutRouteAppend* = 0;	(** Handle с тем же префиксом добавляет маршрут, а не заменяет: отвечает прежний *)
+		mutNoGuard* = 1;		(** сторож выгрузки молчит: модуль с маршрутом выгружается *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -96,7 +107,10 @@ MODULE WebServer;
 			session: Session;
 			status, sent: INTEGER;	(* для журнала *)
 			requests-: INTEGER;
-			user*: INTEGER			(* для сессий: произвольное число *)
+			user*: INTEGER;			(* для сессий: произвольное число *)
+			hh: Handler;			(* обработчик маршрута текущего запроса (сторож выгрузки) *)
+			hprev, hnext: Conn;		(* список запросов с обработчиком (Server.held) *)
+			held: BOOLEAN
 		END;
 
 		Route = RECORD
@@ -104,7 +118,8 @@ MODULE WebServer;
 			plen: INTEGER;
 			methods: SET;
 			exact: BOOLEAN;
-			h: Handler
+			h: Handler;
+			prev: Handler	(* заменённый Handle обработчик: Unhandle(h) возвращает его *)
 		END;
 
 		LWaiter = POINTER TO RECORD (Poller.Waiter)
@@ -136,7 +151,9 @@ MODULE WebServer;
 			log: LogHook;
 			(* счётчики *)
 			accepted-, rejected-, requests-, timeouts-, errors-: INTEGER;
-			tick: TickAction
+			tick: TickAction;
+			held: Conn;		(* соединения, чей запрос обслуживает обработчик маршрута *)
+			nextSrv: Server	(* список серверов для сторожа выгрузки *)
 		END;
 
 		TickAction = POINTER TO RECORD (Services.Action)
@@ -146,6 +163,10 @@ MODULE WebServer;
 	VAR
 		scratch: ARRAY 16384 OF BYTE;	(* чтение сокета во временный буфер не нужно: читаем в in *)
 		h2pref: ARRAY 32 OF SHORTCHAR;	(* приглашение клиента HTTP/2, 24 байта *)
+		mutations*: SET;	(** порчи для тестов *)
+		refused-: ARRAY 64 OF SHORTCHAR;	(** маршрут, из-за которого сторож отказал в выгрузке последним *)
+		servers: Server;	(* все серверы (сторож выгрузки) *)
+		mainSrv: Server;	(* сервер приложения (SetMain) *)
 
 	(* --- абстрактные методы ---------------------------------------------------- *)
 
@@ -229,6 +250,27 @@ MODULE WebServer;
 		c.prev := NIL; c.next := NIL; c.list := lstNone
 	END Unlink;
 
+	PROCEDURE (srv: Server) Hold (c: Conn; h: Handler), NEW;
+		(* запрос c обслуживает h: в список held (сторож выгрузки видит потоки и отложенные ответы) *)
+	BEGIN
+		c.hh := h;
+		IF ~c.held THEN
+			c.held := TRUE; c.hprev := NIL; c.hnext := srv.held;
+			IF srv.held # NIL THEN srv.held.hprev := c END;
+			srv.held := c
+		END
+	END Hold;
+
+	PROCEDURE (srv: Server) Release (c: Conn), NEW;
+	BEGIN
+		c.hh := NIL;
+		IF c.held THEN
+			IF c.hprev # NIL THEN c.hprev.hnext := c.hnext ELSE srv.held := c.hnext END;
+			IF c.hnext # NIL THEN c.hnext.hprev := c.hprev END;
+			c.hprev := NIL; c.hnext := NIL; c.held := FALSE
+		END
+	END Release;
+
 	PROCEDURE (srv: Server) Touch (c: Conn; list: INTEGER), NEW;
 		(* поставить в хвост списка со своим тайм-аутом; списки отсортированы по сроку *)
 	BEGIN
@@ -261,7 +303,10 @@ MODULE WebServer;
 		VAR s: Source;
 	BEGIN
 		s := c.src; c.src := NIL;
-		IF s # NIL THEN s.Release END
+		IF s # NIL THEN
+			s.Release;
+			IF c.state = sIdle THEN c.srv.Release(c) END
+		END
 	END DropSrc;
 
 	PROCEDURE (c: Conn) Arm (ev: SET), NEW;
@@ -278,7 +323,7 @@ MODULE WebServer;
 	BEGIN
 		IF c.state = sClosed THEN RETURN END;
 		IF ~c.virt THEN Poller.Remove(c) END;
-		c.srv.Unlink(c);
+		c.srv.Unlink(c); c.srv.Release(c);
 		ses := c.session; c.session := NIL;
 		c.state := sClosed;
 		IF c.s # NIL THEN c.s.Close; c.s := NIL END;
@@ -406,6 +451,7 @@ MODULE WebServer;
 		END;
 		IF w.req.closeConn OR srv.stopping THEN c.closeAfter := TRUE END;
 		c.replied := FALSE; c.state := sIdle;
+		IF c.src = NIL THEN srv.Release(c) END;	(* тело из источника ещё идёт — код источника держит модуль *)
 		w.extraLen := 0
 	END Finish;
 
@@ -623,21 +669,73 @@ MODULE WebServer;
 			c.PutHead(status, "text/plain", n, FALSE);
 			IF WebHttp.Put(w.out^, w.outLen, msg) THEN END
 		END;
-		c.replied := TRUE; c.state := sIdle; c.DropSrc
+		c.replied := TRUE; c.state := sIdle; c.DropSrc; c.srv.Release(c)
 	END Fail;
 
 	(* --- маршрутизация --------------------------------------------------------------------------- *)
 
 	PROCEDURE (srv: Server) Handle* (IN prefix: ARRAY OF SHORTCHAR; methods: SET; exact: BOOLEAN; h: Handler), NEW;
 		(** Маршрут: путь начинается с prefix (exact — совпадает целиком), метод из methods.
-			Побеждает самый длинный prefix. *)
+			Побеждает самый длинный prefix. Маршрут с тем же prefix и exact уже есть — обработчик заменяется на месте
+			(горячая перезагрузка, ADR 0116), прежний запоминается: Unhandle(prefix, h) вернёт его.
+			Пред: h # NIL — 20; место есть — 21; главная нить — 22. *)
 		VAR i: INTEGER;
 	BEGIN
-		ASSERT(srv.nroutes < maxRoutes, 20);
-		i := srv.nroutes; INC(srv.nroutes);
-		srv.routes[i].prefix := prefix$; srv.routes[i].plen := LEN(prefix$);
-		srv.routes[i].methods := methods; srv.routes[i].exact := exact; srv.routes[i].h := h
+		ASSERT(h # NIL, 20); ASSERT(Kernel.InMainThread(), 22);
+		i := 0;
+		IF ~(mutRouteAppend IN mutations) THEN
+			WHILE (i < srv.nroutes) & ((srv.routes[i].prefix # prefix) OR (srv.routes[i].exact # exact)) DO INC(i) END
+		ELSE i := srv.nroutes
+		END;
+		IF i < srv.nroutes THEN
+			(* замена: запрос либо уже взял прежний обработчик (Route), либо возьмёт новый — окна без маршрута нет *)
+			srv.routes[i].prev := srv.routes[i].h;
+			srv.routes[i].methods := methods; srv.routes[i].h := h
+		ELSE
+			ASSERT(srv.nroutes < maxRoutes, 21);
+			i := srv.nroutes;
+			srv.routes[i].prefix := prefix$; srv.routes[i].plen := LEN(prefix$);
+			srv.routes[i].methods := methods; srv.routes[i].exact := exact; srv.routes[i].h := h;
+			srv.routes[i].prev := NIL;
+			INC(srv.nroutes)
+		END
 	END Handle;
+
+	PROCEDURE (srv: Server) Unhandle* (IN prefix: ARRAY OF SHORTCHAR; h: Handler): BOOLEAN, NEW;
+		(** Снять обработчик h маршрута prefix (из CLOSE модуля-владельца). h — текущий обработчик: вместо него
+			возвращается заменённый (prev), если он есть, иначе маршрут удаляется; h — заменённый (новая версия уже
+			поставила свой) — он забывается, маршрут остаётся. Пост: FALSE — у prefix нет обработчика h. Главная нить — 22. *)
+		VAR i, j: INTEGER;
+	BEGIN
+		ASSERT(Kernel.InMainThread(), 22);
+		IF h = NIL THEN RETURN FALSE END;
+		FOR i := 0 TO srv.nroutes - 1 DO
+			IF srv.routes[i].prefix = prefix THEN
+				IF srv.routes[i].h = h THEN
+					IF srv.routes[i].prev # NIL THEN
+						srv.routes[i].h := srv.routes[i].prev; srv.routes[i].prev := NIL
+					ELSE
+						FOR j := i TO srv.nroutes - 2 DO srv.routes[j] := srv.routes[j + 1] END;
+						DEC(srv.nroutes); srv.routes[srv.nroutes].h := NIL; srv.routes[srv.nroutes].prev := NIL
+					END;
+					RETURN TRUE
+				ELSIF srv.routes[i].prev = h THEN
+					srv.routes[i].prev := NIL; RETURN TRUE
+				END
+			END
+		END;
+		RETURN FALSE
+	END Unhandle;
+
+	PROCEDURE (srv: Server) Handler* (IN prefix: ARRAY OF SHORTCHAR): Handler, NEW;
+		(** Текущий обработчик маршрута prefix или NIL. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO srv.nroutes - 1 DO
+			IF srv.routes[i].prefix = prefix THEN RETURN srv.routes[i].h END
+		END;
+		RETURN NIL
+	END Handler;
 
 	PROCEDURE (srv: Server) SetFallback* (h: Handler), NEW;
 	BEGIN srv.fallback := h
@@ -787,7 +885,7 @@ MODULE WebServer;
 				IF matched THEN c.ReplyStr(405, "text/plain", "Method Not Allowed")
 				ELSE c.ReplyStr(404, "text/plain", "Not Found") END
 			ELSE
-				h.Serve(c)
+				srv.Hold(c, h); h.Serve(c)
 			END;
 			c.inHandler := FALSE;
 			IF c.state = sClosed THEN RETURN TRUE END;
@@ -976,6 +1074,74 @@ MODULE WebServer;
 		END
 	END Do;
 
+	(* --- сторож выгрузки (ADR 0116) -------------------------------------------------------------- *)
+
+	PROCEDURE Prune;
+		(* остановленные серверы без соединений — из списка сторожа *)
+		VAR p, q: Server;
+	BEGIN
+		p := NIL; q := servers;
+		WHILE q # NIL DO
+			IF q.stopping & (q.conns = 0) & (q # mainSrv) THEN
+				IF p = NIL THEN servers := q.nextSrv ELSE p.nextSrv := q.nextSrv END
+			ELSE p := q
+			END;
+			q := q.nextSrv
+		END
+	END Prune;
+
+	PROCEDURE Owns (IN r: ANYREC; mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN Kernel.TypeOf(r).mod = mod
+	END Owns;
+
+	PROCEDURE (srv: Server) Name (h: Handler; c: Conn), NEW;
+		(* refused := префикс маршрута обработчика h, иначе путь запроса c *)
+		VAR i, n: INTEGER;
+	BEGIN
+		FOR i := 0 TO srv.nroutes - 1 DO
+			IF (srv.routes[i].h = h) OR (srv.routes[i].prev = h) THEN refused := srv.routes[i].prefix$; RETURN END
+		END;
+		refused := "";
+		IF (c # NIL) & (c.w # NIL) THEN
+			n := 0;
+			WHILE (n < c.w.req.uriLen) & (n < LEN(refused) - 1) DO
+				refused[n] := SHORT(CHR(c.w.in[c.w.req.uriBeg + n] MOD 256)); INC(n)
+			END;
+			refused[n] := 0X
+		END
+	END Name;
+
+	PROCEDURE Guard (mod: Kernel.Module; desc: BOOLEAN): BOOLEAN;
+		(* Kernel.UnloadMod: TRUE — модуль нельзя выгрузить. Поток, отложенный ответ или тело из источника, которые
+		   ведёт код модуля, — всегда; маршрут с его обработчиком — когда CLOSE уже отработал или его нет
+		   (mod.term = NIL): до CLOSE маршрут снимет сам CLOSE, после — забытый маршрут дал бы висячий код. *)
+		VAR srv: Server; c: Conn; i: INTEGER;
+	BEGIN
+		IF desc OR (mutNoGuard IN mutations) THEN RETURN FALSE END;
+		srv := servers;
+		WHILE srv # NIL DO
+			c := srv.held;
+			WHILE c # NIL DO
+				IF (c.hh # NIL) & Owns(c.hh^, mod) OR (c.session # NIL) & Owns(c.session^, mod)
+						OR (c.src # NIL) & Owns(c.src^, mod) THEN
+					srv.Name(c.hh, c); RETURN TRUE
+				END;
+				c := c.hnext
+			END;
+			IF mod.term = NIL THEN
+				FOR i := 0 TO srv.nroutes - 1 DO
+					IF Owns(srv.routes[i].h^, mod) OR (srv.routes[i].prev # NIL) & Owns(srv.routes[i].prev^, mod) THEN
+						refused := srv.routes[i].prefix$; RETURN TRUE
+					END
+				END;
+				IF (srv.fallback # NIL) & Owns(srv.fallback^, mod) THEN refused := "*"; RETURN TRUE END
+			END;
+			srv := srv.nextSrv
+		END;
+		RETURN FALSE
+	END Guard;
+
 	(* --- сервер ------------------------------------------------------------------------------- *)
 
 	PROCEDURE NewServer* (): Server;
@@ -985,8 +1151,20 @@ MODULE WebServer;
 		srv.maxConns := 100000; srv.maxLine := WebHttp.defMaxLine; srv.maxHeader := WebHttp.defMaxHeader;
 		srv.maxBody := 1024 * 1024; srv.idleMs := 60000; srv.ioMs := 10000;
 		srv.date := "Thu, 01 Jan 1970 00:00:00 GMT";
+		Prune; srv.nextSrv := servers; servers := srv;
 		RETURN srv
 	END NewServer;
+
+	PROCEDURE SetMain* (srv: Server);
+		(** Сервер приложения: модули приложения ставят маршруты на Main() в теле и снимают в CLOSE. *)
+	BEGIN
+		mainSrv := srv
+	END SetMain;
+
+	PROCEDURE Main* (): Server;
+	BEGIN
+		RETURN mainSrv
+	END Main;
 
 	PROCEDURE (srv: Server) SetLimits* (maxConns, maxLine, maxHeader, maxBody: INTEGER), NEW;
 		(** Предельные размеры: число соединений, строка запроса (414), заголовок (431), тело (413). *)
@@ -1111,5 +1289,8 @@ MODULE WebServer;
 	END HeaderValue;
 
 BEGIN
+	Kernel.AddUnloadGuard(Guard);
 	h2pref := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX
+CLOSE
+	Kernel.RemoveUnloadGuard(Guard)
 END WebServer.
