@@ -45,6 +45,7 @@ Web_devH2Tail|proc|passed 22|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer W
 Web_devH2Cli|proc|passed 9|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebTls WebHpack WebH2 WebWs WebWsServer WebH2Client|active
 Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
 Web_devElm|proc|passed 22|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm|active
+Web_devReload|proc|passed 6|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadAppB=Web_devReloadApp|active
 Obx_devWebElm|proc|passed 1|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm|active
 Web_devForm|proc|passed 17|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm|active
 Obx_devWebForm|proc|passed 2|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm|active

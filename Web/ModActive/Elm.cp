@@ -43,6 +43,13 @@ MODULE WebElm;
 	(WebReply.Body растёт только до прогрева), кадр WebSocket и событие SSE — в буфер модуля, таблица сессий —
 	массив модуля. Выделения — на сессию (ячейка ActorV, сессия WebWsServer) и при росте буферов.
 
+	Горячая перезагрузка (ADR 0116). Модуль приложения в теле зовёт NewApp и Mount, в CLOSE — Unmount(app, образец).
+	Новая версия того же модуля, загруженная под временным именем «М~…» (StdLoader.ThisModAs), в своём теле получает
+	от NewApp прежнее приложение (тип модели с тем же именем, модуль — М), а Mount на том же префиксе ничего не
+	ставит: маршруты и открытые сессии остаются. CommitSwaps (WebReload) заменяет код вида сессий ActorV.Swap:
+	модель каждой сессии переносится, вкладка не переподключается. Unmount снимает маршруты, только если образец —
+	тип текущей модели приложения: CLOSE прежней версии после замены (и новой при откате) ничего не снимает.
+
 	Один поток: соединения трогает только главная нить, поэтому исполнитель ActorV — последовательный (Attach или
 	Run/Drain в главном цикле, как у WebWsActor); при рабочих нитях (StartWorkers) Mount — трап 22. Модель — запись
 	без указателей (состояния вне кучи). *)
@@ -94,12 +101,18 @@ MODULE WebElm;
 
 		App* = POINTER TO RECORD
 			kind: ActorV.Kind;
+			typ: Kernel.Type;	(* тип модели текущего кода вида *)
+			srv: WebServer.Server;	(* куда смонтировано; NIL — нет *)
+			hPage, hSse, hEv: WebServer.Handler;	(* обработчики маршрутов (Unmount) *)
+			swapTo: Kernel.Name;	(* временное имя новой версии модуля модели, ждущей CommitSwaps; "" — нет *)
+			swapping: BOOLEAN;	(* идёт ActorV.Swap: CLOSE версий модуля Unmount не делает *)
+			nextApp: App;
 			credit: INTEGER;	(* 0 — слияние *)
 			hiWater, retryMs: INTEGER;
 			diff: BOOLEAN;
 			title: ARRAY 64 OF SHORTCHAR;
 			prefix: ARRAY 64 OF SHORTCHAR;
-			page: Bytes; pageLen: INTEGER;
+			pageB: Bytes; pageLen: INTEGER;
 			listener: Wsl;
 			ep: WebWsServer.Endpoint;
 			sseSes: SseSes;
@@ -137,6 +150,7 @@ MODULE WebElm;
 		none: ActorV.Ref;
 		render: Render; ack: Ack;
 		empty: ARRAY 1 OF BYTE;
+		apps: App;	(* все приложения (горячая перезагрузка) *)
 
 	(* --- письма ------------------------------------------------------------------------------------- *)
 
@@ -343,7 +357,7 @@ MODULE WebElm;
 
 	PROCEDURE (h: Page) Serve* (c: WebServer.Conn);
 	BEGIN
-		c.Reply(200, "text/html; charset=utf-8", h.app.page^, h.app.pageLen)
+		c.Reply(200, "text/html; charset=utf-8", h.app.pageB^, h.app.pageLen)
 	END Serve;
 
 	(* --- отправка вида ------------------------------------------------------------------------------- *)
@@ -537,14 +551,70 @@ MODULE WebElm;
 
 	(* --- приложение ------------------------------------------------------------------------------- *)
 
-	PROCEDURE NewApp* (IN sample: Model; IN title: ARRAY OF SHORTCHAR): App;
-		(** Приложение: вид акторов-сессий с состоянием типа sample. Пред: sample без указателей — 20. *)
-		VAR a: App; res: INTEGER;
+	PROCEDURE SameNamed (t: Kernel.Type; a: App): BOOLEAN;
+		(* t — тип модели новой версии модуля приложения a: модуль «М~…», где М — модуль модели a, имя типа то же *)
+		VAR mn, on, tn, otn: Kernel.Name; i: INTEGER;
 	BEGIN
+		Kernel.GetModName(t.mod, mn); Kernel.GetModName(a.typ.mod, on);
+		i := 0; WHILE (on[i] # 0X) & (mn[i] = on[i]) DO INC(i) END;
+		IF (on[i] # 0X) OR (mn[i] # "~") THEN RETURN FALSE END;
+		Kernel.GetTypeName(t, tn); Kernel.GetTypeName(a.typ, otn);
+		RETURN tn = otn
+	END SameNamed;
+
+	PROCEDURE NewApp* (IN sample: Model; IN title: ARRAY OF SHORTCHAR): App;
+		(** Приложение: вид акторов-сессий с состоянием типа sample. Пред: sample без указателей — 20.
+			Тело новой версии модуля, загруженной под временным именем «М~…» (ADR 0116): есть приложение с моделью того
+			же имени из М — возвращается оно, а замена кода его сессий ждёт CommitSwaps. *)
+		VAR a: App; res: INTEGER; t: Kernel.Type;
+	BEGIN
+		t := Kernel.TypeOf(sample);
+		a := apps;
+		WHILE (a # NIL) & ~((a.swapTo = "") & SameNamed(t, a)) DO a := a.nextApp END;
+		IF a # NIL THEN Kernel.GetModName(t.mod, a.swapTo); RETURN a END;
 		NEW(a); ActorV.RegisterKind(sample, a.kind, res); ASSERT(res = ActorV.ok, 21);
+		a.typ := t;
 		a.hiWater := defHiWater; a.retryMs := defRetryMs; a.title := title$; a.diff := FALSE;
+		a.nextApp := apps; apps := a;
 		RETURN a
 	END NewApp;
+
+	PROCEDURE PendingSwaps* (): INTEGER;
+		(** Приложений, ждущих замены кода (CommitSwaps). *)
+		VAR a: App; n: INTEGER;
+	BEGIN
+		n := 0; a := apps; WHILE a # NIL DO IF a.swapTo # "" THEN INC(n) END; a := a.nextApp END;
+		RETURN n
+	END PendingSwaps;
+
+	PROCEDURE CommitSwaps* (timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+		(** Заменить код вида сессий каждого ждущего приложения (ActorV.Swap с временным именем новой версии: модели
+			сессий переносятся, новая версия получает имя модуля). Пост: TRUE — все замены сделаны (res = ActorV.ok или
+			swapOldKept); FALSE — res ActorV.Swap первой неудачной (её новая версия выгружена, ActorV.Swap); ожидания
+			сняты в обоих случаях. Главная нить, вне Receive. *)
+		VAR a: App; t: Kernel.Type; m: Kernel.Module; tn: Kernel.Name; r: INTEGER; ok: BOOLEAN;
+	BEGIN
+		res := ActorV.ok; ok := TRUE; a := apps;
+		WHILE a # NIL DO
+			IF a.swapTo # "" THEN
+				IF ok THEN
+					m := Kernel.ThisLoadedMod(a.swapTo); t := NIL;
+					IF m # NIL THEN Kernel.GetTypeName(a.typ, tn); t := Kernel.ThisType(m, tn) END;
+					a.swapping := TRUE;
+					IF ActorV.Swap(a.kind, a.swapTo, timeoutMs, r) THEN
+						IF t # NIL THEN a.typ := t END;
+						IF r # ActorV.ok THEN res := r END
+					ELSE
+						ok := FALSE; res := r
+					END;
+					a.swapping := FALSE
+				END;
+				a.swapTo := ""
+			END;
+			a := a.nextApp
+		END;
+		RETURN ok
+	END CommitSwaps;
 
 	PROCEDURE (a: App) SetCredit* (n: INTEGER), NEW;
 		(** n > 0 — кредит: не больше n неподтверждённых видов; 0 — слияние (по умолчанию). До Mount. *)
@@ -633,7 +703,7 @@ MODULE WebElm;
 		Put(b, n, 'else{W=new WebSocket((location.protocol=="https:"?"wss://":"ws://")+location.host+B+"ws");');
 		Put(b, n, 'W.onmessage=function(m){var d=m.data;got(d.charAt(0),d.substring(1))}}');
 		Put(b, n, '})()</script></body></html>');
-		a.page := b; a.pageLen := n
+		a.pageB := b; a.pageLen := n
 	END BuildPage;
 
 	PROCEDURE Mount* (srv: WebServer.Server; IN prefix: ARRAY OF SHORTCHAR; a: App);
@@ -642,6 +712,8 @@ MODULE WebElm;
 		VAR p: Page; sh: SseH; eh: EvH; path: ARRAY 64 OF SHORTCHAR; n: INTEGER;
 	BEGIN
 		ASSERT(ActorV.Workers() = 0, 22);
+		IF (a.srv = srv) & (a.prefix = prefix) THEN RETURN END;	(* тело новой версии: уже смонтировано *)
+		ASSERT(a.srv = NIL, 23);
 		n := LEN(prefix$);
 		ASSERT((n > 0) & (n < 60) & (prefix[n - 1] = "/"), 20);
 		a.prefix := prefix$;
@@ -653,8 +725,25 @@ MODULE WebElm;
 		srv.Handle(prefix, {WebHttp.mGet, WebHttp.mHead}, TRUE, p);
 		path := prefix + "ws"; srv.Handle(path, {WebHttp.mGet}, TRUE, a.ep);
 		path := prefix + "sse"; srv.Handle(path, {WebHttp.mGet}, TRUE, sh);
-		path := prefix + "ev"; srv.Handle(path, {WebHttp.mPost}, TRUE, eh)
+		path := prefix + "ev"; srv.Handle(path, {WebHttp.mPost}, TRUE, eh);
+		a.srv := srv; a.hPage := p; a.hSse := sh; a.hEv := eh
 	END Mount;
+
+	PROCEDURE Unmount* (a: App; IN sample: Model);
+		(** Снять маршруты приложения (из CLOSE модуля модели). Ничего не делает, если тип sample — не текущий тип
+			модели приложения (CLOSE прежней версии после замены кода) или идёт замена. Открытые сессии дорабатывают:
+			их вид держит модуль модели (сторож ActorV). *)
+		VAR path: ARRAY 64 OF SHORTCHAR; p, q: App;
+	BEGIN
+		IF (a = NIL) OR (a.srv = NIL) OR a.swapping OR (Kernel.TypeOf(sample) # a.typ) THEN RETURN END;
+		IF a.srv.Unhandle(a.prefix, a.hPage) THEN END;
+		path := a.prefix + "ws"; IF a.srv.Unhandle(path, a.ep) THEN END;
+		path := a.prefix + "sse"; IF a.srv.Unhandle(path, a.hSse) THEN END;
+		path := a.prefix + "ev"; IF a.srv.Unhandle(path, a.hEv) THEN END;
+		a.srv := NIL;
+		p := NIL; q := apps; WHILE (q # NIL) & (q # a) DO p := q; q := q.nextApp END;
+		IF q # NIL THEN IF p = NIL THEN apps := a.nextApp ELSE p.nextApp := a.nextApp END END
+	END Unmount;
 
 	PROCEDURE Sessions* (): INTEGER;
 		(** Живых сессий всех приложений. *)
