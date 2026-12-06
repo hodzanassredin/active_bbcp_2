@@ -420,6 +420,8 @@ MODULE WebHttp;
 		CASE status OF
 			100: s := "Continue"
 		|	101: s := "Switching Protocols"
+		|	102: s := "Processing"
+		|	103: s := "Early Hints"
 		|	200: s := "OK"
 		|	201: s := "Created"
 		|	204: s := "No Content"

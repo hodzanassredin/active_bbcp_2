@@ -44,6 +44,12 @@ MODULE Web_devH2Client;
 		recvStream: ARRAY maxS OF INTEGER;
 		recvConn: INTEGER;
 		hdrsDone*: INTEGER;
+		trailers*: ARRAY maxS OF ARRAY 256 OF CHAR;	(* HEADERS без :status — заключительные поля, как hdrs *)
+		interim*: ARRAY maxS OF INTEGER;			(* сколько промежуточных ответов 1xx пришло *)
+		interimStatus*: ARRAY maxS OF INTEGER;		(* статус последнего из них *)
+		connectProto*: INTEGER;					(* SETTINGS_ENABLE_CONNECT_PROTOCOL сервера (0 — не объявлено) *)
+		head101*: ARRAY 512 OF CHAR;				(* ответ HTTP/1.1 на h2c Upgrade, без CRLF в конце *)
+		skipHead: BOOLEAN;
 
 	PROCEDURE Reset*;
 		VAR i: INTEGER;
@@ -51,8 +57,10 @@ MODULE Web_devH2Client;
 		rxLen := 0; rxPos := 0; dec.Init(4096); fl.Clear;
 		FOR i := 0 TO maxS - 1 DO
 			status[i] := 0; hdrs[i] := ""; ended[i] := FALSE; rst[i] := -1; bodyLen[i] := 0; dataFrames[i] := 0;
-			headersEndStream[i] := FALSE; sWin[i] := 65535; recvStream[i] := 0
+			headersEndStream[i] := FALSE; sWin[i] := 65535; recvStream[i] := 0;
+			trailers[i] := ""; interim[i] := 0; interimStatus[i] := 0
 		END;
+		connectProto := 0; head101 := ""; skipHead := FALSE;
 		goaway := -1; goawayLast := -1; settingsSeen := 0; settingsAcks := 0; pings := 0; srvStreams := 0;
 		sendWin := 65535; peerInit := 65535; auto := TRUE; recvConn := 0; hdrsDone := 0
 	END Reset;
@@ -98,18 +106,22 @@ MODULE Web_devH2Client;
 		Frame(tSettings, 0, 0, p, 6)
 	END Settings;
 
-	PROCEDURE Open* (s: CommStreams.Stream; sendPreface: BOOLEAN);
+	PROCEDURE Preface;
+		(* приглашение клиента и пустой SETTINGS *)
 		VAR pre: ARRAY 32 OF BYTE; i: INTEGER; t: ARRAY 25 OF CHAR; e: ARRAY 1 OF BYTE;
+	BEGIN
+		t := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX;
+		FOR i := 0 TO 23 DO pre[i] := S.VAL(BYTE, ORD(t[i])) END;
+		WriteAll(pre, 24);
+		Frame(tSettings, 0, 0, e, 0)
+	END Preface;
+
+	PROCEDURE Open* (s: CommStreams.Stream; sendPreface: BOOLEAN);
 	BEGIN
 		cs := s; Reset;
 		IF bodies = NIL THEN NEW(bodies, bodyStreams * bodyCap) END;
 		fl.Init(70000);
-		IF sendPreface THEN
-			t := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX;
-			FOR i := 0 TO 23 DO pre[i] := S.VAL(BYTE, ORD(t[i])) END;
-			WriteAll(pre, 24);
-			Frame(tSettings, 0, 0, e, 0)
-		END
+		IF sendPreface THEN Preface END
 	END Open;
 
 	PROCEDURE Block* (sid: INTEGER; IN hdr: ARRAY OF BYTE; n: INTEGER; flags: INTEGER);
@@ -166,7 +178,7 @@ MODULE Web_devH2Client;
 
 	PROCEDURE Parse;
 		(* разобрать принятые кадры *)
-		VAR len, typ, flags, sid, idx, p0, e, pad, i, res, k, id, v, at: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR;
+		VAR len, typ, flags, sid, idx, p0, e, pad, i, res, k, id, v, at, st: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR;
 			ack: ARRAY 8 OF BYTE; ee: ARRAY 1 OF BYTE; line: ARRAY 1024 OF CHAR;
 	BEGIN
 		WHILE rxLen - rxPos >= 9 DO
@@ -184,7 +196,7 @@ MODULE Web_devH2Client;
 						FOR i := 0 TO len DIV 6 - 1 DO
 							k := p0 + 6 * i; id := (rx[k] MOD 256) * 256 + rx[k + 1] MOD 256;
 							v := U32(k + 2);
-							IF id = 3 THEN srvStreams := v END
+							IF id = 3 THEN srvStreams := v ELSIF id = 8 THEN connectProto := v END
 						END;
 						Frame(tSettings, 1, 0, ee, 0)
 					END
@@ -195,18 +207,24 @@ MODULE Web_devH2Client;
 					fl.Clear;
 					res := dec.Decode(rx, k, e - pad - k, fl);
 					IF res = WebHpack.ok THEN
-						line := "";
+						line := ""; st := -1;
 						FOR i := 0 TO fl.n - 1 DO
 							fl.Get(i, nm, vl);
 							IF nm = ":status" THEN
-								status[idx] := 0; k := 0;
-								WHILE vl[k] # 0X DO status[idx] := status[idx] * 10 + ORD(vl[k]) - 48; INC(k) END
+								st := 0; k := 0;
+								WHILE vl[k] # 0X DO st := st * 10 + ORD(vl[k]) - 48; INC(k) END
 							ELSE
 								IF line # "" THEN line := line + "|" END;
 								line := line + nm$ + ": " + vl$
 							END
 						END;
-						hdrs[idx] := line$;
+						IF st < 0 THEN
+							trailers[idx] := line$	(* заключительные поля *)
+						ELSIF st < 200 THEN
+							INC(interim[idx]); interimStatus[idx] := st
+						ELSE
+							status[idx] := st; hdrs[idx] := line$
+						END;
 						INC(hdrsDone);
 						IF flags DIV 1 MOD 2 = 1 THEN ended[idx] := TRUE; headersEndStream[idx] := TRUE END
 					END
@@ -245,9 +263,9 @@ MODULE Web_devH2Client;
 		END
 	END Parse;
 
-	PROCEDURE Poll*;
-		(* прочитать, что пришло, и разобрать *)
-		VAR n: INTEGER;
+	PROCEDURE Read;
+		(* прочитать, что пришло; при skipHead — отрезать ответ HTTP/1.1 на Upgrade (до CRLFCRLF), кадры не разбирать *)
+		VAR n, i, k: INTEGER;
 	BEGIN
 		IF rxPos > 0 THEN
 			IF rxPos < rxLen THEN S.MOVE(S.ADR(rx[rxPos]), S.ADR(rx[0]), rxLen - rxPos) END;
@@ -255,8 +273,46 @@ MODULE Web_devH2Client;
 		END;
 		cs.ReadBytes(rx, rxLen, rxCap - rxLen, n);
 		IF n > 0 THEN INC(rxLen, n) END;
-		Parse
+		IF skipHead THEN
+			i := rxPos;
+			WHILE (i + 3 < rxLen) & ~((rx[i] = 13) & (rx[i + 1] = 10) & (rx[i + 2] = 13) & (rx[i + 3] = 10)) DO INC(i) END;
+			IF i + 3 >= rxLen THEN RETURN END;
+			k := 0;
+			WHILE (rxPos + k < i) & (k < LEN(head101) - 1) DO head101[k] := CHR(rx[rxPos + k] MOD 256); INC(k) END;
+			head101[k] := 0X;
+			rxPos := i + 4; skipHead := FALSE
+		END
+	END Read;
+
+	PROCEDURE Poll*;
+		(* прочитать, что пришло, и разобрать *)
+	BEGIN
+		Read;
+		IF ~skipHead THEN Parse END
 	END Poll;
+
+	PROCEDURE OpenUpgrade* (s: CommStreams.Stream): BOOLEAN;
+		(** h2c по Upgrade: запрос HTTP/1.1 клиент уже отправил в s. Ждёт ответ, разбирает его в head101, шлёт приглашение и
+			SETTINGS. FALSE — ответа нет. Поток 1 — сам запрос. *)
+		VAR t0: LONGINT;
+	BEGIN
+		Open(s, FALSE);
+		skipHead := TRUE;
+		t0 := Kernel.Time();
+		WHILE skipHead & (Kernel.Time() - t0 < 3000) DO idle(2); Read END;	(* кадры не разбираем: приглашение клиента идёт первым *)
+		IF skipHead THEN RETURN FALSE END;
+		Preface;
+		RETURN TRUE
+	END OpenUpgrade;
+
+	PROCEDURE UntilData* (sid, n, ms: INTEGER): BOOLEAN;
+		(** ждать, пока в теле потока sid наберётся n байт *)
+		VAR t0: LONGINT; idx: INTEGER;
+	BEGIN
+		idx := (sid - 1) DIV 2; t0 := Kernel.Time();
+		WHILE (bodyLen[idx] < n) & ~ended[idx] & (rst[idx] < 0) & (Kernel.Time() - t0 < ms) DO idle(2); Poll END;
+		RETURN bodyLen[idx] >= n
+	END UntilData;
 
 	PROCEDURE Wait* (ms: INTEGER);
 		VAR t0: LONGINT;

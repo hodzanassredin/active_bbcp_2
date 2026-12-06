@@ -4,7 +4,7 @@ MODULE Web_devH2Tls;
 	тестовые (те же, что у Web_devWsTls). *)
 
 	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, AsyncIO, CommStreams, CommTCP, WebServer, WebTls, WebH2,
-		CryptoTLS, H := Web_devH2Client, UnitAssert;
+		CryptoTLS, H := Web_devH2Client, HC := WebH2Client, UnitAssert;
 
 	CONST bigLen = 1000000;
 
@@ -75,6 +75,18 @@ MODULE Web_devH2Tls;
 		ELSE c.ReplyStr(404, "text/plain", "none") END
 	END Serve;
 
+	PROCEDURE NewPlain* (): WebServer.Server;
+		(** Тот же набор маршрутов без TLS: h2c по приглашению клиента и по Upgrade. *)
+		VAR s: WebServer.Server; h: Hd;
+	BEGIN
+		s := WebServer.NewServer(); NEW(h);
+		s.Handle("/", WebServer.allMethods, FALSE, h);
+		s.SetLimits(1000, 8192, 16384, 1048576);
+		WebH2.Install(s);
+		WebH2.EnableH2c(s, TRUE, TRUE);
+		RETURN s
+	END NewPlain;
+
 	PROCEDURE NewServer* (): WebServer.Server;
 		(** Сервер HTTPS с h2 (ALPN h2,http/1.1), маршруты /hello /echo /big. *)
 		VAR s: WebServer.Server; h: Hd; ok: BOOLEAN;
@@ -128,11 +140,33 @@ MODULE Web_devH2Tls;
 		a := "127.0.0.1:"; a := a + t
 	END Adr;
 
+	PROCEDURE ClientRun;
+		(* WebH2Client по https: ALPN h2, GET /hello и POST /echo 50000 байт *)
+		VAR c: HC.Conn; r: HC.Response; a: ARRAY 64 OF SHORTCHAR; t: ARRAY 8 OF SHORTCHAR; res, i: INTEGER;
+			d: ARRAY 50000 OF BYTE;
+	BEGIN
+		st := -1; bodyOk := FALSE; got := 0;
+		t[0] := SHORT(CHR(48 + port DIV 10000 MOD 10)); t[1] := SHORT(CHR(48 + port DIV 1000 MOD 10));
+		t[2] := SHORT(CHR(48 + port DIV 100 MOD 10)); t[3] := SHORT(CHR(48 + port DIV 10 MOD 10));
+		t[4] := SHORT(CHR(48 + port MOD 10)); t[5] := 0X;
+		a := "https://localhost:"; a := a + t;
+		res := HC.Open(a, 5000, clientCtx, c);
+		IF res # HC.ok THEN st := -100 - res; RETURN END;
+		r := c.Get("/hello");
+		st := r.status; bodyOk := (r.bodyLen = 8) & (r.body[0] = 72);
+		FOR i := 0 TO 49999 DO d[i] := S.VAL(BYTE, i MOD 241) END;
+		r := c.Post("/echo", "application/octet-stream", d, 50000);
+		got := r.bodyLen;
+		FOR i := 0 TO 49999 DO IF (i >= got) OR (r.body[i] # d[i]) THEN bodyOk := FALSE END END;
+		c.Close
+	END ClientRun;
+
 	PROCEDURE (t: Job) Run;
 		(* op 1: h2 GET и POST; 2: клиент только с http/1.1; 3: клиент без ALPN *)
 		VAR raw, s: CommStreams.Stream; a: ARRAY 32 OF CHAR; res, i, n, w, k: INTEGER; ok: BOOLEAN;
 			d: ARRAY 50000 OF BYTE; b: ARRAY 64 OF CHAR; req: ARRAY 120 OF SHORTCHAR; rb: ARRAY 600 OF BYTE; t0: LONGINT;
 	BEGIN
+		IF t.op = 4 THEN ClientRun; done := TRUE; RETURN END;
 		st := -1; bodyOk := FALSE; alpn := ""; got := 0;
 		Adr(a);
 		CommTCP.NewStream("", a, raw, res);
@@ -210,5 +244,13 @@ MODULE Web_devH2Tls;
 		UnitAssert.True(alpn = "", "ALPN не согласован");
 		UnitAssert.EqualInt(200, st, "HTTP/1.1 200")
 	END TestNoAlpn;
+
+	PROCEDURE TestClientOverTls*;
+	BEGIN
+		UnitAssert.True(Run(4, 15000), "завершён");
+		UnitAssert.EqualInt(200, st, "статус");
+		UnitAssert.True(bodyOk, "тела ответов и эхо");
+		UnitAssert.EqualInt(50000, got, "длина эха")
+	END TestClientOverTls;
 
 END Web_devH2Tls.

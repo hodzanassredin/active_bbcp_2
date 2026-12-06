@@ -31,4 +31,19 @@ out=$(curl $R --http2 "$U/big" | wc -c)
 [ "$out" = "1000000" ] && check "curl --http2 загрузка 1 МБ" ok || check "curl big" bad "$out"
 out=$(curl $R --http2 --parallel --parallel-immediate -w '%{http_version} ' "$U/hello" "$U/hello" "$U/hello" "$U/hello" 2>&1)
 [ "$out" = "Hello h2Hello h2Hello h2Hello h2 2 2 2 2 " ] || [ "$(echo "$out" | grep -o 'Hello h2' | wc -l)" = 4 ] && check "curl --parallel: 4 запроса одним соединением" ok || check "curl parallel" bad "$out"
+# h2c (ADR 0114): тот же набор маршрутов без TLS
+kill $SPID 2>/dev/null
+P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+( echo Web_devH2Serve.ServeClear; sleep 60 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv2.log" 2>&1 &
+SPID=$!
+i=0; while ! grep -q ready "$TMP/srv2.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+C="http://127.0.0.1:$P"
+out=$(curl -s --http2-prior-knowledge -w ' %{http_version}' "$C/hello" 2>&1)
+[ "$out" = "Hello h2 2" ] && check "curl --http2-prior-knowledge (h2c)" ok || check "curl prior knowledge" bad "$out"
+out=$(curl -s --http2 -w ' %{http_version}' "$C/hello" 2>&1)
+[ "$out" = "Hello h2 2" ] && check "curl --http2 по http:// (Upgrade: h2c)" ok || check "curl Upgrade h2c" bad "$out"
+curl -s --http2 --data-binary @"$TMP/up.bin" -H 'Content-Type: application/octet-stream' -o "$TMP/down2.bin" "$C/echo"
+cmp -s "$TMP/up.bin" "$TMP/down2.bin" && check "curl --http2 POST 300 КБ по Upgrade h2c" ok || check "curl Upgrade POST" bad "не совпало"
+out=$(curl -s --http1.1 -w ' %{http_version}' "$C/hello" 2>&1)
+[ "$out" = "Hello h2 1.1" ] && check "curl --http1.1 к тому же порту" ok || check "curl http1.1 h2c-порт" bad "$out"
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }
