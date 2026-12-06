@@ -15,7 +15,11 @@ MODULE Actor_devSwap;
 	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
 	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112), 6 — нет пересвязки ссылок, 7 — сторож
 	ссылок молчит (ADR 0113), 8 — замена тем же именем не передаёт имя, 9 — отказ замены тем же именем не выгружает
-	новую версию (ADR 0115).
+	новую версию (ADR 0115), 10 — SwapKinds заменяет только первый вид, 11 — массивы не по элементам (ADR 0117).
+	Массивы в состоянии (ADR 0117): массив записей другой раскладки — по элементам и полям (Migrate("pts[i].x")), массив
+	процедур — по словам (Actor_devSwapArr1 -> Arr2); процедура прежнего модуля в массиве — отказ swapDesc (Arr3).
+	Цепочка ActorSeq в состоянии над массивом, который вырос (Actor_devSwapSeq1 -> Seq2): адреса в массив пересвязаны
+	по элементам, цепочка дочитывает новым кодом. Несколько видов одного модуля — SwapKinds разом.
 	Замена модулем с тем же именем (ADR 0115): Actor_devSwapSame v1 (SwapSame.cp) и v2 (SwapSameB.cp, код в
 	Actor_dev/Code/SwapSameB) — v2 грузится StdLoader.ThisModAs под временным именем, пока v1 жив; успех — v2 под
 	прежним именем, v1 выгружен, импортёр, загруженный после, видит v2; отказ (v1 импортирован) — всё как было. *)
@@ -24,9 +28,11 @@ MODULE Actor_devSwap;
 
 	CONST v1 = "Actor_devSwapV1"; v2 = "Actor_devSwapV2"; cells = 3;
 		rx1 = "Actor_devSwapRx1"; rx2 = "Actor_devSwapRx2"; rx3 = "Actor_devSwapRx3";
+		arr1 = "Actor_devSwapArr1"; arr2 = "Actor_devSwapArr2"; arr3 = "Actor_devSwapArr3";
+		seq1 = "Actor_devSwapSeq1"; seq2 = "Actor_devSwapSeq2";
 		same = "Actor_devSwapSame"; sameFile = "Actor_devSwapSameB"; sameTmp = "Actor_devSwapSame~2"; sameUse = "Actor_devSwapSameUse";
 
-	VAR refs: ARRAY cells OF ActorV.Ref;
+	VAR refs, refs2: ARRAY cells OF ActorV.Ref;
 
 	PROCEDURE Loaded (IN name: ARRAY OF CHAR): BOOLEAN;
 	BEGIN
@@ -59,6 +65,12 @@ MODULE Actor_devSwap;
 		FOR i := 0 TO cells - 1 DO IF ActorV.Stop(refs[i]) THEN END END
 	END StopAll;
 
+	PROCEDURE StopAll2;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO cells - 1 DO IF ActorV.Stop(refs2[i]) THEN END END
+	END StopAll2;
+
 	PROCEDURE Inc (IN r: ActorV.Ref; by: INTEGER);
 		VAR m: M.Inc;
 	BEGIN
@@ -84,7 +96,7 @@ MODULE Actor_devSwap;
 	BEGIN
 		M.hold := 0; ActorV.SetReceiveLimit(0);
 		IF ActorV.Workers() > 0 THEN IF ActorV.Quiesce(5000) THEN END; ActorV.StopWorkers END;
-		StopAll; Drain;
+		StopAll; StopAll2; Drain;
 		ActorV.mutations2 := {}
 	END Teardown;
 
@@ -364,5 +376,76 @@ MODULE Actor_devSwap;
 		UnitAssert.True((M.version = 1) & (M.count = 6), "вид работает кодом v1");
 		DropUse
 	END TestProcSameNameRollback;
+
+	PROCEDURE TestArraysByElements*;
+	(** Arr1 -> Arr2 (ADR 0117): массив записей pts сменил раскладку — y перенесён по элементам и именам, x — через
+		Migrate("pts[i].x"); массив процедур ops (процедуры модуля договора) перенесён по словам и зовётся. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewRxKind(arr1, k); SpawnAll(k);
+		Inc(refs[0], 5); Drain;
+		Get(refs[0]);
+		UnitAssert.True((M.version = 11) & (M.nx = 6) & (M.ny = 30) & (M.width = 16), "Arr1 считает");
+		UnitAssert.True(ActorV.Swap(k, arr2, 1000, res) & (res = ActorV.ok), "замена сделана");
+		Get(refs[0]);
+		UnitAssert.True(M.version = 12, "отвечает Arr2");
+		UnitAssert.True(M.ny = 30, "pts[i].y перенесён по элементам");
+		UnitAssert.True(M.nx = 306, "pts[i].x другого типа — Migrate по элементам");
+		UnitAssert.True(M.width = 16, "массив процедур перенесён и зовётся");
+		Inc(refs[0], 1); Drain; Get(refs[0]);
+		UnitAssert.True((M.count = 6) & (M.ny = 36) & (M.added = 1), "новый код пишет в массив")
+	END TestArraysByElements;
+
+	PROCEDURE TestArrayOldCodeRefused*;
+	(** Arr3 -> Arr2: в массиве процедур — процедура прежнего модуля — отказ swapDesc (refOldCode), Arr3 работает. *)
+		VAR k: ActorV.Kind; res: INTEGER; done: BOOLEAN;
+	BEGIN
+		NewRxKind(arr3, k); SpawnAll(k);
+		Inc(refs[1], 4); Drain;
+		done := ActorV.Swap(k, arr2, 1000, res);
+		UnitAssert.True(~done & (res = ActorV.swapDesc), "отказ: процедура прежнего модуля в массиве");
+		IF done THEN RETURN END;
+		UnitAssert.True(ActorV.swapRefKind = ActorV.refOldCode, "вид ссылки — код прежнего модуля");
+		UnitAssert.True(Loaded(arr3), "Arr3 на месте");
+		Get(refs[1]);
+		UnitAssert.True((M.version = 13) & (M.width = 4), "вид работает прежним кодом")
+	END TestArrayOldCodeRefused;
+
+	PROCEDURE TestSeqChainOverGrownArray*;
+	(** Цепочка ActorSeq в состоянии (ADR 0117): Seq1 прочла 1 и 3 (×10); Seq1 -> Seq2 (поля переставлены, items
+		вырос до 10 — по элементам): адрес источника в items, буферы и описатели пересвязаны, цепочка дочитывает 5 и 7
+		кодом Seq2 (×100), затем кончается. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewRxKind(seq1, k); SpawnAll(k); Drain;
+		Inc(refs[2], 1); Inc(refs[2], 1); Drain;
+		Get(refs[2]);
+		UnitAssert.True((M.version = 21) & (M.nx = 30) & (M.added = 2) & (M.gone = 0), "Seq1 прочла 1, 3");
+		UnitAssert.True(ActorV.Swap(k, seq2, 1000, res), "замена сделана");
+		UnitAssert.True(res = ActorV.ok, "Seq1 выгружен");
+		Kernel.Collect;
+		Inc(refs[2], 1); Drain; Get(refs[2]);
+		UnitAssert.True((M.version = 22) & (M.nx = 500), "цепочка продолжает кодом Seq2");
+		Inc(refs[2], 1); Inc(refs[2], 1); Drain; Get(refs[2]);
+		UnitAssert.True((M.nx = 700) & (M.added = 4) & (M.count = 5) & (M.gone = 0), "дочитала и кончилась")
+	END TestSeqChainOverGrownArray;
+
+	PROCEDURE TestSwapKindsTogether*;
+	(** Два вида одного модуля V1 с живыми ячейками (ADR 0117): Swap одного отказывает swapInUse (тип у живых ячеек
+		другого вида), SwapKinds заменяет оба разом, V1 выгружен. *)
+		VAR k1, k2: ActorV.Kind; ks: ARRAY 2 OF ActorV.Kind; i, res: INTEGER; none: ActorV.Ref;
+	BEGIN
+		NewKind(k1); NewKind(k2); SpawnAll(k1);
+		ActorV.Clear(none);
+		FOR i := 0 TO cells - 1 DO ASSERT(ActorV.Spawn(k2, none, refs2[i]), 105) END;
+		Inc(refs[0], 3); Inc(refs2[0], 4); Drain;
+		UnitAssert.True(~ActorV.Swap(k1, v2, 1000, res) & (res = ActorV.swapInUse), "один вид — отказ");
+		ks[0] := k1; ks[1] := k2;
+		UnitAssert.True(ActorV.SwapKinds(ks, 2, v2, 1000, res), "оба вида разом");
+		UnitAssert.True(res = ActorV.ok, "V1 выгружен");
+		UnitAssert.True(~Loaded(v1), "V1 нет в мире");
+		Get(refs[0]); UnitAssert.True((M.version = 2) & (M.count = 3), "первый вид — V2, счёт сохранён");
+		Get(refs2[0]); UnitAssert.True((M.version = 2) & (M.count = 4), "второй вид — V2, счёт сохранён")
+	END TestSwapKindsTogether;
 
 END Actor_devSwap.

@@ -24,7 +24,10 @@ MODULE WebServer;
 	главной нитью между запросами, без окна 404) и помнит прежний (prev): Unhandle нового возвращает прежний (откат),
 	Unhandle прежнего только забывает его (прежняя версия выгружается). Сторож выгрузки (Kernel.AddUnloadGuard):
 	модуль не выгружается, пока его обработчик ведёт поток (SSE, WebSocket, туннель h2, отложенный ответ), и пока
-	его обработчик в таблице маршрутов, а CLOSE уже отработал или его нет (забытый CLOSE). Причина отказа — refused. *)
+	его обработчик в таблице маршрутов, а CLOSE уже отработал или его нет (забытый CLOSE). Причина отказа — refused.
+	Объект фреймворка, который зовёт код приложения через свой объект (WebWsServer.Endpoint и его сессия — Listener
+	приложения), отвечает за него методом Delegates (ADR 0117): сторож считает такой обработчик, сессию или источник
+	кодом модуля приложения. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp,
 		Os, Strings;
@@ -53,6 +56,7 @@ MODULE WebServer;
 		(** порчи — только для тестов (mutations) *)
 		mutRouteAppend* = 0;	(** Handle с тем же префиксом добавляет маршрут, а не заменяет: отвечает прежний *)
 		mutNoGuard* = 1;		(** сторож выгрузки молчит: модуль с маршрутом выгружается *)
+		mutNoDelegate* = 2;	(** сторож не спрашивает Delegates: Listener приложения на Endpoint фреймворка не держит модуль *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -173,6 +177,19 @@ MODULE WebServer;
 	PROCEDURE (h: Handler) Serve* (c: Conn), NEW, ABSTRACT;
 	(** Запрос разобран; тело (если есть) целиком в c.w.in[c.w.bodyBeg, bodyBeg+bodyLen).
 		Ответить: c.Reply, либо c.Defer и ответить позже. *)
+
+	PROCEDURE (h: Handler) Delegates* (mod: Kernel.Module): BOOLEAN, NEW, EXTENSIBLE;
+	(** Обработчик зовёт код модуля mod через свой объект (слушатель, обратный вызов): сторож выгрузки держит mod, пока
+		обработчик в таблице или ведёт соединение (ADR 0117). По умолчанию — нет; тип самого обработчика сторож видит сам. *)
+	BEGIN
+		RETURN FALSE
+	END Delegates;
+
+	PROCEDURE (s: Session) Delegates* (mod: Kernel.Module): BOOLEAN, NEW, EXTENSIBLE;
+	(** То же для сессии соединения (Upgrade, поток). *)
+	BEGIN
+		RETURN FALSE
+	END Delegates;
 
 	PROCEDURE (w: StreamWrap) IsH2* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
 	(** ALPN этого соединения согласовал h2 (s — поток, созданный Wrap). По умолчанию — нет. *)
@@ -1095,6 +1112,17 @@ MODULE WebServer;
 		RETURN Kernel.TypeOf(r).mod = mod
 	END Owns;
 
+	PROCEDURE OwnsH (h: Handler; mod: Kernel.Module): BOOLEAN;
+	(* код модуля: тип обработчика или то, к чему он обращается (Delegates, ADR 0117) *)
+	BEGIN
+		RETURN (h # NIL) & (Owns(h^, mod) OR ~(mutNoDelegate IN mutations) & h.Delegates(mod))
+	END OwnsH;
+
+	PROCEDURE OwnsS (s: Session; mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN (s # NIL) & (Owns(s^, mod) OR ~(mutNoDelegate IN mutations) & s.Delegates(mod))
+	END OwnsS;
+
 	PROCEDURE (srv: Server) Name (h: Handler; c: Conn), NEW;
 		(* refused := префикс маршрута обработчика h, иначе путь запроса c *)
 		VAR i, n: INTEGER;
@@ -1123,19 +1151,18 @@ MODULE WebServer;
 		WHILE srv # NIL DO
 			c := srv.held;
 			WHILE c # NIL DO
-				IF (c.hh # NIL) & Owns(c.hh^, mod) OR (c.session # NIL) & Owns(c.session^, mod)
-						OR (c.src # NIL) & Owns(c.src^, mod) THEN
+				IF OwnsH(c.hh, mod) OR OwnsS(c.session, mod) OR (c.src # NIL) & Owns(c.src^, mod) THEN
 					srv.Name(c.hh, c); RETURN TRUE
 				END;
 				c := c.hnext
 			END;
 			IF mod.term = NIL THEN
 				FOR i := 0 TO srv.nroutes - 1 DO
-					IF Owns(srv.routes[i].h^, mod) OR (srv.routes[i].prev # NIL) & Owns(srv.routes[i].prev^, mod) THEN
+					IF OwnsH(srv.routes[i].h, mod) OR OwnsH(srv.routes[i].prev, mod) THEN
 						refused := srv.routes[i].prefix$; RETURN TRUE
 					END
 				END;
-				IF (srv.fallback # NIL) & Owns(srv.fallback^, mod) THEN refused := "*"; RETURN TRUE END
+				IF OwnsH(srv.fallback, mod) THEN refused := "*"; RETURN TRUE END
 			END;
 			srv := srv.nextSrv
 		END;

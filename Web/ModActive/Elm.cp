@@ -49,6 +49,8 @@ MODULE WebElm;
 	ставит: маршруты и открытые сессии остаются. CommitSwaps (WebReload) заменяет код вида сессий ActorV.Swap:
 	модель каждой сессии переносится, вкладка не переподключается. Unmount снимает маршруты, только если образец —
 	тип текущей модели приложения: CLOSE прежней версии после замены (и новой при откате) ничего не снимает.
+	Несколько приложений в модуле (ADR 0117): пара приложения — по имени типа модели и порядку NewApp в теле; все
+	приложения новой версии заменяются одним ActorV.SwapKinds.
 
 	Один поток: соединения трогает только главная нить, поэтому исполнитель ActorV — последовательный (Attach или
 	Run/Drain в главном цикле, как у WebWsActor); при рабочих нитях (StartWorkers) Mount — трап 22. Модель — запись
@@ -106,6 +108,7 @@ MODULE WebElm;
 			hPage, hSse, hEv: WebServer.Handler;	(* обработчики маршрутов (Unmount) *)
 			swapTo: Kernel.Name;	(* временное имя новой версии модуля модели, ждущей CommitSwaps; "" — нет *)
 			swapping: BOOLEAN;	(* идёт ActorV.Swap: CLOSE версий модуля Unmount не делает *)
+			swapTyp: Kernel.Type;	(* тип модели в новой версии на время CommitSwaps *)
 			nextApp: App;
 			credit: INTEGER;	(* 0 — слияние *)
 			hiWater, retryMs: INTEGER;
@@ -566,12 +569,17 @@ MODULE WebElm;
 		(** Приложение: вид акторов-сессий с состоянием типа sample. Пред: sample без указателей — 20.
 			Тело новой версии модуля, загруженной под временным именем «М~…» (ADR 0116): есть приложение с моделью того
 			же имени из М — возвращается оно, а замена кода его сессий ждёт CommitSwaps. *)
-		VAR a: App; res: INTEGER; t: Kernel.Type;
+		VAR a, b: App; res: INTEGER; t: Kernel.Type;
 	BEGIN
 		t := Kernel.TypeOf(sample);
-		a := apps;
-		WHILE (a # NIL) & ~((a.swapTo = "") & SameNamed(t, a)) DO a := a.nextApp END;
-		IF a # NIL THEN Kernel.GetModName(t.mod, a.swapTo); RETURN a END;
+		(* несколько приложений с моделью того же имени (ADR 0117): тело новой версии зовёт NewApp в том же порядке, что
+		   прежнее, — пара — самое раннее ещё не взятое (список apps — от нового к старому, поэтому последнее найденное) *)
+		a := apps; b := NIL;
+		WHILE a # NIL DO
+			IF (a.swapTo = "") & SameNamed(t, a) THEN b := a END;
+			a := a.nextApp
+		END;
+		IF b # NIL THEN Kernel.GetModName(t.mod, b.swapTo); RETURN b END;
 		NEW(a); ActorV.RegisterKind(sample, a.kind, res); ASSERT(res = ActorV.ok, 21);
 		a.typ := t;
 		a.hiWater := defHiWater; a.retryMs := defRetryMs; a.title := title$; a.diff := FALSE;
@@ -588,30 +596,43 @@ MODULE WebElm;
 	END PendingSwaps;
 
 	PROCEDURE CommitSwaps* (timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
-		(** Заменить код вида сессий каждого ждущего приложения (ActorV.Swap с временным именем новой версии: модели
-			сессий переносятся, новая версия получает имя модуля). Пост: TRUE — все замены сделаны (res = ActorV.ok или
-			swapOldKept); FALSE — res ActorV.Swap первой неудачной (её новая версия выгружена, ActorV.Swap); ожидания
-			сняты в обоих случаях. Главная нить, вне Receive. *)
-		VAR a: App; t: Kernel.Type; m: Kernel.Module; tn: Kernel.Name; r: INTEGER; ok: BOOLEAN;
+		(** Заменить код вида сессий каждого ждущего приложения: приложения одной новой версии модуля (одно временное
+			имя) — одним ActorV.SwapKinds (ADR 0117): все виды модуля тихие разом, модели сессий переносятся, новая
+			версия получает имя модуля один раз. Пост: TRUE — все замены сделаны (res = ActorV.ok или swapOldKept);
+			FALSE — res ActorV.SwapKinds первой неудачной (её новая версия выгружена); ожидания сняты в обоих случаях.
+			Главная нить, вне Receive. *)
+		VAR a: App; t: Kernel.Type; m: Kernel.Module; tn, to: Kernel.Name; r, n, i: INTEGER; ok: BOOLEAN;
+			ks: POINTER TO ARRAY OF ActorV.Kind;
 	BEGIN
-		res := ActorV.ok; ok := TRUE; a := apps;
-		WHILE a # NIL DO
-			IF a.swapTo # "" THEN
-				IF ok THEN
-					m := Kernel.ThisLoadedMod(a.swapTo); t := NIL;
-					IF m # NIL THEN Kernel.GetTypeName(a.typ, tn); t := Kernel.ThisType(m, tn) END;
-					a.swapping := TRUE;
-					IF ActorV.Swap(a.kind, a.swapTo, timeoutMs, r) THEN
-						IF t # NIL THEN a.typ := t END;
-						IF r # ActorV.ok THEN res := r END
-					ELSE
-						ok := FALSE; res := r
-					END;
-					a.swapping := FALSE
+		res := ActorV.ok; ok := TRUE;
+		LOOP
+			a := apps; WHILE (a # NIL) & (a.swapTo = "") DO a := a.nextApp END;
+			IF a = NIL THEN EXIT END;
+			to := a.swapTo$;
+			n := 0; a := apps; WHILE a # NIL DO IF a.swapTo = to THEN INC(n) END; a := a.nextApp END;
+			NEW(ks, n); i := 0; m := Kernel.ThisLoadedMod(to);
+			a := apps;
+			WHILE a # NIL DO
+				IF a.swapTo = to THEN
+					ks[i] := a.kind; INC(i); a.swapping := TRUE;
+					t := NIL; IF m # NIL THEN Kernel.GetTypeName(a.typ, tn); t := Kernel.ThisType(m, tn) END;
+					a.swapTyp := t
 				END;
-				a.swapTo := ""
+				a := a.nextApp
 			END;
-			a := a.nextApp
+			IF ok THEN
+				IF ActorV.SwapKinds(ks, n, to, timeoutMs, r) THEN
+					IF r # ActorV.ok THEN res := r END;
+					a := apps;
+					WHILE a # NIL DO IF (a.swapTo = to) & (a.swapTyp # NIL) THEN a.typ := a.swapTyp END; a := a.nextApp END
+				ELSE ok := FALSE; res := r
+				END
+			END;
+			a := apps;
+			WHILE a # NIL DO
+				IF a.swapTo = to THEN a.swapTo := ""; a.swapping := FALSE; a.swapTyp := NIL END;
+				a := a.nextApp
+			END
 		END;
 		RETURN ok
 	END CommitSwaps;
