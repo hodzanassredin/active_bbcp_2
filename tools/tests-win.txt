@@ -25,7 +25,7 @@ Crypto_devPRF||passed 4||active
 Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|active
 Actor_devVPersist|proc|passed 33|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal|active
 Actor_devVSim|proc|passed 6|ActorV ActorVSim|active
-Actor_devSwap|proc|passed 6|ActorV Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2|active
+Actor_devSwap|proc|passed 9|ActorV ActorRx Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3|active
 Web_devHttp||passed 11|WebHttp|active
 Web_devServer|proc|passed 17|WebHttp Os WinOs WebServer WebStatic|active
 Web_devSse|proc|passed 4|WebHttp Os WinOs WebServer WebSse|active

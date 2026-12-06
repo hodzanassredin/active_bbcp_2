@@ -74,6 +74,12 @@ MODULE ActorV;
 		swapModule* = 10;	(** модуль не загрузился, в нём нет типа с тем же именем, тип не расширяет State или имя модуля прежнее *)
 		swapInUse* = 11;	(** прежний модуль импортируют или его типы у живых ячеек другого вида *)
 		swapOldKept* = 12;	(** замена сделана, но прежний модуль не выгружен (Kernel.UnloadMod отказал) *)
+		swapDesc* = 13;	(** в состоянии ссылка на прежний модуль или прежнее место состояния, которую нельзя пересвязать
+			(где и что — swapRefOffs, swapRefKind; ADR 0113) *)
+		(** swapRefKind: что за ссылка не пересвязалась *)
+		refOldState* = 1;	(** адрес в прежнем месте состояния: поле удалено или сменило раскладку *)
+		refOldType* = 2;	(** описатель типа прежнего модуля: тип безымянный, в новом модуле типа с тем же именем нет или раскладка другая *)
+		refOldCode* = 3;	(** код, переменные или метаданные прежнего модуля (процедурная переменная и т. п.) *)
 
 		(** стратегии надзора: что делать с ребёнком после трапа в Receive *)
 		resume* = 1;	(** письмо потеряно, состояние как было *)
@@ -123,6 +129,8 @@ MODULE ActorV;
 		mut2SwapByOffset* = 3;	(** 35: Swap переносит состояние байтами по смещению, а не полями по имени *)
 		mut2NoUnloadGuard* = 4;	(** 36: сторож выгрузки молчит — модуль с живыми ячейками вида выгружается *)
 		mut2NoHungWatch* = 5;	(** 37: сторож времени Receive молчит — зависший обработчик не замечен, нить не заменена *)
+		mut2SwapNoRelink* = 6;	(** 38: Swap не пересвязывает описатели и адреса в состоянии (сторож их отвергает) *)
+		mut2SwapNoRefGuard* = 7;	(** 39: Swap не проверяет, что в состоянии не осталось ссылок на прежний модуль *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -242,7 +250,14 @@ MODULE ActorV;
 		OldField = POINTER TO RECORD
 			next: OldField;
 			name: Kernel.Name;
-			offs, size, fp, form: INTEGER	(* size — на этой платформе; fp — отпечаток раскладки поля (CalcStruct) *)
+			offs, size, fp, form: INTEGER;	(* size — на этой платформе; fp — отпечаток раскладки поля (CalcStruct) *)
+			sub: OldField	(* поля вложенной записи (миграция по полям, ADR 0113); NIL — не запись или запись без полей *)
+		END;
+		(* пересвязка ссылок состояния при Swap (ADR 0113): прежние куски состояний, прежний модуль, схемы *)
+		SwapCtx = RECORD
+			osts, nsts: Addrs; nch, oldStride, stride, oldSize: INTEGER;
+			oldM, newM: Kernel.Module; dAdr: S.ADDRESS; dSize: INTEGER;
+			old, new: OldField
 		END;
 		Ints = POINTER TO ARRAY OF INTEGER;
 		Anys = POINTER TO ARRAY OF ANYPTR;
@@ -360,6 +375,8 @@ MODULE ActorV;
 		deadDropped-: LONGINT;	(** мёртвых писем сверх предела частоты: без письма *)
 		mutations*: SET;	(** порчи для тестов *)
 		mutations2*: SET;	(** порчи для тестов с номерами 32 и выше (mut2...) *)
+		swapRefOffs-: INTEGER;	(** последний отказ Swap с swapDesc: смещение слова в состоянии (-1 — Swap не отказывал по ссылке) *)
+		swapRefKind-: INTEGER;	(** и вид ссылки: refOldState, refOldType, refOldCode *)
 		testDelayUs*: INTEGER;	(** тест: пауза отправителя между проверкой поколения и записью письма (расширяет окно гонки); 0 — нет *)
 		testRequeueUs*: INTEGER;	(** тест: пауза Requeue после выхода из hold (расширяет окно, в котором другая нить останавливает актор); 0 — нет *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
@@ -3914,7 +3931,8 @@ MODULE ActorV;
 	(* --- горячая замена кода вида (ADR 0110) ------------------------------------------------- *)
 
 	PROCEDURE Schema (t: Kernel.Type): OldField;
-	(* Пост: поля записи t по всем уровням расширения (имя, смещение, размер, отпечаток раскладки, форма). *)
+	(* Пост: поля записи t по всем уровням расширения (имя, смещение, размер, отпечаток раскладки, форма; у вложенной
+	   записи — её поля в sub). *)
 		VAR lev, j, i, a: INTEGER; b, st: Kernel.Type; obj: Kernel.Object; f, l: OldField; okk: BOOLEAN;
 	BEGIN
 		l := NIL; lev := t.id DIV 16 MOD 16;
@@ -3924,7 +3942,11 @@ MODULE ActorV;
 				obj := S.VAL(Kernel.Object, S.ADR(b.fields.obj[i])); st := obj.struct;
 				NEW(f); Kernel.GetObjName(b.mod, obj, f.name); f.offs := obj.offs;
 				okk := TRUE; CalcStruct(st, 8, a, f.fp, okk); f.size := StructSize(st);
+				IF (f.size < 0) & (S.VAL(S.ADDRESS, st) DIV 256 # 0) & (st.id MOD 4 # 2) THEN
+					f.size := SIZE(S.ADDRESS)	(* указатель [untagged] или процедура: слово переносится, Relink его проверит (ADR 0113) *)
+				END;
 				IF S.VAL(S.ADDRESS, st) DIV 256 = 0 THEN f.form := Lo(S.VAL(S.ADDRESS, st) MOD 256) ELSE f.form := 0 END;
+				IF (f.form = 0) & (st.id MOD 4 = 1) THEN f.sub := Schema(st) END;
 				f.next := l; l := f
 			END
 		END;
@@ -3954,25 +3976,136 @@ MODULE ActorV;
 		s.Migrate(field, o)
 	END CallMigrate;
 
-	PROCEDURE MigrateState (old, new: OldField; from, to: S.ADDRESS; t: Kernel.Type; oldSize: INTEGER);
-	(* Состояние по адресу from (поля old) — в нули по адресу to (поля new, тип t): то же имя и раскладка — байты поля;
-	   то же имя, другая раскладка — Migrate; поля, которых нет в new, отброшены. *)
-		VAR f, g: OldField; o: Old;
+	PROCEDURE FindField (l: OldField; IN name: ARRAY OF CHAR): OldField;
 	BEGIN
-		Zero(to, t.size);
-		IF mut2SwapByOffset IN mutations2 THEN S.MOVE(from, to, MIN(oldSize, t.size)); RETURN END;
+		WHILE (l # NIL) & (l.name # name) DO l := l.next END;
+		RETURN l
+	END FindField;
+
+	PROCEDURE SameLayout (g, f: OldField): BOOLEAN;
+	BEGIN
+		RETURN (g.fp = f.fp) & (g.size = f.size) & (g.form = f.form)
+	END SameLayout;
+
+	PROCEDURE JoinName (IN path, name: ARRAY OF CHAR; OUT full: Kernel.Name);
+	(* full = path.name (path пуст — name); лишнее отрезается. *)
+		VAR i, j: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < LEN(path)) & (path[i] # 0X) & (i < LEN(full) - 1) DO full[i] := path[i]; INC(i) END;
+		IF (i > 0) & (i < LEN(full) - 1) THEN full[i] := "."; INC(i) END;
+		j := 0; WHILE (j < LEN(name)) & (name[j] # 0X) & (i < LEN(full) - 1) DO full[i] := name[j]; INC(i); INC(j) END;
+		full[i] := 0X
+	END JoinName;
+
+	PROCEDURE MigrateFields (old, new: OldField; from, to, root: S.ADDRESS; t: Kernel.Type; IN path: ARRAY OF CHAR);
+	(* Поля new записи по адресу to из полей old записи по адресу from: то же имя и раскладка — байты; обе вложенные
+	   записи с разной раскладкой — по полям (ADR 0113); иначе — Migrate состояния root (тип t) с именем path.поле. *)
+		VAR f, g: OldField; o: Old; full: Kernel.Name;
+	BEGIN
 		f := new;
 		WHILE f # NIL DO
-			g := old; WHILE (g # NIL) & (g.name # f.name) DO g := g.next END;
+			g := FindField(old, f.name);
 			IF g = NIL THEN (* новое поле — ноль *)
-			ELSIF (g.fp = f.fp) & (g.size = f.size) & (g.form = f.form) THEN
+			ELSIF SameLayout(g, f) THEN
 				IF f.size > 0 THEN S.MOVE(from + g.offs, to + f.offs, f.size) END
 			ELSE
-				ReadOld(g, from + g.offs, o); CallMigrate(S.THISRECORD(to, S.VAL(S.ADDRESS, t)), f.name, o)
+				JoinName(path, f.name, full);
+				IF (g.sub # NIL) & (f.sub # NIL) THEN MigrateFields(g.sub, f.sub, from + g.offs, to + f.offs, root, t, full)
+				ELSE ReadOld(g, from + g.offs, o); CallMigrate(S.THISRECORD(root, S.VAL(S.ADDRESS, t)), full, o)
+				END
 			END;
 			f := f.next
 		END
+	END MigrateFields;
+
+	PROCEDURE MigrateState (old, new: OldField; from, to: S.ADDRESS; t: Kernel.Type; oldSize: INTEGER);
+	(* Состояние по адресу from (поля old) — в нули по адресу to (поля new, тип t): то же имя и раскладка — байты поля;
+	   вложенная запись другой раскладки — по её полям; иначе то же имя — Migrate («внешнее.внутреннее» для вложенных);
+	   поля, которых нет в new, отброшены. *)
+	BEGIN
+		Zero(to, t.size);
+		IF mut2SwapByOffset IN mutations2 THEN S.MOVE(from, to, MIN(oldSize, t.size)); RETURN END;
+		MigrateFields(old, new, from, to, to, t, "")
 	END MigrateState;
+
+	PROCEDURE MapOffs (old, new: OldField; o: INTEGER; OUT n: INTEGER): BOOLEAN;
+	(* Смещение o в прежней записи (поля old) — в смещение n в новой (поля new): поле перенесено байтами или вложенная
+	   запись по полям. FALSE — поле удалено, сменило тип или o в выравнивании. *)
+		VAR f, g: OldField;
+	BEGIN
+		g := old; WHILE (g # NIL) & ~((o >= g.offs) & (o < g.offs + g.size)) DO g := g.next END;
+		IF g = NIL THEN RETURN FALSE END;
+		f := FindField(new, g.name);
+		IF f = NIL THEN RETURN FALSE END;
+		IF SameLayout(g, f) THEN n := f.offs + o - g.offs; RETURN TRUE END;
+		IF (g.sub # NIL) & (f.sub # NIL) & MapOffs(g.sub, f.sub, o - g.offs, n) THEN INC(n, f.offs); RETURN TRUE END;
+		RETURN FALSE
+	END MapOffs;
+
+	PROCEDURE RelinkType (IN x: SwapCtx; v: S.ADDRESS; OUT w: S.ADDRESS): BOOLEAN;
+	(* v в блоке описателей прежнего модуля: описатель именованного типа (каталог объектов модуля держит и
+	   неэкспортированные) — w = тип с тем же именем нового модуля той же формы и раскладки. FALSE — не описатель типа,
+	   тип безымянный (запись каталога по отпечатку), пары нет или раскладка другая. *)
+		VAR i, s1, fp1, s2, fp2: INTEGER; obj: Kernel.Object; t1, t2: Kernel.Type; name: Kernel.Name; ok1, ok2: BOOLEAN;
+	BEGIN
+		IF x.oldM.export = NIL THEN RETURN FALSE END;
+		i := 0;
+		WHILE i < x.oldM.export.num DO
+			obj := S.VAL(Kernel.Object, S.ADR(x.oldM.export.obj[i]));
+			IF (obj.id MOD 16 = 2) & (S.VAL(S.ADDRESS, obj.struct) = v) THEN
+				IF obj.id DIV 256 = 0 THEN RETURN FALSE END;	(* безымянная запись экспорта (тип без экспорта по отпечатку) *)
+				t1 := obj.struct; Kernel.GetObjName(x.oldM, obj, name);
+				t2 := Kernel.ThisType(x.newM, name);
+				IF (t2 = NIL) OR (t2.id MOD 4 # t1.id MOD 4) THEN RETURN FALSE END;
+				ok1 := TRUE; ok2 := TRUE; CalcStruct(t1, 8, s1, fp1, ok1); CalcStruct(t2, 8, s2, fp2, ok2);
+				IF ~ok1 OR ~ok2 OR (s1 # s2) OR (fp1 # fp2) THEN RETURN FALSE END;
+				w := S.VAL(S.ADDRESS, t2); RETURN TRUE
+			END;
+			INC(i)
+		END;
+		RETURN FALSE
+	END RelinkType;
+
+	PROCEDURE InOldModule (IN x: SwapCtx; v: S.ADDRESS): BOOLEAN;
+	(* v — в коде, переменных или метаданных прежнего модуля. *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := x.oldM;
+		RETURN (v >= m.code) & (v < m.code + m.csize) OR (v >= m.data) & (v < m.data + m.dsize)
+			OR (v >= m.refs) & (v < m.refs + m.rsize)
+	END InOldModule;
+
+	PROCEDURE Relink (VAR x: SwapCtx; to: S.ADDRESS; size: INTEGER): BOOLEAN;
+	(* Каждое слово нового состояния по адресу to (size байт), которое указывает в прежние куски состояний вида или в
+	   прежний модуль, пересвязано: адрес в прежнем состоянии ячейки j — в новое состояние j по карте полей (MapOffs),
+	   описатель типа — в тип нового модуля по имени (RelinkType). Сторож: слово, которое пересвязать нельзя, — FALSE,
+	   swapRefOffs и swapRefKind заданы (ADR 0113). Без выделений. *)
+		VAR p, c, o, n, kind: INTEGER; v, w: S.ADDRESS; done: BOOLEAN;
+	BEGIN
+		p := 0;
+		WHILE p + SIZE(S.ADDRESS) <= size DO
+			S.GET(to + p, v); kind := 0; done := FALSE;
+			c := 0; WHILE (c < x.nch) & ~((v >= x.osts[c]) & (v < x.osts[c] + chunkCells * x.oldStride)) DO INC(c) END;
+			IF c < x.nch THEN
+				kind := refOldState;
+				IF ~(mut2SwapNoRelink IN mutations2) & ((v - x.osts[c]) MOD x.oldStride < x.oldSize) THEN
+					o := Lo((v - x.osts[c]) MOD x.oldStride);
+					IF MapOffs(x.old, x.new, o, n) THEN
+						S.PUT(to + p, x.nsts[c] + (v - x.osts[c]) DIV x.oldStride * x.stride + n); done := TRUE
+					END
+				END
+			ELSIF (x.dSize > 0) & (v >= x.dAdr) & (v < x.dAdr + x.dSize) THEN
+				kind := refOldType;
+				IF ~(mut2SwapNoRelink IN mutations2) & RelinkType(x, v, w) THEN S.PUT(to + p, w); done := TRUE END
+			ELSIF InOldModule(x, v) THEN kind := refOldCode
+			END;
+			IF (kind # 0) & ~done & ~(mut2SwapNoRefGuard IN mutations2) THEN
+				swapRefOffs := p; swapRefKind := kind; RETURN FALSE
+			END;
+			INC(p, SIZE(S.ADDRESS))
+		END;
+		RETURN TRUE
+	END Relink;
 
 	PROCEDURE OtherKindUses (mod: Kernel.Module; skip: Kind): BOOLEAN;
 		VAR i: INTEGER; k: Kind;
@@ -4058,10 +4191,15 @@ MODULE ActorV;
 		каждая ячейка вида занимается (Claim) — ждём конца текущих обработчиков не дольше timeoutMs; рождение ячеек вида
 		ждёт. Модуль поведения (State, Receive) никто не импортирует; письма — в отдельном модуле договора.
 		Пред: k # NIL — 20; вызов не из Receive и не с рабочей нити — 22.
+		Ссылки внутри состояния (ADR 0113; цепочки ActorRx, ActorSeq): адрес в прежнем месте состояния любой ячейки вида
+		переносится в новое место по карте полей, описатель типа прежнего модуля — в тип с тем же именем и раскладкой
+		нового модуля. Слово, которое указывает в прежний модуль или прежнее состояние и не пересвязалось (пары типа нет,
+		процедурная переменная, удалённое поле), — отказ swapDesc.
 		Пост: TRUE — замена сделана, res = ok или swapOldKept; FALSE — ничего не изменилось, res: swapBusy, swapModule
-		(в т. ч. newMod — имя прежнего модуля), swapInUse, hasPointers (указатели в прежнем или новом типе), noMemory. *)
+		(в т. ч. newMod — имя прежнего модуля), swapInUse, hasPointers (указатели в прежнем или новом типе), noMemory,
+		swapDesc (swapRefOffs, swapRefKind). *)
 		VAR oldT, newT: Kernel.Type; oldM: Kernel.Module; on, tn: Kernel.Name; old, new: OldField;
-			gens: Ints; n, i, stride, oldStride, nch: INTEGER; nsts, osts: Addrs; c: Cell;
+			gens: Ints; n, i, j, stride, oldStride, nch: INTEGER; nsts, osts: Addrs; c: Cell; x: SwapCtx; a: S.ADDRESS;
 	BEGIN
 		ASSERT(k # NIL, 20); ASSERT(~running & (WorkerIndex() < 0), 22);
 		IF k.heap THEN res := hasPointers; RETURN FALSE END;
@@ -4086,13 +4224,21 @@ MODULE ActorV;
 			INC(i)
 		END;
 		oldStride := k.sstride;
+		FOR i := 0 TO nch - 1 DO osts[i] := k.sts[i] END;
+		x.osts := osts; x.nsts := nsts; x.nch := nch; x.oldStride := oldStride; x.stride := stride; x.oldSize := oldT.size;
+		x.oldM := oldM; x.newM := newT.mod; x.old := old; x.new := new; Kernel.DescRange(oldM, x.dAdr, x.dSize);
+		swapRefOffs := -1; swapRefKind := 0;
 		FOR i := 0 TO k.hi - 1 DO
 			c := CellOf(k, i);
 			IF ODD(c.gen) THEN
-				MigrateState(old, new, StateAdr(k, i), nsts[i DIV chunkCells] + (i MOD chunkCells) * stride, newT, oldT.size)
+				a := nsts[i DIV chunkCells] + (i MOD chunkCells) * stride;
+				MigrateState(old, new, StateAdr(k, i), a, newT, oldT.size);
+				IF ~Relink(x, a, newT.size) THEN
+					FOR j := 0 TO nch - 1 DO Unmap(nsts[j], Pages(chunkCells, stride)) END;
+					UnlockAt(S.ADR(k.fl)); ReleaseClaims(k, gens, n); res := swapDesc; RETURN FALSE
+				END
 			END
 		END;
-		FOR i := 0 TO nch - 1 DO osts[i] := k.sts[i] END;
 		k.typ := newT; k.size := newT.size; k.sstride := stride;
 		FOR i := 0 TO nch - 1 DO k.sts[i] := nsts[i] END;
 		FOR i := 0 TO nch - 1 DO Unmap(osts[i], Pages(chunkCells, oldStride)) END;
