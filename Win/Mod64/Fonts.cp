@@ -576,5 +576,6 @@ MODULE WinFonts;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinFonts", "WinFonts: Fonts.SetDir, Dialog.SetFontsHook");
 	Init
 END WinFonts.

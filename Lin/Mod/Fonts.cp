@@ -452,6 +452,7 @@ MODULE LinFonts;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinFonts", "LinFonts: Fonts.SetDir, Dialog.SetFontsHook");
 	Init
 END LinFonts.
 

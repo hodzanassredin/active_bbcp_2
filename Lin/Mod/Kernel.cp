@@ -700,7 +700,9 @@ MODULE LinKernel;
 		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
 	END Init;
 
-BEGIN Init
+BEGIN
+	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
+	Init
 END LinKernel.
 
 Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader

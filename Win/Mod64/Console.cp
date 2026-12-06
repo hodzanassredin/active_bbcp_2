@@ -1,5 +1,5 @@
 MODULE WinConsole;
-	IMPORT S := SYSTEM, Console, A := WinApi;
+	IMPORT Kernel, S := SYSTEM, Console, A := WinApi;
 	TYPE Cons = POINTER TO RECORD (Console.Console) END;
 	CONST utf8 = 65001;	(* CP_UTF8: тот же вид вывода, что у консоли Linux *)
 	VAR cons: Cons; input, output: S.ADDRESS;
@@ -37,6 +37,7 @@ MODULE WinConsole;
 		IF result < 0 THEN result := 0 END; text[result] := 0X
 	END ReadLn;
 BEGIN
+	Kernel.PinMod("WinConsole", "WinConsole: Console.SetConsole");
 	input := A.GetStdHandle(-10); output := A.GetStdHandle(-11);
 	(* Окно консоли показывает байты в своей кодовой странице; для канала и файла
 	   вызов ничего не меняет. Прежняя страница OEM теряла кириллицу. *)

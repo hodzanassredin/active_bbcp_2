@@ -1378,6 +1378,7 @@ MODULE WinFiles;
 
 	
 BEGIN
+	Kernel.PinMod("WinFiles", "WinFiles: Files.SetDir");
 	(* set debug out *)
 	stderr := WinApi.GetStdHandle(WinApi.STD_ERROR_HANDLE);
 	SetErr(DefErrString, DefErrLn);

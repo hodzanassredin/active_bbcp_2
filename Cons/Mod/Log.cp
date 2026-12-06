@@ -1,6 +1,6 @@
 MODULE ConsLog;
 
-	IMPORT Log, Strings, Dialog, Console;
+	IMPORT Kernel, Log, Strings, Dialog, Console;
 
 	TYPE
 		LogHook = POINTER TO RECORD (Log.Hook) END;
@@ -136,6 +136,7 @@ MODULE ConsLog;
 	END Open;
 
 BEGIN
+	Kernel.PinMod("ConsLog", "ConsLog: Log.SetHook, Dialog.SetShowHook");
 	NEW(hook); 
 	Open
 END ConsLog.

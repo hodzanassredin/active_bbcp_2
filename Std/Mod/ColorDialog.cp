@@ -11,7 +11,7 @@ MODULE StdColorDialog;
 **)
 
 	IMPORT
-		Views, Dialog, Ports, Math, Controllers, Properties, Fonts,
+		Kernel, Views, Dialog, Ports, Math, Controllers, Properties, Fonts,
 		StdDialog, StdCFrames, StdCmds;
 
 	CONST
@@ -297,4 +297,6 @@ MODULE StdColorDialog;
 		Dialog.SetGetColorHook(dh);
 	END Init;
 
+BEGIN
+	Kernel.PinMod("StdColorDialog", "StdColorDialog: Dialog.SetGetColorHook");
 END StdColorDialog.

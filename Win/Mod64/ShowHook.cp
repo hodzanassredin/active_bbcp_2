@@ -11,7 +11,7 @@ MODULE WinShowHook;
 
 **)
 
-	IMPORT Dialog, StdMenus, WinGui;
+	IMPORT Kernel, Dialog, StdMenus, WinGui;
 
 	TYPE
 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
@@ -37,4 +37,6 @@ MODULE WinShowHook;
 		NEW(showHook); Dialog.SetShowHook(showHook);
 	END SetShowHook;
 
+BEGIN
+	Kernel.PinMod("WinShowHook", "WinShowHook: Dialog.SetShowHook");
 END WinShowHook.

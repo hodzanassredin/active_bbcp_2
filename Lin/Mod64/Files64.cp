@@ -1332,5 +1332,6 @@ MODULE LinFiles64;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinFiles64", "LinFiles64: Files64.SetDir");
 	Init
 END LinFiles64.

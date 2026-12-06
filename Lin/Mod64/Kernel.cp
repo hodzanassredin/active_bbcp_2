@@ -733,7 +733,9 @@ MODULE LinKernel;
 		Kernel.SetErr(ErrString, ErrLn);
 	END Init;
 
-BEGIN Init
+BEGIN
+	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
+	Init
 END LinKernel.
 
 Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader

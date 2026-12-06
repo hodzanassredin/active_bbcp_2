@@ -155,6 +155,7 @@ MODULE LinGui;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinGui", "LinGui: LinKernel.SetMsgBoxProc");
 	SetErr(DefErrString, DefErrLn); (* set debug out *)
 	Init
 END LinGui.

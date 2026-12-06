@@ -654,5 +654,8 @@ MODULE StdDebug;
 	END Trap;
 
 BEGIN
-	Kernel.InstallTrapViewer(Trap);
+	Kernel.InstallTrapViewer(Trap)
+CLOSE
+	(* прежнего обработчика нет: ядро его не отдаёт, по умолчанию NIL (ADR 0119) *)
+	Kernel.InstallTrapViewer(NIL)
 END StdDebug.

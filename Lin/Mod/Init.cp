@@ -113,6 +113,7 @@ MODULE LinInit;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinInit", "LinInit: StdWindows.guardedCloseHook, Loop.quantum");
 	Init;
 	Kernel.Quit(0)
 END LinInit.

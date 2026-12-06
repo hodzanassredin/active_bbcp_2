@@ -649,5 +649,7 @@ MODULE WinFiles64;
 		IF directory = NIL THEN Kernel.FatalError(1, "WinFiles64: cannot allocate directory object"); RETURN END;
 		Files.SetDir(directory)
 	END Init;
-BEGIN Init
+BEGIN
+	Kernel.PinMod("WinFiles64", "WinFiles64: Files64.SetDir");
+	Init
 END WinFiles64.

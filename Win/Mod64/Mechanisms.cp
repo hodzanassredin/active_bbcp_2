@@ -12,7 +12,7 @@ MODULE WinMechanisms;
 
 **)
 
-	IMPORT S := SYSTEM, WinApi, O := WinOle, WinClipboard, StdCmds, 
+	IMPORT Kernel, S := SYSTEM, WinApi, O := WinOle, WinClipboard, StdCmds, 
 		Services, Ports, Stores, Views, Controllers, Properties, 
 		Dialog, Mechanisms, Containers, Documents, Windows, 
 		HostPorts := WinPorts;
@@ -918,5 +918,6 @@ MODULE WinMechanisms;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinMechanisms", "WinMechanisms: Mechanisms.SetHook");
 	Init
 END WinMechanisms.
