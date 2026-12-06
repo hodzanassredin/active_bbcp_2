@@ -1566,5 +1566,6 @@ MODULE Views;
 	END Init;
 	
 BEGIN
+	Kernel.PinMod("Views", "Views: Dialog.SetNotifyHook, Kernel.InstallTrapChecker");
 	Init
 END Views.

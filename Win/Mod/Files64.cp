@@ -1231,5 +1231,6 @@ MODULE WinFiles64;
 	END Init;
 	
 BEGIN
+	Kernel.PinMod("WinFiles64", "WinFiles64: Files64.SetDir");
 	Init
 END WinFiles64.

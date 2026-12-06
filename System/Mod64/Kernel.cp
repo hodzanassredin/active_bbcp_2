@@ -345,6 +345,7 @@ MODULE Kernel;
 		baseStack: S.ADDRESS;	(* modList, root, and baseStack must be together for remote debugging *)
 		root: Cluster;	(* cluster list *)
 		modList-: Module;	(* root of module list *)
+		pinMod: ARRAY 64 OF Utf8Name; pinWhy: ARRAY 64 OF ARRAY 120 OF CHAR; nPins: INTEGER;	(* модули, которые нельзя выгрузить (ADR 0119) *)
 		trapCount-: INTEGER;
 		err-: INTEGER;
 		pc-, sp-, fp-, val-: S.ADDRESS;	(* 64-бит: адреса ловушки не влезают в INTEGER (стек 0x7FFF...) *)
@@ -1601,10 +1602,44 @@ MODULE Kernel;
 
 	PROCEDURE^ Collect*;
 
+	PROCEDURE PinMod* (IN name, why: ARRAY OF CHAR);
+	(** Модуль name нельзя выгрузить: он поставил в чужом модуле хук, который без него не работает системе (загрузчик,
+		оболочка хоста, каталоги файлов и шрифтов), и снять хук в CLOSE нельзя. UnloadMod отказывает с сообщением, CLOSE
+		не зовёт. Звать из тела модуля; why — что именно висит. Пред: мест 64 — 21; имя в UTF-8 помещается — 20. ADR 0119. *)
+		VAR i, j, res: INTEGER; n: Utf8Name;
+	BEGIN
+		StringToUtf8(name, n, res); ASSERT(res = 0, 20);
+		i := 0; WHILE (i < nPins) & (pinMod[i] # n) DO INC(i) END;
+		IF i = nPins THEN ASSERT(nPins < LEN(pinMod), 21); pinMod[i] := n; INC(nPins) END;
+		j := 0; WHILE (j < LEN(pinWhy[i]) - 1) & (why[j] # 0X) DO pinWhy[i][j] := why[j]; INC(j) END;
+		pinWhy[i][j] := 0X
+	END PinMod;
+
+	PROCEDURE PinReason* (mod: Module; OUT why: ARRAY OF CHAR): BOOLEAN;
+	(** Модуль закреплён (PinMod): причина. ADR 0119. *)
+		VAR i, j: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nPins) & (pinMod[i] # mod.name) DO INC(i) END;
+		why := "";
+		IF i < nPins THEN
+			j := 0; WHILE (j < LEN(why) - 1) & (pinWhy[i][j] # 0X) DO why[j] := pinWhy[i][j]; INC(j) END;
+			why[j] := 0X
+		END;
+		RETURN i < nPins
+	END PinReason;
+
 	PROCEDURE UnloadMod* (mod: Module);
-		VAR i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
+		VAR why: ARRAY 160 OF CHAR; i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
 	BEGIN
 		IF mod.refcnt = 0 THEN
+			(* Закреплённый модуль (PinMod, ADR 0119) не выгружается и CLOSE не зовёт: его хук в чужом модуле нечем снять. *)
+			IF PinReason(mod, why) THEN
+				IF platform # NIL THEN
+					platform.String("Kernel.UnloadMod: module is pinned, not unloaded: "); platform.String(why);
+					platform.Ln
+				END;
+				RETURN
+			END;
 			t := mod.term; mod.term := NIL;
 			IF t # NIL THEN t() END;	(* terminate module *)
 			i := 0;

@@ -2186,4 +2186,8 @@ MODULE StdFilesBrowser;
 
 BEGIN
 	Init
+CLOSE
+	(* прежнего хука нет (Dialog его не отдаёт, по умолчанию NIL); без хука Dialog отвечает трапом 100, а не звал бы
+	   выгруженный код (ADR 0119) *)
+	Dialog.SetStdGetHook(NIL)
 END StdFilesBrowser.

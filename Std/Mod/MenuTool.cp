@@ -60,6 +60,13 @@ MODULE StdMenuTool;
 	PROCEDURE SetDir* (d: Directory);
 	BEGIN ASSERT(d # NIL, 20); dir := d
 	END SetDir;
+
+	PROCEDURE UnsetDir* (d: Directory);
+	(** Модуль, поставивший d, снимает его при выгрузке (CLOSE): dir больше не указывает в выгружаемый код.
+		Если dir — уже другой каталог, ничего не меняется. ADR 0119. *)
+	BEGIN
+		IF dir = d THEN dir := NIL END
+	END UnsetDir;
 	
 	PROCEDURE PopupMenu*;	(* seldom referenced, could be replaced with StdMenuTool.dir.PopupMenu *)
 	BEGIN dir.PopupMenu

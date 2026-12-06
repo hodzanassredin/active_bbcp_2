@@ -1042,6 +1042,21 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Не сделано: приоритеты, динамическая таблица HPACK в кодировщике, трейлеры запроса, обратное давление туннеля, HTTP/3.
 - Красные на базе тесты не писались заранее: код и тесты шли вместе (честно отмечено).
 
+## 06.12.2026 — хуки без CLOSE: снятие или закрепление (ветка hooks, ADR 0119)
+
+**Решения (решил сам):**
+- Снимают хук в CLOSE: `StdDebug` (обработчик ловушек), `StdFilesBrowser` (`Dialog.SetStdGetHook(NIL)`), `StdMenus`
+  (`Install`: каталог через новую `StdMenuTool.UnsetDir` и повторяющееся действие `Services`), `StdDocuments` (`Uninstall`).
+- Остальные (обязательный хук, прежний вернуть нечем) — `Kernel.PinMod(имя, причина)` из тела, во всех четырёх ядрах:
+  `UnloadMod` отказывает при `refcnt = 0` с сообщением, CLOSE не зовёт. Не `AddUnloadGuard`: модули `Std*`/`Lin*`/`Win*`
+  общие для std и active, а `StdLoader`/`LinKernel` скомпонованы в exe и нового модуля импортировать не могут.
+- Опись дополнена: команды (`StdMenus.Install`, `ConsLog.Open`, `LinFonts.InstallDir`, `Loop.Start`, ...) и `Services.DoLater`
+  вне тела (разовые и повторяющиеся).
+- Не сделано: снятие отложенных действий `Services` при выгрузке модуля (общий механизм, класс «очередь», не хук);
+  `DevLibrarian.SetLib` (правка `Dev/Mod` — пересборка `dev0Linux`); `Win/Mod` (i386) правлены, но не компилировались.
+- Тест `System_devHooks` красный на базе до правки (проверено на std), `System_devPins` — на базе ошибка компиляции
+  (новый символ); поведенческий красный — `System_devHooks`.
+
 ## Статус плана на 06.12.2026
 
 Влито 05–06.12: 616839c3 TLS хвосты (0111); 310202e6 висячие описатели + сторож Receive (0112); 87793471 пересвязка
@@ -1049,7 +1064,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 модулем того же имени (0115); 9f9bd19c горячая перезагрузка веб-приложения (0116).
 
 Очередь (по порядку):
-1. Хуки без CLOSE из описи ADR 0116 (Views, StdDebug/Dialog/FilesBrowser/Loader/Menus/StdCFrames, Lin*/Win*): снять в
+1. СДЕЛАНО (ветка hooks, ADR 0119) — хуки без CLOSE из описи ADR 0116 (Views, StdDebug/Dialog/FilesBrowser/Loader/Menus/StdCFrames, Lin*/Win*): снять в
    CLOSE или держать модуль сторожем; дополнить опись хуками из команд и Services.DoLater.
 2. ~~Хвосты горячей замены~~ — сделано (ветка swap3, ADR 0117); остаток — «Не сделано» ADR 0117.
 3. ~~Хвосты TLS: отзыв промежуточного центра, цепочки глубже двух, срок собственного сертификата на живом соединении.~~

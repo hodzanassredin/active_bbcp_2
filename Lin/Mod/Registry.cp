@@ -245,6 +245,7 @@ MODULE LinRegistry;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinRegistry", "LinRegistry: StdRegistry.SetHook");
 	debug := FALSE;
 	Init
 END LinRegistry.

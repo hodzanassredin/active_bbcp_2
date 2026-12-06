@@ -3445,5 +3445,6 @@ MODULE WinCFrames;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinCFrames", "WinCFrames: StdCFrames.SetDir, StdCFrames.setFocus");
 	Init
 END WinCFrames.

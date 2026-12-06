@@ -43,6 +43,9 @@ System_devTasksSim|proc slow|300|||active
 System_devUnloadGuard|proc|300|System_devUnloadGuardCode||active
 # Надгробия выгруженных модулей (ADR 0110): 1000 циклов загрузка/выгрузка без роста Kernel.Used и modList; живой объект держит надгробие.
 System_devTomb|proc|300|System_devTombHold System_devTombCode|
+# Выгрузка модуля, поставившего хук, не оставляет висячего хука: CLOSE снял или выгрузка отказана (ADR 0119).
+System_devHooks|proc|300|||
+System_devPins|proc|300|System_devPinHold System_devPinCode System_devPinFree||
 # Каналы, выбор и их пропуск: очередь предложений, тайм-аут, отмена, срок.
 Async_devProtocol|proc|300|AsyncProto AsyncSelect AsyncChan||active
 Async_devCtxSleep|proc|600|AsyncSelect AsyncChan||active

@@ -876,7 +876,9 @@ MODULE LinKernel;
 		Kernel.SetThreadHooks(InstallStop, SignalThread, YieldCpu);	(* рабочие нити: Kernel.AllowThreads *)
 	END Init;
 
-BEGIN Init
+BEGIN
+	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
+	Init
 END LinKernel.
 
 Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader

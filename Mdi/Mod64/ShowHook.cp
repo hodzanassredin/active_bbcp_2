@@ -11,7 +11,7 @@ MODULE MdiShowHook;
 
 **)
 
-	IMPORT Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
+	IMPORT Kernel, Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
 
 	TYPE
 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
@@ -40,5 +40,6 @@ MODULE MdiShowHook;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("MdiShowHook", "MdiShowHook: Dialog.SetShowHook");
 	Init
 END MdiShowHook.

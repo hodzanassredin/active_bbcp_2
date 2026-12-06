@@ -6,7 +6,7 @@ MODULE WinConsole;
 	готов, запись снимается и зовётся Waiter.Ready. Заполненный реестр или неверный дескриптор — немедленный Ready
 	(ожидающий повторит действие и увидит ошибку сам). Без записей Wait спит (WSAPoll с нулём сокетов на Windows не
 	принимается). stdin опрашивается срезами по sliceMs: канал — PeekNamedPipe, консоль — WaitForSingleObject, файл — всегда готов. *)
-	IMPORT S := SYSTEM, Console, Poller, A := WinApi, N := WinNative, K := WinSock;
+	IMPORT Kernel, S := SYSTEM, Console, Poller, A := WinApi, N := WinNative, K := WinSock;
 	CONST
 		utf8 = 65001;	(* CP_UTF8: тот же вид вывода, что у консоли Linux *)
 		maxEntries = 4096;
@@ -191,5 +191,6 @@ MODULE WinConsole;
 		NEW(cons); Console.SetConsole(cons)
 	END Init;
 BEGIN
+	Kernel.PinMod("WinConsole", "WinConsole: Console.SetConsole");
 	Init
 END WinConsole.

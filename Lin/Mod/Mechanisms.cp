@@ -14,7 +14,7 @@ MODULE LinMechanisms;
 **)
 
 	IMPORT
-		Services, Ports, Stores, Views, Controllers, Properties, 
+		Kernel, Services, Ports, Stores, Views, Controllers, Properties, 
 		(* Dialog, *) Mechanisms, Containers, Documents, 
 		LinPorts
 		;
@@ -540,5 +540,6 @@ MODULE LinMechanisms;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinMechanisms", "LinMechanisms: Mechanisms.SetHook");
 	Init
 END LinMechanisms.
