@@ -1063,22 +1063,25 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 состояния при Swap (0113); 5a9be9d4 HTTP/2 хвосты: h2c, WS по h2, клиент, GOAWAY, трейлеры, 1xx (0114); fa2d1f49 замена
 модулем того же имени (0115); 9f9bd19c горячая перезагрузка веб-приложения (0116).
 
-Очередь (по порядку):
-1. СДЕЛАНО (ветка hooks, ADR 0119) — хуки без CLOSE из описи ADR 0116 (Views, StdDebug/Dialog/FilesBrowser/Loader/Menus/StdCFrames, Lin*/Win*): снять в
-   CLOSE или держать модуль сторожем; дополнить опись хуками из команд и Services.DoLater.
-2. ~~Хвосты горячей замены~~ — сделано (ветка swap3, ADR 0117); остаток — «Не сделано» ADR 0117.
-3. ~~Хвосты TLS: отзыв промежуточного центра, цепочки глубже двух, срок собственного сертификата на живом соединении.~~
-   Сделано в ADR 0118 (ветка tls3); осталось динамическое удаление отозванных центров из `issuers` и OCSP (0111).
-4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
-5. Веб дальше: ~~HTTP/3/QUIC~~ (сделано, ветка quic, ADR 0132), WebTransport. ~~deflate/gzip, PSK/0-RTT~~ — сделано (ветка web5, ADR 0128); остаток — permessage-deflate.
-6. ~~Windows 3D/звук/Pace~~ — ADR 0127 (не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ — ADR 0125; ~~WebForm: Meta-привязка, несколько окон, загрузка файлов~~ — ADR 0126.
-7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
-8. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): своя подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
+Очередь (по порядку; пересобрана 07.12 вечером, владелец: «бери»):
+1. ~~Хуки без CLOSE~~ (0119), ~~хвосты горячей замены~~ (0117), ~~TLS: отзыв центра, глубокие цепочки, срок~~ (0118),
+   ~~отзыв центра на лету~~ (0134), ~~OCSP-степлинг~~ (0131), ~~HTTP/2 хвосты~~ (0122, 0133), ~~QUIC/HTTP/3~~ (0132),
+   ~~deflate/gzip, PSK/0-RTT~~ (0128), ~~permessage-deflate~~ (0131), ~~Windows 3D/звук/Pace~~ (0127),
+   ~~ActorVSim~~ (0125, 0130), ~~WebForm Meta/окна/загрузка~~ (0126), ~~скорость VGrain~~ (0121, 0124) — сделано.
+2. Перемер скорости акторов в тишине: выигрыш поиска без замка (0124) и «звезда» −15–20 % после крючка часов (0130).
+3. WebTransport поверх HTTP/3 (0132) и HTTP/2 (RFC 9220/9297, draft-ietf-webtrans-http2).
+4. Хвосты по пользе: потоковые ответы HTTP/3 и динамическая QPACK (0132); тикеты TLS без хранения (0128);
+   Raft и несколько процессов на модельной сети, сторож Receive на модельных часах (0130).
+5. Прочие хвосты: QUIC миграция/0-RTT/key update, UDP-сервер Windows и 32 бит (0132); h2c Upgrade потоком, круг для
+   сразу пишущихся ответов (0133); OCSP по AIA, nonce, must-staple (0131); администратор TLS из двух потоков (0134);
+   «Не сделано» 0117; Windows — проверка на настоящей машине, Gl3dTest/Bench, i386 (0127); WebForm вложенные записи (0126).
+6. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
    или codesign -s - в CI) и загрузчик Mach-O → консольное ядро Darwin и Unit на macos-15 (Rosetta) → сеть kqueue → Cocoa;
    оценка 6,5–9 тыс. строк CP. Стенд — .github/workflows/macos-scout.yml (ручной запуск), tools/macho-check.sh.
    Хвосты разведки: wine на macos-15-intel виснет в wineboot; на arm падают System_devOs.TestProcListenOnBusyPortFails,
    Obx_devWebElm.TestApp (гонка), таймауты Obx_devTraffic/Gl3d_devAudio.
-Флейки под наблюдением: Crypto_devPKCS8.TestRoundTrip (test32 std), Comm_devFixesLin.
+Флейки под наблюдением: Web_devUpload под wine (разбирается, ветка upflake), Obx_devTrafficCity и
+System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixesLin. PKCS8 снят — исправлен в ADR 0120.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
 
 ## 06.12.2026 — хвосты горячей замены (ветка swap3, ADR 0117)
