@@ -25,6 +25,7 @@ MODULE Web_devH3;
 		now: LONGINT;
 		dg: ARRAY 2048 OF BYTE;
 		cnt, dropMod, dropAt: INTEGER;
+		held: ARRAY 2048 OF BYTE; heldN: INTEGER; hold: BOOLEAN;	(* hold: следующий датаграм клиента придержать и отдать после очередного — переставить *)
 		resp: POINTER TO ARRAY OF BYTE;
 		lastGuard: INTEGER;
 		sc: WebServer.Conn;			(* поток ответа /sse *)
@@ -116,7 +117,11 @@ MODULE Web_devH3;
 		n := cl.Send(dg, now);
 		IF n > 0 THEN
 			moved := TRUE;
-			IF ~Lost() THEN ep.Datagram(dg, 0, n, cliAddr, now) END
+			IF hold & (heldN = 0) THEN S.MOVE(S.ADR(dg[0]), S.ADR(held[0]), n); heldN := n
+			ELSIF ~Lost() THEN
+				ep.Datagram(dg, 0, n, cliAddr, now);
+				IF heldN > 0 THEN ep.Datagram(held, 0, heldN, cliAddr, now); heldN := 0; hold := FALSE END
+			END
 		END;
 		n := ep.Poll(dg, to, now);
 		IF n > 0 THEN
@@ -172,7 +177,7 @@ MODULE Web_devH3;
 		cl := Q.NewClient(c, cctx, "localhost", srvAddr, 1000);
 		hs := H3.NewClient(cl);
 		NEW(resp, bigLen + 100);
-		cnt := 0; dropMod := 0; dropAt := 0; now := 1000
+		cnt := 0; dropMod := 0; dropAt := 0; now := 1000; hold := FALSE; heldN := 0
 	END Setup;
 
 	PROCEDURE Pat (i: INTEGER): BYTE;
@@ -410,6 +415,22 @@ MODULE Web_devH3;
 	BEGIN
 		StreamUp(-1)
 	END TestStreamRequestChunked;
+
+	PROCEDURE TestFramesFillBuffer*;
+		(* кадры заполняют приёмный буфер запроса ровно до конца (inPos = LEN(inb)): сдвиг остатка не должен трогать inb[LEN] *)
+		VAR id: LONGINT; i, k: INTEGER; d: ARRAY 1100 OF BYTE;
+	BEGIN
+		FOR i := 0 TO LEN(d) - 1 DO d[i] := Pat(i) END;
+		FOR k := 960 TO 1023 DO
+			Setup;
+			UnitAssert.True(WaitReady(), "рукопожатие");
+			UnitAssert.True(hs.Open("POST", "/up", "localhost", -1, id), "поток открыт");
+			hold := TRUE;		(* первый пакет запроса придержан: сервер читает оба пакета разом *)
+			UnitAssert.True(hs.Send(id, d, 0, k, FALSE), "часть");
+			Drain;
+			UnitAssert.EqualInt(k, upGot, "часть в обработчике")
+		END
+	END TestFramesFillBuffer;
 
 	PROCEDURE TestStreamRequestBig*;
 		(* 1 МБ потоком: чтение потока QUIC останавливается выше streamHigh и продолжается, когда обработчик разобрал принятое *)

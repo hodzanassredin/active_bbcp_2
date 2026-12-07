@@ -1000,7 +1000,8 @@ MODULE WebH3;
 				END
 			END
 		END;
-		IF r.inPos > 0 THEN
+		IF r.inPos = r.inLen THEN r.inLen := 0; r.inPos := 0		(* всё разобрано; inPos может равняться LEN(inb) *)
+		ELSIF r.inPos > 0 THEN
 			S.MOVE(S.ADR(r.inb[r.inPos]), S.ADR(r.inb[0]), r.inLen - r.inPos); DEC(r.inLen, r.inPos); r.inPos := 0
 		END
 	END Frames;
