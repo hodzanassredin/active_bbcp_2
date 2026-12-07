@@ -1286,3 +1286,13 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Сверка: `tools/test-crypto-tls-resume.sh` — s_client `-sess_out` у одного процесса, `-sess_in`/`-early_data` у другого с тем же
   ключом, чужой ключ — полное рукопожатие; curl — второе соединение возобновлено.
 - Не сделано: общий реестр повторов между процессами, настройка ротации в `WebServer`.
+## 07.12.2026 — Raft на модельной сети (ветка raft, ADR 0141)
+
+**Решения (решил сам):**
+- Отдельный `Raft_devVSim`: провод `RaftVNode.Wire` -> `ActorVSim.SendFrame`, получатель узла (`Bind`) -> `RaftVNode.Deliver`; тики — `ActorV.After` по модельным часам.
+- Перезапуск через `RaftVStore` (новый): `RaftStorage` в потоке `ActorJournal` событиями `ActorVPersist` (Hard, Ent, Mark, Snap), записи без указателей.
+- Хаос 4000 мс + лечение 4000 мс, сбой каждые 100 мс; свойства: один лидер на срок, совпадение журналов, безопасность автомата, коммит не теряется, живость после лечения.
+- Повтор по зерну сравнивается по поведению (шаги, сеть, подтверждения, применённое): `Fingerprint` хеширует номера ячеек акторов, они зависят от истории процесса.
+- Дефект RaftVNode: Stopping прежнего воплощения (Stop и Start без Run между ними) снимал running у нового — узел глох, водитель поднимал второй раз, старое жило «призраком»; исправлено сверкой с cfg.ref, тест TestStopStartAtOnce красный на базе, порча mutStopAny.
+- Порчи: RaftCore 0, 4, 5, 3; RaftVNode.mutEarlyReply, mutStopAny; RaftVStore.mutNoHard, mutLeaderNoLog; ActorVSim.mutNoCut — пойманы.
+- Не сделано: см. ADR 0141 (mutOldTermCommit хаосом не находится, срез потока, падение посреди Save, состав и ReadIndex в хаосе, i386).

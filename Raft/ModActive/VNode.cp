@@ -34,6 +34,7 @@ MODULE RaftVNode;
 		mutEarlyReply* = 1;	(** ответить клиенту сразу, до фиксации *)
 		mutLocalQuery* = 2;	(** Query отвечает любой узел по своей копии *)
 		mutFrameNoCheck* = 3;	(** кадр не проверяется на «кому» и вид *)
+		mutStopAny* = 4;	(** Stopping любого воплощения снимает running текущего *)
 		confAdd = 1; confRemove = 2;
 		maxEnts = 65536;
 		frameHead = 48;
@@ -426,8 +427,11 @@ MODULE RaftVNode;
 	PROCEDURE (VAR a: Node) Receive* (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR from: ActorV.Ref; id: INTEGER; tk: Beat;
 	BEGIN
-		WITH m: ActorV.Started DO a.Start
-		| m: ActorV.Stopping DO a.cfg.running := FALSE
+		WITH m: ActorV.Started DO IF ActorV.Same(self, a.cfg.ref) OR (mutStopAny IN mutations) THEN a.Start END	(* воплощение, уже замененное новым Start, не поднимается *)
+		| m: ActorV.Stopping DO
+			(* Stopping прежнего воплощения может прийти после Started нового (Stop и Start без Run между ними):
+				глушить узел может только текущее воплощение *)
+			IF ActorV.Same(self, a.cfg.ref) OR (mutStopAny IN mutations) THEN a.cfg.running := FALSE END
 		ELSE
 			IF (a.nd # NIL) & ~a.cfg.broken THEN
 				WITH m: Beat DO
