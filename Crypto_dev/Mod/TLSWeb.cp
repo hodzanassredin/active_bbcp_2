@@ -16,7 +16,9 @@ MODULE Crypto_devTLSWeb;
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
 	CRYPTO_TLS_EARLY=<байт> принимает ранние данные; в ответе добавляются "resumed=" и "early=". Client с CRYPTO_TLS_REPEAT=<n>
 	делает n соединений на одном контексте (тикеты клиента копятся в нём), CRYPTO_TLS_REQ — запрос, который клиент отдаёт как
-	ранние данные; на каждое соединение печатает "client n=<i> resumed=yes|no early=yes|no resp=<первая строка ответа>". *)
+	ранние данные; на каждое соединение печатает "client n=<i> resumed=yes|no early=yes|no resp=<первая строка ответа>".
+	Тикеты без хранения (ADR 0140): CRYPTO_TLS_STATELESS=1 — случайный ключ процесса, CRYPTO_TLS_TICKETKEY=<64 шестнадцатеричные
+	цифры> — общий ключ (тикет одного процесса годен другому). *)
 
 	IMPORT Dialog, CryptoTLS, TCP := CryptoAosTCP, Services, StdLog;
 
@@ -36,6 +38,21 @@ MODULE Crypto_devTLSWeb;
 		WHILE (i < LEN(s)) & (s[i] >= "0") & (s[i] <= "9") DO v := v * 10 + (ORD(s[i]) - 48); INC(i) END;
 		RETURN v
 	END Num;
+
+	PROCEDURE HexKey (IN s: ARRAY OF CHAR; OUT k: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i, v, d: INTEGER; ch: CHAR;
+	BEGIN
+		FOR i := 0 TO 63 DO
+			ch := s[i];
+			IF (ch >= "0") & (ch <= "9") THEN d := ORD(ch) - 48
+			ELSIF (ch >= "a") & (ch <= "f") THEN d := ORD(ch) - 87
+			ELSIF (ch >= "A") & (ch <= "F") THEN d := ORD(ch) - 55
+			ELSE RETURN FALSE
+			END;
+			IF ODD(i) THEN k[i DIV 2] := SHORT(CHR(v * 16 + d)) ELSE v := d END
+		END;
+		RETURN TRUE
+	END HexKey;
 
 	PROCEDURE ToS (IN s: ARRAY OF CHAR; OUT d: ARRAY OF SHORTCHAR);
 		VAR i: INTEGER;
@@ -70,7 +87,8 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW: ARRAY 256 OF CHAR;
+			tkey: ARRAY 32 OF SHORTCHAR;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
 			srv, tls: CryptoTLS.Connection;
@@ -89,6 +107,12 @@ MODULE Crypto_devTLSWeb;
 		IF cnsaW[0] # 0X THEN ctx.SetCnsa(TRUE) END;
 		GetPar("CRYPTO_TLS_TICKETS", tkW); ctx.SetTickets(tkW[0] # 0X);
 		GetPar("CRYPTO_TLS_EARLY", earlyW); ctx.SetEarlyData(Num(earlyW, 0));
+		GetPar("CRYPTO_TLS_STATELESS", slW); IF slW[0] # 0X THEN ctx.SetStatelessTickets(TRUE) END;
+		GetPar("CRYPTO_TLS_TICKETKEY", tkeyW);
+		IF tkeyW[0] # 0X THEN
+			IF HexKey(tkeyW, tkey) & ctx.SetTicketKey(tkey, 32) THEN StdLog.String("ticket key set") ELSE StdLog.String("ticket key REJECTED") END;
+			StdLog.Ln
+		END;
 		LoadHost(ctx, cert, key, alpn);
 		GetPar("CRYPTO_TLS_OCSP", ocspW);
 		IF ocspW[0] # 0X THEN
