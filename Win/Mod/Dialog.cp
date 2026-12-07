@@ -12,7 +12,7 @@ MODULE WinDialog;
 **)
 
 	IMPORT
-		SYSTEM, WinApi, WinDlg,
+		Kernel, SYSTEM, WinApi, WinDlg,
 		Strings, Fonts, Ports, Files, Stores, Views, Controllers,
 		Printers, Dialog, Windows, Converters, Services, Librarian, 
 		HostFiles := WinFiles,
@@ -846,6 +846,7 @@ MODULE WinDialog;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinDialog", "WinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
 	Init;
 	InitDialogs
 END WinDialog.

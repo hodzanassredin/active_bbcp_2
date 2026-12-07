@@ -641,5 +641,7 @@ MODULE WinFiles;
 		END;
 		Files.SetDir(directory); Trace.Write("WinFiles.Init complete")
 	END Init;
-BEGIN Init
+BEGIN
+	Kernel.PinMod("WinFiles", "WinFiles: Files.SetDir");
+	Init
 END WinFiles.

@@ -7,7 +7,7 @@ MODULE LinLang;
 		Dialog.LanguageHook implementation
 	*)
 
-	IMPORT Dialog, Libc := LinLibc, StdRegistry;
+	IMPORT Kernel, Dialog, Libc := LinLibc, StdRegistry;
 
 	CONST
 		defLang = "";
@@ -110,5 +110,6 @@ MODULE LinLang;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinLang", "LinLang: Dialog.SetLanguageHook");
 	Init
 END LinLang.

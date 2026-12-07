@@ -1447,6 +1447,7 @@ MODULE LinFiles;
 
 
 BEGIN
+	Kernel.PinMod("LinFiles", "LinFiles: Files.SetDir");
 	SetErr(DefErrString, DefErrLn); (* set debug out *)
 	Init
 END LinFiles.

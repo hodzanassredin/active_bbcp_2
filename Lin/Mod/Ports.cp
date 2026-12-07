@@ -11,7 +11,7 @@ MODULE LinPorts;
 
 **)
 
-	IMPORT SYSTEM, IO := LinGtk4IO, GU := LinGtk4Util, GLib := LinGtk2GLib, Math, 
+	IMPORT Kernel, SYSTEM, IO := LinGtk4IO, GU := LinGtk4Util, GLib := LinGtk2GLib, Math, 
 		Gdk := LinGtk4Gdk,
 		Gtk := LinGtk4Gtk,
 		Pango := LinGtk2Pango,
@@ -567,5 +567,6 @@ MODULE LinPorts;
 	END Init;
 	
 BEGIN
+	Kernel.PinMod("LinPorts", "LinPorts: StdWindows.PortOrigin");
 	Init
 END LinPorts.

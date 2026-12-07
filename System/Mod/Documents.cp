@@ -1321,5 +1321,6 @@ MODULE Documents;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("Documents", "Documents: Printing.SetHook");
 	Init
 END Documents.

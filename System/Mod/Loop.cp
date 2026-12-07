@@ -78,6 +78,7 @@ MODULE Loop;
 	END Start;
 
 BEGIN
+	Kernel.PinMod("Loop", "Loop: Kernel.InstallCleaner (Start)");
 	gc := gcCycle;
 	lastAlloc := -1;	(* the first periodic collection is always done *)
 	quantum := 10

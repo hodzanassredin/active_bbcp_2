@@ -1,6 +1,6 @@
 MODULE WinBackends;
 	
-	IMPORT SYSTEM, Ports, Views, Services, Controllers, Containers, 
+	IMPORT Kernel, SYSTEM, Ports, Views, Services, Controllers, Containers, 
 		StdWindows, StdMenuTool, StdDialog, WinGui, Files, Converters, 
 		Dialog, Windows, WinApi, WinPorts, WinMechanisms, WinDialog, StdLog;
 	
@@ -660,5 +660,6 @@ MODULE WinBackends;
 	END Init;
 	
 BEGIN
+	Kernel.PinMod("WinBackends", "WinBackends: StdWindows.SetBackendDir");
 	Init
 END WinBackends.

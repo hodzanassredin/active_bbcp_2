@@ -401,6 +401,7 @@ MODULE StdLoader;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("StdLoader", "StdLoader: Kernel.SetLoaderHook");
 	Init
 END StdLoader.
 

@@ -1779,6 +1779,8 @@ MODULE StdWindows;
 		NEW(stdExt); ext := stdExt;
 	END Init;
 
+BEGIN
+	Kernel.PinMod("StdWindows", "StdWindows: Windows.SetDir, Sequencers.SetDir, Views.SetMsgHook, Kernel.InstallReducer");
 END StdWindows.
 
 

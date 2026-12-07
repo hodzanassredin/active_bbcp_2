@@ -8,7 +8,7 @@ MODULE WinConsole;
 	
 **)
 
-	IMPORT SYSTEM, Console, WinApi;
+	IMPORT Kernel, SYSTEM, Console, WinApi;
 
 	TYPE
 		Cons = POINTER TO RECORD (Console.Console) END;
@@ -122,5 +122,6 @@ MODULE WinConsole;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinConsole", "WinConsole: Console.SetConsole");
 	Init
 END WinConsole.

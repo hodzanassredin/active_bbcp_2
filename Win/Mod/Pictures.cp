@@ -12,7 +12,7 @@ MODULE WinPictures;
 **)
 
 	IMPORT
-		SYSTEM, COM, WinApi, WinOle, WinGui, 
+		Kernel, SYSTEM, COM, WinApi, WinOle, WinGui, 
 		Files, Fonts, Ports, Stores, Models, Views, Controllers,
 		Properties, Dialog, Converters, StdPictures,
 		HostPorts := WinPorts, HostClipboard := WinClipboard;
@@ -957,6 +957,7 @@ MODULE WinPictures;
 	END PictType;
 	
 BEGIN
+	Kernel.PinMod("WinPictures", "WinPictures: StdPictures.SetExternalDrawer");
 	NEW(emfDrawer);
 	StdPictures.SetExternalDrawer(emfDrawer);
 END WinPictures.

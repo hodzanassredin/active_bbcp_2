@@ -12,7 +12,7 @@ MODULE StdDialog;
 **)
 
 	IMPORT
-		Meta, Strings, Files, Stores, Models, Sequencers, Views, 
+		Kernel, Meta, Strings, Files, Stores, Models, Sequencers, Views, 
 		Log, Ports, Fonts, Librarian,  StdRegistry, TextModels, TextViews, Controllers, Printers,
 		Containers, Dialog, Properties, Documents, Converters, Windows;
 
@@ -757,6 +757,7 @@ MODULE StdDialog;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("StdDialog", "StdDialog: Views.SetViewHook, Dialog and Ports.background variables");
 	Init
 
 END StdDialog.
