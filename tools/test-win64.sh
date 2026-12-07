@@ -1,7 +1,10 @@
 #!/bin/sh
 # Windows x64: сборка подсистем и консольные тесты Unit/Tasks под wine.
 #
-#   tools/test-win64.sh [--rebuild]
+#   tools/test-win64.sh [--rebuild] [--build-only | --run-only]
+#
+# --build-only: собрать мир (шаги 1-3), wine не нужен (CI на Linux, ADR 0128);
+# --run-only: только прогнать готовый мир из build/BB64WIN[-active] (macOS, CI).
 #
 # Ядро: --kernel std|active (env.sh; build/BB64WIN или build/BB64WIN-active). Собирает @Win-подсистемы, линкует консольный PE
 # (WinIntInit), переключает подсистему PE с GUI на console (линкер
@@ -11,6 +14,8 @@
 # используется. Нет wine — тест пропускается с причиной.
 set -u
 . "$(dirname "$0")/env.sh"
+# macOS: нет timeout (brew install coreutils даёт gtimeout).
+command -v timeout >/dev/null 2>&1 || ! command -v gtimeout >/dev/null 2>&1 || timeout() { gtimeout "$@"; }
 
 # Каталог ModWin — варианты модулей только для Windows (Gl3d: окно WGL, OpenGL, звук waveOut; ADR 0127): первым в цепочке
 # active, у std его нет. В цепочках Linux ModWin не бывает, поэтому одноимённые модули Linux (SDL2, libGL) не заслоняются.
@@ -21,10 +26,12 @@ PREFIX="$BB/.work/wine64"
 WINEDEBUG=-all
 export WINEDEBUG
 rm -f "$OUT/bad.list"
-rebuild=0
+rebuild=0; mode=all
 for a in "$@"; do
 	case "$a" in
 		--rebuild) rebuild=1;;
+		--build-only) mode=build;;
+		--run-only) mode=run;;
 		*) echo "test-win64: неизвестный ключ $a" >&2; exit 2;;
 	esac
 done
@@ -34,10 +41,12 @@ skip() {
 	exit 0
 }
 
-command -v wine >/dev/null 2>&1 || skip "нет wine"
+[ "$mode" = build ] || command -v wine >/dev/null 2>&1 || skip "нет wine"
+if [ "$mode" != run ]; then
 [ -x "$DEV0" ] || { echo "test-win64: нет $DEV0" >&2; exit 2; }
 clean_host_temp
 [ -x "$INSTALL/blackbox-console" ] || { echo "test-win64: соберите сначала tools/build64.sh" >&2; exit 2; }
+fi
 mkdir -p "$OUT" "$PREFIX" || exit 1
 export WINEPREFIX="$PREFIX" WINEARCH=win64
 # Экран пользователя не используется (шапка): без DISPLAY wine не создаёт окон, и Gl3d_devWin проверяет отказ с причиной, а не
@@ -56,7 +65,7 @@ else
 	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket"
 	PRE=""
 fi
-if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
+if [ "$mode" != run ] && { [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; }; then
 	echo "test-win64: сборка каркаса @Win (ядро $BB_KERNEL, цепочка $MOD64_FILTER)"
 	printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\n${PRE}DevCompiler64.CompileSubs @Win $SUBS\nDevLibrarian.DisableDevLib\n" \
 		| timeout 1200 "$DEV0" >"$OUT/build.log" 2>&1 || {
@@ -83,6 +92,7 @@ while IFS='|' read -r mod marks expect deps kern; do
 	TESTS="$TESTS
 $mod|$marks|$expect"
 done < "$WINLIST"
+if [ "$mode" != run ]; then
 CMDS=""
 for m in $(alt_plain $COMPILE); do CMDS="${CMDS}DevCompiler64.CompileThis $m\n"; done
 printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('$OUT', '$MOD64_FILTER')\nDevCompiler64.CompileSubs @Win Unit\n${CMDS}DevLibrarian.DisableDevLib\n" \
@@ -111,6 +121,9 @@ if int.from_bytes(d[off:off+2], 'little') != 3:
 	d[off:off+2] = (3).to_bytes(2, 'little')
 	open(p, 'wb').write(d)
 PY
+
+fi
+[ "$mode" = build ] && { echo "test-win64: мир собран ($OUT)"; exit 0; }
 
 # 4. Префикс wine и прогоны. После обновления wine первый wineboot перестраивает префикс
 #    минуты (27.11.2026: 3,5 мин) — отсюда запас 600 с.

@@ -1,0 +1,116 @@
+# Разведка macOS без своих Mac (ADR 0128). Только ручной запуск: Mac-раннеры дорогие.
+#   gh workflow run macos-scout.yml --ref <ветка>
+name: macos-scout
+on:
+  workflow_dispatch:
+  push:
+    branches: [maccheck]
+
+jobs:
+  world:
+    # Мир Windows x64 ядра active собираем на Linux: dev0Linux — 32-битный ELF, на Mac он не идёт.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Зависимости
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y libc6:i386 llvm
+      - name: Сборка (база i386, бутстрап, мир Linux, мир Windows)
+        run: |
+          set -e
+          t0=$(date +%s)
+          mkdir -p .work
+          printf "DevCompiler.InitLogMarks\nDevLibrarian.EnableDevLib('.work/i386', 'Mod')\nDevCompiler.CompileSubs @Lin Lin System Std Cons Text Fig Form Dev\nDevLibrarian.DisableDevLib\n" | ./dev0Linux > .work/base.log 2>&1 || { tail -20 .work/base.log; exit 1; }
+          tools/bootstrap.sh
+          tools/build64.sh --kernel active --console-only
+          tools/test-win64.sh --kernel active --rebuild --build-only
+          echo "сборка: $(( $(date +%s) - t0 )) с"
+          tar czf world.tgz build/BB64WIN-active
+          ls -la world.tgz
+      - name: Самопроверка macho-check (Linux)
+        run: tools/macho-check.sh --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: world-win64-active
+          path: world.tgz
+          retention-days: 3
+
+  linux-wine:
+    # Эталон: тот же мир под wine на Linux.
+    needs: world
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: world-win64-active}
+      - name: wine и прогон
+        env: {BB_RUN_ONLY: "1"}
+        run: |
+          sudo apt-get update && sudo apt-get install -y wine64 || sudo apt-get install -y wine
+          tar xzf world.tgz
+          export PATH="$PATH:/usr/lib/wine"
+          time tools/test-win64.sh --kernel active --run-only 2>&1 | tee linux-wine.log
+
+  mac:
+    needs: world
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-15-intel, macos-14]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: world-win64-active}
+      - name: Платформа и Rosetta
+        run: |
+          set +e
+          uname -m; sw_vers; sysctl -n machdep.cpu.brand_string
+          echo "--- arch -x86_64 до установки Rosetta"; arch -x86_64 /usr/bin/true; echo "rc=$?"
+          echo "--- oahd"; pgrep -l oahd; ls -la /Library/Apple/usr/libexec/oah 2>&1 | head -3
+          if [ "$(uname -m)" = arm64 ]; then
+            echo "--- softwareupdate --install-rosetta"; time sudo softwareupdate --install-rosetta --agree-to-license; echo "rc=$?"
+            arch -x86_64 /usr/bin/true; echo "arch rc=$?"
+            arch -x86_64 uname -m
+          fi
+      - name: Mach-O на хосте (clang hello)
+        run: |
+          set -x
+          printf '#include <stdio.h>\nint main(void){puts("hello");return 0;}\n' > hello.c
+          clang -arch x86_64 -o hello-x86_64 hello.c
+          clang -o hello-native hello.c
+          ./hello-native
+          tools/macho-check.sh --selftest hello-x86_64 hello-native
+          which otool lld ld64.lld llvm-objdump || true
+      - name: wine
+        run: |
+          set +e
+          brew install coreutils
+          time brew install --cask wine-stable
+          echo "rc=$?"
+          ls /Applications | grep -i wine
+          which wine wine64 wineboot wineserver
+          wine --version
+          wine64 --version
+      - name: Прогон tests-win.txt
+        env: {BB_RUN_ONLY: "1"}
+        run: |
+          set +e
+          tar xzf world.tgz
+          export PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:/usr/local/opt/coreutils/libexec/gnubin:$PATH"
+          W=$(ls -d "/Applications/Wine Stable.app/Contents/Resources/wine/bin" 2>/dev/null); [ -n "$W" ] && export PATH="$W:$PATH"
+          date +%s > t0
+          tools/test-win64.sh --kernel active --run-only 2>&1 | tee mac-wine.log
+          echo "время прогона: $(( $(date +%s) - $(cat t0) )) с"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.os }}
+          path: |
+            mac-wine.log
+            build/BB64WIN-active/run-*.out
