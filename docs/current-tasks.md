@@ -1071,9 +1071,13 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    Сделано в ADR 0118 (ветка tls3); осталось динамическое удаление отозванных центров из `issuers` и OCSP (0111).
 4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
 5. Веб дальше: HTTP/3/QUIC, WebTransport. ~~deflate/gzip, PSK/0-RTT~~ — сделано (ветка web5, ADR 0128); остаток — permessage-deflate.
-6. Windows 3D/звук/Pace; ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: ~~Meta-привязка, несколько окон, загрузка файлов~~ — сделано 07.12 (ветка webform2, ADR 0126).
-6. ~~Windows 3D/звук/Pace~~ — сделано в ADR 0127 (ветка win3d; не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: Meta-привязка, несколько окон, загрузка файлов.
+6. ~~Windows 3D/звук/Pace~~ — ADR 0127 (не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ — ADR 0125; ~~WebForm: Meta-привязка, несколько окон, загрузка файлов~~ — ADR 0126.
 7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
+8. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): своя подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
+   или codesign -s - в CI) и загрузчик Mach-O → консольное ядро Darwin и Unit на macos-15 (Rosetta) → сеть kqueue → Cocoa;
+   оценка 6,5–9 тыс. строк CP. Стенд — .github/workflows/macos-scout.yml (ручной запуск), tools/macho-check.sh.
+   Хвосты разведки: wine на macos-15-intel виснет в wineboot; на arm падают System_devOs.TestProcListenOnBusyPortFails,
+   Obx_devWebElm.TestApp (гонка), таймауты Obx_devTraffic/Gl3d_devAudio.
 Флейки под наблюдением: Crypto_devPKCS8.TestRoundTrip (test32 std), Comm_devFixesLin.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
 
