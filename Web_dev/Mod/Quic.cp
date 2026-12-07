@@ -6,7 +6,7 @@ MODULE Web_devQuic;
 	IMPORT S := SYSTEM, Q := WebQuic, CryptoTLS, UnitAssert;
 
 	CONST
-		big = 200000;
+		big = 400000;
 		cliAddr = 7; srvAddr = 9;
 
 	TYPE
@@ -25,7 +25,7 @@ MODULE Web_devQuic;
 		sn, sw, cn, cw: INTEGER;
 		sfin, cfin, sfinQ, opened, cclosed, sclosed: BOOLEAN;
 		sid, cstream, sCode, cCode: LONGINT;
-		sRemote: BOOLEAN;
+		sRemote, oneWay, filled: BOOLEAN;
 		cfgS: Q.Config;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
@@ -60,7 +60,7 @@ MODULE Web_devQuic;
 
 	PROCEDURE Pat (i: INTEGER): BYTE;
 	BEGIN
-		RETURN S.VAL(BYTE, (i * 7 + i DIV 251) MOD 256)
+		RETURN S.VAL(BYTE, SHORT((i * 7 + i DIV 251) MOD 256))
 	END Pat;
 
 	PROCEDURE SFlush;
@@ -84,6 +84,10 @@ MODULE Web_devQuic;
 			INC(sn, n);
 			IF fin THEN sfin := TRUE END
 		UNTIL n = 0;
+		IF oneWay & sfin & ~filled THEN
+			filled := TRUE; sn := 0;
+			WHILE sn < big DO sbuf[sn] := Pat(sn); INC(sn) END
+		END;
 		SFlush
 	END Readable;
 
@@ -211,6 +215,7 @@ MODULE Web_devQuic;
 		cctx.SetAlpn("h3");
 		NEW(sbuf, big + 10); NEW(cbuf, big + 10); NEW(src, 1000);
 		FOR i := 0 TO 999 DO src[i] := Pat(i) END;
+		oneWay := FALSE; filled := FALSE;
 		sn := 0; sw := 0; cn := 0; cw := 0; sfin := FALSE; cfin := FALSE; sfinQ := FALSE;
 		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
@@ -286,6 +291,26 @@ MODULE Web_devQuic;
 		Bulk(3, 1, 1200000)
 	END TestLossEvery3;
 
+	PROCEDURE OneWay (loss, at: INTEGER);
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(1000);
+		oneWay := TRUE; dropMod := loss; dropAt := at;
+		UnitAssert.True(Run(1, 1200000), "ответ получен");
+		UnitAssert.EqualInt(big, cn, "длина");
+		UnitAssert.True(SameData(big), "содержимое")
+	END OneWay;
+
+	PROCEDURE TestOneWay*;
+	BEGIN
+		OneWay(0, 0)
+	END TestOneWay;
+
+	PROCEDURE TestOneWayLoss*;
+	BEGIN
+		OneWay(11, 4)
+	END TestOneWayLoss;
+
 	PROCEDURE TestLossHandshake*;
 		VAR c: Q.Config;
 	BEGIN
@@ -310,8 +335,8 @@ MODULE Web_devQuic;
 		FOR i := 0 TO 1199 DO dg[i] := 0 END;
 		dg[0] := S.VAL(BYTE, 0C0H);
 		dg[1] := 1AH; dg[2] := 2AH; dg[3] := 3AH; dg[4] := 4AH;
-		dg[5] := 8; FOR i := 0 TO 7 DO dg[6 + i] := S.VAL(BYTE, 11 + i) END;
-		dg[14] := 8; FOR i := 0 TO 7 DO dg[15 + i] := S.VAL(BYTE, 50 + i) END;
+		dg[5] := 8; FOR i := 0 TO 7 DO dg[6 + i] := S.VAL(BYTE, SHORT(11 + i)) END;
+		dg[14] := 8; FOR i := 0 TO 7 DO dg[15 + i] := S.VAL(BYTE, SHORT(50 + i)) END;
 		ep.Datagram(dg, 0, 1200, cliAddr, now);
 		n := ep.Poll(dg, to, now);
 		UnitAssert.EqualInt(27, n, "длина Version Negotiation");
@@ -341,7 +366,7 @@ MODULE Web_devQuic;
 		VAR i: INTEGER; to: LONGINT;
 	BEGIN
 		Setup;
-		FOR i := 0 TO 99 DO dg[i] := S.VAL(BYTE, (i * 37 + 5) MOD 256) END;
+		FOR i := 0 TO 99 DO dg[i] := S.VAL(BYTE, SHORT((i * 37 + 5) MOD 256)) END;
 		dg[0] := S.VAL(BYTE, 40H);
 		ep.Datagram(dg, 0, 100, cliAddr, now);
 		UnitAssert.EqualInt(0, ep.Count(), "нет соединения")

@@ -1279,7 +1279,7 @@ MODULE WebQuic;
 		IF lv = lvApp THEN RETURN 1 + c.dlen + 4 END;
 		n := 1 + 4 + 1 + c.dlen + 1 + cidLen + 2 + 4;
 		IF lv = lvInit THEN
-			IF c.token # NIL THEN n := n + W.VarLen(LEN(c.token^)) + SHORT(LEN(c.token^)) ELSE n := n + 1 END
+			IF c.token # NIL THEN n := n + W.VarLen(LEN(c.token^)) + LEN(c.token^) ELSE n := n + 1 END
 		END;
 		RETURN n
 	END HdrSize;
@@ -1308,14 +1308,13 @@ MODULE WebQuic;
 		(* управляющие кадры потока и не больше одного кадра данных; TRUE — кадр данных записан *)
 		VAR lo, n, wl: LONGINT; lost, fin, got: BOOLEAN; k, ty: INTEGER;
 	BEGIN
-		IF f.sdone THEN RETURN FALSE END;
-		IF (f.resetQ & ~f.resetSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
+		(* управляющие кадры приёмной половины идут и после конца отправки: окно потока растёт, пока читают *)
+		IF ~f.sdone & (f.resetQ & ~f.resetSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
 			b[p] := fReset; INC(p);
 			W.PutVar(b, p, f.id); W.PutVar(b, p, f.resetCode); W.PutVar(b, p, f.snext);
 			f.resetSent := TRUE;
 			s.ik[s.ni] := kReset; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
 		END;
-		IF f.resetSent THEN RETURN FALSE END;
 		IF (f.stopQ & ~f.stopSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
 			b[p] := fStop; INC(p);
 			W.PutVar(b, p, f.id); W.PutVar(b, p, f.stopOut);
@@ -1328,6 +1327,7 @@ MODULE WebQuic;
 			f.needMsd := FALSE;
 			s.ik[s.ni] := kMaxStream; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
 		END;
+		IF f.sdone OR f.resetSent THEN RETURN FALSE END;
 		IF ~room OR (s.ni >= maxItems) THEN RETURN FALSE END;
 		wl := Min(f.smax - f.snext, c.sendMax - c.sentTotal);
 		IF wl < 0 THEN wl := 0 END;
@@ -1448,8 +1448,8 @@ MODULE WebQuic;
 			IF lv = lvInit THEN
 				IF c.token # NIL THEN
 					W.PutVar(out, i, LEN(c.token^));
-					FOR n := 0 TO SHORT(LEN(c.token^)) - 1 DO out[i + n] := c.token[n] END;
-					INC(i, SHORT(LEN(c.token^)))
+					FOR n := 0 TO LEN(c.token^) - 1 DO out[i + n] := c.token[n] END;
+					INC(i, LEN(c.token^))
 				ELSE out[i] := 0; INC(i) END
 			END;
 			rl := i;
@@ -1483,7 +1483,7 @@ MODULE WebQuic;
 			IF budget < 60 THEN RETURN 0 END;
 			IF budget < limit THEN limit := SHORT(budget) END
 		END;
-		IF LEN(out) < limit THEN limit := SHORT(LEN(out)) END;
+		IF LEN(out) < limit THEN limit := LEN(out) END;
 		closing := (c.state = stClosing) & c.closeQ;
 		IF c.state = stClosing THEN
 			IF ~closing THEN RETURN 0 END;
@@ -1913,7 +1913,7 @@ MODULE WebQuic;
 		Rand(r, cidLen);
 		FOR i := 0 TO dl - 1 DO od[i] := d[dp + i] END;
 		e.MakeToken(od, dl, from, now, tok);
-		tl := SHORT(LEN(tok^));
+		tl := LEN(tok^);
 		n := 0;
 		full[0] := S.VAL(BYTE, 0F0H); W.PutU32(full, 1, version);
 		full[5] := SHORT(SHORT(sl)); n := 6;
@@ -2012,7 +2012,7 @@ MODULE WebQuic;
 	BEGIN
 		to := 0;
 		IF e.nsq > 0 THEN
-			n := SHORT(LEN(e.sq[0]^));
+			n := LEN(e.sq[0]^);
 			FOR i := 0 TO n - 1 DO out[i] := e.sq[0][i] END;
 			to := e.sqTo[0];
 			FOR i := 1 TO e.nsq - 1 DO e.sq[i - 1] := e.sq[i]; e.sqTo[i - 1] := e.sqTo[i] END;
