@@ -90,6 +90,13 @@ out=$(curl -s --http2-prior-knowledge --data-binary @"$TMP/big.bin" -H 'Content-
 [ "$out" = "bytes=8388608 sum=$want" ] && check "curl --http2-prior-knowledge: POST 8 МиБ с длиной, потоком" ok || check "curl POST потоком" bad "$out"
 out=$(cat "$TMP/big.bin" | curl -s --http2-prior-knowledge -T - "$C/raw")
 [ "$out" = "bytes=8388608 sum=$want" ] && check "curl --http2-prior-knowledge: PUT 8 МиБ без длины (chunked)" ok || check "curl PUT без длины" bad "$out"
+# h2c по Upgrade с телом потоком (ADR 0144): тело HTTP/1.1 идёт в обработчик по мере прихода, 101 — с началом ответа (потоком 1)
+out=$(curl -s --http2 --data-binary @"$TMP/big.bin" -H 'Content-Type: application/octet-stream' -w ' %{http_version}' "$C/raw")
+[ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2 (Upgrade h2c): POST 8 МиБ с длиной, потоком" ok || check "curl Upgrade POST потоком" bad "$out"
+out=$(cat "$TMP/big.bin" | curl -s --http2 -T - -w ' %{http_version}' "$C/raw")
+[ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2 (Upgrade h2c): PUT 8 МиБ без длины (chunked)" ok || check "curl Upgrade PUT chunked" bad "$out"
+out=$(curl -s --http2 -F "note=hi" -F "file=@$TMP/big.bin" -w ' %{http_version}' "$C/up")
+[ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2 (Upgrade h2c) -F: 8 МиБ multipart потоком" ok || check "curl Upgrade multipart" bad "$out"
 head -c 1048576 /dev/urandom > "$TMP/up1m.bin"
 if [ -x "$NG/bin/h2load" ]; then
 	out=$("$NG/bin/h2load" -n 20 -c 2 -m 4 -d "$TMP/up1m.bin" "$C/raw" 2>&1)

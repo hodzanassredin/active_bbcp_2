@@ -13,7 +13,9 @@ MODULE WebH2;
 	Server Push не делается. Приоритеты (RFC 9218, ADR 0118): поле «priority» запроса и кадр
 	PRIORITY_UPDATE задают срочность (0..7) и инкрементальность потока; когда окна или очередь вывода освободились, ждавшие
 	потоки продолжают по возрастанию срочности (в одной срочности — сначала неинкрементальные, по номеру потока, потом
-	инкрементальные по кругу кусками в 16 КБ); PRIORITY_UPDATE для потока, которого ещё нет, запоминается (до 32 записей);
+	инкрементальные по кругу кусками в 16 КБ; ответ инкрементального потока, который пишется сразу при разборе кадров, до круга
+	берёт тоже не больше куска, ADR 0144); h2c по Upgrade с телом, которое обработчик принимает потоком: сессия берёт соединение
+	сразу после головы, тело HTTP/1.1 до приглашения идёт в Handler.Chunk, 101 — с началом ответа потока 1 (ADR 0144); PRIORITY_UPDATE для потока, которого ещё нет, запоминается (до 32 записей);
 	приоритеты RFC 7540 игнорируются (SETTINGS_NO_RFC7540_PRIORITIES = 1). Кодировщик HPACK ведёт динамическую таблицу
 	(WebHpack.Encoder) в пределах SETTINGS_HEADER_TABLE_SIZE клиента. Заключительные поля запроса доступны обработчику
 	через Conn.RequestTrailer. Окно потока туннеля WebSocket возвращается по мере чтения туннеля, а не при приёме.
@@ -93,6 +95,12 @@ MODULE WebH2;
 			ppNext: INTEGER;
 			rs: ARRAY maxReset OF INTEGER;		(* номера потоков, которые мы сбросили (кольцо, 0 — пусто) *)
 			rsNext: INTEGER;
+			up: WebHttp.Body;					(* h2c по Upgrade потоком: разбор тела HTTP/1.1 до приглашения клиента (ADR 0144) *)
+			upOn: BOOLEAN;						(* тело ещё идёт: байты до приглашения — его *)
+			upSent: BOOLEAN;					(* 101 и SETTINGS уже в выводе (Switched) *)
+			inData: BOOLEAN;					(* разбирается пачка кадров клиента (Data): вывод копится до Flushed *)
+			waking: BOOLEAN;					(* идёт Wake: потоки пишут своим кругом *)
+			yield: BOOLEAN;						(* инкрементальный поток, писавший сразу, уступил после куска: Flushed зовёт Wake *)
 			starter: Starter;
 			nextS, prevS: Session				(* список сессий starter (для мягкого закрытия) *)
 		END;
@@ -143,6 +151,7 @@ MODULE WebH2;
 	PROCEDURE^ (p: Pipe) Unread (): INTEGER, NEW;
 	PROCEDURE^ (s: Session) GoAway (code: INTEGER), NEW;
 	PROCEDURE^ (s: Session) Complete (p: Pipe), NEW;
+	PROCEDURE^ (s: Session) Switched, NEW;
 
 	(* --- байты ---------------------------------------------------------------------------- *)
 
@@ -457,6 +466,7 @@ MODULE WebH2;
 	BEGIN
 		IF p.dead THEN RETURN END;
 		IF ~s.dying THEN
+			s.Switched;
 			IF p.phase = pClose THEN s.Send(tData, flEnd, p.id, 0)
 			ELSIF p.phase # pDone THEN s.SendRst(p.id, code) END
 		END;
@@ -663,7 +673,7 @@ MODULE WebH2;
 		used := i
 	END Chunked;
 
-	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
+	PROCEDURE (p: Pipe) Write (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER), NEW;
 		VAR s: Session; i, e, n, k, from: INTEGER; hbn: Buf; found: BOOLEAN;
 	BEGIN
 		s := p.sess; written := 0;
@@ -723,6 +733,23 @@ MODULE WebH2;
 			| pDone:
 					written := len
 			END
+		END
+	END Write;
+
+	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
+		(* ответ инкрементального потока, который пишется сразу при разборе кадров (Data), а не в круге Wake, тоже идёт кусками
+		   (RFC 9218, 4.2; ADR 0144): до круга — не больше quantum (p.slice, его же продолжает круг), потом поток уступает и ждёт
+		   круга, который Flushed начнёт после пачки. Так потоки, открытые одной пачкой, чередуются с первого кадра, а не первый
+		   забирает окно соединения целиком. *)
+		VAR s: Session; turn: BOOLEAN;
+	BEGIN
+		s := p.sess;
+		IF ~s.upSent & ~p.dead THEN s.Switched END;	(* h2c потоком: ответ раньше конца тела *)
+		turn := p.incr & ~p.rr & s.inData & ~s.waking & ~p.dead;
+		IF ~turn THEN p.Write(x, beg, len, written)
+		ELSE	(* кусок не обновляется: записанный до круга остаток (Allow) — 0 байт и уступка *)
+			p.rr := TRUE; p.Write(x, beg, len, written); p.rr := FALSE;
+			IF p.sliced THEN s.yield := TRUE END
 		END
 	END WriteBytes;
 
@@ -1000,7 +1027,7 @@ MODULE WebH2;
 	BEGIN
 		s.lastId := sid;
 		IF s.gone OR (s.nstreams >= maxStreams) THEN s.SendRst(sid, eRefused); RETURN END;
-		NEW(p); p.sess := s; p.id := sid; p.state := stOpen; p.phase := pHead;
+		NEW(p); p.sess := s; p.id := sid; p.state := stOpen; p.phase := pHead; p.slice := quantum;
 		p.sendWin := s.peerInit; p.recvWin := 65535; p.urg := urgDefault;
 			IF ~Synth(p, fields, status) THEN
 			IF status # 0 THEN s.QuickReply(sid, status); s.SendRst(sid, eNone) ELSE s.SendRst(sid, eProto) END;
@@ -1134,6 +1161,8 @@ MODULE WebH2;
 		(* окно или очередь освободились: продвинуть ждавшие потоки по срочности; в одной срочности — по кругу *)
 		VAR i, j, n: INTEGER; p: Pipe; list: ARRAY maxStreams OF Pipe;
 	BEGIN
+		IF s.waking THEN RETURN END;
+		s.yield := FALSE;
 		n := 0;
 		FOR i := 0 TO s.nstreams - 1 DO
 			p := s.streams[i];
@@ -1149,7 +1178,7 @@ MODULE WebH2;
 		WHILE i < n DO
 			j := i;
 			WHILE (j < n) & (list[j].urg = list[i].urg) DO INC(j) END;
-			s.WakeGroup(list, i, j);
+			s.waking := TRUE; s.WakeGroup(list, i, j); s.waking := FALSE;
 			i := j
 		END
 	END Wake;
@@ -1391,13 +1420,53 @@ MODULE WebH2;
 		END
 	END OnFrame;
 
+	PROCEDURE (s: Session) UpFail, NEW;
+		(* неверное тело HTTP/1.1 при h2c потоком: до 101 — ответ 400 по HTTP/1.1, после — GOAWAY; соединение закрывается *)
+		VAR pos: INTEGER; resp: ARRAY 100 OF BYTE;
+	BEGIN
+		IF s.upSent THEN s.ConnError(eProto); RETURN END;
+		s.upSent := TRUE; s.dying := TRUE;
+		WHILE s.nstreams > 0 DO s.Drop(s.streams[s.nstreams - 1]) END;
+		pos := 0;
+		IF WebHttp.Put(resp, pos, "HTTP/1.1 400 Bad Request" + 0DX + 0AX + "Connection: close" + 0DX + 0AX
+			+ "Content-Length: 0" + 0DX + 0AX) & WebHttp.PutCrlf(resp, pos) THEN END;
+		s.conn.PutRaw(resp, 0, pos);
+		s.conn.CloseAfterFlush
+	END UpFail;
+
+	PROCEDURE (s: Session) UpBody (IN x: ARRAY OF BYTE; beg, len: INTEGER): INTEGER, NEW;
+		(* h2c по Upgrade потоком: x[beg, beg + len) — байты тела HTTP/1.1 (RFC 7540, 3.2: тело целиком до кадров HTTP/2).
+		   Разбор — тот же WebHttp.Body, что на сокете (длина или chunked); принятое идёт потоку 1, как DATA потокового запроса
+		   (StreamData), конец тела — как END_STREAM. Буфер разбора — s.fb: кадров до приглашения нет. Поток 1 уже закончен
+		   (ответ раньше конца тела) — тело дочитывается и отбрасывается. Неверное тело — соединение закрывается. Результат — сколько
+		   байт x израсходовано. *)
+		VAR k, out, used, res: INTEGER; p: Pipe; fl: INTEGER;
+	BEGIN
+		k := len; IF k > LEN(s.fb) THEN k := LEN(s.fb) END;
+		S.MOVE(S.ADR(x[beg]), S.ADR(s.fb[0]), k);
+		out := 0;
+		s.up.Feed(s.fb, 0, k, out, used, res);
+		IF res = WebHttp.error THEN s.upOn := FALSE; s.UpFail; RETURN len END;
+		p := s.Find(1);
+		fl := 0;
+		IF res = WebHttp.done THEN
+			s.upOn := FALSE; fl := flEnd;
+			IF (p # NIL) & (s.up.trLen > 0) THEN
+				NEW(p.rtr, s.up.trLen); S.MOVE(S.ADR(s.up.tr[0]), S.ADR(p.rtr[0]), s.up.trLen); p.rtrLen := s.up.trLen
+			END
+		END;
+		IF (p # NIL) & p.stream THEN s.StreamData(p, fl, 0, out, out) END;
+		RETURN used
+	END UpBody;
+
 	PROCEDURE (s: Session) Data* (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER);
 		VAR i, e, k, need, flen: INTEGER;
 	BEGIN
-		s.conn.Batch(TRUE);
+		s.conn.Batch(TRUE); s.inData := TRUE;
 		i := beg; e := beg + len;
 		WHILE (i < e) & ~s.dying DO
-			IF s.preface > 0 THEN
+			IF s.upOn THEN INC(i, s.UpBody(x, i, e - i))
+			ELSIF s.preface > 0 THEN
 				IF x[i] MOD 256 # ORD(pref[24 - s.preface]) THEN s.ConnError(eProto)
 				ELSE DEC(s.preface); INC(i) END
 			ELSE
@@ -1416,13 +1485,14 @@ MODULE WebH2;
 				END
 			END
 		END;
+		s.inData := FALSE;
 		s.conn.Batch(FALSE)
 	END Data;
 
 	PROCEDURE (s: Session) Flushed* (c: WebServer.Conn);
 		(* вывод ушёл в сокет: потоки, ждавшие очередь, продолжают *)
 	BEGIN
-		IF s.waitOut & (c.Pending() < outLow) THEN s.waitOut := FALSE; s.Wake END
+		IF s.waitOut & (c.Pending() < outLow) OR s.yield & ~s.inData THEN s.waitOut := FALSE; s.Wake END
 	END Flushed;
 
 	PROCEDURE (s: Session) Closed* (c: WebServer.Conn);
@@ -1473,7 +1543,7 @@ MODULE WebH2;
 		NEW(s); s.conn := c; s.srv := h.srv;
 		s.preface := 24; s.peerInit := 65535; s.peerMax := 16384; s.sendWin := 65535; s.recvWin := 65535;
 		NEW(s.hb, hbMax);
-		s.dec.Init(WebHpack.tableMax); s.enc.Init;
+		s.dec.Init(WebHpack.tableMax); s.enc.Init; s.upSent := TRUE;
 		RETURN s
 	END NewSession;
 
@@ -1540,11 +1610,28 @@ MODULE WebH2;
 		RETURN TRUE
 	END MethodName;
 
-	PROCEDURE (h: Starter) Upgrade* (c: WebServer.Conn): BOOLEAN;
+	PROCEDURE (s: Session) Switched, NEW;
+		(* h2c по Upgrade: ответ 101 и SETTINGS сервера в вывод, один раз. При теле потоком — когда поток 1 начинает ответ
+		   (WriteBytes) или закрывается (Finish); обычно это после конца тела, при отказе — раньше. Сразу после головы 101 не
+		   шлётся: curl 8.5.0, получив 101 посреди тела, перестаёт его слать и ждёт ответа (проверено 08.12.2026,
+		   tools/test-web-h2.sh, исполнитель ADR 0144). *)
+		VAR pos: INTEGER; resp: ARRAY 100 OF BYTE;
+	BEGIN
+		IF s.upSent THEN RETURN END;
+		s.upSent := TRUE;
+		pos := 0;
+		IF WebHttp.Put(resp, pos, "HTTP/1.1 101 Switching Protocols" + 0DX + 0AX + "Connection: Upgrade" + 0DX + 0AX
+			+ "Upgrade: h2c" + 0DX + 0AX) & WebHttp.PutCrlf(resp, pos) THEN END;
+		s.conn.PutRaw(resp, 0, pos);
+		s.SendSettings
+	END Switched;
+
+	PROCEDURE (h: Starter) Switch (c: WebServer.Conn; stream: BOOLEAN): BOOLEAN, NEW;
 		(* h2c по Upgrade (RFC 7540, 3.2): запрос c.w становится потоком 1 (закрыт со стороны клиента); параметры из
-		   HTTP2-Settings применяются как SETTINGS клиента, подтверждения им не нужно *)
+		   HTTP2-Settings применяются как SETTINGS клиента, подтверждения им не нужно. stream — тело ещё не принято и идёт
+		   обработчику потоком (ADR 0144): виртуальное соединение сразу, с длиной или chunked, байты тела разбирает UpBody. *)
 		VAR s: Session; w: WebServer.Work; p: Pipe; b, n, i, m, pos: INTEGER; st: ARRAY 96 OF BYTE; mn: ARRAY 12 OF SHORTCHAR;
-			rb: Buf; ok: BOOLEAN; resp: ARRAY 100 OF BYTE;
+			rb: Buf; ok: BOOLEAN;
 	BEGIN
 		w := c.w;
 		IF ~c.HeaderValue("http2-settings", b, n) THEN RETURN FALSE END;
@@ -1573,29 +1660,47 @@ MODULE WebH2;
 		ok := ok & WebHttp.Put(rb^, pos, "connection: close") & WebHttp.PutCrlf(rb^, pos);
 		IF ~ok THEN RETURN FALSE END;
 		NEW(p); p.sess := s; p.id := 1; p.state := stRemoteClosed; p.phase := pHead; p.clWant := -1;
-		p.sendWin := s.peerInit; p.recvWin := 65535; p.urg := urgDefault;
+		p.sendWin := s.peerInit; p.recvWin := 65535; p.urg := urgDefault; p.slice := quantum;
 			p.hd := rb; p.hdLen := pos; p.hdPos := 0;
 		p.isHead := w.req.method = WebHttp.mHead;
 		p.needCl := (w.req.method = WebHttp.mPost) OR (w.req.method = WebHttp.mPut) OR (w.req.method = WebHttp.mPatch);
-		IF w.bodyLen > 0 THEN
+		IF stream THEN
+			pos := 0;
+			IF w.req.chunked THEN ok := WebHttp.Put(p.cl, pos, "transfer-encoding: chunked") & WebHttp.PutCrlf(p.cl, pos)
+			ELSE
+				p.clWant := w.req.contentLength;
+				ok := WebHttp.Put(p.cl, pos, "content-length: ") & WebHttp.PutInt(p.cl, pos, w.req.contentLength) & WebHttp.PutCrlf(p.cl, pos)
+			END;
+			IF ~(ok & WebHttp.PutCrlf(p.cl, pos)) THEN RETURN FALSE END;
+			p.stream := TRUE; p.chunkIn := w.req.chunked; p.clLen := pos; p.clPos := 0;
+			s.up.Init(w.req, MAX(INTEGER)); s.upOn := TRUE
+		ELSIF w.bodyLen > 0 THEN
 			NEW(p.body, w.bodyLen);
 			S.MOVE(S.ADR(w.in[w.bodyBeg]), S.ADR(p.body[0]), w.bodyLen);
 			p.bodyLen := w.bodyLen
 		END;
-		(* 101, потом приглашение сервера (SETTINGS), потом ответ на поток 1 *)
-		pos := 0;
-		ok := WebHttp.Put(resp, pos, "HTTP/1.1 101 Switching Protocols" + 0DX + 0AX + "Connection: Upgrade" + 0DX + 0AX
-			+ "Upgrade: h2c" + 0DX + 0AX) & WebHttp.PutCrlf(resp, pos);
+		(* 101, потом приглашение сервера (SETTINGS), потом ответ на поток 1; при теле потоком 101 ждёт конца тела или начала
+		   ответа (Switched) *)
 		c.Upgrade(s);
-		c.PutRaw(resp, 0, pos);
 		h.Link(s);
-		s.SendSettings;
+		s.upSent := FALSE;
+		IF ~stream THEN s.Switched END;
 		s.lastId := 1;
 		s.streams[0] := p; s.nstreams := 1;
 		c.Idle(FALSE);
-		s.Complete(p);
+		IF stream THEN s.Run(p) ELSE s.Complete(p) END;
 		RETURN TRUE
+	END Switch;
+
+	PROCEDURE (h: Starter) Upgrade* (c: WebServer.Conn): BOOLEAN;
+	BEGIN
+		RETURN h.Switch(c, FALSE)
 	END Upgrade;
+
+	PROCEDURE (h: Starter) UpgradeStream* (c: WebServer.Conn): BOOLEAN;
+	BEGIN
+		RETURN h.Switch(c, TRUE)
+	END UpgradeStream;
 
 	PROCEDURE SetWebTransport* (maxData, maxStreamData, maxStreams: LONGINT);
 		(** WebTransport поверх HTTP/2 (draft-ietf-webtrans-http2, 4.3.1): начальные пределы, которые сервер объявляет в SETTINGS
