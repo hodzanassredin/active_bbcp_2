@@ -376,6 +376,14 @@ MODULE WebWsServer;
 		ep.l.Open(ws)
 	END Serve;
 
+	PROCEDURE (ws: Ws) Packer* (): WebDeflate.Deflater, NEW;
+		(** Упаковщик сообщений соединения; NIL — сжатие не согласовано. У соединений одного Endpoint без context takeover
+			он один на всех (между сообщениями состояния нет, ~0,5 МБ экономится на соединение); с takeover — свой. *)
+	BEGIN
+		IF ws.codec = NIL THEN RETURN NIL END;
+		RETURN ws.codec.enc
+	END Packer;
+
 	PROCEDURE (ep: Endpoint) SetDeflate* (level, minLen: INTEGER; takeover: BOOLEAN), NEW;
 		(** Включить permessage-deflate (RFC 7692) для новых соединений: level 1..9 (6 — обычный), minLen — короче
 			не сжимается. takeover: упаковщик помнит окно между сообщениями (лучше сжатие, ~0,5 МБ на соединение);

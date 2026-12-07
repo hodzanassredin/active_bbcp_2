@@ -23,12 +23,14 @@ MODULE Web_devWsDeflate;
 		rxLen: INTEGER;
 		resp: ARRAY 700 OF SHORTCHAR;		(* заголовки ответа рукопожатия *)
 		opened, closedN, lastCode: INTEGER;
+		wsA, wsB: WebWsServer.Ws;			(* первое и второе открытые соединения *)
 		cc: WebWsDeflate.Codec;				(* кодек клиента теста *)
 		pr: WebWsDeflate.Params;
 		seed: LONGINT;
 
 	PROCEDURE (l: Echo) Open (ws: WebWsServer.Ws);
-	BEGIN INC(opened)
+	BEGIN INC(opened);
+		IF opened = 1 THEN wsA := ws ELSIF opened = 2 THEN wsB := ws END
 	END Open;
 
 	PROCEDURE (l: Echo) Message (ws: WebWsServer.Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN);
@@ -375,7 +377,7 @@ MODULE Web_devWsDeflate;
 		srv.Handle("/ws", {1}, TRUE, ep);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		IF rx = NIL THEN NEW(rx, rxCap) END;
-		rxLen := 0; opened := 0; closedN := 0; lastCode := 0; cli := NIL; cc := NIL; resp := "";
+		rxLen := 0; opened := 0; wsA := NIL; wsB := NIL; closedN := 0; lastCode := 0; cli := NIL; cc := NIL; resp := "";
 		pr.on := TRUE; pr.sNoCtx := FALSE; pr.cNoCtx := FALSE; pr.sBits := 15; pr.cBits := 15
 	END Setup;
 
@@ -398,10 +400,13 @@ MODULE Web_devWsDeflate;
 	END Connect;
 
 	PROCEDURE SendRaw (IN b: ARRAY OF BYTE; n: INTEGER);
-		VAR w, k: INTEGER;
+		VAR w, k: INTEGER; t0: LONGINT;
 	BEGIN
-		k := 0;
-		WHILE k < n DO cli.WriteBytes(b, k, n - k, w); INC(k, w); IF w = 0 THEN Pump(1) END END
+		k := 0; t0 := Kernel.Time();
+		WHILE (k < n) & (Kernel.Time() - t0 < 3000) DO	(* сервер закрыл соединение: запись не идёт, тест падает, а не висит *)
+			cli.WriteBytes(b, k, n - k, w); INC(k, w); IF w = 0 THEN Pump(1) END
+		END;
+		UnitAssert.True(k >= n, "запись в соединение идёт")
 	END SendRaw;
 
 	PROCEDURE SendStr (IN s: ARRAY OF SHORTCHAR);
@@ -662,6 +667,43 @@ MODULE Web_devWsDeflate;
 			Eat(beg + len)
 		END
 	END TestClientNoTakeover;
+
+	PROCEDURE TestNoTakeoverReadsNoHistory*;
+		(* сторона, которой peer обещал no_context_takeover, читает каждое сообщение с пустым окном: ссылка в историю прежнего
+		   сообщения — ошибка, а не данные (не держим окно, которого не обещали) *)
+		VAR tx, rx: WebWsDeflate.Codec; m: ARRAY 3000 OF BYTE;
+	BEGIN
+		seed := 31; Fill(m, 2000, 1);
+		tx := NewCodec(TRUE, FALSE, FALSE, 15, 15); rx := NewCodec(FALSE, TRUE, FALSE, 15, 15);
+		tx.Pack(m, 0, 2000);
+		UnitAssert.EqualInt(WebDeflate.ok, rx.Unpack(tx.enc.out^, 0, tx.outLen, 100000), "первое сообщение");
+		tx.Pack(m, 0, 2000);
+		UnitAssert.True(tx.outLen < 400, "второе сообщение — ссылка на первое");
+		UnitAssert.True(rx.Unpack(tx.enc.out^, 0, tx.outLen, 100000) # WebDeflate.ok, "ссылка в историю без окна — ошибка")
+	END TestNoTakeoverReadsNoHistory;
+
+	PROCEDURE TestSharedPacker*;
+		(* сервер без context takeover: у двух соединений один упаковщик; с takeover — у каждого свой *)
+		VAR pa: WebDeflate.Deflater;
+	BEGIN
+		ep.SetDeflate(6, 0, FALSE);
+		UnitAssert.True(Handshake("permessage-deflate"), "первое соединение");
+		UnitAssert.True(Handshake("permessage-deflate"), "второе соединение");
+		UnitAssert.True((wsA # NIL) & (wsB # NIL), "оба открыты");
+		pa := wsA.Packer();
+		UnitAssert.True(pa # NIL, "упаковщик есть");
+		UnitAssert.True(pa = wsB.Packer(), "упаковщик общий")
+	END TestSharedPacker;
+
+	PROCEDURE TestOwnPackerWithTakeover*;
+	BEGIN
+		ep.SetDeflate(6, 0, TRUE);
+		UnitAssert.True(Handshake("permessage-deflate"), "первое соединение");
+		UnitAssert.True(Handshake("permessage-deflate"), "второе соединение");
+		UnitAssert.True((wsA # NIL) & (wsB # NIL), "оба открыты");
+		UnitAssert.True(wsA.Packer() # NIL, "упаковщик есть");
+		UnitAssert.True(wsA.Packer() # wsB.Packer(), "у каждого свой: окно между сообщениями у каждого своё")
+	END TestOwnPackerWithTakeover;
 
 	PROCEDURE TestServerWindow*;
 		(* server_max_window_bits=9: ответ не использует ссылки дальше 512 байт, читается клиентом *)

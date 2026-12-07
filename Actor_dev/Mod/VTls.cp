@@ -821,13 +821,15 @@ MODULE Actor_devVTls;
 		IF forged[p] = "A" THEN forged[p] := "B" ELSE forged[p] := "A" END;
 		ActorVTls.RevokeCrl(ca, forged, res);
 		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "RSA: подпись испорчена");
-		ActorVTls.RevokeCrl(ca, D.CrlRsaIca, res);
-		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL RSA-корня принят");
 		ActorVTls.RevokeCrl(ca, D.CrlRsaB, res);
 		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL центра принят");
 		Pair(ca, cb, "b");
 		UnitAssert.EqualInt(0, Deliver("b", 2), "RSA: отозванный сервер не принят");
 		UnitAssert.EqualInt(1, SHORT(ca.revoked), "RSA: отказ учтён как отзыв");
+		ActorVTls.RevokeCrl(ca, D.CrlRsaIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL RSA-корня принят");
+		ActorVTls.RevokeCrl(ca, D.CrlRsaB, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "RSA: центр отозван корнем — его CRL больше не принимается");
 		ActorVTls.RevokeCrl(cb, D.CrlRsaA, res);
 		UnitAssert.EqualInt(ActorVTls.ok, res, "RSA: CRL с клиентом принят у сервера")
 	END TestProcCrlIcaRsa;
@@ -1006,6 +1008,9 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(0, Deliver("b", 2), "средний центр: узел под отозванным IcaL2 не принят");
 		UnitAssert.EqualInt(1, SHORT(ca.revoked), "средний центр: отказ учтён как отзыв");
 		ActorVTls.RevokeCrl(ca, D.CrlL2Empty, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "средний центр: список отозванного IcaL2 не возвращает ему доверие (ADR 0134)");
+		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "средний центр: пустой список корня принят");
 		Reopen(ca, cb, "b");
 		UnitAssert.EqualInt(2, Deliver("b", 2), "средний центр: после замены списка узел принят");
 		ActorVTls.RevokeCrl(ca, D.CrlL1L2, res);
@@ -1132,5 +1137,75 @@ MODULE Actor_devVTls;
 		Reopen(ca, cb, "b");
 		UnitAssert.EqualInt(2, Deliver("b", 2), "свой срок на ходу: после смены сертификата соединение открывается")
 	END TestProcOwnExpiryLive;
+
+	(* --- отозванный центр снимается из набора (ADR 0134) ------------------------------------------------------ *)
+
+	PROCEDURE TestProcIssuerDropLive*;
+	(* соединение с узлом от центра открыто; пришёл CRL корня с центром: соединение рвётся с причиной, центр снят из набора;
+	   список самого центра отвергается — один и вместе с CRL корня; пустой CRL корня возвращает центр *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER; two: ARRAY 8192 OF SHORTCHAR; before: LONGINT;
+	BEGIN
+		Ica(ca, cb, "центр снят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "центр снят: кадры дошли");
+		UnitAssert.EqualInt(1, ca.issuerCount, "центр снят: до отзыва центр в наборе");
+		ActorVTls.RevokeCrl(ca, D.CrlRootIca, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр снят: CRL корня принят");
+		UnitAssert.EqualInt(0, ca.issuerCount, "центр снят: из набора убран");
+		UnitAssert.EqualInt(1, ca.issuerRevoked, "центр снят: учтён снятым");
+		PollBoth(20);
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "центр снят: живое соединение порвано как отозванное");
+		UnitAssert.True(ca.why # "", "центр снят: причина названа");
+		before := ca.crlFailed;
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "центр снят: его собственный CRL не принят");
+		UnitAssert.EqualInt(SHORT(before) + 1, SHORT(ca.crlFailed), "центр снят: отказ учтён");
+		UnitAssert.EqualInt(1, SHORT(ca.crlDropped), "центр снят: CRL центра отброшен");
+		UnitAssert.EqualInt(1, ca.crlListed, "центр снят: прежний CRL корня на месте");
+		two := D.CrlRootIca + D.CrlIcaB;
+		ActorVTls.RevokeCrl(ca, two, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр снят: текст с обоими принят — действует список корня");
+		UnitAssert.EqualInt(1, ca.crlListed, "центр снят: из текста взят только список корня");
+		UnitAssert.EqualInt(2, SHORT(ca.crlDropped), "центр снят: второй отброшенный CRL центра");
+		UnitAssert.EqualInt(0, ca.issuerCount, "центр снят: набор прежний");
+		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр снят: пустой CRL корня принят");
+		UnitAssert.EqualInt(1, ca.issuerCount, "центр снят: центр возвращён в набор");
+		UnitAssert.EqualInt(0, ca.issuerRevoked, "центр снят: снятых нет");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр снят: возвращённый центр снова подписывает списки")
+	END TestProcIssuerDropLive;
+
+	PROCEDURE TestProcIssuerDropRev*;
+	(* центр, отозванный по номеру в списке отозванных (Revoke), тоже снят: его CRL не принимается *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER; hex: ARRAY 80 OF CHAR;
+	BEGIN
+		Ica(ca, cb, "центр в списке");
+		UnitAssert.True(ActorVTls.SerialOfPem(D.Ica, hex), "центр в списке: номер центра прочитан");
+		UnitAssert.True(ActorVTls.Revoke(ca, hex), "центр в списке: номер добавлен");
+		UnitAssert.EqualInt(0, ca.issuerCount, "центр в списке: из набора убран");
+		UnitAssert.EqualInt(1, ca.issuerRevoked, "центр в списке: учтён снятым");
+		ActorVTls.RevokeCrl(ca, D.CrlIcaB, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "центр в списке: его CRL не принят");
+		Pair(ca, cb, "b");
+		UnitAssert.EqualInt(0, Deliver("b", 2), "центр в списке: узел от центра не принят");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "центр в списке: отказ учтён как отзыв")
+	END TestProcIssuerDropRev;
+
+	PROCEDURE TestProcIssuerDropDeep*;
+	(* CRL корня отзывает верхний центр цепочки: нижний под ним тоже снят, его CRL не принимается *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	BEGIN
+		Deep(ca, cb, "оба центра");
+		UnitAssert.EqualInt(2, ca.issuerCount, "оба центра: до отзыва в наборе оба");
+		ActorVTls.RevokeCrl(ca, D.CrlRootL1, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "оба центра: CRL корня принят");
+		UnitAssert.EqualInt(0, ca.issuerCount, "оба центра: из набора убраны оба");
+		UnitAssert.EqualInt(2, ca.issuerRevoked, "оба центра: учтены снятыми");
+		ActorVTls.RevokeCrl(ca, D.CrlL2B, res);
+		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "оба центра: CRL нижнего центра не принят");
+		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
+		UnitAssert.EqualInt(2, ca.issuerCount, "оба центра: после пустого CRL корня оба вернулись")
+	END TestProcIssuerDropDeep;
 
 END Actor_devVTls.
