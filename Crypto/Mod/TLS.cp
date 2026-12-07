@@ -496,10 +496,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
 			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
 			(* key_share из ClientHello: до MaxTLS13Shares штук. *)
+			(* QUIC (RFC 9001, ADR 0127): рукопожатие без записей TLS; сообщения идут по уровням ключей 0 (Initial),
+			   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
+			quic : BOOLEAN;
+			quicLocal, quicPeer : POINTER TO ARRAY OF SHORTCHAR;	(* quic_transport_parameters: свои и второй стороны *)
+			quicBuf : ARRAY 3 OF POINTER TO ARRAY OF SHORTCHAR;
+			quicLen : ARRAY 3 OF INTEGER;
+			quicAlert : INTEGER;
+			quicHave : SET	(* 0 c hs, 1 s hs, 2 c ap, 3 s ap: секрет выведен *)
 		END;
 		
 		ConnectionReceiver = POINTER TO RECORD(Streams.Receiver) conn: Connection END;
 		ConnectionSender = POINTER TO RECORD(Streams.Sender) conn: Connection END;
+		QuicRecv = POINTER TO RECORD (Streams.Receiver) END;	(* транспорта у QUIC нет: заглушки для SetConnection *)
+		QuicSend = POINTER TO RECORD (Streams.Sender) END;
 		AsyncWriter = POINTER TO RECORD(Pipes.AsyncAction);conn: Connection END;
 		SessionInvalidator = POINTER TO RECORD(Services.Action) session:Session END;
 		SessionCacheCleaner = POINTER TO RECORD(Services.Action) ctx:Context END;
@@ -3022,7 +3032,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END
 		END;
 		SELF.readSeq.Init;
-		SELF.writeSeq.Init
+		SELF.writeSeq.Init;
+		SELF.quicHave := SELF.quicHave + {0, 1}
 	END DeriveHandshakeSecrets13;
 
 	(* resumption_master_secret по транскрипту до клиентского Finished включительно (RFC 8446, 7.1). *)
@@ -3055,7 +3066,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.InitAEAD13(SELF.appWriteAEAD, SELF.hs.serverAppSecret, hl, keyLen);
 			CopySecret(SELF.hs.clientAppSecret, SELF.readAppSecret);
 			CopySecret(SELF.hs.serverAppSecret, SELF.writeAppSecret)
-		END
+		END;
+		SELF.quicHave := SELF.quicHave + {2, 3}
 	END DeriveAppSecrets13;
 
 	PROCEDURE (SELF: Connection) NextTrafficSecret13 (IN cur : ARRAY OF SHORTCHAR;
@@ -3337,6 +3349,27 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[lenPos] := SHORT(CHR((listLen + 2) DIV 256)); data[lenPos + 1] := SHORT(CHR((listLen + 2) MOD 256));
 		data[lenPos + 2] := SHORT(CHR(listLen DIV 256)); data[lenPos + 3] := SHORT(CHR(listLen MOD 256))
 	END PutAlpn;
+
+	PROCEDURE (SELF: Connection) TakeQuicParams (IN data : ARRAY OF SHORTCHAR; pos, len : AO.SIZE), NEW;
+		VAR i : INTEGER;
+	BEGIN
+		NEW(SELF.quicPeer, len);
+		FOR i := 0 TO SHORT(len) - 1 DO SELF.quicPeer[i] := data[pos + i] END
+	END TakeQuicParams;
+
+	PROCEDURE (SELF: Connection) PutQuicParams (VAR data : ARRAY OF SHORTCHAR; VAR pos : AO.SIZE), NEW;
+		(* расширение quic_transport_parameters (57) со своими параметрами *)
+		VAR i, n : AO.SIZE;
+	BEGIN
+		IF SELF.quic & (SELF.quicLocal # NIL) THEN
+			n := LEN(SELF.quicLocal^);
+			data[pos] := 0X; data[pos + 1] := 39X;
+			data[pos + 2] := SHORT(CHR(n DIV 256)); data[pos + 3] := SHORT(CHR(n MOD 256));
+			INC(pos, 4);
+			FOR i := 0 TO n - 1 DO data[pos + i] := SELF.quicLocal[i] END;
+			INC(pos, n)
+		END
+	END PutQuicParams;
 
 	PROCEDURE (SELF: Connection) HandshakeState* (): AO.SIGNED32, NEW;
 	(** Шаг рукопожатия (для диагностики транспорта). *)
@@ -3986,6 +4019,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			StdLog.Int(alertType);
 			StdLog.Ln
 		END;
+		IF SELF.quic THEN
+			(* QUIC: тревоги TLS нет, транспорт закроет соединение кодом 0x100 + alertType (RFC 9001, 4.8) *)
+			SELF.quicAlert := alertType;
+			SELF.handshakeState := NotAValidHandshakeState;
+			SELF.SetState(TCP.Closed);
+			RETURN
+		END;
 		SELF.outbuf[0] := (*WARN CONV CAST*)SHORT(CHR(2));
 		SELF.outbuf[1] := (*WARN CONV CAST*)SHORT(CHR(alertType));
 		SELF.SendRecord(SELF.outbuf, Alert, 0, 2);
@@ -4011,6 +4051,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END
 	END ReceiveChangeCipherSpec;
 
+
+	PROCEDURE (SELF: Connection) QuicEmit (VAR data : ARRAY OF SHORTCHAR; hsType : AO.SIGNED32; ofs, len : AO.SIZE), NEW;
+		(* сообщение рукопожатия — в очередь своего уровня: ClientHello и ServerHello (и HRR) — Initial, остальное — Handshake *)
+		VAR lv, i : INTEGER; nb : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		IF (hsType = ClientHello) OR (hsType = ServerHello) THEN lv := 0 ELSE lv := 1 END;
+		IF (SELF.quicBuf[lv] = NIL) OR (SELF.quicLen[lv] + len > LEN(SELF.quicBuf[lv]^)) THEN
+			NEW(nb, 2 * (SELF.quicLen[lv] + SHORT(len)) + 256);
+			FOR i := 0 TO SELF.quicLen[lv] - 1 DO nb[i] := SELF.quicBuf[lv][i] END;
+			SELF.quicBuf[lv] := nb
+		END;
+		FOR i := 0 TO SHORT(len) - 1 DO SELF.quicBuf[lv][SELF.quicLen[lv] + i] := data[ofs + i] END;
+		INC(SELF.quicLen[lv], SHORT(len))
+	END QuicEmit;
 
 	PROCEDURE (SELF: Connection) SendHandshake (VAR data : ARRAY OF SHORTCHAR; hsType : AO.SIGNED32; ofs, len : AO.SIZE), NEW;
 		VAR
@@ -4042,7 +4096,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END
 		END;
 		IF SELF.hs # NIL THEN SELF.AppendTranscript(data, ofs, len + 4) END;
-		SELF.SendRecord(data, Handshake, ofs, len + 4)
+		IF SELF.quic THEN SELF.QuicEmit(data, hsType, ofs, len + 4)
+		ELSE SELF.SendRecord(data, Handshake, ofs, len + 4) END
 	END SendHandshake;
 
 	PROCEDURE (SELF: Connection) SendCertificateChain (chain : X509.Certificate; VAR data : ARRAY OF SHORTCHAR; ofs : AO.SIZE), NEW;
@@ -4667,6 +4722,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.SendError(DecodeError);
 			RETURN (-1)
 		END;
+		IF SELF.quic & (idLen # 0) THEN
+			(* RFC 9001, 8.4: режима совместимости нет, непустой legacy_session_id — ошибка *)
+			SELF.SendError(IllegalParameter);
+			RETURN (-1)
+		END;
 		(* legacy_session_id клиента — эхо в ServerHello 1.3. *)
 		SELF.hs.compatSessionLen := idLen;
 		FOR i := 0 TO idLen - 1 DO
@@ -4744,6 +4804,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				ELSIF (extType = 5) & (elen >= 1) & (data[epos + 4] = 1X) THEN
 					(* status_request, status_type ocsp (RFC 6066, 8): клиент ждёт OCSP-ответ в сертификате *)
 					SELF.statusReq := TRUE
+				ELSIF (extType = 57) & SELF.quic THEN
+					SELF.TakeQuicParams(data, epos + 4, elen)
 				ELSIF (extType = 13) & (elen >= 2) THEN
 					(* signature_algorithms: список по 2 байта. *)
 					listLen := 256 * ORD(data[epos + 4]) + ORD(data[epos + 5]);
@@ -5233,6 +5295,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 0X;
 			INC(pos, 4)
 		END;
+		SELF.PutQuicParams(data, pos);
 		data[ofs] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) DIV 256));
 		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) MOD 256));
 		SELF.SendHandshake(data, EncryptedExtensions, ofs - 4, pos - ofs)
@@ -5779,7 +5842,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.clientOffered13 THEN
 			(* legacy_session_id для совместимости с middlebox;
 			   при повторном ClientHello после HRR он тот же. *)
-			IF SELF.hs.compatSessionLen = 0 THEN
+			IF (SELF.hs.compatSessionLen = 0) & ~SELF.quic THEN
 				Rng.Generate(SELF.hs.compatSessionId, 0, 32);
 				SELF.hs.compatSessionLen := 32
 			END;
@@ -5846,6 +5909,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + 4] := 1X; data[pos + 5] := 0X; data[pos + 6] := 0X; data[pos + 7] := 0X; data[pos + 8] := 0X;
 			INC(pos, 9)
 		END;
+		SELF.PutQuicParams(data, pos);
 		(* supported_groups: гибрид X25519MLKEM768 (если не выключен), x25519, secp256r1, secp384r1. *)
 		IF SELF.CnsaOn() THEN ng := 2; shift := 0
 		ELSIF SELF.PqOn() & SELF.clientOffered13 THEN ng := 4; shift := 1 ELSE ng := 3; shift := 0 END;
@@ -6397,6 +6461,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					RETURN (-1)
 				END;
 				SELF.hs.earlyAccepted := TRUE; SELF.earlyAcc := TRUE
+			ELSIF (et = 57) & SELF.quic THEN
+				SELF.TakeQuicParams(data, epos + 4, el)
 			END;
 			INC(epos, 4 + el)
 		END;
@@ -7620,6 +7686,119 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.handshakeState := GenerateClientHello;
 		SELF.Transition(SELF.outbuf, Handshake, 0, 0, 0)
 	END StartPushClient;
+
+	(* --- QUIC (RFC 9001, ADR 0127): рукопожатие TLS 1.3 без записей --- *)
+
+	PROCEDURE (r: QuicRecv) Receive (VAR buf: ARRAY OF SHORTCHAR; ofs, size, min: AO.SIZE; VAR len: AO.SIZE; VAR res: INTEGER);
+	BEGIN
+		len := 0; res := Streams.EOF
+	END Receive;
+
+	PROCEDURE (w: QuicSend) Send (IN buf: ARRAY OF SHORTCHAR; ofs, len: AO.SIZE; propagate: BOOLEAN; VAR res: INTEGER);
+	BEGIN
+		res := Streams.Ok
+	END Send;
+
+	PROCEDURE NewQuic* (ctx: Context; client: BOOLEAN; IN name: ARRAY OF SHORTCHAR;
+			IN params: ARRAY OF SHORTCHAR; plen: INTEGER): Connection;
+	(** Соединение TLS 1.3 для QUIC: записей нет, сообщения рукопожатия идут через QuicFeed и QuicTake по уровням ключей
+		(0 Initial, 1 Handshake, 2 1-RTT). params — свои quic_transport_parameters (plen байт). Клиент: ClientHello
+		уже в очереди уровня 0; name — для SNI и проверки сертификата. *)
+		VAR con: Connection; tcp: TCP.Connection; r: QuicRecv; w: QuicSend; i: INTEGER;
+	BEGIN
+		NEW(con); con.push := TRUE; con.Init();
+		con.quic := TRUE;
+		NEW(con.quicLocal, plen);
+		FOR i := 0 TO plen - 1 DO con.quicLocal[i] := params[i] END;
+		NEW(tcp); tcp.Init();
+		NEW(r); NEW(w);
+		tcp.receiver := r; tcp.sender := w; tcp.state := TCP.Established;
+		con.SetContext(ctx);
+		con.SetConnection(tcp);
+		IF client THEN con.StartPushClient(name) END;
+		RETURN con
+	END NewQuic;
+
+	PROCEDURE (SELF: Connection) QuicFeed* (VAR data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE), NEW;
+	(** Целые сообщения рукопожатия, принятые во CRYPTO-кадрах. Ответ — в очередях QuicTake, ошибка — State = Closed. *)
+	BEGIN
+		IF SELF.State() # TCP.Closed THEN SELF.ReceiveHandshake(data, ofs, len) END
+	END QuicFeed;
+
+	PROCEDURE (SELF: Connection) QuicPending* (level : INTEGER): INTEGER, NEW;
+	BEGIN
+		RETURN SELF.quicLen[level]
+	END QuicPending;
+
+	PROCEDURE (SELF: Connection) QuicTake* (level : INTEGER; VAR buf : ARRAY OF SHORTCHAR; OUT n : INTEGER), NEW;
+	(** Забрать накопленные сообщения уровня (не больше LEN(buf); остаток остаётся). *)
+		VAR i, k : INTEGER;
+	BEGIN
+		n := SELF.quicLen[level];
+		IF n > LEN(buf) THEN n := SHORT(LEN(buf)) END;
+		FOR i := 0 TO n - 1 DO buf[i] := SELF.quicBuf[level][i] END;
+		k := SELF.quicLen[level] - n;
+		FOR i := 0 TO k - 1 DO SELF.quicBuf[level][i] := SELF.quicBuf[level][n + i] END;
+		SELF.quicLen[level] := k
+	END QuicTake;
+
+	PROCEDURE (SELF: Connection) QuicSecret* (which : INTEGER; VAR s : ARRAY OF SHORTCHAR): INTEGER, NEW;
+	(** Секрет трафика: 0 клиента Handshake, 1 сервера Handshake, 2 клиента 1-RTT, 3 сервера 1-RTT. Длина или 0, если
+		ещё не выведен (или после QuicTrim). *)
+		VAR i, n : INTEGER;
+	BEGIN
+		IF (SELF.hs = NIL) OR ~(which IN SELF.quicHave) THEN RETURN 0 END;
+		n := SHORT(SELF.HashLen13());
+		FOR i := 0 TO n - 1 DO
+			CASE which OF
+				0: s[i] := SELF.hs.clientHsSecret[i]
+			| 1: s[i] := SELF.hs.serverHsSecret[i]
+			| 2: s[i] := SELF.hs.clientAppSecret[i]
+			| 3: s[i] := SELF.hs.serverAppSecret[i]
+			END
+		END;
+		RETURN n
+	END QuicSecret;
+
+	PROCEDURE (SELF: Connection) QuicParams* (VAR buf : ARRAY OF SHORTCHAR): INTEGER, NEW;
+	(** quic_transport_parameters второй стороны: длина; -1 — не прислала. *)
+		VAR i : INTEGER;
+	BEGIN
+		IF SELF.quicPeer = NIL THEN RETURN -1 END;
+		IF LEN(SELF.quicPeer^) > LEN(buf) THEN RETURN -1 END;
+		FOR i := 0 TO SHORT(LEN(SELF.quicPeer^)) - 1 DO buf[i] := SELF.quicPeer[i] END;
+		RETURN SHORT(LEN(SELF.quicPeer^))
+	END QuicParams;
+
+	PROCEDURE (SELF: Connection) QuicAlert* (): INTEGER, NEW;
+	(** Код тревоги TLS, по которому рукопожатие оборвано (0 — не оборвано); QUIC закрывает соединение кодом 0x100 + код. *)
+	BEGIN
+		RETURN SELF.quicAlert
+	END QuicAlert;
+
+	PROCEDURE (SELF: Connection) QuicComplete* (): BOOLEAN, NEW;
+	BEGIN
+		RETURN SELF.State() = TCP.Established
+	END QuicComplete;
+
+	PROCEDURE (SELF: Connection) QuicSuite* (): INTEGER, NEW;
+	(** Согласованный набор (после выбора сервером; 0 — ещё нет). *)
+	BEGIN
+		IF SELF.pendingSecurityParameters # NIL THEN RETURN SHORT(SELF.pendingSecurityParameters.cipherSuite) END;
+		RETURN SHORT(SELF.doneSuite)
+	END QuicSuite;
+
+	PROCEDURE (SELF: Connection) QuicTrim* , NEW;
+	(** После вывода всех секретов: отпустить состояние рукопожатия. *)
+	BEGIN
+		SELF.TrimHandshake
+	END QuicTrim;
+
+	PROCEDURE SuiteInfo* (suite : INTEGER; OUT hash : ARRAY OF SHORTCHAR; OUT keyLen : INTEGER);
+	(** Хеш и длина ключа набора TLS 1.3 (для ключей пакетов QUIC). *)
+	BEGIN
+		TLS13HashName(suite, hash); keyLen := SHORT(TLS13KeyLen(suite))
+	END SuiteInfo;
 
 	PROCEDURE GetPushConnection* (sink: PlainSink): Connection;
 		(** Соединение для автомата (CryptoTLSPush): без трубы открытого текста, буферы записи общие на процесс

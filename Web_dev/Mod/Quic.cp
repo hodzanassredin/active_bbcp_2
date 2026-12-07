@@ -1,0 +1,384 @@
+MODULE Web_devQuic;
+(** WebQuic целиком в памяти: клиент (Conn) и сервер (Endpoint) обмениваются датаграммами через проход с условным
+	временем. Рукопожатие TLS 1.3 по CRYPTO-кадрам, эхо потока, большой обмен, детерминированные потери, Retry,
+	Version Negotiation, закрытие, простой, малое окно потока. Сертификат и ключ тестовые (как у Web_devH2Tls). *)
+
+	IMPORT S := SYSTEM, Q := WebQuic, CryptoTLS, UnitAssert;
+
+	CONST
+		big = 200000;
+		cliAddr = 7; srvAddr = 9;
+
+	TYPE
+		SApp = POINTER TO RECORD (Q.App) END;
+		CApp = POINTER TO RECORD (Q.App) END;
+		Acc = POINTER TO RECORD (Q.Acceptor) END;
+
+	VAR
+		ep: Q.Endpoint; cl, srv: Q.Conn;
+		sctx, cctx: CryptoTLS.Context;
+		cert, key: ARRAY 2048 OF SHORTCHAR;
+		now: LONGINT;
+		dg: ARRAY 2048 OF BYTE;
+		cnt, dropMod, dropAt, dropFirst: INTEGER;
+		sbuf, cbuf, src: POINTER TO ARRAY OF BYTE;
+		sn, sw, cn, cw: INTEGER;
+		sfin, cfin, sfinQ, opened, cclosed, sclosed: BOOLEAN;
+		sid, cstream, sCode, cCode: LONGINT;
+		sRemote: BOOLEAN;
+		cfgS: Q.Config;
+
+	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
+		VAR n, i: INTEGER;
+	BEGIN
+		n := 0; WHILE d[n] # 0X DO INC(n) END;
+		i := 0; WHILE line[i] # 0X DO d[n + i] := line[i]; INC(i) END;
+		d[n + i] := 0AX; d[n + i + 1] := 0X
+	END Add;
+
+
+	PROCEDURE Pems;
+	BEGIN
+		cert[0] := 0X; key[0] := 0X;
+		Add(cert, "-----BEGIN CERTIFICATE-----");
+		Add(cert, "MIIBlDCCATugAwIBAgIUT6WGCV1t/NfvmcnMP+mnIe8bNBwwCgYIKoZIzj0EAwIw");
+		Add(cert, "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzAwMjU0N1oYDzIxMjYxMTA5");
+		Add(cert, "MDAyNTQ3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO");
+		Add(cert, "PQMBBwNCAATFUGflYSUek2R3aKM7lmkqQqsJhXh+9zjK+Ox5X0Xp1cPQ9UVexyT0");
+		Add(cert, "2YNNtuJK0MSzqTJFKkgB1iHN0Q0mC78Xo2kwZzAdBgNVHQ4EFgQUMApNgJdfhhER");
+		Add(cert, "H7Hgb0arGhqaJuQwHwYDVR0jBBgwFoAUMApNgJdfhhERH7Hgb0arGhqaJuQwDwYD");
+		Add(cert, "VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID");
+		Add(cert, "RwAwRAIgKqwVG2XW7l7xU8mK1m7HkrrfmUcpxysmUysfqOO/pW0CIAPa+MwGYm4f");
+		Add(cert, "K/tai9+UIqSJ4Ejx/g3adRTUNqwnK45N");
+		Add(cert, "-----END CERTIFICATE-----");
+		Add(key, "-----BEGIN PRIVATE KEY-----");
+		Add(key, "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+Lntls2sQ973CvS1");
+		Add(key, "i0lkX8btLG8KTA6HpK5wS/X7GoqhRANCAATFUGflYSUek2R3aKM7lmkqQqsJhXh+");
+		Add(key, "9zjK+Ox5X0Xp1cPQ9UVexyT02YNNtuJK0MSzqTJFKkgB1iHN0Q0mC78X");
+		Add(key, "-----END PRIVATE KEY-----");
+	END Pems;
+
+	PROCEDURE Pat (i: INTEGER): BYTE;
+	BEGIN
+		RETURN S.VAL(BYTE, (i * 7 + i DIV 251) MOD 256)
+	END Pat;
+
+	PROCEDURE SFlush;
+		VAR n: INTEGER;
+	BEGIN
+		IF (srv = NIL) OR sfinQ THEN RETURN END;
+		n := srv.Write(sid, sbuf, sw, sn - sw, sfin);
+		IF n > 0 THEN INC(sw, n) END;
+		IF sfin & (sw = sn) THEN sfinQ := TRUE END
+	END SFlush;
+
+	PROCEDURE (a: SApp) Opened (c: Q.Conn);
+	END Opened;
+
+	PROCEDURE (a: SApp) Readable (c: Q.Conn; id: LONGINT);
+		VAR n: INTEGER; fin: BOOLEAN;
+	BEGIN
+		sid := id;
+		REPEAT
+			c.Read(id, sbuf^, sn, LEN(sbuf^) - sn, n, fin);
+			INC(sn, n);
+			IF fin THEN sfin := TRUE END
+		UNTIL n = 0;
+		SFlush
+	END Readable;
+
+	PROCEDURE (a: SApp) Writable (c: Q.Conn);
+	BEGIN
+		SFlush
+	END Writable;
+
+	PROCEDURE (a: SApp) Closed (c: Q.Conn; code: LONGINT; remote, byApp: BOOLEAN);
+	BEGIN
+		sclosed := TRUE; sCode := code; sRemote := remote
+	END Closed;
+
+	PROCEDURE (a: Acc) Accept (c: Q.Conn);
+		VAR s: SApp;
+	BEGIN
+		NEW(s); c.app := s; srv := c
+	END Accept;
+
+	PROCEDURE CFeed;
+		VAR n: INTEGER;
+	BEGIN
+		IF (cstream >= 0) & (cw < LEN(src^)) THEN
+			n := cl.Write(cstream, src^, cw, LEN(src^) - cw, TRUE);
+			IF n > 0 THEN INC(cw, n) END
+		END
+	END CFeed;
+
+	PROCEDURE (a: CApp) Opened (c: Q.Conn);
+	BEGIN
+		opened := TRUE
+	END Opened;
+
+	PROCEDURE (a: CApp) Readable (c: Q.Conn; id: LONGINT);
+		VAR n: INTEGER; fin: BOOLEAN;
+	BEGIN
+		REPEAT
+			c.Read(id, cbuf^, cn, LEN(cbuf^) - cn, n, fin);
+			INC(cn, n);
+			IF fin THEN cfin := TRUE END
+		UNTIL n = 0
+	END Readable;
+
+	PROCEDURE (a: CApp) Writable (c: Q.Conn);
+	BEGIN
+		CFeed
+	END Writable;
+
+	PROCEDURE (a: CApp) Closed (c: Q.Conn; code: LONGINT; remote, byApp: BOOLEAN);
+	BEGIN
+		cclosed := TRUE; cCode := code
+	END Closed;
+
+	(* --- сеть в памяти --- *)
+
+	PROCEDURE Lost (): BOOLEAN;
+	BEGIN
+		INC(cnt);
+		RETURN (cnt <= dropFirst) OR ((dropMod > 0) & (cnt MOD dropMod = dropAt))
+	END Lost;
+
+	PROCEDURE Exchange (): BOOLEAN;
+		VAR n: INTEGER; to: LONGINT; moved: BOOLEAN;
+	BEGIN
+		moved := FALSE;
+		n := cl.Send(dg, now);
+		IF n > 0 THEN
+			moved := TRUE;
+			IF ~Lost() THEN ep.Datagram(dg, 0, n, cliAddr, now) END
+		END;
+		n := ep.Poll(dg, to, now);
+		IF n > 0 THEN
+			moved := TRUE;
+			IF ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
+		END;
+		RETURN moved
+	END Exchange;
+
+	PROCEDURE Done (mode: INTEGER): BOOLEAN;
+	BEGIN
+		CASE mode OF
+			0: RETURN opened & (srv # NIL) & srv.Established()
+		| 1: RETURN cfin & (cn = big)
+		| 2: RETURN cclosed & sclosed
+		| 3: RETURN cfin
+		| 5: RETURN sclosed
+		| 6: RETURN cl.IsClosed() & (ep.Count() = 0)
+		END
+	END Done;
+
+	PROCEDURE Run (mode: INTEGER; limitMs: LONGINT): BOOLEAN;
+		(* ход времени до выполнения условия; FALSE — вышел срок *)
+		VAR t0, t1, t: LONGINT; guard: INTEGER;
+	BEGIN
+		t0 := now; guard := 0;
+		WHILE ~Done(mode) & (now - t0 < limitMs) & (guard < 200000) DO
+			INC(guard);
+			IF opened & (cstream < 0) & (mode # 0) & (mode # 2) THEN cstream := cl.OpenStream(TRUE) END;
+			CFeed;
+			IF Exchange() THEN INC(now)
+			ELSE
+				t := cl.NextTimer();
+				IF ep.Count() > 0 THEN
+					t1 := ep.NextTimer();
+					IF (t < 0) OR ((t1 >= 0) & (t1 < t)) THEN t := t1 END
+				END;
+				IF t < 0 THEN RETURN Done(mode) END;
+				IF t > now THEN now := t END;
+				cl.OnTimer(now); ep.OnTimer(now)
+			END
+		END;
+		RETURN Done(mode)
+	END Run;
+
+	PROCEDURE Setup*;
+		VAR i: INTEGER; a: Acc; ca: CApp; ok: BOOLEAN;
+	BEGIN
+		Pems;
+		sctx := CryptoTLS.NewContext();
+		ok := sctx.LoadCertificatePem(cert);
+		IF ~sctx.LoadPrivateKeyPem(key) THEN ok := sctx.LoadEcPrivateKeyPem(key) END;
+		sctx.SetAlpn("h3");
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(cert), "корень клиента");
+		cctx.SetAlpn("h3");
+		NEW(sbuf, big + 10); NEW(cbuf, big + 10); NEW(src, 1000);
+		FOR i := 0 TO 999 DO src[i] := Pat(i) END;
+		sn := 0; sw := 0; cn := 0; cw := 0; sfin := FALSE; cfin := FALSE; sfinQ := FALSE;
+		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
+		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
+		Q.DefaultConfig(cfgS);
+		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
+		NEW(ca)
+	END Setup;
+
+	PROCEDURE Connect (IN cc: Q.Config);
+		VAR ca: CApp;
+	BEGIN
+		cl := Q.NewClient(cc, cctx, "localhost", srvAddr, now);
+		NEW(ca); cl.app := ca
+	END Connect;
+
+	PROCEDURE Reload (n: INTEGER);
+		VAR i: INTEGER;
+	BEGIN
+		NEW(src, n);
+		FOR i := 0 TO n - 1 DO src[i] := Pat(i) END
+	END Reload;
+
+	PROCEDURE SameData (n: INTEGER): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < n) & (cbuf[i] = Pat(i)) DO INC(i) END;
+		RETURN i = n
+	END SameData;
+
+	PROCEDURE TestHandshake*;
+		VAR a: ARRAY 16 OF SHORTCHAR; c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие завершено");
+		cl.Alpn(a);
+		UnitAssert.True(a = "h3", "ALPN h3");
+		UnitAssert.EqualInt(1, ep.Count(), "одно соединение на сервере");
+		UnitAssert.True(cl.Established(), "клиент установлен");
+		UnitAssert.True(cl.Rtt() > 0, "RTT измерен")
+	END TestHandshake;
+
+	PROCEDURE TestEcho*;
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(1000);
+		UnitAssert.True(Run(3, 5000), "эхо получено");
+		UnitAssert.EqualInt(1000, cn, "длина эха");
+		UnitAssert.True(SameData(1000), "содержимое эха")
+	END TestEcho;
+
+	PROCEDURE Bulk (loss, dropAt0: INTEGER; limit: LONGINT);
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(big);
+		dropMod := loss; dropAt := dropAt0;
+		UnitAssert.True(Run(1, limit), "большой обмен завершён");
+		UnitAssert.EqualInt(big, cn, "длина");
+		UnitAssert.True(SameData(big), "содержимое")
+	END Bulk;
+
+	PROCEDURE TestLargeTransfer*;
+	BEGIN
+		Bulk(0, 0, 60000)
+	END TestLargeTransfer;
+
+	PROCEDURE TestLossEvery7*;
+	BEGIN
+		Bulk(7, 3, 600000)
+	END TestLossEvery7;
+
+	PROCEDURE TestLossEvery3*;
+	BEGIN
+		Bulk(3, 1, 1200000)
+	END TestLossEvery3;
+
+	PROCEDURE TestLossHandshake*;
+		VAR c: Q.Config;
+	BEGIN
+		(* первые три датаграммы подряд пропали: рукопожатие поднимается по таймеру PTO *)
+		Setup; Q.DefaultConfig(c); Connect(c);
+		dropFirst := 3;
+		UnitAssert.True(Run(0, 20000), "рукопожатие")
+	END TestLossHandshake;
+
+	PROCEDURE TestRetry*;
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); ep.retry := TRUE;
+		UnitAssert.True(Run(0, 5000), "рукопожатие после Retry");
+		UnitAssert.EqualInt(1, ep.retries, "Retry отправлен один раз")
+	END TestRetry;
+
+	PROCEDURE TestVersionNegotiation*;
+		VAR i, n: INTEGER; to: LONGINT; c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c);
+		FOR i := 0 TO 1199 DO dg[i] := 0 END;
+		dg[0] := S.VAL(BYTE, 0C0H);
+		dg[1] := 1AH; dg[2] := 2AH; dg[3] := 3AH; dg[4] := 4AH;
+		dg[5] := 8; FOR i := 0 TO 7 DO dg[6 + i] := S.VAL(BYTE, 11 + i) END;
+		dg[14] := 8; FOR i := 0 TO 7 DO dg[15 + i] := S.VAL(BYTE, 50 + i) END;
+		ep.Datagram(dg, 0, 1200, cliAddr, now);
+		n := ep.Poll(dg, to, now);
+		UnitAssert.EqualInt(27, n, "длина Version Negotiation");
+		UnitAssert.True((dg[0] MOD 256) >= 128, "длинный заголовок");
+		UnitAssert.EqualInt(0, (dg[1] MOD 256) + (dg[2] MOD 256) + (dg[3] MOD 256) + (dg[4] MOD 256), "версия 0");
+		UnitAssert.EqualInt(8, dg[5], "длина DCID");
+		UnitAssert.EqualInt(50, dg[6] MOD 256, "DCID — SCID клиента");
+		UnitAssert.EqualInt(11, dg[15] MOD 256, "SCID — DCID клиента");
+		UnitAssert.EqualInt(1, dg[26] MOD 256, "поддержана версия 1");
+		UnitAssert.EqualInt(1, ep.vneg, "счётчик");
+		UnitAssert.EqualInt(0, ep.Count(), "соединение не создано")
+	END TestVersionNegotiation;
+
+	PROCEDURE TestShortInitialDropped*;
+		VAR c: Q.Config; i: INTEGER; to: LONGINT;
+	BEGIN
+		(* Initial короче 1200 байт отвергается (RFC 9000, 14.1) *)
+		Setup; Q.DefaultConfig(c);
+		FOR i := 0 TO 1199 DO dg[i] := 0 END;
+		dg[0] := S.VAL(BYTE, 0C0H); dg[4] := 1; dg[5] := 8; dg[14] := 8;
+		ep.Datagram(dg, 0, 600, cliAddr, now);
+		UnitAssert.EqualInt(0, ep.Count(), "нет соединения");
+		UnitAssert.EqualInt(0, ep.Poll(dg, to, now), "нет ответа")
+	END TestShortInitialDropped;
+
+	PROCEDURE TestGarbage*;
+		VAR i: INTEGER; to: LONGINT;
+	BEGIN
+		Setup;
+		FOR i := 0 TO 99 DO dg[i] := S.VAL(BYTE, (i * 37 + 5) MOD 256) END;
+		dg[0] := S.VAL(BYTE, 40H);
+		ep.Datagram(dg, 0, 100, cliAddr, now);
+		UnitAssert.EqualInt(0, ep.Count(), "нет соединения")
+	END TestGarbage;
+
+	PROCEDURE TestCloseByClient*;
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		cl.Close(77, "bye");
+		UnitAssert.True(Run(5, 10000), "сервер получил закрытие");
+		UnitAssert.EqualInt(77, sCode, "код на сервере");
+		UnitAssert.True(sRemote, "закрыла вторая сторона");
+		UnitAssert.True(Run(6, 30000), "после периода закрытия клиент закрыт, сервер убрал соединение")
+	END TestCloseByClient;
+
+	PROCEDURE TestIdleTimeout*;
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); c.idleMs := 2000; Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		UnitAssert.True(Run(2, 30000), "простой закрыл соединение");
+		UnitAssert.True(cl.IsClosed() OR cclosed, "клиент закрыт")
+	END TestIdleTimeout;
+
+	PROCEDURE TestSmallWindow*;
+		VAR c: Q.Config; a: Acc;
+	BEGIN
+		(* сервер даёт окно 20 КБ потока и 30 КБ соединения: обмен 200 КБ идёт через MAX_DATA/MAX_STREAM_DATA *)
+		Setup; Q.DefaultConfig(c); c.streamData := 20000; c.maxData := 30000; cfgS := c;
+		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
+		Connect(c); Reload(big);
+		UnitAssert.True(Run(1, 600000), "обмен через малое окно");
+		UnitAssert.EqualInt(big, cn, "длина");
+		UnitAssert.True(SameData(big), "содержимое")
+	END TestSmallWindow;
+
+BEGIN
+END Web_devQuic.

@@ -1,0 +1,2061 @@
+MODULE WebQuic;
+(** QUIC версии 1 (RFC 9000, 9001, 9002), сторона сервера и клиента, без сокетов и без часов: ввод — датаграммы
+	(Recv), вывод — датаграммы (Send), время — аргумент now в миллисекундах; ближайший срок — NextTimer, обработка —
+	OnTimer. Сокет, опрос и часы — WebQuicUdp; так обмен проверяется в памяти с детерминированными потерями.
+
+	Рукопожатие TLS 1.3 ведёт CryptoTLS (CryptoTLS.NewQuic: без записей, сообщения по уровням ключей через
+	CRYPTO-кадры), защиту пакетов — WebQuicCrypto. Приложение — объект App: Recv зовёт Opened, Readable, Writable,
+	Closed; данные потоков читает Read, пишет Write (принимает не больше места буфера, остальное — после Writable).
+
+	Что есть. Пространства номеров Initial, Handshake, 1-RTT, свои ключи у каждого; кадры PADDING, PING, ACK, CRYPTO,
+	STREAM, RESET_STREAM, STOP_SENDING, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, *_BLOCKED, NEW_CONNECTION_ID (принимается,
+	лишние идентификаторы не используются), RETIRE_CONNECTION_ID, PATH_CHALLENGE/RESPONSE, CONNECTION_CLOSE, HANDSHAKE_DONE,
+	NEW_TOKEN (игнорируется); управление потоком соединения и потоков (окна обновляются по мере чтения); подтверждения
+	(ACK с отсрочкой по max_ack_delay, сразу при Initial/Handshake и при пропуске номера); обнаружение потерь и PTO по RFC 9002
+	(порог 3 пакета и 9/8 RTT, PTO с экспоненциальным ростом, зонды), управление перегрузкой NewReno; защита от усиления
+	(3 × принятого до проверки адреса); Retry с токеном (HMAC) на сервере и обработка Retry у клиента; Version Negotiation.
+	Закрытие: CONNECTION_CLOSE, состояния closing/draining, тихое закрытие по простою.
+
+	Чего нет (ADR 0127): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
+	обновления ключей (key phase), ECN, DATAGRAM, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
+	до 1200 байт). Одна нить. *)
+
+	IMPORT S := SYSTEM, W := WebQuicWire, C := WebQuicCrypto, CryptoTLS, CryptoFortunaRng, CryptoHMAC;
+
+	CONST
+		version* = 1;
+		lvInit = 0; lvHs = 1; lvApp = 2;
+		maxDgram = 1200;						(* наибольшая своя датаграмма *)
+		cidLen* = 8;
+		minInitial = 1200;
+		maxPktBuf = 2048;
+
+		(* типы кадров *)
+		fPadding = 0; fPing = 1; fAck = 2; fAckEcn = 3; fReset = 4; fStop = 5; fCrypto = 6; fToken = 7;
+		fStream = 8;					(* 08..0f *)
+		fMaxData = 10H; fMaxStreamData = 11H; fMaxStreamsBidi = 12H; fMaxStreamsUni = 13H;
+		fDataBlocked = 14H; fStreamDataBlocked = 15H; fStreamsBlockedBidi = 16H; fStreamsBlockedUni = 17H;
+		fNewCid = 18H; fRetireCid = 19H; fPathChallenge = 1AH; fPathResponse = 1BH; fCloseT = 1CH; fCloseA = 1DH;
+		fHsDone = 1EH;
+
+		(* коды ошибок транспорта *)
+		eNone* = 0; eInternal* = 1; eRefused* = 2; eFlow* = 3; eStreamLimit* = 4; eStreamState* = 5; eFinalSize* = 6;
+		eFrame* = 7; eParam* = 8; eCidLimit* = 9; eProto* = 10; eToken* = 11; eApp* = 12; eCryptoBuf* = 13;
+		eCrypto* = 256;						(* 0x100 + тревога TLS *)
+
+		(* состояния соединения *)
+		stOpen = 0; stClosing = 1; stDraining = 2; stClosed = 3;
+
+		(* отправленные кадры, что надо повторить *)
+		kCrypto = 1; kStream = 2; kStreamFin = 3; kMaxData = 4; kMaxStream = 5; kMaxStreams = 6; kHsDone = 7;
+		kReset = 8; kStop = 9; kPathResp = 10; kPing = 11;
+		maxItems = 14;
+
+		initialRtt = 333;
+		granularity = 1;
+		initCwnd = 12000;
+		minCwnd = 2400;
+
+	TYPE
+		Buf = POINTER TO ARRAY OF BYTE;
+		Chars = POINTER TO ARRAY OF SHORTCHAR;
+
+		(** Параметры соединения и пределы (RFC 9000, 18.2). *)
+		Config* = RECORD
+			maxData*: LONGINT;				(* initial_max_data *)
+			streamData*: LONGINT;			(* initial_max_stream_data_* *)
+			bidi*, uni*: LONGINT;			(* initial_max_streams_* *)
+			idleMs*: LONGINT;				(* max_idle_timeout *)
+			maxAckDelay*: LONGINT;			(* мс *)
+			sendBuf*: INTEGER				(* предел буфера отправки на поток, байт *)
+		END;
+
+		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
+		Stream* = POINTER TO RECORD
+			id-: LONGINT;
+			crypto: BOOLEAN;
+			(* отправка *)
+			sb: Buf; sbase, send: LONGINT;		(* sb[0] — смещение sbase; send — записано всего *)
+			snext: LONGINT;					(* первое ещё не отправленное смещение *)
+			sacked, slost: W.Ranges;
+			finQ, finSent, finAcked, finLost: BOOLEAN;
+			smax: LONGINT;					(* предел смещения от второй стороны *)
+			resetQ, resetSent: BOOLEAN; resetCode: LONGINT;
+			stopped: BOOLEAN; stopCode: LONGINT;	(* вторая сторона прислала STOP_SENDING *)
+			(* приём *)
+			rb: Buf; rbase, rhigh: LONGINT;		(* rb[0] — смещение rbase; rhigh — наибольший принятый конец *)
+			rrecv: W.Ranges;
+			rfin: LONGINT;					(* конечный размер, -1 — неизвестен *)
+			rmax: LONGINT;					(* предел, объявленный второй стороне *)
+			rreset: BOOLEAN; rresetCode: LONGINT;
+			stopQ, stopSent: BOOLEAN; stopOut: LONGINT;
+			notified: BOOLEAN;
+			cap: INTEGER;					(* предел буфера отправки *)
+			needMsd: BOOLEAN;					(* надо объявить новый предел MAX_STREAM_DATA *)
+			sdone, rdone: BOOLEAN				(* половины закончены *)
+		END;
+
+		(** Приложение. Вызовы идут из Recv/OnTimer на нити соединения. *)
+		App* = POINTER TO ABSTRACT RECORD END;
+
+		Sent = POINTER TO RECORD
+			pn, time: LONGINT; size: INTEGER;
+			elicit, inflight: BOOLEAN;
+			ni: INTEGER;
+			ik: ARRAY maxItems OF INTEGER;
+			ia, ib, ic: ARRAY maxItems OF LONGINT
+		END;
+		SentArr = POINTER TO ARRAY OF Sent;
+
+		Space = POINTER TO RECORD
+			rx, tx: C.Keys;
+			gone: BOOLEAN;						(* ключи отброшены *)
+			nextPn, largestAcked, largestRecv, largestRecvTime: LONGINT;
+			recvd: W.Ranges;
+			ackPending, ackNow: BOOLEAN; ackDue: LONGINT; elicitSince: INTEGER;
+			sent: SentArr; ns: INTEGER;
+			lossTime, lastElicit: LONGINT;
+			cr: Stream
+		END;
+
+		Conn* = POINTER TO RECORD
+			client-: BOOLEAN;
+			cfg: Config;
+			app*: App;
+			peer*: LONGINT;
+			state: INTEGER;
+			now: LONGINT;
+			scid, dcid, odcid, rcid, initCid: ARRAY 20 OF BYTE;
+			dlen, olen, rlen, initLen: INTEGER;
+			cidSet: BOOLEAN;						(* клиент принял идентификатор сервера из его пакета *)
+			hasRetry: BOOLEAN;					(* клиент получил Retry / сервер отправил Retry *)
+			token: Buf;
+			sp: ARRAY 3 OF Space;
+			tls: CryptoTLS.Connection;
+			hsDone, confirmed, paramsOk, appKeysTx, appKeysRx, hsKeys, dropHs, idleArm: BOOLEAN;
+			(* параметры второй стороны *)
+			pMaxData, pBidiLocal, pBidiRemote, pUni: LONGINT; pMaxBidi, pMaxUni: LONGINT;
+			pAckExp, pMaxAckDelay, pIdle: LONGINT;
+			(* управление потоком соединения *)
+			sentTotal, recvTotal, consumed, recvMax, sendMax: LONGINT;
+			needMaxData: BOOLEAN;
+			st: ARRAY 4 OF POINTER TO ARRAY OF Stream;
+			cnt: ARRAY 4 OF LONGINT;			(* открыто потоков каждого вида (наибольший индекс + 1) *)
+			inLimit: ARRAY 2 OF LONGINT;		(* сколько потоков вторая сторона может открыть *)
+			closedIn: ARRAY 2 OF LONGINT;		(* закрытых потоков второй стороны *)
+			peerLimit: ARRAY 2 OF LONGINT;		(* сколько потоков можем открыть мы *)
+			needMaxStreams: ARRAY 2 OF BOOLEAN;
+			(* RTT и перегрузка *)
+			latestRtt, srtt, rttvar, minRtt: LONGINT; hasRtt: BOOLEAN;
+			cwnd, ssthresh, inflight, recStart: LONGINT;
+			ptoCount: INTEGER; lossTimer: LONGINT; probeLv, probes: INTEGER;
+			idleMs, idleAt: LONGINT;
+			bytesRecv, bytesSent: LONGINT; validated: BOOLEAN;
+			closeCode: LONGINT; closeApp: BOOLEAN; closeQ, closeRemote: BOOLEAN; closeAt: LONGINT; closeFrame: LONGINT;
+			closeReason: ARRAY 64 OF SHORTCHAR;
+			hsDoneQ: BOOLEAN;
+			pathResp: ARRAY 8 OF BYTE; pathRespQ: BOOLEAN;
+			writable: BOOLEAN;
+			nready: INTEGER; ready: POINTER TO ARRAY OF LONGINT;
+			opened: BOOLEAN;
+			errText-: ARRAY 96 OF SHORTCHAR
+		END;
+
+		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
+		Acceptor* = POINTER TO ABSTRACT RECORD END;
+
+		Endpoint* = POINTER TO RECORD
+			cfg*: Config;
+			ctx: CryptoTLS.Context;
+			acc: Acceptor;
+			retry*: BOOLEAN;				(* требовать Retry (проверка адреса) до создания соединения *)
+			key: ARRAY 32 OF SHORTCHAR;
+			conns: POINTER TO ARRAY OF Conn; n: INTEGER;
+			rr: INTEGER;
+			sq: ARRAY 8 OF Buf; sqTo: ARRAY 8 OF LONGINT; nsq: INTEGER;
+			accepted-, dropped-, retries-, vneg-: LONGINT
+		END;
+
+	VAR
+		rng: BOOLEAN;
+		hb: Chars;							(* сообщения рукопожатия на подачу в TLS и обратно *)
+		pk: ARRAY 4 OF RECORD lv, start, pnOfs, lenPos, plen: INTEGER; pn: LONGINT; sent: Sent END;
+		npk: INTEGER;
+		ackr: W.Ranges;
+
+	PROCEDURE (a: App) Opened* (c: Conn), NEW, ABSTRACT;
+		(** Рукопожатие завершено, можно открывать потоки. *)
+
+	PROCEDURE (a: App) Readable* (c: Conn; id: LONGINT), NEW, ABSTRACT;
+		(** В потоке появились данные, конец потока или сброс; повторяется, пока приложение не прочитает всё. *)
+
+	PROCEDURE (a: App) Writable* (c: Conn), NEW, ABSTRACT;
+		(** В буферах отправки освободилось место (после подтверждений). *)
+
+	PROCEDURE (a: App) Closed* (c: Conn; code: LONGINT; remote, byApp: BOOLEAN), NEW, ABSTRACT;
+		(** Соединение закрыто: code — код ошибки; remote — закрыла вторая сторона (иначе мы или простой, code = -1). *)
+
+	(* --- байты --- *)
+
+	PROCEDURE Copy (IN src: ARRAY OF BYTE; sp: INTEGER; VAR dst: ARRAY OF BYTE; dp, n: INTEGER);
+	BEGIN
+		IF n > 0 THEN S.MOVE(S.ADR(src[sp]), S.ADR(dst[dp]), n) END
+	END Copy;
+
+	PROCEDURE Rand (VAR b: ARRAY OF BYTE; n: INTEGER);
+		VAR t: ARRAY 64 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		ASSERT(n <= 64, 20);
+		CryptoFortunaRng.Generate(t, 0, n);
+		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(t[i])) END
+	END Rand;
+
+	PROCEDURE Min (a, b: LONGINT): LONGINT;
+	BEGIN
+		IF a < b THEN RETURN a ELSE RETURN b END
+	END Min;
+
+	PROCEDURE Max (a, b: LONGINT): LONGINT;
+	BEGIN
+		IF a > b THEN RETURN a ELSE RETURN b END
+	END Max;
+
+	(* --- потоки --- *)
+
+	PROCEDURE NewStream (id: LONGINT; crypto: BOOLEAN): Stream;
+		VAR f: Stream;
+	BEGIN
+		NEW(f); f.id := id; f.crypto := crypto;
+		f.sacked := W.NewRanges(); f.slost := W.NewRanges(); f.rrecv := W.NewRanges();
+		f.rfin := -1; f.smax := 0; f.rmax := 0;
+		NEW(f.sb, 256); NEW(f.rb, 256);
+		RETURN f
+	END NewStream;
+
+	PROCEDURE (f: Stream) Avail* (): INTEGER, NEW;
+		(** Сколько байтов можно прочитать сразу. *)
+		VAR n: LONGINT;
+	BEGIN
+		n := f.rrecv.CoveredTo(f.rbase) - f.rbase + 1;
+		IF n < 0 THEN n := 0 END;
+		IF n > 1073741824 THEN n := 1073741824 END;
+		RETURN SHORT(n)
+	END Avail;
+
+	PROCEDURE (f: Stream) AtEnd* (): BOOLEAN, NEW;
+		(** Весь поток прочитан до конца (FIN). *)
+	BEGIN
+		RETURN (f.rfin >= 0) & (f.rbase = f.rfin)
+	END AtEnd;
+
+	PROCEDURE (f: Stream) Reset* (): BOOLEAN, NEW;
+		(** Вторая сторона сбросила поток. *)
+	BEGIN
+		RETURN f.rreset
+	END Reset;
+
+	PROCEDURE (f: Stream) ResetCode* (): LONGINT, NEW;
+	BEGIN
+		RETURN f.rresetCode
+	END ResetCode;
+
+	PROCEDURE (f: Stream) Stopped* (): BOOLEAN, NEW;
+		(** Вторая сторона попросила прекратить отправку (STOP_SENDING). *)
+	BEGIN
+		RETURN f.stopped
+	END Stopped;
+
+	PROCEDURE (f: Stream) GrowRecv (need: LONGINT), NEW;
+		VAR nb: Buf; n: INTEGER;
+	BEGIN
+		IF need > LEN(f.rb^) THEN
+			n := LEN(f.rb^);
+			WHILE n < need DO n := n * 2 END;
+			NEW(nb, n);
+			Copy(f.rb^, 0, nb^, 0, SHORT(f.rhigh - f.rbase));
+			f.rb := nb
+		END
+	END GrowRecv;
+
+	PROCEDURE (f: Stream) Put (off: LONGINT; IN b: ARRAY OF BYTE; pos, n: INTEGER; fin: BOOLEAN; OUT err: BOOLEAN), NEW;
+		(* принять данные потока по смещению off; err — нарушение конечного размера *)
+		VAR e, skip: LONGINT;
+	BEGIN
+		err := FALSE; e := off + n;
+		IF fin THEN
+			IF ((f.rfin >= 0) & (f.rfin # e)) OR (e < f.rhigh) THEN err := TRUE; RETURN END;
+			f.rfin := e
+		ELSIF (f.rfin >= 0) & (e > f.rfin) THEN err := TRUE; RETURN
+		END;
+		IF e > f.rhigh THEN f.rhigh := e END;
+		IF (n > 0) & (e > f.rbase) THEN
+			skip := 0;
+			IF off < f.rbase THEN skip := f.rbase - off END;
+			f.GrowRecv(e - f.rbase);
+			Copy(b, pos + SHORT(skip), f.rb^, SHORT(off + skip - f.rbase), SHORT(n - skip));
+			f.rrecv.Add(off + skip, e - 1)
+		END
+	END Put;
+
+	PROCEDURE (f: Stream) Take (VAR b: ARRAY OF BYTE; pos, max: INTEGER; OUT n: INTEGER), NEW;
+		(* прочитать подряд лежащие данные *)
+		VAR k: INTEGER;
+	BEGIN
+		n := f.Avail();
+		IF n > max THEN n := max END;
+		IF n <= 0 THEN n := 0; RETURN END;
+		Copy(f.rb^, 0, b, pos, n);
+		k := SHORT(f.rhigh - f.rbase) - n;
+		IF k > 0 THEN S.MOVE(S.ADR(f.rb[n]), S.ADR(f.rb[0]), k) END;
+		INC(f.rbase, n);
+		f.rrecv.DropBelow(f.rbase)
+	END Take;
+
+	PROCEDURE (f: Stream) Queue (IN b: ARRAY OF BYTE; pos, n: INTEGER), NEW;
+		(* дописать в буфер отправки; место обеспечивает вызывающий *)
+		VAR nb: Buf; k: INTEGER;
+	BEGIN
+		k := SHORT(f.send - f.sbase);
+		IF k + n > LEN(f.sb^) THEN
+			k := LEN(f.sb^);
+			WHILE k < SHORT(f.send - f.sbase) + n DO k := k * 2 END;
+			NEW(nb, k);
+			Copy(f.sb^, 0, nb^, 0, SHORT(f.send - f.sbase));
+			f.sb := nb
+		END;
+		Copy(b, pos, f.sb^, SHORT(f.send - f.sbase), n);
+		INC(f.send, n)
+	END Queue;
+
+	PROCEDURE (f: Stream) Trim (), NEW;
+		(* подтверждённое начало буфера отправки отпустить *)
+		VAR to, k: LONGINT;
+	BEGIN
+		to := f.sacked.CoveredTo(f.sbase) + 1;		(* первое неподтверждённое смещение *)
+		IF to > f.send THEN to := f.send END;
+		IF to > f.sbase THEN
+			k := f.send - to;
+			IF k > 0 THEN S.MOVE(S.ADR(f.sb[SHORT(to - f.sbase)]), S.ADR(f.sb[0]), SHORT(k)) END;
+			f.sbase := to
+		END;
+		f.sacked.DropBelow(f.sbase); f.slost.DropBelow(f.sbase)
+	END Trim;
+
+	(* --- пространства --- *)
+
+	PROCEDURE NewSpace (lv: INTEGER): Space;
+		VAR s: Space;
+	BEGIN
+		NEW(s); s.nextPn := 0; s.largestAcked := -1; s.largestRecv := -1;
+		s.recvd := W.NewRanges(); NEW(s.sent, 16); s.lossTime := -1; s.lastElicit := 0;
+		s.cr := NewStream(-1 - lv, TRUE);
+		RETURN s
+	END NewSpace;
+
+	PROCEDURE StreamIdx (id: LONGINT): LONGINT;
+	BEGIN
+		RETURN id DIV 4
+	END StreamIdx;
+
+	PROCEDURE (c: Conn) Find (id: LONGINT): Stream, NEW;
+		VAR t: INTEGER; i: LONGINT;
+	BEGIN
+		t := SHORT(id MOD 4); i := id DIV 4;
+		IF (i >= c.cnt[t]) OR (i >= LEN(c.st[t]^)) THEN RETURN NIL END;
+		RETURN c.st[t][SHORT(i)]
+	END Find;
+
+	PROCEDURE (c: Conn) Store (f: Stream), NEW;
+		VAR t: INTEGER; i: LONGINT; n: POINTER TO ARRAY OF Stream; k: INTEGER;
+	BEGIN
+		t := SHORT(f.id MOD 4); i := f.id DIV 4;
+		IF i >= LEN(c.st[t]^) THEN
+			k := LEN(c.st[t]^);
+			WHILE k <= i DO k := k * 2 END;
+			NEW(n, k);
+			FOR k := 0 TO LEN(c.st[t]^) - 1 DO n[k] := c.st[t][k] END;
+			c.st[t] := n
+		END;
+		c.st[t][SHORT(i)] := f
+	END Store;
+
+	PROCEDURE (c: Conn) Notify (f: Stream), NEW;
+		VAR n: POINTER TO ARRAY OF LONGINT; i: INTEGER;
+	BEGIN
+		IF f.notified THEN RETURN END;
+		f.notified := TRUE;
+		IF c.nready = LEN(c.ready^) THEN
+			NEW(n, 2 * c.nready);
+			FOR i := 0 TO c.nready - 1 DO n[i] := c.ready[i] END;
+			c.ready := n
+		END;
+		c.ready[c.nready] := f.id; INC(c.nready)
+	END Notify;
+
+	PROCEDURE (c: Conn) Fail (code: LONGINT; IN why: ARRAY OF SHORTCHAR), NEW;
+		(* ошибка соединения: CONNECTION_CLOSE уйдёт при ближайшей отправке *)
+		VAR i: INTEGER;
+	BEGIN
+		IF c.state # stOpen THEN RETURN END;
+		c.closeCode := code; c.closeApp := FALSE; c.closeQ := TRUE; c.closeFrame := 0;
+		i := 0; WHILE (why[i] # 0X) & (i < LEN(c.errText) - 1) DO c.errText[i] := why[i]; INC(i) END; c.errText[i] := 0X;
+		i := 0; WHILE (why[i] # 0X) & (i < LEN(c.closeReason) - 1) DO c.closeReason[i] := why[i]; INC(i) END; c.closeReason[i] := 0X;
+		c.state := stClosing
+	END Fail;
+
+	(* --- параметры транспорта --- *)
+
+	PROCEDURE PutParam (VAR b: ARRAY OF BYTE; VAR pos: INTEGER; id, v: LONGINT);
+	BEGIN
+		W.PutVar(b, pos, id); W.PutVar(b, pos, W.VarLen(v)); W.PutVar(b, pos, v)
+	END PutParam;
+
+	PROCEDURE PutParamBytes (VAR b: ARRAY OF BYTE; VAR pos: INTEGER; id: LONGINT; IN v: ARRAY OF BYTE; n: INTEGER);
+	BEGIN
+		W.PutVar(b, pos, id); W.PutVar(b, pos, n); Copy(v, 0, b, pos, n); INC(pos, n)
+	END PutParamBytes;
+
+	PROCEDURE (c: Conn) EncodeParams (VAR out: ARRAY OF SHORTCHAR): INTEGER, NEW;
+		VAR b: ARRAY 256 OF BYTE; pos, i: INTEGER;
+	BEGIN
+		pos := 0;
+		IF ~c.client THEN
+			PutParamBytes(b, pos, 0, c.odcid, c.olen);
+			IF c.hasRetry THEN PutParamBytes(b, pos, 16, c.rcid, c.rlen) END
+		END;
+		PutParam(b, pos, 1, c.cfg.idleMs);
+		PutParam(b, pos, 3, maxPktBuf - 100);
+		PutParam(b, pos, 4, c.cfg.maxData);
+		PutParam(b, pos, 5, c.cfg.streamData); PutParam(b, pos, 6, c.cfg.streamData); PutParam(b, pos, 7, c.cfg.streamData);
+		PutParam(b, pos, 8, c.cfg.bidi); PutParam(b, pos, 9, c.cfg.uni);
+		PutParam(b, pos, 11, c.cfg.maxAckDelay);
+		PutParam(b, pos, 14, 2);
+		PutParamBytes(b, pos, 15, c.scid, cidLen);
+		FOR i := 0 TO pos - 1 DO out[i] := SHORT(CHR(b[i] MOD 256)) END;
+		RETURN pos
+	END EncodeParams;
+
+	PROCEDURE (c: Conn) ApplyParams (): INTEGER, NEW;
+		(* разобрать и проверить параметры второй стороны (RFC 9000, 7.4, 18.2): 0 — ещё не пришли, 1 — приняты, 2 — неверны *)
+		VAR raw: ARRAY 1024 OF SHORTCHAR; b: ARRAY 1024 OF BYTE; n, pos, i, vl: INTEGER; id, len, v: LONGINT;
+			gotO, gotS, gotR: BOOLEAN; seen: SET; ci: INTEGER;
+	BEGIN
+		n := c.tls.QuicParams(raw);
+		IF n < 0 THEN RETURN 0 END;
+		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
+		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
+		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0;
+		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
+		pos := 0;
+		WHILE pos < n DO
+			IF ~W.GetVar(b, pos, n, id) OR ~W.GetVar(b, pos, n, len) OR (pos + len > n) THEN RETURN 2 END;
+			IF id < 32 THEN
+				IF SHORT(id) IN seen THEN RETURN 2 END;
+				INCL(seen, SHORT(id))
+			END;
+			vl := pos + SHORT(len);
+			IF id > 64 THEN ci := 64 ELSE ci := SHORT(id) END;
+			CASE ci OF
+				0: IF c.client THEN
+						IF (len # c.olen) THEN RETURN 2 END;
+						FOR i := 0 TO c.olen - 1 DO IF b[pos + i] # c.odcid[i] THEN RETURN 2 END END;
+						gotO := TRUE
+					ELSE RETURN 2 END
+			| 16: IF c.client THEN
+						IF ~c.hasRetry OR (len # c.rlen) THEN RETURN 2 END;
+						FOR i := 0 TO c.rlen - 1 DO IF b[pos + i] # c.rcid[i] THEN RETURN 2 END END;
+						gotR := TRUE
+					ELSE RETURN 2 END
+			| 15: IF len # c.dlen THEN RETURN 2 END;
+					FOR i := 0 TO c.dlen - 1 DO IF b[pos + i] # c.dcid[i] THEN RETURN 2 END END;
+					gotS := TRUE
+			| 2: IF ~c.client THEN RETURN 2 END
+			| 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14:
+					IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END;
+					CASE ci OF
+						1: c.pIdle := v
+					| 3: IF v < 1200 THEN RETURN 2 END
+					| 4: c.pMaxData := v
+					| 5: c.pBidiLocal := v
+					| 6: c.pBidiRemote := v
+					| 7: c.pUni := v
+					| 8: IF v > 1152921504606846976 THEN RETURN 2 END; c.pMaxBidi := v
+					| 9: IF v > 1152921504606846976 THEN RETURN 2 END; c.pMaxUni := v
+					| 10: IF v > 20 THEN RETURN 2 END; c.pAckExp := v
+					| 11: IF v >= 16384 THEN RETURN 2 END; c.pMaxAckDelay := v
+					| 14: IF v < 2 THEN RETURN 2 END
+					ELSE
+					END
+			| 12: IF len # 0 THEN RETURN 2 END
+			| 13: IF ~c.client THEN RETURN 2 END
+			ELSE	(* неизвестные параметры игнорируются *)
+			END;
+			pos := vl
+		END;
+		IF ~gotS THEN RETURN 2 END;
+		IF c.client & (~gotO OR (c.hasRetry & ~gotR)) THEN RETURN 2 END;
+		c.sendMax := c.pMaxData;
+		c.peerLimit[0] := c.pMaxBidi; c.peerLimit[1] := c.pMaxUni;
+		RETURN 1
+	END ApplyParams;
+
+	(* --- ключи и рукопожатие --- *)
+
+	PROCEDURE (c: Conn) MakeKeys (suite, which: INTEGER; OUT k: C.Keys): BOOLEAN, NEW;
+		VAR sec: ARRAY 64 OF SHORTCHAR; hash: ARRAY 24 OF SHORTCHAR; keyLen, n, kind: INTEGER;
+	BEGIN
+		k := NIL;
+		n := c.tls.QuicSecret(which, sec);
+		IF n = 0 THEN RETURN FALSE END;
+		CryptoTLS.SuiteInfo(suite, hash, keyLen);
+		IF keyLen = 16 THEN kind := C.aes128 ELSIF suite = 1303H THEN kind := C.chacha ELSE kind := C.aes256 END;
+		C.Derive(hash, sec, n, kind, k);
+		RETURN TRUE
+	END MakeKeys;
+
+	PROCEDURE (c: Conn) CollectKeys (), NEW;
+		(* ключи уровней, которые TLS уже вывел *)
+		VAR suite: INTEGER; k: C.Keys; w, r: INTEGER;
+	BEGIN
+		suite := c.tls.QuicSuite();
+		IF suite = 0 THEN RETURN END;
+		IF ~c.hsKeys THEN
+			IF c.client THEN w := 0; r := 1 ELSE w := 1; r := 0 END;
+			IF c.MakeKeys(suite, w, k) THEN
+				c.sp[lvHs].tx := k;
+				IF c.MakeKeys(suite, r, k) THEN c.sp[lvHs].rx := k; c.hsKeys := TRUE END
+			END
+		END;
+		IF ~c.appKeysTx THEN
+			IF c.client THEN w := 2 ELSE w := 3 END;
+			IF c.MakeKeys(suite, w, k) THEN c.sp[lvApp].tx := k; c.appKeysTx := TRUE END
+		END;
+		IF ~c.appKeysRx THEN
+			IF c.client THEN r := 3 ELSE r := 2 END;
+			IF c.MakeKeys(suite, r, k) THEN c.sp[lvApp].rx := k; c.appKeysRx := TRUE END
+		END
+	END CollectKeys;
+
+	PROCEDURE (c: Conn) CryptoOut (), NEW;
+		(* то, что TLS приготовил, — в потоки CRYPTO уровней *)
+		VAR lv, n: INTEGER; bb: Buf;
+	BEGIN
+		FOR lv := 0 TO 1 DO
+			IF c.tls.QuicPending(lv) > 0 THEN
+				c.tls.QuicTake(lv, hb^, n);
+				NEW(bb, n);
+				S.MOVE(S.ADR(hb[0]), S.ADR(bb[0]), n);
+				c.sp[lv].cr.Queue(bb^, 0, n)
+			END
+		END
+	END CryptoOut;
+
+	PROCEDURE (c: Conn) TlsInput (lv: INTEGER), NEW;
+		(* целые сообщения рукопожатия из потока CRYPTO уровня — в TLS *)
+		VAR f: Stream; av, len, n, k, alert: INTEGER; tmp: Buf; a: ARRAY 32 OF SHORTCHAR;
+	BEGIN
+		f := c.sp[lv].cr;
+		LOOP
+			av := f.Avail();
+			IF av < 4 THEN EXIT END;
+			(* заголовок сообщения без чтения: данные лежат в rb[0..] *)
+			len := (f.rb[1] MOD 256) * 65536 + (f.rb[2] MOD 256) * 256 + (f.rb[3] MOD 256);
+			IF len + 4 > LEN(hb^) THEN c.Fail(eCryptoBuf, "handshake message too large"); RETURN END;
+			IF av < len + 4 THEN EXIT END;
+			NEW(tmp, len + 4);
+			f.Take(tmp^, 0, len + 4, n);
+			S.MOVE(S.ADR(tmp[0]), S.ADR(hb[0]), len + 4);
+			(* после рукопожатия допустим только NewSessionTicket-подобный поток: чужое отвергается TLS *)
+			c.tls.QuicFeed(hb^, 0, len + 4);
+			alert := c.tls.QuicAlert();
+			IF alert # 0 THEN c.Fail(eCrypto + alert, "TLS handshake failed"); RETURN END;
+			c.CryptoOut();
+			c.CollectKeys();
+			IF ~c.paramsOk THEN
+				k := c.ApplyParams();
+				IF k = 2 THEN c.Fail(eParam, "bad transport parameters"); RETURN END;
+				c.paramsOk := k = 1
+			END
+		END;
+		IF ~c.hsDone & c.tls.QuicComplete() THEN
+			c.tls.NegotiatedAlpn(a);
+			IF ~c.paramsOk THEN c.Fail(eCrypto + 109, "no quic_transport_parameters"); RETURN END;
+			IF a[0] = 0X THEN c.Fail(eCrypto + 120, "no ALPN"); RETURN END;
+			c.hsDone := TRUE;
+			c.CollectKeys();
+			c.tls.QuicTrim();
+			IF ~c.client THEN c.confirmed := TRUE; c.hsDoneQ := TRUE; c.dropHs := TRUE; c.validated := TRUE END
+		END
+	END TlsInput;
+
+	(* --- время, RTT, перегрузка --- *)
+
+	PROCEDURE (c: Conn) PtoBase (lv: INTEGER): LONGINT, NEW;
+		VAR d: LONGINT;
+	BEGIN
+		d := c.srtt + Max(4 * c.rttvar, granularity);
+		IF (lv = lvApp) & c.confirmed THEN d := d + c.pMaxAckDelay END;
+		RETURN d
+	END PtoBase;
+
+	PROCEDURE (c: Conn) UpdateRtt (sample, ackDelay: LONGINT), NEW;
+		VAR adj, dev: LONGINT;
+	BEGIN
+		c.latestRtt := sample;
+		IF ~c.hasRtt THEN
+			c.minRtt := sample; c.srtt := sample; c.rttvar := sample DIV 2; c.hasRtt := TRUE
+		ELSE
+			IF sample < c.minRtt THEN c.minRtt := sample END;
+			IF c.confirmed & (ackDelay > c.pMaxAckDelay) THEN ackDelay := c.pMaxAckDelay END;
+			adj := sample;
+			IF sample >= c.minRtt + ackDelay THEN adj := sample - ackDelay END;
+			dev := c.srtt - adj; IF dev < 0 THEN dev := -dev END;
+			c.rttvar := (3 * c.rttvar + dev) DIV 4;
+			c.srtt := (7 * c.srtt + adj) DIV 8
+		END
+	END UpdateRtt;
+
+	PROCEDURE (c: Conn) OnAcked (s: Sent), NEW;
+		(* NewReno: рост окна (RFC 9002, 7.3) *)
+	BEGIN
+		IF ~s.inflight THEN RETURN END;
+		DEC(c.inflight, s.size);
+		IF s.time <= c.recStart THEN RETURN END;
+		IF c.cwnd < c.ssthresh THEN INC(c.cwnd, s.size)
+		ELSE INC(c.cwnd, (maxDgram * s.size) DIV SHORT(c.cwnd)) END
+	END OnAcked;
+
+	PROCEDURE (c: Conn) OnLossCc (sentTime: LONGINT), NEW;
+		(* первая потеря за эпоху восстановления вдвое уменьшает окно *)
+	BEGIN
+		IF sentTime <= c.recStart THEN RETURN END;
+		c.recStart := c.now;
+		c.ssthresh := Max(c.cwnd DIV 2, minCwnd);
+		c.cwnd := c.ssthresh
+	END OnLossCc;
+
+	(* --- завершённые потоки --- *)
+
+	PROCEDURE (c: Conn) CheckDone (f: Stream), NEW;
+		VAR t, k: INTEGER; i: LONGINT;
+	BEGIN
+		IF f.crypto THEN RETURN END;
+		IF ~f.sdone & ((f.finQ & f.finAcked & (f.sbase = f.send)) OR f.resetSent & f.sdone) THEN f.sdone := TRUE END;
+		IF ~f.rdone & (f.rreset OR ((f.rfin >= 0) & (f.rbase = f.rfin))) THEN f.rdone := TRUE END;
+		IF f.sdone & f.rdone THEN
+			t := SHORT(f.id MOD 4); i := f.id DIV 4;
+			IF c.st[t][SHORT(i)] = f THEN
+				c.st[t][SHORT(i)] := NIL;
+				IF (t MOD 2 = 0) = c.client THEN
+					(* свой поток: лимит второй стороны не меняется *)
+				ELSE
+					k := t DIV 2;
+					INC(c.closedIn[k]); INC(c.inLimit[k]); c.needMaxStreams[k] := TRUE
+				END
+			END
+		END
+	END CheckDone;
+
+	(* --- повтор потерянного --- *)
+
+	PROCEDURE (c: Conn) Requeue (lv: INTEGER; s: Sent), NEW;
+		(* кадры потерянного пакета снова ждут отправки *)
+		VAR i: INTEGER; f: Stream;
+	BEGIN
+		FOR i := 0 TO s.ni - 1 DO
+			CASE s.ik[i] OF
+				kCrypto: c.sp[lv].cr.slost.Add(s.ia[i], s.ia[i] + s.ib[i] - 1)
+			| kStream, kStreamFin:
+					f := c.Find(s.ia[i]);
+					IF f # NIL THEN
+						IF s.ic[i] > 0 THEN f.slost.Add(s.ib[i], s.ib[i] + s.ic[i] - 1) END;
+						IF (s.ik[i] = kStreamFin) & ~f.finAcked THEN f.finLost := TRUE END
+					END
+			| kMaxData: c.needMaxData := TRUE
+			| kMaxStream: f := c.Find(s.ia[i]); IF f # NIL THEN f.needMsd := TRUE END
+			| kMaxStreams: c.needMaxStreams[SHORT(s.ia[i])] := TRUE
+			| kHsDone: c.hsDoneQ := TRUE
+			| kReset: f := c.Find(s.ia[i]); IF f # NIL THEN f.resetSent := FALSE END
+			| kStop: f := c.Find(s.ia[i]); IF f # NIL THEN f.stopSent := FALSE END
+			ELSE
+			END
+		END
+	END Requeue;
+
+	PROCEDURE (c: Conn) ItemsAcked (lv: INTEGER; s: Sent), NEW;
+		VAR i: INTEGER; f: Stream;
+	BEGIN
+		FOR i := 0 TO s.ni - 1 DO
+			CASE s.ik[i] OF
+				kCrypto: c.sp[lv].cr.sacked.Add(s.ia[i], s.ia[i] + s.ib[i] - 1); c.sp[lv].cr.Trim()
+			| kStream, kStreamFin:
+					f := c.Find(s.ia[i]);
+					IF f # NIL THEN
+						IF s.ic[i] > 0 THEN f.sacked.Add(s.ib[i], s.ib[i] + s.ic[i] - 1); f.Trim(); c.writable := TRUE END;
+						IF s.ik[i] = kStreamFin THEN f.finAcked := TRUE END;
+						c.CheckDone(f)
+					END
+			| kReset:
+					f := c.Find(s.ia[i]);
+					IF f # NIL THEN f.sdone := TRUE; c.CheckDone(f) END
+			ELSE
+			END
+		END
+	END ItemsAcked;
+
+	(* --- пространства: сброс ключей, таймер потерь --- *)
+
+	PROCEDURE (c: Conn) SetLossTimer (), NEW;
+		VAR lv, i: INTEGER; t, best, pto: LONGINT; any: BOOLEAN; sp: Space; sh: INTEGER;
+	BEGIN
+		c.lossTimer := -1;
+		best := -1;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & (sp.lossTime >= 0) & ((best < 0) OR (sp.lossTime < best)) THEN best := sp.lossTime END
+		END;
+		IF best >= 0 THEN c.lossTimer := best; RETURN END;
+		any := FALSE;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone THEN
+				FOR i := 0 TO sp.ns - 1 DO IF sp.sent[i].elicit & sp.sent[i].inflight THEN any := TRUE END END
+			END
+		END;
+		IF ~any THEN
+			IF c.client & ~c.confirmed & ~c.sp[lvInit].gone OR c.client & ~c.confirmed & ~c.sp[lvHs].gone THEN
+				IF c.hsKeys & ~c.sp[lvHs].gone THEN lv := lvHs ELSE lv := lvInit END;
+				pto := c.PtoBase(lv);
+				FOR i := 1 TO c.ptoCount DO pto := pto * 2 END;
+				c.lossTimer := c.now + pto
+			END;
+			RETURN
+		END;
+		best := -1;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & ((lv < lvApp) OR c.confirmed) THEN
+				any := FALSE;
+				FOR i := 0 TO sp.ns - 1 DO IF sp.sent[i].elicit & sp.sent[i].inflight THEN any := TRUE END END;
+				IF any THEN
+					pto := c.PtoBase(lv);
+					FOR i := 1 TO c.ptoCount DO pto := pto * 2 END;
+					t := sp.lastElicit + pto;
+					IF (best < 0) OR (t < best) THEN best := t END
+				END
+			END
+		END;
+		c.lossTimer := best
+	END SetLossTimer;
+
+	PROCEDURE (c: Conn) DropSpace (lv: INTEGER), NEW;
+		(* ключи уровня отброшены (RFC 9001, 4.9): его пакеты забыты, окно освобождено *)
+		VAR sp: Space; i: INTEGER;
+	BEGIN
+		sp := c.sp[lv];
+		IF sp.gone THEN RETURN END;
+		FOR i := 0 TO sp.ns - 1 DO
+			IF sp.sent[i].inflight THEN DEC(c.inflight, sp.sent[i].size) END;
+			sp.sent[i] := NIL
+		END;
+		sp.ns := 0; sp.gone := TRUE; sp.rx := NIL; sp.tx := NIL; sp.lossTime := -1; sp.ackPending := FALSE;
+		sp.ackNow := FALSE; sp.cr := NIL;
+		c.ptoCount := 0;
+		c.SetLossTimer()
+	END DropSpace;
+
+	PROCEDURE (c: Conn) DetectLost (lv: INTEGER), NEW;
+		(* RFC 9002, 6.1: потерян пакет, отставший от подтверждённого на 3 номера или на 9/8 RTT *)
+		VAR sp: Space; i, j: INTEGER; s: Sent; delay, lostSend, last: LONGINT; lost: BOOLEAN; rt: LONGINT;
+	BEGIN
+		sp := c.sp[lv];
+		IF sp.gone THEN RETURN END;
+		sp.lossTime := -1;
+		IF c.hasRtt THEN rt := Max(c.latestRtt, c.srtt) ELSE rt := initialRtt END;
+		delay := Max((rt * 9) DIV 8, granularity);
+		lostSend := c.now - delay;
+		lost := FALSE; last := -1; j := 0;
+		FOR i := 0 TO sp.ns - 1 DO
+			s := sp.sent[i];
+			IF s.pn > sp.largestAcked THEN
+				sp.sent[j] := s; INC(j)
+			ELSIF (s.time <= lostSend) OR (sp.largestAcked >= s.pn + 3) THEN
+				IF s.inflight THEN DEC(c.inflight, s.size) END;
+				c.Requeue(lv, s);
+				IF s.elicit THEN lost := TRUE; IF s.time > last THEN last := s.time END END
+			ELSE
+				IF (sp.lossTime < 0) OR (s.time + delay < sp.lossTime) THEN sp.lossTime := s.time + delay END;
+				sp.sent[j] := s; INC(j)
+			END
+		END;
+		FOR i := j TO sp.ns - 1 DO sp.sent[i] := NIL END;
+		sp.ns := j;
+		IF lost THEN c.OnLossCc(last) END
+	END DetectLost;
+
+	PROCEDURE (c: Conn) OnLossTimeout (), NEW;
+		VAR lv, i, k: INTEGER; sp: Space; best: LONGINT; t, pto: LONGINT; any, found: BOOLEAN; s: Sent;
+	BEGIN
+		(* потеря по времени *)
+		best := -1; found := FALSE;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & (sp.lossTime >= 0) & ((best < 0) OR (sp.lossTime < best)) THEN best := sp.lossTime; k := lv END
+		END;
+		IF best >= 0 THEN
+			c.DetectLost(k); c.SetLossTimer(); RETURN
+		END;
+		(* PTO: зонд в пространстве с самым ранним сроком *)
+		best := -1;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & ((lv < lvApp) OR c.confirmed) THEN
+				any := FALSE;
+				FOR i := 0 TO sp.ns - 1 DO IF sp.sent[i].elicit & sp.sent[i].inflight THEN any := TRUE END END;
+				IF any THEN
+					pto := c.PtoBase(lv);
+					FOR i := 1 TO c.ptoCount DO pto := pto * 2 END;
+					t := sp.lastElicit + pto;
+					IF (best < 0) OR (t < best) THEN best := t; k := lv; found := TRUE END
+				END
+			END
+		END;
+		IF ~found THEN
+			(* ничего не в полёте: клиент до подтверждения шлёт зонд в самом высоком уровне рукопожатия *)
+			IF c.client & ~c.confirmed THEN
+				IF c.hsKeys & ~c.sp[lvHs].gone THEN k := lvHs ELSE k := lvInit END;
+				c.probeLv := k; c.probes := 1;
+				INC(c.ptoCount)
+			END;
+			c.SetLossTimer(); RETURN
+		END;
+		INC(c.ptoCount);
+		c.probeLv := k; c.probes := 2;
+		(* два самых старых пакета уровня идут на повтор, их кадры уйдут в зонде *)
+		sp := c.sp[k]; i := 0;
+		WHILE (i < sp.ns) & (i < 2) DO
+			s := sp.sent[i];
+			IF s.elicit THEN c.Requeue(k, s) END;
+			INC(i)
+		END;
+		c.SetLossTimer()
+	END OnLossTimeout;
+
+	(* --- подтверждения --- *)
+
+	PROCEDURE (c: Conn) HandleAck (lv: INTEGER; IN b: ARRAY OF BYTE; VAR p: INTEGER; end: INTEGER; ecn: BOOLEAN): BOOLEAN, NEW;
+		VAR sp: Space; largest, delay, cnt, first, lo, hi, gap, len, v: LONGINT; k: LONGINT; i, j: INTEGER; s, lp: Sent;
+			elicitNew: BOOLEAN; dms: LONGINT;
+	BEGIN
+		sp := c.sp[lv];
+		IF ~W.GetVar(b, p, end, largest) OR ~W.GetVar(b, p, end, delay) OR ~W.GetVar(b, p, end, cnt)
+			OR ~W.GetVar(b, p, end, first) THEN RETURN FALSE END;
+		IF (first > largest) OR (cnt > 1000) THEN RETURN FALSE END;
+		ackr.Clear();
+		hi := largest; lo := hi - first; ackr.Add(lo, hi);
+		k := 0;
+		WHILE k < cnt DO
+			IF ~W.GetVar(b, p, end, gap) OR ~W.GetVar(b, p, end, len) THEN RETURN FALSE END;
+			hi := lo - gap - 2;
+			IF hi < 0 THEN RETURN FALSE END;
+			lo := hi - len;
+			IF lo < 0 THEN RETURN FALSE END;
+			ackr.Add(lo, hi);
+			INC(k)
+		END;
+		IF ecn THEN
+			IF ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, v) THEN RETURN FALSE END
+		END;
+		IF largest >= sp.nextPn THEN RETURN FALSE END;		(* подтверждено неотправленное *)
+		lp := NIL; elicitNew := FALSE; j := 0;
+		FOR i := 0 TO sp.ns - 1 DO
+			s := sp.sent[i];
+			IF ackr.Contains(s.pn) THEN
+				IF s.pn = largest THEN lp := s END;
+				IF s.elicit THEN elicitNew := TRUE END;
+				c.ItemsAcked(lv, s);
+				c.OnAcked(s)
+			ELSE
+				sp.sent[j] := s; INC(j)
+			END
+		END;
+		FOR i := j TO sp.ns - 1 DO sp.sent[i] := NIL END;
+		sp.ns := j;
+		IF largest > sp.largestAcked THEN sp.largestAcked := largest END;
+		IF (lp # NIL) & elicitNew THEN
+			IF lv = lvApp THEN
+				dms := ASH(delay, SHORT(c.pAckExp)) DIV 1000
+			ELSE dms := 0 END;
+			c.UpdateRtt(Max(c.now - lp.time, granularity), dms)
+		END;
+		c.DetectLost(lv);
+		c.ptoCount := 0;
+		c.SetLossTimer();
+		RETURN TRUE
+	END HandleAck;
+
+	PROCEDURE (c: Conn) WriteAck (sp: Space; VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER): BOOLEAN, NEW;
+		VAR r: W.Ranges; largest, delay, prevLo: LONGINT; nfit, k, i: INTEGER;
+	BEGIN
+		r := sp.recvd;
+		IF (r.n = 0) OR (p + 40 > pend) THEN RETURN FALSE END;
+		nfit := (pend - p - 40) DIV 16;
+		IF nfit > r.n - 1 THEN nfit := r.n - 1 END;
+		IF nfit > 40 THEN nfit := 40 END;
+		largest := r.Hi(r.n - 1);
+		delay := ((c.now - sp.largestRecvTime) * 1000) DIV 8;
+		IF delay < 0 THEN delay := 0 END;
+		b[p] := fAck; INC(p);
+		W.PutVar(b, p, largest); W.PutVar(b, p, delay); W.PutVar(b, p, nfit);
+		W.PutVar(b, p, largest - r.Lo(r.n - 1));
+		prevLo := r.Lo(r.n - 1);
+		FOR k := 1 TO nfit DO
+			i := r.n - 1 - k;
+			W.PutVar(b, p, prevLo - r.Hi(i) - 2);
+			W.PutVar(b, p, r.Hi(i) - r.Lo(i));
+			prevLo := r.Lo(i)
+		END;
+		RETURN TRUE
+	END WriteAck;
+
+	(* --- потоки: создание и окна --- *)
+
+	PROCEDURE (c: Conn) NewState (id: LONGINT): Stream, NEW;
+		(* поток со своими пределами: окно приёма из Config, предел отправки из параметров второй стороны *)
+		VAR f: Stream; t: INTEGER; local: BOOLEAN;
+	BEGIN
+		t := SHORT(id MOD 4);
+		f := NewStream(id, FALSE);
+		f.rmax := c.cfg.streamData; f.cap := c.cfg.sendBuf;
+		local := ((t MOD 2) = 0) = c.client;
+		IF t >= 2 THEN
+			f.smax := c.pUni;
+			IF local THEN f.rdone := TRUE ELSE f.sdone := TRUE END
+		ELSIF local THEN f.smax := c.pBidiRemote
+		ELSE f.smax := c.pBidiLocal END;
+		RETURN f
+	END NewState;
+
+	PROCEDURE (c: Conn) StreamFor (id: LONGINT; OUT err: BOOLEAN): Stream, NEW;
+		(* поток, которому адресован кадр второй стороны; peer-инициированные создаются по мере надобности;
+		   NIL без err — поток уже закрыт и забыт *)
+		VAR t, k: INTEGER; idx, j: LONGINT; f: Stream; local: BOOLEAN;
+	BEGIN
+		err := FALSE;
+		t := SHORT(id MOD 4); idx := id DIV 4;
+		local := ((t MOD 2) = 0) = c.client;
+		IF local THEN
+			IF idx >= c.cnt[t] THEN err := TRUE; RETURN NIL END;
+			RETURN c.Find(id)
+		END;
+		k := t DIV 2;
+		IF idx >= c.inLimit[k] THEN err := TRUE; RETURN NIL END;
+		IF idx >= c.cnt[t] THEN
+			FOR j := c.cnt[t] TO idx DO
+				c.Store(c.NewState(j * 4 + t))
+			END;
+			c.cnt[t] := idx + 1
+		END;
+		RETURN c.Find(id)
+	END StreamFor;
+
+	PROCEDURE (c: Conn) Window (f: Stream), NEW;
+		(* окна приёма растут по мере чтения (RFC 9000, 4.2) *)
+	BEGIN
+		IF (f.rfin < 0) & ~f.rreset & (f.rmax - f.rbase < c.cfg.streamData DIV 2) THEN
+			f.rmax := f.rbase + c.cfg.streamData; f.needMsd := TRUE
+		END;
+		IF c.recvMax - c.consumed < c.cfg.maxData DIV 2 THEN
+			c.recvMax := c.consumed + c.cfg.maxData; c.needMaxData := TRUE
+		END
+	END Window;
+
+	(* --- закрытие --- *)
+
+	PROCEDURE (c: Conn) PtoTotal (): LONGINT, NEW;
+		VAR d: LONGINT; i: INTEGER;
+	BEGIN
+		d := c.PtoBase(lvApp);
+		RETURN 3 * d
+	END PtoTotal;
+
+	PROCEDURE (c: Conn) Enter (st: INTEGER), NEW;
+		(* closing: свой CONNECTION_CLOSE ушёл; draining: получен чужой — молчим; оба ждут 3 × PTO *)
+	BEGIN
+		IF c.state >= st THEN RETURN END;
+		c.state := st;
+		c.closeAt := c.now + c.PtoTotal()
+	END Enter;
+
+	PROCEDURE (c: Conn) RemoteClose (code: LONGINT; app: BOOLEAN), NEW;
+		VAR a: App;
+	BEGIN
+		IF c.state >= stDraining THEN RETURN END;
+		c.closeCode := code; c.closeApp := app; c.closeRemote := TRUE; c.closeQ := FALSE;
+		c.Enter(stDraining);
+		a := c.app;
+		IF a # NIL THEN c.app := NIL; a.Closed(c, code, TRUE, app) END
+	END RemoteClose;
+
+	(* --- разбор кадров --- *)
+
+	PROCEDURE (c: Conn) Frames (lv: INTEGER; IN b: ARRAY OF BYTE; p, end: INTEGER; OUT elicit: BOOLEAN): BOOLEAN, NEW;
+		VAR t, v, id, off, len, code, fsz, lim: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin: BOOLEAN;
+			sp: Space; delta, e: LONGINT; k: INTEGER;
+	BEGIN
+		elicit := FALSE; sp := c.sp[lv];
+		WHILE p < end DO
+			IF ~W.GetVar(b, p, end, t) OR (t > 255) THEN c.Fail(eFrame, "bad frame type"); RETURN FALSE END;
+			ft := SHORT(t);
+			IF (lv < lvApp) & ~((ft = fPadding) OR (ft = fPing) OR (ft = fAck) OR (ft = fAckEcn) OR (ft = fCrypto) OR (ft = fCloseT)) THEN
+				c.Fail(eProto, "frame not allowed at this level"); RETURN FALSE
+			END;
+			IF ~((ft = fPadding) OR (ft = fAck) OR (ft = fAckEcn) OR (ft = fCloseT) OR (ft = fCloseA)) THEN elicit := TRUE END;
+			CASE ft OF
+				fPadding:
+					WHILE (p < end) & (b[p] = 0) DO INC(p) END
+			| fPing:
+			| fAck, fAckEcn:
+					IF ~c.HandleAck(lv, b, p, end, ft = fAckEcn) THEN c.Fail(eProto, "bad ACK"); RETURN FALSE END
+			| fReset:
+					IF ~W.GetVar(b, p, end, id) OR ~W.GetVar(b, p, end, code) OR ~W.GetVar(b, p, end, fsz) THEN
+						c.Fail(eFrame, "bad RESET_STREAM"); RETURN FALSE END;
+					f := c.StreamFor(id, err);
+					IF err THEN c.Fail(eStreamState, "RESET_STREAM on unopened stream"); RETURN FALSE END;
+					IF f # NIL THEN
+						IF ((f.rfin >= 0) & (f.rfin # fsz)) OR (fsz < f.rhigh) OR (f.sdone & f.rdone) THEN
+							c.Fail(eFinalSize, "RESET_STREAM final size"); RETURN FALSE END;
+						delta := fsz - f.rhigh;
+						IF delta > 0 THEN
+							INC(c.recvTotal, delta); f.rhigh := fsz;
+							IF c.recvTotal > c.recvMax THEN c.Fail(eFlow, "connection flow control"); RETURN FALSE END
+						END;
+						f.rreset := TRUE; f.rresetCode := code; f.rfin := fsz;
+						c.Notify(f)
+					END
+			| fStop:
+					IF ~W.GetVar(b, p, end, id) OR ~W.GetVar(b, p, end, code) THEN c.Fail(eFrame, "bad STOP_SENDING"); RETURN FALSE END;
+					f := c.StreamFor(id, err);
+					IF err THEN c.Fail(eStreamState, "STOP_SENDING on unopened stream"); RETURN FALSE END;
+					IF (f # NIL) & ~f.sdone THEN
+						IF (id MOD 4 >= 2) & (((id MOD 2) = 0) # c.client) THEN
+							c.Fail(eStreamState, "STOP_SENDING on receive-only stream"); RETURN FALSE END;
+						f.stopped := TRUE; f.stopCode := code;
+						IF ~f.resetSent THEN f.resetQ := TRUE; f.resetCode := code END;
+						c.Notify(f)
+					END
+			| fCrypto:
+					IF ~W.GetVar(b, p, end, off) OR ~W.GetVar(b, p, end, len) OR (p + len > end) THEN
+						c.Fail(eFrame, "bad CRYPTO"); RETURN FALSE END;
+					IF off + len > 131072 THEN c.Fail(eCryptoBuf, "CRYPTO buffer"); RETURN FALSE END;
+					IF sp.cr # NIL THEN
+						sp.cr.Put(off, b, p, SHORT(len), FALSE, err);
+						INC(p, SHORT(len));
+						c.TlsInput(lv);
+						IF c.state # stOpen THEN RETURN FALSE END
+					ELSE INC(p, SHORT(len)) END
+			| fToken:
+					IF ~c.client THEN c.Fail(eProto, "NEW_TOKEN from client"); RETURN FALSE END;
+					IF ~W.GetVar(b, p, end, len) OR (p + len > end) THEN c.Fail(eFrame, "bad NEW_TOKEN"); RETURN FALSE END;
+					INC(p, SHORT(len))
+			| 8..15:
+					IF ~W.GetVar(b, p, end, id) THEN c.Fail(eFrame, "bad STREAM"); RETURN FALSE END;
+					off := 0;
+					IF ODD(ft DIV 4) & ~W.GetVar(b, p, end, off) THEN c.Fail(eFrame, "bad STREAM"); RETURN FALSE END;
+					IF ODD(ft DIV 2) THEN
+						IF ~W.GetVar(b, p, end, len) OR (p + len > end) THEN c.Fail(eFrame, "bad STREAM"); RETURN FALSE END
+					ELSE len := end - p END;
+					fin := ODD(ft);
+					IF off + len > W.maxVar THEN c.Fail(eFinalSize, "STREAM offset"); RETURN FALSE END;
+					IF (id MOD 4 >= 2) & (((id MOD 2) = 0) = c.client) THEN
+						c.Fail(eStreamState, "STREAM on send-only stream"); RETURN FALSE END;
+					f := c.StreamFor(id, err);
+					IF err THEN
+						IF ((id MOD 2) = 0) = c.client THEN c.Fail(eStreamState, "STREAM on unopened stream")
+						ELSE c.Fail(eStreamLimit, "stream limit") END;
+						RETURN FALSE
+					END;
+					IF f # NIL THEN
+						IF off + len > f.rmax THEN c.Fail(eFlow, "stream flow control"); RETURN FALSE END;
+						delta := off + len - f.rhigh;
+						IF delta > 0 THEN
+							INC(c.recvTotal, delta);
+							IF c.recvTotal > c.recvMax THEN c.Fail(eFlow, "connection flow control"); RETURN FALSE END
+						END;
+						f.Put(off, b, p, SHORT(len), fin, err);
+						IF err THEN c.Fail(eFinalSize, "final size"); RETURN FALSE END;
+						c.Notify(f)
+					END;
+					INC(p, SHORT(len))
+			| fMaxData:
+					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad MAX_DATA"); RETURN FALSE END;
+					IF v > c.sendMax THEN c.sendMax := v; c.writable := TRUE END
+			| fMaxStreamData:
+					IF ~W.GetVar(b, p, end, id) OR ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad MAX_STREAM_DATA"); RETURN FALSE END;
+					IF (id MOD 4 >= 2) & (((id MOD 2) = 0) # c.client) THEN
+						c.Fail(eStreamState, "MAX_STREAM_DATA on receive-only stream"); RETURN FALSE END;
+					f := c.StreamFor(id, err);
+					IF err THEN c.Fail(eStreamState, "MAX_STREAM_DATA on unopened stream"); RETURN FALSE END;
+					IF (f # NIL) & (v > f.smax) THEN f.smax := v; c.writable := TRUE END
+			| fMaxStreamsBidi, fMaxStreamsUni:
+					IF ~W.GetVar(b, p, end, v) OR (v > 1152921504606846976) THEN c.Fail(eFrame, "bad MAX_STREAMS"); RETURN FALSE END;
+					k := ft - fMaxStreamsBidi;
+					IF v > c.peerLimit[k] THEN c.peerLimit[k] := v; c.writable := TRUE END
+			| fDataBlocked:
+					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad DATA_BLOCKED"); RETURN FALSE END
+			| fStreamDataBlocked:
+					IF ~W.GetVar(b, p, end, id) OR ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad STREAM_DATA_BLOCKED"); RETURN FALSE END
+			| fStreamsBlockedBidi, fStreamsBlockedUni:
+					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad STREAMS_BLOCKED"); RETURN FALSE END
+			| fNewCid:
+					IF ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, id) OR (p >= end) THEN c.Fail(eFrame, "bad NEW_CONNECTION_ID"); RETURN FALSE END;
+					cl := b[p] MOD 256; INC(p);
+					IF (cl < 1) OR (cl > 20) OR (p + cl + 16 > end) OR (id > v) THEN c.Fail(eFrame, "bad NEW_CONNECTION_ID"); RETURN FALSE END;
+					INC(p, cl + 16)
+			| fRetireCid:
+					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad RETIRE_CONNECTION_ID"); RETURN FALSE END
+			| fPathChallenge:
+					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_CHALLENGE"); RETURN FALSE END;
+					FOR i := 0 TO 7 DO c.pathResp[i] := b[p + i] END;
+					c.pathRespQ := TRUE; INC(p, 8)
+			| fPathResponse:
+					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_RESPONSE"); RETURN FALSE END;
+					INC(p, 8)
+			| fCloseT, fCloseA:
+					IF ~W.GetVar(b, p, end, code) THEN c.Fail(eFrame, "bad CONNECTION_CLOSE"); RETURN FALSE END;
+					IF ft = fCloseT THEN
+						IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad CONNECTION_CLOSE"); RETURN FALSE END
+					END;
+					IF ~W.GetVar(b, p, end, len) OR (p + len > end) THEN c.Fail(eFrame, "bad CONNECTION_CLOSE"); RETURN FALSE END;
+					INC(p, SHORT(len));
+					c.RemoteClose(code, ft = fCloseA);
+					RETURN FALSE
+			| fHsDone:
+					IF ~c.client THEN c.Fail(eProto, "HANDSHAKE_DONE from client"); RETURN FALSE END;
+					c.confirmed := TRUE;
+					c.DropSpace(lvHs)
+			ELSE
+				c.Fail(eFrame, "unknown frame type"); RETURN FALSE
+			END
+		END;
+		RETURN TRUE
+	END Frames;
+
+	(* --- приём пакетов --- *)
+
+	PROCEDURE (c: Conn) InitKeys (IN dcid: ARRAY OF BYTE; n: INTEGER), NEW;
+		VAR ck, sk: C.Keys;
+	BEGIN
+		C.Initial(dcid, n, ck, sk);
+		IF c.client THEN c.sp[lvInit].tx := ck; c.sp[lvInit].rx := sk ELSE c.sp[lvInit].tx := sk; c.sp[lvInit].rx := ck END
+	END InitKeys;
+
+	PROCEDURE (c: Conn) OnRetry (IN d: ARRAY OF BYTE; pos, end: INTEGER), NEW;
+		(* RFC 9000, 17.2.5: Retry принимается один раз, до первого пакета сервера, с верным тегом целостности *)
+		VAR p, dl, sl, n, i, tl: INTEGER; tag, want: ARRAY 16 OF BYTE; sp: Space; ok: BOOLEAN; pkt: ARRAY 1500 OF BYTE;
+	BEGIN
+		IF ~c.client OR c.hasRetry OR (c.sp[lvInit].largestRecv >= 0) THEN RETURN END;
+		n := end - pos;
+		IF (n < 7 + 16) OR (n > 1500) THEN RETURN END;
+		p := pos + 5; dl := d[p] MOD 256; INC(p, 1 + dl);
+		IF p >= end THEN RETURN END;
+		sl := d[p] MOD 256; INC(p);
+		IF (sl > 20) OR (p + sl + 16 > end) THEN RETURN END;
+		FOR i := 0 TO n - 1 DO pkt[i] := d[pos + i] END;
+		C.RetryTag(c.odcid, c.olen, pkt, n - 16, want);
+		ok := TRUE;
+		FOR i := 0 TO 15 DO IF want[i] # d[end - 16 + i] THEN ok := FALSE END END;
+		IF ~ok THEN RETURN END;
+		c.hasRetry := TRUE;
+		FOR i := 0 TO sl - 1 DO c.rcid[i] := d[p + i]; c.dcid[i] := d[p + i] END;
+		c.rlen := sl; c.dlen := sl;
+		tl := end - 16 - (p + sl);
+		NEW(c.token, tl);
+		FOR i := 0 TO tl - 1 DO c.token[i] := d[p + sl + i] END;
+		(* новые начальные ключи по новому DCID; ClientHello уходит заново *)
+		sp := c.sp[lvInit];
+		FOR i := 0 TO sp.ns - 1 DO IF sp.sent[i].inflight THEN DEC(c.inflight, sp.sent[i].size) END; sp.sent[i] := NIL END;
+		sp.ns := 0; sp.lossTime := -1;
+		sp.cr.snext := 0; sp.cr.slost.Clear();
+		c.InitKeys(c.dcid, c.dlen);
+		c.ptoCount := 0;
+		c.SetLossTimer()
+	END OnRetry;
+
+	PROCEDURE (c: Conn) RecvPacket (IN d: ARRAY OF BYTE; pos, end: INTEGER): INTEGER, NEW;
+		(* один пакет датаграммы: сколько байтов занял; 0 — остаток датаграммы не разбирается *)
+		VAR pb: ARRAY maxPktBuf OF BYTE; first, lv, p, dl, sl, typ, pnOfs, pktEnd, size, pnLen, plen, i: INTEGER;
+			ver, tl, ln, pn, oldLargest: LONGINT; sp: Space; elicit, ok: BOOLEAN; sc: ARRAY 20 OF BYTE; scl: INTEGER;
+	BEGIN
+		first := d[pos] MOD 256; scl := 0;
+		IF first >= 128 THEN
+			IF end - pos < 7 THEN RETURN 0 END;
+			ver := W.GetU32(d, pos + 1);
+			p := pos + 5; dl := d[p] MOD 256;
+			IF (ver # 0) & (ver # version) THEN RETURN 0 END;
+			IF dl > 20 THEN RETURN 0 END;
+			INC(p, 1 + dl);
+			IF p >= end THEN RETURN 0 END;
+			sl := d[p] MOD 256; INC(p);
+			IF (sl > 20) OR (p + sl > end) THEN RETURN 0 END;
+			FOR i := 0 TO sl - 1 DO sc[i] := d[p + i] END; scl := sl;
+			INC(p, sl);
+			IF ver = 0 THEN
+				IF c.client & (c.sp[lvInit].largestRecv < 0) THEN c.Fail(eProto, "no common version"); c.state := stClosed END;
+				RETURN 0
+			END;
+			typ := (first DIV 16) MOD 4;
+			IF typ = 3 THEN c.OnRetry(d, pos, end); RETURN 0 END;
+			IF typ = 0 THEN
+				IF ~W.GetVar(d, p, end, tl) OR (p + tl > end) THEN RETURN 0 END;
+				INC(p, SHORT(tl))
+			END;
+			IF ~W.GetVar(d, p, end, ln) OR (p + ln > end) THEN RETURN 0 END;
+			pnOfs := p; pktEnd := p + SHORT(ln);
+			IF typ = 1 THEN RETURN pktEnd - pos END;		(* 0-RTT не поддержан *)
+			IF typ = 0 THEN lv := lvInit ELSE lv := lvHs END
+		ELSE
+			IF (first DIV 64) MOD 2 = 0 THEN RETURN 0 END;
+			lv := lvApp; pnOfs := pos + 1 + cidLen; pktEnd := end
+		END;
+		size := pktEnd - pos;
+		IF (pnOfs >= pktEnd) OR (size > maxPktBuf) THEN RETURN size END;
+		sp := c.sp[lv];
+		IF sp.gone OR (sp.rx = NIL) THEN RETURN size END;
+		FOR i := 0 TO size - 1 DO pb[i] := d[pos + i] END;
+		IF ~sp.rx.Unprotect(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen, plen) THEN RETURN size END;
+		IF (first >= 128) & (((pb[0] MOD 256) DIV 4) MOD 4 # 0) THEN
+			c.Fail(eProto, "reserved bits"); RETURN size END;
+		IF c.client & ~c.cidSet & (first >= 128) THEN
+			FOR i := 0 TO scl - 1 DO c.dcid[i] := sc[i] END;
+			c.dlen := scl; c.cidSet := TRUE
+		END;
+		IF c.idleMs > 0 THEN c.idleAt := c.now + c.idleMs END;
+		IF sp.recvd.Contains(pn) THEN sp.ackPending := TRUE; sp.ackNow := TRUE; RETURN size END;
+		oldLargest := sp.largestRecv;
+		sp.recvd.Add(pn, pn); sp.recvd.Trim(100);
+		IF pn > sp.largestRecv THEN sp.largestRecv := pn; sp.largestRecvTime := c.now END;
+		ok := c.Frames(lv, pb, pnOfs - pos + pnLen, pnOfs - pos + pnLen + plen, elicit);
+		IF elicit & (c.state = stOpen) THEN
+			sp.ackPending := TRUE;
+			IF (lv < lvApp) OR ((oldLargest >= 0) & (pn # oldLargest + 1)) THEN sp.ackNow := TRUE
+			ELSE
+				INC(sp.elicitSince);
+				IF sp.elicitSince >= 2 THEN sp.ackNow := TRUE
+				ELSIF sp.ackDue = 0 THEN sp.ackDue := c.now + c.cfg.maxAckDelay END
+			END
+		END;
+		IF ok & ~c.client & (lv = lvHs) & ~c.validated THEN c.validated := TRUE; c.DropSpace(lvInit) END;
+		RETURN size
+	END RecvPacket;
+
+	(* --- сборка пакетов --- *)
+
+	PROCEDURE (f: Stream) NextSend (newLimit: LONGINT; OUT lo, n: LONGINT; OUT lost: BOOLEAN): BOOLEAN, NEW;
+		(* следующий кусок к отправке: потерянное раньше нового; новое — не больше newLimit *)
+		VAR hi: LONGINT;
+	BEGIN
+		lost := FALSE;
+		(* потерянный отрезок мог оказаться ниже начала буфера: его уже подтвердила повторная отправка *)
+		f.slost.DropBelow(f.sbase);
+		WHILE f.slost.n > 0 DO
+			lo := f.slost.Lo(0); hi := f.slost.Hi(0);
+			IF f.sacked.Contains(lo) THEN
+				f.slost.Remove(lo, f.sacked.CoveredTo(lo))
+			ELSE
+				n := hi - lo + 1; lost := TRUE;
+				RETURN TRUE
+			END
+		END;
+		IF (f.snext < f.send) & (newLimit > 0) THEN
+			lo := f.snext; n := Min(f.send - f.snext, newLimit); RETURN TRUE
+		END;
+		RETURN FALSE
+	END NextSend;
+
+	PROCEDURE (c: Conn) HdrSize (lv: INTEGER): INTEGER, NEW;
+		VAR n: INTEGER;
+	BEGIN
+		IF lv = lvApp THEN RETURN 1 + c.dlen + 4 END;
+		n := 1 + 4 + 1 + c.dlen + 1 + cidLen + 2 + 4;
+		IF lv = lvInit THEN
+			IF c.token # NIL THEN n := n + W.VarLen(LEN(c.token^)) + SHORT(LEN(c.token^)) ELSE n := n + 1 END
+		END;
+		RETURN n
+	END HdrSize;
+
+	PROCEDURE (c: Conn) WriteCrypto (lv: INTEGER; VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER; s: Sent;
+			VAR elicit: BOOLEAN; room: BOOLEAN), NEW;
+		VAR f: Stream; lo, n: LONGINT; lost: BOOLEAN; k: INTEGER;
+	BEGIN
+		f := c.sp[lv].cr;
+		WHILE room & (s.ni < maxItems) & f.NextSend(1073741824, lo, n, lost) DO
+			k := pend - p - 1 - W.VarLen(lo) - 2;
+			IF k <= 0 THEN RETURN END;
+			IF n > k THEN n := k END;
+			b[p] := fCrypto; INC(p);
+			W.PutVar(b, p, lo); W.PutVar(b, p, n);
+			Copy(f.sb^, SHORT(lo - f.sbase), b, p, SHORT(n));
+			INC(p, SHORT(n));
+			s.ik[s.ni] := kCrypto; s.ia[s.ni] := lo; s.ib[s.ni] := n; INC(s.ni);
+			elicit := TRUE;
+			IF lost THEN f.slost.Remove(lo, lo + n - 1) ELSE INC(f.snext, n) END
+		END
+	END WriteCrypto;
+
+	PROCEDURE (c: Conn) WriteStream (f: Stream; VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER; s: Sent;
+			VAR elicit: BOOLEAN; room: BOOLEAN): BOOLEAN, NEW;
+		(* управляющие кадры потока и не больше одного кадра данных; TRUE — кадр данных записан *)
+		VAR lo, n, wl: LONGINT; lost, fin, got: BOOLEAN; k, ty: INTEGER;
+	BEGIN
+		IF f.sdone THEN RETURN FALSE END;
+		IF (f.resetQ & ~f.resetSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
+			b[p] := fReset; INC(p);
+			W.PutVar(b, p, f.id); W.PutVar(b, p, f.resetCode); W.PutVar(b, p, f.snext);
+			f.resetSent := TRUE;
+			s.ik[s.ni] := kReset; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
+		END;
+		IF f.resetSent THEN RETURN FALSE END;
+		IF (f.stopQ & ~f.stopSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
+			b[p] := fStop; INC(p);
+			W.PutVar(b, p, f.id); W.PutVar(b, p, f.stopOut);
+			f.stopSent := TRUE;
+			s.ik[s.ni] := kStop; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
+		END;
+		IF f.needMsd & (pend - p >= 30) & (s.ni < maxItems) & ~f.rreset THEN
+			b[p] := fMaxStreamData; INC(p);
+			W.PutVar(b, p, f.id); W.PutVar(b, p, f.rmax);
+			f.needMsd := FALSE;
+			s.ik[s.ni] := kMaxStream; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
+		END;
+		IF ~room OR (s.ni >= maxItems) THEN RETURN FALSE END;
+		wl := Min(f.smax - f.snext, c.sendMax - c.sentTotal);
+		IF wl < 0 THEN wl := 0 END;
+		got := f.NextSend(wl, lo, n, lost);
+		IF ~got THEN
+			IF f.finQ & ~f.finAcked & (f.snext = f.send) & (~f.finSent OR f.finLost) THEN lo := f.send; n := 0; lost := TRUE
+			ELSE RETURN FALSE END
+		END;
+		k := pend - p - 1 - W.VarLen(f.id) - W.VarLen(lo) - 2;
+		IF k < 0 THEN RETURN FALSE END;
+		IF n > k THEN n := k END;
+		IF (n = 0) & ~(f.finQ & (lo = f.send)) THEN RETURN FALSE END;
+		fin := f.finQ & (lo + n = f.send);
+		ty := fStream + 4 + 2;
+		IF fin THEN INC(ty) END;
+		b[p] := SHORT(SHORT(ty)); INC(p);
+		W.PutVar(b, p, f.id); W.PutVar(b, p, lo); W.PutVar(b, p, n);
+		Copy(f.sb^, SHORT(lo - f.sbase), b, p, SHORT(n));
+		INC(p, SHORT(n));
+		IF lost THEN
+			IF n > 0 THEN f.slost.Remove(lo, lo + n - 1) END
+		ELSE
+			INC(f.snext, n); INC(c.sentTotal, n)
+		END;
+		IF fin THEN s.ik[s.ni] := kStreamFin; f.finSent := TRUE; f.finLost := FALSE ELSE s.ik[s.ni] := kStream END;
+		s.ia[s.ni] := f.id; s.ib[s.ni] := lo; s.ic[s.ni] := n; INC(s.ni);
+		elicit := TRUE;
+		RETURN TRUE
+	END WriteStream;
+
+	PROCEDURE (c: Conn) WriteApp (VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER; s: Sent; VAR elicit: BOOLEAN;
+			room: BOOLEAN), NEW;
+		VAR t, k: INTEGER; i: LONGINT; f: Stream; progress: BOOLEAN;
+	BEGIN
+		IF c.hsDoneQ & (pend - p >= 2) & (s.ni < maxItems) THEN
+			b[p] := fHsDone; INC(p); c.hsDoneQ := FALSE;
+			s.ik[s.ni] := kHsDone; INC(s.ni); elicit := TRUE
+		END;
+		IF c.pathRespQ & (pend - p >= 10) THEN
+			b[p] := fPathResponse; INC(p);
+			FOR k := 0 TO 7 DO b[p + k] := c.pathResp[k] END;
+			INC(p, 8); c.pathRespQ := FALSE; elicit := TRUE
+		END;
+		IF c.needMaxData & (pend - p >= 12) & (s.ni < maxItems) THEN
+			b[p] := fMaxData; INC(p); W.PutVar(b, p, c.recvMax); c.needMaxData := FALSE;
+			s.ik[s.ni] := kMaxData; INC(s.ni); elicit := TRUE
+		END;
+		FOR k := 0 TO 1 DO
+			IF c.needMaxStreams[k] & (pend - p >= 12) & (s.ni < maxItems) THEN
+				b[p] := SHORT(SHORT(fMaxStreamsBidi + k)); INC(p); W.PutVar(b, p, c.inLimit[k]); c.needMaxStreams[k] := FALSE;
+				s.ik[s.ni] := kMaxStreams; s.ia[s.ni] := k; INC(s.ni); elicit := TRUE
+			END
+		END;
+		REPEAT
+			progress := FALSE;
+			FOR t := 0 TO 3 DO
+				FOR i := 0 TO c.cnt[t] - 1 DO
+					f := c.st[t][SHORT(i)];
+					IF f # NIL THEN
+						IF c.WriteStream(f, b, p, pend, s, elicit, room) THEN progress := TRUE END
+					END
+				END
+			END;
+			IF progress & (c.inflight + p >= c.cwnd) & (c.probes = 0) THEN room := FALSE END
+		UNTIL ~progress OR ~room OR (s.ni >= maxItems) OR (pend - p < 40)
+	END WriteApp;
+
+	PROCEDURE (c: Conn) Build (lv: INTEGER; VAR out: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER; closing: BOOLEAN): BOOLEAN, NEW;
+		VAR sp: Space; hl, p0, p, pend, i, typ, pnOfs: INTEGER; s: Sent; elicit, probe, room: BOOLEAN; pn: LONGINT; n: INTEGER;
+			ns: SentArr; a: Sent; rl: INTEGER;
+	BEGIN
+		sp := c.sp[lv];
+		hl := c.HdrSize(lv);
+		IF pos + hl + 1 + C.tagLen + 16 > limit THEN RETURN FALSE END;
+		p0 := pos + hl; p := p0; pend := limit - C.tagLen;
+		NEW(s); elicit := FALSE;
+		probe := (c.probes > 0) & (c.probeLv = lv);
+		room := probe OR (c.inflight < c.cwnd);
+		IF closing THEN
+			IF (lv = lvApp) & c.closeApp & c.hsDone THEN out[p] := fCloseA ELSE out[p] := fCloseT END; INC(p);
+			W.PutVar(out, p, c.closeCode);
+			IF ~((lv = lvApp) & c.closeApp & c.hsDone) THEN W.PutVar(out, p, c.closeFrame) END;
+			n := 0; WHILE c.closeReason[n] # 0X DO INC(n) END;
+			IF pend - p < n + 4 THEN n := 0 END;
+			W.PutVar(out, p, n);
+			FOR i := 0 TO n - 1 DO out[p + i] := S.VAL(BYTE, ORD(c.closeReason[i])) END;
+			INC(p, n)
+		ELSE
+			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now))) THEN
+				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
+			END;
+			c.WriteCrypto(lv, out, p, pend, s, elicit, room);
+			IF (lv = lvApp) & c.hsDone THEN c.WriteApp(out, p, pend, s, elicit, room) END;
+			IF probe & ~elicit & (pend - p >= 1) THEN out[p] := fPing; INC(p); elicit := TRUE END;
+			IF (p > p0) & sp.ackPending THEN
+				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
+			END
+		END;
+		IF p = p0 THEN RETURN FALSE END;
+		IF probe & elicit THEN DEC(c.probes) END;
+		pn := sp.nextPn; INC(sp.nextPn);
+		(* заголовок *)
+		IF lv = lvApp THEN
+			out[pos] := 43H;
+			FOR i := 0 TO c.dlen - 1 DO out[pos + 1 + i] := c.dcid[i] END;
+			pnOfs := pos + 1 + c.dlen;
+			rl := 0
+		ELSE
+			IF lv = lvInit THEN typ := 0 ELSE typ := 2 END;
+			out[pos] := S.VAL(BYTE, 0C0H + typ * 16 + 3);
+			W.PutU32(out, pos + 1, version);
+			out[pos + 5] := SHORT(SHORT(c.dlen));
+			FOR i := 0 TO c.dlen - 1 DO out[pos + 6 + i] := c.dcid[i] END;
+			i := pos + 6 + c.dlen;
+			out[i] := cidLen; INC(i);
+			FOR n := 0 TO cidLen - 1 DO out[i + n] := c.scid[n] END;
+			INC(i, cidLen);
+			IF lv = lvInit THEN
+				IF c.token # NIL THEN
+					W.PutVar(out, i, LEN(c.token^));
+					FOR n := 0 TO SHORT(LEN(c.token^)) - 1 DO out[i + n] := c.token[n] END;
+					INC(i, SHORT(LEN(c.token^)))
+				ELSE out[i] := 0; INC(i) END
+			END;
+			rl := i;
+			pnOfs := i + 2
+		END;
+		W.PutU32(out, pnOfs, pn MOD 4294967296);
+		IF lv # lvApp THEN W.PutVar2(out, rl, 4 + (p - p0) + C.tagLen) END;
+		pk[npk].lv := lv; pk[npk].start := pos; pk[npk].pnOfs := pnOfs; pk[npk].lenPos := rl; pk[npk].plen := p - p0;
+		pk[npk].pn := pn; pk[npk].sent := s; INC(npk);
+		s.pn := pn; s.time := c.now; s.elicit := elicit; s.inflight := elicit; s.size := p - pos + C.tagLen;
+		IF sp.ns = LEN(sp.sent^) THEN
+			NEW(ns, 2 * sp.ns);
+			FOR i := 0 TO sp.ns - 1 DO ns[i] := sp.sent[i] END;
+			sp.sent := ns
+		END;
+		sp.sent[sp.ns] := s; INC(sp.ns);
+		IF elicit THEN sp.lastElicit := c.now; INC(c.inflight, s.size) END;
+		pos := p + C.tagLen;
+		RETURN TRUE
+	END Build;
+
+	PROCEDURE (c: Conn) Send* (VAR out: ARRAY OF BYTE; now: LONGINT): INTEGER, NEW;
+		(** Следующая датаграмма на отправку (длина) или 0. Звать, пока не вернёт 0. *)
+		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any: BOOLEAN; budget: LONGINT; sp: Space;
+	BEGIN
+		c.now := now; npk := 0; pos := 0;
+		IF (c.state = stDraining) OR (c.state = stClosed) THEN RETURN 0 END;
+		limit := maxDgram;
+		IF ~c.client & ~c.validated THEN
+			budget := 3 * c.bytesRecv - c.bytesSent;
+			IF budget < 60 THEN RETURN 0 END;
+			IF budget < limit THEN limit := SHORT(budget) END
+		END;
+		IF LEN(out) < limit THEN limit := SHORT(LEN(out)) END;
+		closing := (c.state = stClosing) & c.closeQ;
+		IF c.state = stClosing THEN
+			IF ~closing THEN RETURN 0 END;
+			(* самый высокий уровень с ключами *)
+			lv := lvApp;
+			WHILE (lv > 0) & (c.sp[lv].gone OR (c.sp[lv].tx = NIL)) DO DEC(lv) END;
+			IF c.sp[lv].tx = NIL THEN c.closeQ := FALSE; RETURN 0 END;
+			IF c.Build(lv, out, pos, limit, TRUE) THEN END;
+			c.closeQ := FALSE
+		ELSE
+			FOR lv := 0 TO 2 DO
+				sp := c.sp[lv];
+				IF ~sp.gone & (sp.tx # NIL) THEN
+					IF c.Build(lv, out, pos, limit, FALSE) THEN END;
+				END
+			END
+		END;
+		IF npk = 0 THEN RETURN 0 END;
+		hasInit := FALSE; initElicit := FALSE;
+		FOR i := 0 TO npk - 1 DO
+			IF pk[i].lv = lvInit THEN hasInit := TRUE; IF pk[i].sent.elicit THEN initElicit := TRUE END END
+		END;
+		IF hasInit & (c.client OR initElicit) & (pos < minInitial) & (limit >= minInitial) THEN
+			(* RFC 9000, 14.1: датаграмма с Initial не короче 1200 байт: PADDING в последнем пакете *)
+			pad := minInitial - pos;
+			i := npk - 1;
+			FOR k := 0 TO pad - 1 DO out[pos - C.tagLen + k] := 0 END;
+			INC(pk[i].plen, pad); INC(pos, pad);
+			INC(pk[i].sent.size, pad);
+			IF pk[i].sent.inflight THEN INC(c.inflight, pad) END;
+			IF pk[i].lv # lvApp THEN W.PutVar2(out, pk[i].lenPos, 4 + pk[i].plen + C.tagLen) END
+		END;
+		FOR i := 0 TO npk - 1 DO
+			c.sp[pk[i].lv].tx.Protect(pk[i].pn, pk[i].start, pk[i].pnOfs, 4, pk[i].plen, out)
+		END;
+		(* ключи Handshake отбрасываются после защиты пакетов этой датаграммы *)
+		IF c.dropHs & ~c.sp[lvHs].gone THEN c.dropHs := FALSE; c.DropSpace(lvHs) END;
+		any := FALSE;
+		FOR i := 0 TO npk - 1 DO IF pk[i].sent.elicit THEN any := TRUE END END;
+		IF any & c.idleArm & (c.idleMs > 0) THEN c.idleAt := now + c.idleMs; c.idleArm := FALSE END;
+		INC(c.bytesSent, pos);
+		(* клиент отбрасывает Initial, отправив первый пакет Handshake (RFC 9001, 4.9.1) *)
+		IF c.client THEN
+			FOR i := 0 TO npk - 1 DO
+				IF (pk[i].lv = lvHs) & ~c.sp[lvInit].gone THEN c.DropSpace(lvInit) END
+			END
+		END;
+		IF c.state = stClosing THEN c.Enter(stClosing); c.closeAt := now + c.PtoTotal() END;
+		c.SetLossTimer();
+		RETURN pos
+	END Send;
+
+	(* --- вызовы из цикла событий --- *)
+
+	PROCEDURE (c: Conn) Epilogue (), NEW;
+		(* уведомления приложению после обработки датаграммы или срока *)
+		VAR a: App; i: INTEGER; f: Stream; id: LONGINT; again: BOOLEAN;
+	BEGIN
+		a := c.app;
+		IF a = NIL THEN c.nready := 0; RETURN END;
+		IF (c.state = stOpen) & c.hsDone & ~c.opened THEN c.opened := TRUE; a.Opened(c); a := c.app END;
+		WHILE (a # NIL) & (c.nready > 0) DO
+			(* очередь могут пополнять вызовы приложения: берём с конца и повторяем *)
+			DEC(c.nready); id := c.ready[c.nready];
+			f := c.Find(id);
+			IF f # NIL THEN f.notified := FALSE; IF c.state = stOpen THEN a.Readable(c, id) END END;
+			a := c.app
+		END;
+		IF (a # NIL) & c.writable & (c.state = stOpen) THEN c.writable := FALSE; a.Writable(c) END;
+		IF (c.app # NIL) & (c.state >= stClosing) & ~c.closeRemote THEN
+			a := c.app; c.app := NIL; a.Closed(c, c.closeCode, FALSE, c.closeApp)
+		END
+	END Epilogue;
+
+	PROCEDURE (c: Conn) Recv* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
+		(** Датаграмма d[pos, pos+len) с адреса from. *)
+		VAR n, end: INTEGER;
+	BEGIN
+		c.now := now;
+		IF c.state >= stDraining THEN RETURN END;
+		IF from # c.peer THEN RETURN END;		(* миграции нет (ADR 0127) *)
+		INC(c.bytesRecv, len);
+		IF c.state = stClosing THEN c.closeQ := TRUE END;
+		c.idleArm := TRUE;
+		end := pos + len;
+		WHILE pos < end DO
+			n := c.RecvPacket(d, pos, end);
+			IF n <= 0 THEN pos := end ELSE INC(pos, n) END;
+			IF c.state >= stDraining THEN pos := end END
+		END;
+		c.Epilogue()
+	END Recv;
+
+	PROCEDURE (c: Conn) NextTimer* (): LONGINT, NEW;
+		(** Ближайший срок (мс), к которому звать OnTimer; -1 — сроков нет. *)
+		VAR t: LONGINT; lv: INTEGER; sp: Space;
+	PROCEDURE Upd (x: LONGINT);
+	BEGIN
+		IF (x >= 0) & ((t < 0) OR (x < t)) THEN t := x END
+	END Upd;
+	BEGIN
+		t := -1;
+		IF c.state = stClosed THEN RETURN -1 END;
+		IF c.state >= stClosing THEN RETURN c.closeAt END;
+		Upd(c.lossTimer);
+		IF c.idleMs > 0 THEN Upd(c.idleAt) END;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & ~sp.ackNow THEN Upd(sp.ackDue) END
+		END;
+		RETURN t
+	END NextTimer;
+
+	PROCEDURE (c: Conn) OnTimer* (now: LONGINT), NEW;
+		VAR lv: INTEGER; sp: Space; a: App;
+	BEGIN
+		c.now := now;
+		IF c.state = stClosed THEN RETURN END;
+		IF c.state >= stClosing THEN
+			IF now >= c.closeAt THEN c.state := stClosed END;
+			RETURN
+		END;
+		IF (c.idleMs > 0) & (now >= c.idleAt) THEN
+			(* простой: тихое закрытие *)
+			c.state := stClosed; c.closeCode := -1;
+			a := c.app; c.app := NIL;
+			IF a # NIL THEN a.Closed(c, -1, FALSE, FALSE) END;
+			RETURN
+		END;
+		FOR lv := 0 TO 2 DO
+			sp := c.sp[lv];
+			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & (sp.ackDue <= now) THEN sp.ackNow := TRUE END
+		END;
+		IF (c.lossTimer >= 0) & (now >= c.lossTimer) THEN c.OnLossTimeout() END;
+		c.Epilogue()
+	END OnTimer;
+
+	PROCEDURE (c: Conn) IsClosed* (): BOOLEAN, NEW;
+	BEGIN
+		RETURN c.state = stClosed
+	END IsClosed;
+
+	PROCEDURE (c: Conn) IsOpen* (): BOOLEAN, NEW;
+	BEGIN
+		RETURN c.state = stOpen
+	END IsOpen;
+
+	PROCEDURE (c: Conn) Established* (): BOOLEAN, NEW;
+	BEGIN
+		RETURN c.hsDone
+	END Established;
+
+	PROCEDURE (c: Conn) Alpn* (OUT a: ARRAY OF SHORTCHAR), NEW;
+	BEGIN
+		IF c.tls # NIL THEN c.tls.NegotiatedAlpn(a) ELSE a[0] := 0X END
+	END Alpn;
+
+	PROCEDURE (c: Conn) Rtt* (): LONGINT, NEW;
+		(** Сглаженный RTT, мс (0 — ещё не измерен). *)
+	BEGIN
+		IF c.hasRtt THEN RETURN c.srtt ELSE RETURN 0 END
+	END Rtt;
+
+	PROCEDURE (c: Conn) Cwnd* (): LONGINT, NEW;
+	BEGIN
+		RETURN c.cwnd
+	END Cwnd;
+
+	PROCEDURE (c: Conn) InFlight* (): LONGINT, NEW;
+	BEGIN
+		RETURN c.inflight
+	END InFlight;
+
+	PROCEDURE (c: Conn) CloseCode* (): LONGINT, NEW;
+	BEGIN
+		RETURN c.closeCode
+	END CloseCode;
+
+	(* --- потоки для приложения --- *)
+
+	PROCEDURE (c: Conn) OpenStream* (bidi: BOOLEAN): LONGINT, NEW;
+		(** Новый поток; -1 — предел потоков второй стороны исчерпан. *)
+		VAR k, t: INTEGER; idx: LONGINT;
+	BEGIN
+		IF (c.state # stOpen) OR ~c.hsDone THEN RETURN -1 END;
+		IF bidi THEN k := 0 ELSE k := 1 END;
+		IF c.client THEN t := 2 * k ELSE t := 2 * k + 1 END;
+		idx := c.cnt[t];
+		IF idx >= c.peerLimit[k] THEN RETURN -1 END;
+		c.cnt[t] := idx + 1;
+		c.Store(c.NewState(idx * 4 + t));
+		RETURN idx * 4 + t
+	END OpenStream;
+
+	PROCEDURE (c: Conn) Get* (id: LONGINT): Stream, NEW;
+		(** Поток по номеру (NIL — не открыт или закрыт). *)
+	BEGIN
+		RETURN c.Find(id)
+	END Get;
+
+	PROCEDURE (c: Conn) Read* (id: LONGINT; VAR b: ARRAY OF BYTE; pos, max: INTEGER; OUT n: INTEGER; OUT fin: BOOLEAN), NEW;
+		(** Прочитать подряд лежащие данные; fin — весь поток прочитан до конца. Сброс потока — Get(id).Reset(). *)
+		VAR f: Stream;
+	BEGIN
+		n := 0; fin := FALSE;
+		f := c.Find(id);
+		IF f = NIL THEN RETURN END;
+		f.Take(b, pos, max, n);
+		INC(c.consumed, n);
+		fin := f.AtEnd();
+		c.Window(f);
+		c.CheckDone(f);
+		IF (f.Avail() > 0) OR f.rreset THEN c.Notify(f) END
+	END Read;
+
+	PROCEDURE (c: Conn) Write* (id: LONGINT; IN b: ARRAY OF BYTE; pos, len: INTEGER; fin: BOOLEAN): INTEGER, NEW;
+		(** Записать в буфер отправки; сколько принято (остальное — после Writable). -1 — запись закрыта или потока нет. *)
+		VAR f: Stream; n, room: INTEGER;
+	BEGIN
+		f := c.Find(id);
+		IF (f = NIL) OR f.finQ OR f.resetQ OR f.stopped OR (c.state # stOpen) THEN RETURN -1 END;
+		room := f.cap - SHORT(f.send - f.sbase);
+		IF room < 0 THEN room := 0 END;
+		n := len; IF n > room THEN n := room END;
+		IF n > 0 THEN f.Queue(b, pos, n) END;
+		IF fin & (n = len) THEN f.finQ := TRUE END;
+		RETURN n
+	END Write;
+
+	PROCEDURE (c: Conn) ResetStream* (id, code: LONGINT), NEW;
+		(** Прекратить отправку (RESET_STREAM). *)
+		VAR f: Stream;
+	BEGIN
+		f := c.Find(id);
+		IF (f # NIL) & ~f.resetQ & ~f.sdone THEN f.resetQ := TRUE; f.resetCode := code END
+	END ResetStream;
+
+	PROCEDURE (c: Conn) StopSending* (id, code: LONGINT), NEW;
+		(** Попросить вторую сторону прекратить отправку (STOP_SENDING). *)
+		VAR f: Stream;
+	BEGIN
+		f := c.Find(id);
+		IF (f # NIL) & ~f.stopQ & ~f.rdone THEN f.stopQ := TRUE; f.stopOut := code END
+	END StopSending;
+
+	PROCEDURE (c: Conn) Close* (code: LONGINT; IN reason: ARRAY OF SHORTCHAR), NEW;
+		(** Закрыть соединение кодом приложения. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF c.state # stOpen THEN RETURN END;
+		c.closeCode := code; c.closeApp := TRUE; c.closeQ := TRUE; c.closeFrame := 0;
+		i := 0; WHILE (reason[i] # 0X) & (i < LEN(c.closeReason) - 1) DO c.closeReason[i] := reason[i]; INC(i) END;
+		c.closeReason[i] := 0X;
+		c.state := stClosing;
+		(* приложение вызвало сам, Closed ему не нужен *)
+		c.app := NIL
+	END Close;
+
+	(* --- создание соединений --- *)
+
+	PROCEDURE DefaultConfig* (OUT cfg: Config);
+	BEGIN
+		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
+		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144
+	END DefaultConfig;
+
+	PROCEDURE NewConn (IN cfg: Config; client: BOOLEAN; peer, now: LONGINT): Conn;
+		VAR c: Conn; lv, t: INTEGER;
+	BEGIN
+		NEW(c); c.cfg := cfg; c.client := client; c.peer := peer; c.now := now;
+		FOR lv := 0 TO 2 DO c.sp[lv] := NewSpace(lv) END;
+		FOR t := 0 TO 3 DO NEW(c.st[t], 8) END;
+		c.recvMax := cfg.maxData; c.inLimit[0] := cfg.bidi; c.inLimit[1] := cfg.uni;
+		c.pAckExp := 3; c.pMaxAckDelay := 25;
+		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := -1;
+		c.lossTimer := -1; c.probeLv := -1;
+		c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
+		c.idleMs := cfg.idleMs; c.idleAt := now + c.idleMs;
+		NEW(c.ready, 8);
+		c.sp[lvInit].ackDue := 0;
+		RETURN c
+	END NewConn;
+
+	PROCEDURE NewClient* (IN cfg: Config; ctx: CryptoTLS.Context; IN name: ARRAY OF SHORTCHAR; peer, now: LONGINT): Conn;
+		(** Клиент: ClientHello готов к отправке (Send). ctx — контекст TLS с ALPN и доверенными корнями. *)
+		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n: INTEGER;
+	BEGIN
+		c := NewConn(cfg, TRUE, peer, now);
+		Rand(c.scid, cidLen); Rand(c.odcid, cidLen);
+		c.olen := cidLen; c.dlen := cidLen;
+		Copy(c.odcid, 0, c.dcid, 0, cidLen);
+		c.InitKeys(c.odcid, cidLen);
+		n := c.EncodeParams(pr);
+		c.tls := CryptoTLS.NewQuic(ctx, TRUE, name, pr, n);
+		c.CryptoOut();
+		RETURN c
+	END NewClient;
+
+	PROCEDURE NewServer (IN cfg: Config; ctx: CryptoTLS.Context; peer, now: LONGINT; IN initCid: ARRAY OF BYTE; icl: INTEGER;
+			IN clientCid: ARRAY OF BYTE; ccl: INTEGER; IN odcid: ARRAY OF BYTE; ol: INTEGER; retry: BOOLEAN): Conn;
+		(* сервер по первому Initial: initCid — DCID пакета (из него начальные ключи), clientCid — SCID клиента;
+		   odcid — DCID первого Initial клиента (после Retry — из токена) *)
+		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n, i: INTEGER;
+	BEGIN
+		c := NewConn(cfg, FALSE, peer, now);
+		Rand(c.scid, cidLen);
+		FOR i := 0 TO ccl - 1 DO c.dcid[i] := clientCid[i] END; c.dlen := ccl;
+		FOR i := 0 TO ol - 1 DO c.odcid[i] := odcid[i] END; c.olen := ol;
+		c.hasRetry := retry;
+		IF retry THEN FOR i := 0 TO icl - 1 DO c.rcid[i] := initCid[i] END; c.rlen := icl END;
+		c.validated := retry;
+		FOR i := 0 TO icl - 1 DO c.initCid[i] := initCid[i] END; c.initLen := icl;
+		c.InitKeys(initCid, icl);
+		n := c.EncodeParams(pr);
+		c.tls := CryptoTLS.NewQuic(ctx, FALSE, "", pr, n);
+		RETURN c
+	END NewServer;
+
+	PROCEDURE (c: Conn) Owns (IN cid: ARRAY OF BYTE; pos, n: INTEGER): BOOLEAN, NEW;
+		(* идентификатор — один из наших (в том числе DCID первого Initial, пока клиент не перешёл на наш) *)
+		VAR i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		IF n = cidLen THEN
+			ok := TRUE;
+			FOR i := 0 TO cidLen - 1 DO IF cid[pos + i] # c.scid[i] THEN ok := FALSE END END;
+			IF ok THEN RETURN TRUE END
+		END;
+		IF c.initLen = n THEN
+			ok := TRUE;
+			FOR i := 0 TO n - 1 DO IF cid[pos + i] # c.initCid[i] THEN ok := FALSE END END;
+			RETURN ok
+		END;
+		RETURN FALSE
+	END Owns;
+
+	(* --- конечная точка сервера: разбор датаграмм по соединениям --- *)
+
+	PROCEDURE (a: Acceptor) Accept* (c: Conn), NEW, ABSTRACT;
+
+	PROCEDURE NewEndpoint* (IN cfg: Config; ctx: CryptoTLS.Context; acc: Acceptor): Endpoint;
+		VAR e: Endpoint;
+	BEGIN
+		NEW(e); e.cfg := cfg; e.ctx := ctx; e.acc := acc; NEW(e.conns, 16);
+		CryptoFortunaRng.Generate(e.key, 0, 32);
+		RETURN e
+	END NewEndpoint;
+
+	PROCEDURE (e: Endpoint) Count* (): INTEGER, NEW;
+	BEGIN
+		RETURN e.n
+	END Count;
+
+	PROCEDURE Mac (e: Endpoint; IN data: ARRAY OF BYTE; n: INTEGER; OUT tag: ARRAY OF BYTE);
+		VAR h: CryptoHMAC.HMac; t: ARRAY 512 OF SHORTCHAR; m: ARRAY 64 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO n - 1 DO t[i] := SHORT(CHR(data[i] MOD 256)) END;
+		NEW(h); h.Init("CryptoSHA256"); h.Initialize(e.key, 32); h.Update(t, 0, n); h.GetMac(m, 0);
+		FOR i := 0 TO 15 DO tag[i] := S.VAL(BYTE, ORD(m[i])) END
+	END Mac;
+
+	PROCEDURE PutAddr (VAR b: ARRAY OF BYTE; pos: INTEGER; a: LONGINT);
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 7 TO 0 BY -1 DO b[pos + i] := S.VAL(BYTE, SHORT(a MOD 256)); a := a DIV 256 END
+	END PutAddr;
+
+	PROCEDURE (e: Endpoint) MakeToken (IN od: ARRAY OF BYTE; ol: INTEGER; from, now: LONGINT; OUT tok: Buf), NEW;
+		VAR b: ARRAY 64 OF BYTE; n, i: INTEGER; tag: ARRAY 16 OF BYTE;
+	BEGIN
+		b[0] := SHORT(SHORT(ol));
+		FOR i := 0 TO ol - 1 DO b[1 + i] := od[i] END;
+		n := 1 + ol;
+		W.PutU32(b, n, now DIV 1000 MOD 4294967296); INC(n, 4);
+		PutAddr(b, n, from); INC(n, 8);
+		Mac(e, b, n, tag);
+		NEW(tok, n + 16);
+		FOR i := 0 TO n - 1 DO tok[i] := b[i] END;
+		FOR i := 0 TO 15 DO tok[n + i] := tag[i] END
+	END MakeToken;
+
+	PROCEDURE (e: Endpoint) CheckToken (IN d: ARRAY OF BYTE; pos, tl: INTEGER; from, now: LONGINT;
+			OUT od: ARRAY OF BYTE; OUT ol: INTEGER): BOOLEAN, NEW;
+		VAR b: ARRAY 64 OF BYTE; n, i: INTEGER; tag: ARRAY 16 OF BYTE; ok: BOOLEAN; a: ARRAY 8 OF BYTE; ts: LONGINT;
+	BEGIN
+		ol := 0;
+		IF (tl < 1 + 4 + 8 + 16) OR (tl > 60) THEN RETURN FALSE END;
+		n := d[pos] MOD 256;
+		IF (n < 1) OR (n > 20) OR (1 + n + 12 + 16 # tl) THEN RETURN FALSE END;
+		FOR i := 0 TO tl - 17 DO b[i] := d[pos + i] END;
+		Mac(e, b, tl - 16, tag);
+		ok := TRUE;
+		FOR i := 0 TO 15 DO IF tag[i] # d[pos + tl - 16 + i] THEN ok := FALSE END END;
+		IF ~ok THEN RETURN FALSE END;
+		PutAddr(a, 0, from);
+		FOR i := 0 TO 7 DO IF a[i] # b[1 + n + 4 + i] THEN ok := FALSE END END;
+		ts := W.GetU32(b, 1 + n);
+		IF ~ok OR (ABS(now DIV 1000 - ts) > 60) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO od[i] := b[1 + i] END;
+		ol := n;
+		RETURN TRUE
+	END CheckToken;
+
+	PROCEDURE (e: Endpoint) Queue (pkt: Buf; to: LONGINT), NEW;
+	BEGIN
+		IF e.nsq < LEN(e.sq) THEN e.sq[e.nsq] := pkt; e.sqTo[e.nsq] := to; INC(e.nsq) END
+	END Queue;
+
+	PROCEDURE (e: Endpoint) Version (IN d: ARRAY OF BYTE; dp, dl, sp, sl: INTEGER; from: LONGINT), NEW;
+		(* Version Negotiation (RFC 9000, 17.2.1) *)
+		VAR pkt: Buf; n, i: INTEGER; r: ARRAY 1 OF BYTE;
+	BEGIN
+		NEW(pkt, 7 + dl + sl + 4);
+		Rand(r, 1);
+		pkt[0] := S.VAL(BYTE, 128 + (r[0] MOD 128));
+		W.PutU32(pkt^, 1, 0);
+		pkt[5] := SHORT(SHORT(sl)); n := 6;
+		FOR i := 0 TO sl - 1 DO pkt[n + i] := d[sp + i] END; INC(n, sl);
+		pkt[n] := SHORT(SHORT(dl)); INC(n);
+		FOR i := 0 TO dl - 1 DO pkt[n + i] := d[dp + i] END; INC(n, dl);
+		W.PutU32(pkt^, n, version);
+		e.Queue(pkt, from); INC(e.vneg)
+	END Version;
+
+	PROCEDURE (e: Endpoint) SendRetry (IN d: ARRAY OF BYTE; dp, dl, sp, sl: INTEGER; from, now: LONGINT), NEW;
+		VAR pkt: Buf; n, i, tl: INTEGER; r: ARRAY 8 OF BYTE; tok: Buf; tag, od: ARRAY 20 OF BYTE; full: ARRAY 160 OF BYTE;
+	BEGIN
+		Rand(r, cidLen);
+		FOR i := 0 TO dl - 1 DO od[i] := d[dp + i] END;
+		e.MakeToken(od, dl, from, now, tok);
+		tl := SHORT(LEN(tok^));
+		n := 0;
+		full[0] := S.VAL(BYTE, 0F0H); W.PutU32(full, 1, version);
+		full[5] := SHORT(SHORT(sl)); n := 6;
+		FOR i := 0 TO sl - 1 DO full[n + i] := d[sp + i] END; INC(n, sl);
+		full[n] := cidLen; INC(n);
+		FOR i := 0 TO cidLen - 1 DO full[n + i] := r[i] END; INC(n, cidLen);
+		FOR i := 0 TO tl - 1 DO full[n + i] := tok[i] END; INC(n, tl);
+		C.RetryTag(od, dl, full, n, tag);
+		NEW(pkt, n + 16);
+		FOR i := 0 TO n - 1 DO pkt[i] := full[i] END;
+		FOR i := 0 TO 15 DO pkt[n + i] := tag[i] END;
+		e.Queue(pkt, from); INC(e.retries)
+	END SendRetry;
+
+	PROCEDURE (e: Endpoint) Lookup (IN d: ARRAY OF BYTE; pos, n: INTEGER): Conn, NEW;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO e.n - 1 DO
+			IF e.conns[i].Owns(d, pos, n) THEN RETURN e.conns[i] END
+		END;
+		RETURN NIL
+	END Lookup;
+
+	PROCEDURE (e: Endpoint) Add (c: Conn), NEW;
+		VAR nc: POINTER TO ARRAY OF Conn; i: INTEGER;
+	BEGIN
+		IF e.n = LEN(e.conns^) THEN
+			NEW(nc, 2 * e.n);
+			FOR i := 0 TO e.n - 1 DO nc[i] := e.conns[i] END;
+			e.conns := nc
+		END;
+		e.conns[e.n] := c; INC(e.n)
+	END Add;
+
+	PROCEDURE (e: Endpoint) Datagram* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
+		(** Датаграмма, принятая сокетом с адреса from. *)
+		VAR first, dl, sl, dp, sp, p, end, typ: INTEGER; ver, tl, k: LONGINT; c: Conn; od, ic, cc: ARRAY 20 OF BYTE; ol: INTEGER;
+			ok: BOOLEAN;
+	BEGIN
+		end := pos + len;
+		IF len < 1 THEN RETURN END;
+		first := d[pos] MOD 256;
+		IF first < 128 THEN
+			(* короткий заголовок: DCID — наш идентификатор фиксированной длины *)
+			IF len < 1 + cidLen THEN INC(e.dropped); RETURN END;
+			c := e.Lookup(d, pos + 1, cidLen);
+			IF c = NIL THEN INC(e.dropped) ELSE c.Recv(d, pos, len, from, now) END;
+			RETURN
+		END;
+		IF len < 7 THEN INC(e.dropped); RETURN END;
+		ver := W.GetU32(d, pos + 1);
+		dl := d[pos + 5] MOD 256; dp := pos + 6;
+		IF dp + dl + 1 > end THEN INC(e.dropped); RETURN END;
+		sl := d[dp + dl] MOD 256; sp := dp + dl + 1;
+		IF sp + sl > end THEN INC(e.dropped); RETURN END;
+		IF ver # version THEN
+			IF (ver # 0) & (len >= minInitial) & (dl <= 255) THEN e.Version(d, dp, dl, sp, sl, from) ELSE INC(e.dropped) END;
+			RETURN
+		END;
+		IF (dl > 20) OR (sl > 20) THEN INC(e.dropped); RETURN END;
+		typ := (first DIV 16) MOD 4;
+		c := e.Lookup(d, dp, dl);
+		IF c # NIL THEN c.Recv(d, pos, len, from, now); RETURN END;
+		IF (typ # 0) OR (len < minInitial) OR (dl < 8) THEN INC(e.dropped); RETURN END;
+		(* новое соединение: Initial *)
+		p := sp + sl;
+		IF ~W.GetVar(d, p, end, tl) OR (p + tl > end) THEN INC(e.dropped); RETURN END;
+		ok := TRUE; ol := dl;
+		FOR k := 0 TO dl - 1 DO od[SHORT(k)] := d[dp + SHORT(k)] END;
+		IF e.retry THEN
+			IF tl = 0 THEN e.SendRetry(d, dp, dl, sp, sl, from, now); RETURN END;
+			IF ~e.CheckToken(d, p, SHORT(tl), from, now, od, ol) THEN INC(e.dropped); RETURN END
+		END;
+		FOR k := 0 TO dl - 1 DO ic[SHORT(k)] := d[dp + SHORT(k)] END;
+		FOR k := 0 TO sl - 1 DO cc[SHORT(k)] := d[sp + SHORT(k)] END;
+		c := NewServer(e.cfg, e.ctx, from, now, ic, dl, cc, sl, od, ol, e.retry);
+		e.Add(c); INC(e.accepted);
+		IF e.acc # NIL THEN e.acc.Accept(c) END;
+		c.Recv(d, pos, len, from, now)
+	END Datagram;
+
+	PROCEDURE (e: Endpoint) Reap (), NEW;
+		VAR i, j: INTEGER;
+	BEGIN
+		j := 0;
+		FOR i := 0 TO e.n - 1 DO
+			IF ~e.conns[i].IsClosed() THEN e.conns[j] := e.conns[i]; INC(j) END
+		END;
+		FOR i := j TO e.n - 1 DO e.conns[i] := NIL END;
+		e.n := j
+	END Reap;
+
+	PROCEDURE (e: Endpoint) Poll* (VAR out: ARRAY OF BYTE; OUT to: LONGINT; now: LONGINT): INTEGER, NEW;
+		(** Следующая датаграмма на отправку: длина (0 — нечего) и адрес получателя. *)
+		VAR n, i, k: INTEGER;
+	BEGIN
+		to := 0;
+		IF e.nsq > 0 THEN
+			n := SHORT(LEN(e.sq[0]^));
+			FOR i := 0 TO n - 1 DO out[i] := e.sq[0][i] END;
+			to := e.sqTo[0];
+			FOR i := 1 TO e.nsq - 1 DO e.sq[i - 1] := e.sq[i]; e.sqTo[i - 1] := e.sqTo[i] END;
+			e.sq[e.nsq - 1] := NIL; DEC(e.nsq);
+			RETURN n
+		END;
+		FOR k := 0 TO e.n - 1 DO
+			i := (e.rr + k) MOD e.n;
+			n := e.conns[i].Send(out, now);
+			IF n > 0 THEN e.rr := (i + 1) MOD e.n; to := e.conns[i].peer; RETURN n END
+		END;
+		RETURN 0
+	END Poll;
+
+	PROCEDURE (e: Endpoint) NextTimer* (): LONGINT, NEW;
+		VAR i: INTEGER; t, x: LONGINT;
+	BEGIN
+		t := -1;
+		FOR i := 0 TO e.n - 1 DO
+			x := e.conns[i].NextTimer();
+			IF (x >= 0) & ((t < 0) OR (x < t)) THEN t := x END
+		END;
+		RETURN t
+	END NextTimer;
+
+	PROCEDURE (e: Endpoint) OnTimer* (now: LONGINT), NEW;
+		VAR i: INTEGER; x: LONGINT;
+	BEGIN
+		FOR i := 0 TO e.n - 1 DO
+			x := e.conns[i].NextTimer();
+			IF (x >= 0) & (x <= now) THEN e.conns[i].OnTimer(now) END
+		END;
+		e.Reap()
+	END OnTimer;
+
+	PROCEDURE (e: Endpoint) Close* (), NEW;
+		(** Закрыть все соединения кодом 0. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO e.n - 1 DO e.conns[i].Close(0, "") END
+	END Close;
+
+BEGIN
+	ackr := W.NewRanges();
+	NEW(hb, 131072)
+END WebQuic.
