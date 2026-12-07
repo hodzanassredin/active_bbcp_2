@@ -106,7 +106,8 @@ require_chain_librarian() {
 		exit 2
 	fi
 }
-if [ "$BB_KERNEL" = active ]; then require_chain_librarian; fi
+# BB_RUN_ONLY=1 — хост без dev0Linux (macOS, tools/test-win64.sh --run-only): компилятор не нужен.
+if [ "$BB_KERNEL" = active ] && [ -z "${BB_RUN_ONLY:-}" ]; then require_chain_librarian; fi
 need_active() {
 	if [ "$BB_KERNEL" != active ]; then
 		echo "$(basename "$0"): задачи, акторы и примеры на них собираются только ядром active — запустите с --active (или --kernel active)" >&2
