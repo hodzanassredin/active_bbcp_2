@@ -49,6 +49,15 @@ MODULE CryptoX509;
 		ErrHostname* = 6;
 		ErrUnsupported* = 7;
 		ErrNoCA* = 8;
+		ErrRevoked* = 9;	(* OCSP: сертификат отозван *)
+		ErrStatusUnknown* = 10;	(* OCSP: статус «неизвестен» *)
+		ErrNoMatch* = 11;	(* OCSP: в ответе нет записи об этом сертификате *)
+		ErrOcspStatus* = 12;	(* OCSP: сервер ответил отказом (responseStatus # 0) *)
+
+		(* Статус записи OCSP. *)
+		StGood* = 0;
+		StRevoked* = 1;
+		StUnknown* = 2;
 
 		MaxChainDepth = 8;
 		MaxSans = 64;
@@ -79,6 +88,10 @@ MODULE CryptoX509;
 		OidSubjectAltName = "551D11";
 		OidBasicConstraints = "551D13";
 		OidKeyUsage = "551D0F";
+		OidExtKeyUsage = "551D25";
+		OidOcspSigning = "2B06010505070309";	(* id-kp-OCSPSigning, 8 байт *)
+		OidOcspBasic = "2B0601050507300101";	(* id-pkix-ocsp-basic, 9 байт *)
+		OidSha1Alg = "2B0E03021A";	(* 5 байт *)
 		OidCrlNumber = "551D14";
 		OidAuthorityKeyId = "551D23";
 		OidReasonCode = "551D15";
@@ -90,6 +103,23 @@ MODULE CryptoX509;
 		OidState = "550408";
 
 	TYPE
+		OcspSingle* = RECORD	(* SingleResponse, RFC 6960, 4.2.1 *)
+			hashName-: ARRAY 16 OF SHORTCHAR;	(* хеш CertID: имя модуля Hashes *)
+			nameHash-, keyHash-, serial-: POINTER TO ARRAY OF SHORTCHAR;
+			status-: AO.SIGNED32;	(* StGood, StRevoked, StUnknown *)
+			thisUpdate-, nextUpdate-: Dates.DateTime;
+			hasNext-: BOOLEAN
+		END;
+
+		Ocsp* = POINTER TO RECORD	(* BasicOCSPResponse, RFC 6960, 4.2.1 *)
+			producedAt-: Dates.DateTime;
+			singles-: POINTER TO ARRAY OF OcspSingle;
+			respName-, respKey-: POINTER TO ARRAY OF SHORTCHAR;	(* ResponderID: byName (DER Name) или byKey (хеш SHA-1) *)
+			respNameLen-: AO.SIGNED32;
+			certs-: Certificate;	(* вложенные сертификаты, цепочка по next *)
+			sig: Certificate	(* подписанная часть и подпись в том виде, что понимает CheckSignature *)
+		END;
+
 		Crl* = POINTER TO RECORD	(* список отозванных сертификатов, RFC 5280, 5 *)
 			version-: AO.SIGNED32;
 			thisUpdate-, nextUpdate-: Dates.DateTime;
@@ -146,6 +176,9 @@ MODULE CryptoX509;
 			hasPathLen* : BOOLEAN;	(* basicConstraints содержит pathLenConstraint *)
 			pathLen* : AO.SIGNED32;
 			keyUsagePresent* : BOOLEAN;
+			ocspSigning* : BOOLEAN;	(* extKeyUsage содержит id-kp-OCSPSigning *)
+			serialRaw* : POINTER TO ARRAY OF SHORTCHAR;	(* серийный номер: содержимое DER-INTEGER *)
+			spkiBits* : POINTER TO ARRAY OF SHORTCHAR;	(* subjectPublicKey (BIT STRING без байта неиспользованных битов) *)
 			keyCertSign* : BOOLEAN;
 			crlSign* : BOOLEAN;	(* keyUsage содержит cRLSign (бит 6) *)
 			critUnsupported* : BOOLEAN;	(* критичное расширение, которого мы не знаем *)
@@ -998,6 +1031,21 @@ MODULE CryptoX509;
 					cert.keyCertSign := (ORD(gns.svalue^[0]) DIV 4 MOD 2) = 1;
 					cert.crlSign := (ORD(gns.svalue^[0]) DIV 2 MOD 2) = 1
 				END
+			ELSIF OidIs(oid, OidExtKeyUsage, 3) THEN
+				(* ExtKeyUsageSyntax ::= SEQUENCE OF OID; нужен только OCSPSigning (RFC 6960, 4.2.2.2). *)
+				NEW(r);
+				r.InitStringReader(LEN(val.svalue^));
+				r.SetRaw(val.svalue^, 0, LEN(val.svalue^));
+				gns := ASN1.Decode(r, 0, len0);
+				IF (gns = NIL) OR ~gns.ok OR (gns.class # ASN1.ASN1Universal) OR (gns.tag # ASN1.Sequence) THEN
+					res := ErrMalformed;
+					RETURN
+				END;
+				gn := gns.child;
+				WHILE gn # NIL DO
+					IF OidIs(gn, OidOcspSigning, 8) THEN cert.ocspSigning := TRUE END;
+					gn := gn.next
+				END
 			ELSIF crit THEN
 				(* RFC 5280, 4.2: неизвестное критичное расширение
 				   делает сертификат непригодным. *)
@@ -1042,6 +1090,7 @@ MODULE CryptoX509;
 		c.hasPathLen := FALSE;
 		c.pathLen := 0;
 		c.keyUsagePresent := FALSE;
+		c.ocspSigning := FALSE;
 		c.keyCertSign := FALSE;
 		c.crlSign := FALSE;
 		c.critUnsupported := FALSE;
@@ -1085,6 +1134,7 @@ MODULE CryptoX509;
 			RETURN NIL
 		END;
 		c.serial := d.ivalue;
+		c.serialRaw := d.svalue;
 		d := d.next;
 		IF (d = NIL) OR (d.tag # ASN1.Sequence) THEN
 			res := ErrMalformed;
@@ -1138,6 +1188,7 @@ MODULE CryptoX509;
 			res := ErrMalformed;
 			RETURN NIL
 		END;
+		c.spkiBits := spki.child.next.svalue;
 		IF OidIs(alg.child, OidRsaEncryption, 9) THEN
 			c.keyType := KeyRsa;
 			FormatRsaPublicKey(spki, c.publicKey);
@@ -1590,6 +1641,245 @@ MODULE CryptoX509;
 		RETURN FALSE
 	END CrlRevokes;
 
+	PROCEDURE DigestOf (IN name : ARRAY OF SHORTCHAR; IN data : ARRAY OF SHORTCHAR; len : AO.SIGNED32;
+			VAR out : ARRAY OF SHORTCHAR): AO.SIGNED32;
+	(* Хеш data[0 .. len-1] модулем name в out; длина хеша или 0, если модуля нет. *)
+		VAR h : Hashes.Hash;
+	BEGIN
+		h := Hashes.NewHash(name);
+		IF (h = NIL) OR (h.size > LEN(out)) THEN RETURN 0 END;
+		h.Initialize;
+		h.Update(data, 0, len);
+		h.GetHash(out, 0);
+		RETURN h.size
+	END DigestOf;
+
+	PROCEDURE SameInt (IN a, b : ARRAY OF SHORTCHAR): BOOLEAN;
+	(* Содержимое DER-INTEGER: ведущие нули не важны. *)
+		VAR i, j : AO.SIGNED32;
+	BEGIN
+		i := 0; j := 0;
+		WHILE (i < LEN(a) - 1) & (a[i] = 0X) DO INC(i) END;
+		WHILE (j < LEN(b) - 1) & (b[j] = 0X) DO INC(j) END;
+		IF LEN(a) - i # LEN(b) - j THEN RETURN FALSE END;
+		WHILE i < LEN(a) DO
+			IF a[i] # b[j] THEN RETURN FALSE END;
+			INC(i); INC(j)
+		END;
+		RETURN TRUE
+	END SameInt;
+
+	PROCEDURE ReadOcsp* (IN der : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; VAR res : AO.SIGNED32): Ocsp;
+	(** Разобрать OCSPResponse (RFC 6960) с BasicOCSPResponse из DER. Подпись и соответствие сертификату здесь не
+		проверяются (CheckOcsp). Пост: NIL и res # Ok — ErrMalformed, ErrUnsupported (алгоритм подписи, тип ответа
+		не id-pkix-ocsp-basic) или ErrOcspStatus (responseStatus # successful). *)
+		VAR o : Ocsp; s : Certificate; r : Streams.StringReader;
+			root, st, rb, inner, rt, rbytes, basic, tbs, sigAlg, sigVal, d, rid, sr, cid, ch, c, e : ASN1.Triplet;
+			len0 : AO.SIZE; n, i : AO.SIGNED32; ok : BOOLEAN;
+			innerType, innerSalt : AO.SIGNED32;
+
+		PROCEDURE Parse (IN src : ARRAY OF SHORTCHAR; sofs, slen : AO.SIZE): ASN1.Triplet;
+			VAR rd : Streams.StringReader; t : ASN1.Triplet; l : AO.SIZE;
+		BEGIN
+			NEW(rd);
+			rd.InitStringReader(slen);
+			rd.SetRaw(src, sofs, slen);
+			t := ASN1.Decode(rd, 0, l);
+			IF (t # NIL) & t.ok THEN RETURN t END;
+			RETURN NIL
+		END Parse;
+
+	BEGIN
+		res := ErrMalformed;
+		IF (ofs < 0) OR (len <= 0) OR (ofs + len > LEN(der)) THEN RETURN NIL END;
+		root := Parse(der, ofs, len);
+		IF (root = NIL) OR (root.class # ASN1.ASN1Universal) OR (root.tag # ASN1.Sequence) OR (root.child = NIL) THEN
+			RETURN NIL
+		END;
+		st := root.child;
+		IF (st.class # ASN1.ASN1Universal) OR (st.tag # 0AH) OR (st.svalue = NIL) OR (LEN(st.svalue^) # 1) THEN
+			RETURN NIL
+		END;
+		IF st.svalue[0] # 0X THEN
+			res := ErrOcspStatus;
+			RETURN NIL
+		END;
+		rb := st.next;
+		IF (rb = NIL) OR (rb.class # ASN1.ASN1Context) OR (rb.tag MOD 32 # 0) OR ~rb.constructed OR (rb.child = NIL) THEN
+			RETURN NIL
+		END;
+		inner := rb.child;
+		rt := inner.child;
+		IF (rt = NIL) OR (rt.next = NIL) THEN RETURN NIL END;
+		rbytes := rt.next;
+		IF ~OidIs(rt, OidOcspBasic, 9) THEN
+			res := ErrUnsupported;
+			RETURN NIL
+		END;
+		IF (rbytes.class # ASN1.ASN1Universal) OR (rbytes.tag # ASN1.String) OR (rbytes.svalue = NIL) THEN RETURN NIL END;
+		basic := Parse(rbytes.svalue^, 0, LEN(rbytes.svalue^));
+		IF (basic = NIL) OR (basic.tag # ASN1.Sequence) OR (basic.child = NIL) OR (basic.child.next = NIL)
+			OR (basic.child.next.next = NIL) THEN
+			RETURN NIL
+		END;
+		tbs := basic.child;
+		sigAlg := tbs.next;
+		sigVal := sigAlg.next;
+		IF (tbs.tag # ASN1.Sequence) OR (tbs.raw = NIL) OR (sigVal.class # ASN1.ASN1Universal) OR (sigVal.tag # ASN1.BitString)
+			OR (sigVal.svalue = NIL) OR (LEN(sigVal.svalue^) = 0) THEN
+			RETURN NIL
+		END;
+		NEW(o);
+		NEW(s);
+		s.sigType := SigRsaPkcs1;
+		s.pssSaltLen := -1;
+		s.tbs := tbs.raw;
+		s.tbsLen := tbs.rawLen;
+		IF ~ParseSigAlg(sigAlg, s.sigType, s.hashName, s.pssSaltLen) THEN
+			res := ErrUnsupported;
+			RETURN NIL
+		END;
+		s.signature := sigVal.svalue;
+		s.sigLen := LEN(sigVal.svalue^);
+		o.sig := s;
+		(* ResponseData: [0] version необязательна; responderID; producedAt; responses. *)
+		d := tbs.child;
+		IF (d # NIL) & (d.class = ASN1.ASN1Context) & (d.tag MOD 32 = 0) & d.constructed THEN d := d.next END;
+		IF (d = NIL) OR (d.class # ASN1.ASN1Context) OR ~d.constructed OR (d.child = NIL) THEN RETURN NIL END;
+		rid := d;
+		IF rid.tag MOD 32 = 1 THEN
+			IF rid.child.raw = NIL THEN RETURN NIL END;
+			o.respName := rid.child.raw;
+			o.respNameLen := rid.child.rawLen
+		ELSIF (rid.tag MOD 32 = 2) & (rid.child.tag = ASN1.String) & (rid.child.svalue # NIL) THEN
+			o.respKey := rid.child.svalue
+		ELSE
+			RETURN NIL
+		END;
+		d := d.next;
+		IF (d = NIL) OR ~ReadTime(d, o.producedAt) THEN RETURN NIL END;
+		d := d.next;
+		IF (d = NIL) OR (d.tag # ASN1.Sequence) THEN RETURN NIL END;
+		n := 0;
+		sr := d.child;
+		WHILE sr # NIL DO INC(n); sr := sr.next END;
+		IF (n = 0) OR (n > 64) THEN RETURN NIL END;
+		NEW(o.singles, n);
+		sr := d.child;
+		i := 0;
+		WHILE sr # NIL DO
+			cid := sr.child;
+			IF (sr.tag # ASN1.Sequence) OR (cid = NIL) OR (cid.tag # ASN1.Sequence) OR (cid.next = NIL) OR (cid.next.next = NIL) THEN
+				RETURN NIL
+			END;
+			ch := cid.child;
+			IF (ch = NIL) OR (ch.tag # ASN1.Sequence) OR (ch.child = NIL) OR (ch.next = NIL) OR (ch.next.next = NIL)
+				OR (ch.next.next.next = NIL) THEN
+				RETURN NIL
+			END;
+			IF OidIs(ch.child, OidSha1Alg, 5) THEN CopyStr("CryptoSHA1", o.singles[i].hashName)
+			ELSIF ~HashAlgName(ch.child, o.singles[i].hashName) THEN o.singles[i].hashName[0] := 0X END;
+			IF (ch.next.svalue = NIL) OR (ch.next.next.svalue = NIL) OR (ch.next.next.next.svalue = NIL) THEN RETURN NIL END;
+			o.singles[i].nameHash := ch.next.svalue;
+			o.singles[i].keyHash := ch.next.next.svalue;
+			o.singles[i].serial := ch.next.next.next.svalue;
+			c := cid.next;
+			IF c.class # ASN1.ASN1Context THEN RETURN NIL END;
+			o.singles[i].status := c.tag MOD 32;
+			IF o.singles[i].status > StUnknown THEN RETURN NIL END;
+			c := c.next;
+			IF (c = NIL) OR ~ReadTime(c, o.singles[i].thisUpdate) THEN RETURN NIL END;
+			c := c.next;
+			o.singles[i].hasNext := FALSE;
+			IF (c # NIL) & (c.class = ASN1.ASN1Context) & (c.tag MOD 32 = 0) & c.constructed THEN
+				IF ~ReadTime(c.child, o.singles[i].nextUpdate) THEN RETURN NIL END;
+				o.singles[i].hasNext := TRUE
+			END;
+			INC(i);
+			sr := sr.next
+		END;
+		(* certs [0] EXPLICIT SEQUENCE OF Certificate — необязательно. *)
+		e := sigVal.next;
+		IF (e # NIL) & (e.class = ASN1.ASN1Context) & (e.tag MOD 32 = 0) & e.constructed & (e.child # NIL) THEN
+			e := e.child.child;
+			WHILE e # NIL DO
+				IF e.raw # NIL THEN
+					s := ReadCert(e.raw^, 0, e.rawLen, i);
+					IF s # NIL THEN s.next := o.certs; o.certs := s END
+				END;
+				e := e.next
+			END
+		END;
+		res := Ok;
+		RETURN o
+	END ReadOcsp;
+
+	PROCEDURE ResponderIs (o : Ocsp; c : Certificate): BOOLEAN;
+	(* ResponderID ответа указывает на сертификат c: по имени или по хешу открытого ключа. *)
+		VAR h : ARRAY 64 OF SHORTCHAR; n : AO.SIGNED32;
+	BEGIN
+		IF o.respName # NIL THEN
+			RETURN (c.subjectRaw # NIL) & SameBytes(o.respName^, c.subjectRaw^, o.respNameLen, c.subjectLen)
+		ELSIF (o.respKey # NIL) & (c.spkiBits # NIL) THEN
+			n := DigestOf("CryptoSHA1", c.spkiBits^, LEN(c.spkiBits^), h);
+			RETURN (n = LEN(o.respKey^)) & SameBytes(o.respKey^, h, n, n)
+		END;
+		RETURN FALSE
+	END ResponderIs;
+
+	PROCEDURE CheckOcsp* (o : Ocsp; leaf, issuer : Certificate; flags : SET): AO.SIGNED32;
+	(** Ответ OCSP o о сертификате leaf, выданном issuer: CertID совпадает (имя и ключ издателя, серийный номер),
+		подписал издатель или назначенный им ответчик (сертификат из ответа с OCSPSigning, подписанный издателем,
+		в сроке), подпись верна, срок ответа (thisUpdate, nextUpdate) не вышел; AllowOutdated снимает проверку
+		сроков. Пост: Ok (good), ErrRevoked, ErrStatusUnknown, ErrNoMatch, ErrBadSignature, ErrNotYetValid, ErrExpired,
+		ErrMalformed. *)
+		VAR i, k, n, m : AO.SIGNED32; found : BOOLEAN; sg : AO.SIGNED32; signer, c : Certificate;
+			h, h2 : ARRAY 64 OF SHORTCHAR; now : Dates.DateTime;
+	BEGIN
+		IF (o = NIL) OR (leaf = NIL) OR (issuer = NIL) OR (o.singles = NIL) OR (leaf.serialRaw = NIL)
+			OR (issuer.subjectRaw = NIL) OR (issuer.spkiBits = NIL) THEN
+			RETURN ErrMalformed
+		END;
+		sg := -1;
+		FOR i := 0 TO LEN(o.singles^) - 1 DO
+			IF (sg < 0) & (o.singles[i].hashName[0] # 0X) THEN
+				n := DigestOf(o.singles[i].hashName, issuer.subjectRaw^, issuer.subjectLen, h);
+				m := DigestOf(o.singles[i].hashName, issuer.spkiBits^, LEN(issuer.spkiBits^), h2);
+				IF (n > 0) & (m > 0) & (LEN(o.singles[i].nameHash^) = n) & (LEN(o.singles[i].keyHash^) = m)
+					& SameBytes(o.singles[i].nameHash^, h, n, n) & SameBytes(o.singles[i].keyHash^, h2, m, m)
+					& SameInt(o.singles[i].serial^, leaf.serialRaw^) THEN
+					sg := i
+				END
+			END
+		END;
+		IF sg < 0 THEN RETURN ErrNoMatch END;
+		(* Подписант: сам издатель или назначенный ответчик из ответа. *)
+		signer := NIL;
+		IF ResponderIs(o, issuer) THEN
+			signer := issuer
+		ELSE
+			c := o.certs;
+			WHILE (c # NIL) & (signer = NIL) DO
+				IF ResponderIs(o, c) & c.ocspSigning & CheckSignature(c, issuer) & (CheckDate(c, flags) = Ok) THEN
+					signer := c
+				END;
+				c := c.next
+			END
+		END;
+		IF (signer = NIL) OR ~CheckSignature(o.sig, signer) THEN RETURN ErrBadSignature END;
+		IF ~(AllowOutdated IN flags) THEN
+			now := Dates.Now();
+			IF Dates.CompareDateTime(o.singles[sg].thisUpdate, now) > 0 THEN
+				RETURN ErrNotYetValid
+			ELSIF o.singles[sg].hasNext & (Dates.CompareDateTime(now, o.singles[sg].nextUpdate) > 0) THEN
+				RETURN ErrExpired
+			END
+		END;
+		IF o.singles[sg].status = StRevoked THEN RETURN ErrRevoked
+		ELSIF o.singles[sg].status = StUnknown THEN RETURN ErrStatusUnknown END;
+		RETURN Ok
+	END CheckOcsp;
+
 	PROCEDURE AddTrusted* (certificate : Certificate);
 	BEGIN
 		IF certificate # NIL THEN
@@ -1633,6 +1923,15 @@ MODULE CryptoX509;
 		END;
 		RETURN NIL
 	END FindIssuer;
+
+	PROCEDURE IssuerOf* (leaf, chain, roots : Certificate): Certificate;
+	(** Издатель leaf: сначала в присланной цепочке chain, затем среди доверенных roots; NIL, если нигде нет. *)
+		VAR c : Certificate;
+	BEGIN
+		c := FindIssuer(leaf, chain);
+		IF c = NIL THEN c := FindIssuer(leaf, roots) END;
+		RETURN c
+	END IssuerOf;
 
 	PROCEDURE MatchDNS (IN pattern, host : ARRAY OF SHORTCHAR;
 			pOfs, plen, hOfs, hlen : AO.SIZE): BOOLEAN;

@@ -1,0 +1,100 @@
+#!/bin/sh
+# OCSP-степлинг (status_request) нашего CryptoTLS против OpenSSL 3.5 (ADR 0131).
+#
+#   BB_KERNEL=active tools/iso.sh tools/test-tls-ocsp.sh
+#
+# Ответы делает настоящий ответчик `openssl ocsp` (HTTP, -index, -port) и `-respout`.
+# Наш сервер (Crypto_devTLSWeb.Serve, CRYPTO_TLS_OCSP=файл DER) — клиент `openssl s_client -status`: ответ вложен в запись листа,
+# good/revoked видны как есть; без файла «no response sent».
+# Наш клиент (Crypto_devTLSWeb.Client, CRYPTO_TLS_OCSP=0|1|2) — `openssl s_server -status_file`: режим 2 с good — рукопожатие;
+# с revoked, чужим ответом, без ответа — отказ; режим 1 без ответа — рукопожатие; режим 0 — не просит.
+# Нужен openssl 3.5 (OPENSSL35, по умолчанию ~/.local/bin/openssl35); без него — SKIP.
+set -u
+. "$(dirname "$0")/env.sh"
+OPENSSL="${OPENSSL35:-$HOME/.local/bin/openssl35}"
+[ -x "$OPENSSL" ] || { echo "SKIP test-tls-ocsp: нет $OPENSSL"; exit 0; }
+[ -x "$INTERP" ] || { echo "test-tls-ocsp: нет $INTERP" >&2; exit 2; }
+"$BB/tools/go64.sh" CryptoAosCommStreams CryptoAosTCP CryptoX509 CryptoTLS Crypto_devTLSWeb >/tmp/tls-ocsp-build.log 2>&1 || { tail -20 /tmp/tls-ocsp-build.log >&2; exit 2; }
+TMP=$(mktemp -d); PIDS=""
+trap 'for p in $PIDS; do kill $p 2>/dev/null; done; [ -n "${KEEP:-}" ] || rm -rf "$TMP"' EXIT
+FAILS=0
+check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
+port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
+cd "$TMP"
+O="$OPENSSL"; export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
+$O ecparam -name prime256v1 -genkey -noout -out ca.key
+$O req -x509 -new -key ca.key -subj "/CN=Ocsp Interop CA" -days 30 -out ca.pem -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign
+$O ecparam -name prime256v1 -genkey -noout -out k.key
+$O pkcs8 -topk8 -nocrypt -in k.key -out k.pem
+$O req -new -key k.key -subj "/CN=localhost" -out k.csr
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > e.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4097 -days 30 -extfile e.cnf -out c.pem 2>/dev/null
+$O ecparam -name prime256v1 -genkey -noout -out k2.key
+$O req -new -key k2.key -subj "/CN=other" -out k2.csr
+$O x509 -req -in k2.csr -CA ca.pem -CAkey ca.key -set_serial 4098 -days 30 -extfile e.cnf -out c2.pem 2>/dev/null
+printf 'V\t99991231235959Z\t\t1001\tunknown\t/CN=localhost\nV\t99991231235959Z\t\t1002\tunknown\t/CN=other\n' > idx_good
+printf 'R\t99991231235959Z\t260101000000Z\t1001\tunknown\t/CN=localhost\nV\t99991231235959Z\t\t1002\tunknown\t/CN=other\n' > idx_rev
+
+# настоящий ответчик по HTTP: good, revoked, ответ о другом сертификате
+RP=$(port)
+$O ocsp -index idx_good -port $RP -rsigner ca.pem -rkey ca.key -CA ca.pem -ndays 1 >"$TMP/resp.log" 2>&1 &
+PIDS="$PIDS $!"; sleep 1
+$O ocsp -issuer ca.pem -cert c.pem -url http://127.0.0.1:$RP -respout good.der -noverify >/dev/null 2>&1
+$O ocsp -issuer ca.pem -cert c2.pem -url http://127.0.0.1:$RP -respout other.der -noverify >/dev/null 2>&1
+$O ocsp -issuer ca.pem -cert c.pem -reqout rq.der >/dev/null 2>&1
+$O ocsp -index idx_rev -CA ca.pem -rsigner ca.pem -rkey ca.key -reqin rq.der -respout revoked.der -ndays 1 -resp_no_certs >/dev/null 2>&1
+[ -s good.der ] && [ -s revoked.der ] && [ -s other.der ] && check "ответчик openssl ocsp выдал ответы" ok || check "ответчик" bad "$(cat resp.log)"
+
+serve() { # $1 — лог; OCSPF — файл ответа или пусто; N — число соединений
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Serve\n' | LD_LIBRARY_PATH="$INSTALL" timeout 60 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CERT="$TMP/c.pem" --CRYPTO_TLS_KEY="$TMP/k.pem" \
+		--CRYPTO_TLS_ALPN="http/1.1" --CRYPTO_TLS_N="$N" --CRYPTO_TLS_SECS=40 \
+		${OCSPF:+--CRYPTO_TLS_OCSP="$TMP/$OCSPF"} ) >"$1" 2>&1 &
+	PIDS="$PIDS $!"; SPID=$!
+	i=0; while ! grep -q ready "$1" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+}
+sc() { printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | timeout 10 $O s_client -connect 127.0.0.1:$P -servername localhost -CAfile ca.pem -tls1_3 -status -ign_eof "$@" 2>&1; }
+
+# 1. наш сервер, клиент s_client -status
+P=$(port); OCSPF=good.der; N=1; serve "$TMP/s1.log"
+out=$(sc)
+echo "$out" | grep -q "OCSP Response Status: successful" && echo "$out" | grep -q "Cert Status: good" && check "сервер: s_client получил good в записи сертификата" ok || check "сервер good" bad "$out"
+echo "$out" | grep -q "Verify return code: 0 (ok)" && check "сервер: рукопожатие s_client с проверкой цепочки" ok || check "цепочка" bad "$out"
+wait $SPID 2>/dev/null
+grep -q "ocsp loaded" "$TMP/s1.log" && check "сервер принял файл ответа" ok || check "сервер принял файл" bad "$(cat $TMP/s1.log)"
+P=$(port); OCSPF=revoked.der; N=1; serve "$TMP/s2.log"
+out=$(sc)
+echo "$out" | grep -q "Cert Status: revoked" && check "сервер: ответ revoked доставлен как есть (решает клиент)" ok || check "сервер revoked" bad "$out"
+wait $SPID 2>/dev/null
+P=$(port); OCSPF=; N=1; serve "$TMP/s3.log"
+out=$(sc)
+echo "$out" | grep -q "no response sent" && check "сервер без файла: «no response sent»" ok || check "сервер без файла" bad "$out"
+wait $SPID 2>/dev/null
+P=$(port); OCSPF=good.der; N=1; serve "$TMP/s4.log"
+out=$(printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | timeout 10 $O s_client -connect 127.0.0.1:$P -servername localhost -CAfile ca.pem -tls1_3 -ign_eof 2>&1)
+echo "$out" | grep -q "OCSP response" && check "сервер: клиент не просил — ответа в рукопожатии нет" bad "$out" || check "сервер: без status_request ответ не шлётся" ok
+wait $SPID 2>/dev/null
+printf 'garbage' > junk.der
+P=$(port); OCSPF=junk.der; N=0; serve "$TMP/s5.log"
+wait $SPID 2>/dev/null
+grep -q "ocsp REJECTED" "$TMP/s5.log" && check "сервер не принимает негодный файл ответа" ok || check "негодный файл" bad "$(cat $TMP/s5.log)"
+
+# 2. наш клиент против openssl s_server -status_file
+cli() { # $1 — режим; $2 — файл ответа или пусто; печатает вывод клиента
+	P=$(port)
+	if [ -n "$2" ]; then SF="-status_file $2"; else SF=""; fi
+	$O s_server -accept 127.0.0.1:$P -tls1_3 -cert c.pem -key k.pem -www $SF >"$TMP/ss.log" 2>&1 &
+	SSPID=$!; PIDS="$PIDS $SSPID"; sleep 1
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Client\n' | LD_LIBRARY_PATH="$INSTALL" timeout 30 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CA="$TMP/ca.pem" --CRYPTO_TLS_NAME=localhost --CRYPTO_TLS_OCSP="$1" 2>&1 )
+	kill $SSPID 2>/dev/null; wait $SSPID 2>/dev/null
+}
+out=$(cli 2 good.der);    echo "$out" | grep -q "client alpn=" && check "клиент: режим 2, good от ответчика — рукопожатие" ok || check "клиент режим 2 good" bad "$out"
+out=$(cli 1 good.der);    echo "$out" | grep -q "client alpn=" && check "клиент: режим 1, good — рукопожатие" ok || check "клиент режим 1 good" bad "$out"
+out=$(cli 2 revoked.der); echo "$out" | grep -q "client FAILED" && check "клиент: revoked — отказ" ok || check "клиент revoked" bad "$out"
+out=$(cli 2 other.der);   echo "$out" | grep -q "client FAILED" && check "клиент: ответ о другом сертификате — отказ" ok || check "клиент чужой ответ" bad "$out"
+out=$(cli 2 "");          echo "$out" | grep -q "client FAILED" && check "клиент: режим 2, ответа нет — отказ" ok || check "клиент режим 2 без ответа" bad "$out"
+out=$(cli 1 "");          echo "$out" | grep -q "client alpn=" && check "клиент: режим 1, ответа нет — рукопожатие" ok || check "клиент режим 1 без ответа" bad "$out"
+out=$(cli 0 revoked.der); echo "$out" | grep -q "client alpn=" && check "клиент: режим 0 не просит — рукопожатие даже при revoked у сервера" ok || check "клиент режим 0" bad "$out"
+
+[ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

@@ -3,8 +3,8 @@ MODULE Web_devH2Tail;
 	расширенный CONNECT), промежуточные ответы 1xx, заключительные поля ответа и запроса, приоритеты (RFC 9218), динамическая
 	таблица HPACK в кодировщике, обратное давление туннеля, двухфазный GOAWAY при Stop. Клиент кадров — Web_devH2Client. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebH2, WebWs, WebWsServer,
-		H := Web_devH2Client, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebH2, WebWs, WebWsDeflate, WebWsServer,
+		WebDeflate, H := Web_devH2Client, UnitAssert;
 
 	CONST
 		bigLen = 1000000;
@@ -418,6 +418,44 @@ MODULE Web_devH2Tail;
 		UnitAssert.EqualInt(1000, lastCode, "код закрытия");
 		UnitAssert.EqualInt(1, srv.conns, "виртуальное соединение закрыто")
 	END TestWsOverH2;
+
+	PROCEDURE TestWsDeflateOverH2*;
+		(* permessage-deflate по расширенному CONNECT (RFC 8441, RFC 7692): согласование идёт заголовками потока, сжатое
+		   сообщение с RSV1 в DATA, сжатое эхо, сжатая нагрузка вдвое короче и распаковывается *)
+		VAR c: WebWsDeflate.Codec; o, p: WebWsDeflate.Params; m: ARRAY 700 OF BYTE; f: POINTER TO ARRAY OF BYTE;
+			k, i, hl, op, ma: INTEGER; fin, comp: BOOLEAN; pl: LONGINT; t0: LONGINT; r: INTEGER;
+	BEGIN
+		ep.SetDeflate(6, 64, TRUE);
+		UnitAssert.True(Start(), "старт");
+		H.Custom(1, connectWs + "|sec-websocket-version=13|sec-websocket-extensions=permessage-deflate; client_max_window_bits", FALSE);
+		UnitAssert.True(UntilStatus(0, 3000), "ответ на CONNECT");
+		UnitAssert.EqualInt(200, H.status[0], "200");
+		UnitAssert.True(Hdr(1, "sec-websocket-extensions: permessage-deflate"), "расширение принято в ответе потока");
+		o.on := TRUE; o.sNoCtx := FALSE; o.cNoCtx := FALSE; o.sBits := 0; o.cBits := 0;
+		p := o; p.sBits := 15; p.cBits := 15;
+		c := WebWsDeflate.NewCodec(p, FALSE, 6, NIL);
+		FOR i := 0 TO 699 DO m[i] := S.VAL(BYTE, 97 + (i * i DIV 5) MOD 11) END;
+		c.Pack(m, 0, 700);
+		NEW(f, c.outLen + 16);
+		k := Masked(f^, TRUE, WebWs.opText + WebWs.rsv1, c.enc.out^, c.outLen);
+		H.Frame(0, 0, 1, f^, k);
+		t0 := Kernel.Time(); r := WebWs.need;
+		LOOP
+			H.Wait(2);
+			r := WebWs.ParseHeaderX(H.bodies^, 0, H.bodyLen[0], 100000, FALSE, TRUE, fin, op, hl, pl, ma, comp);
+			IF (r # WebWs.need) & ((r # WebWs.ok) OR (H.bodyLen[0] >= hl + SHORT(pl))) THEN EXIT END;
+			IF Kernel.Time() - t0 > 3000 THEN EXIT END
+		END;
+		UnitAssert.EqualInt(WebWs.ok, r, "кадр ответа");
+		UnitAssert.True(comp & (op = WebWs.opText) & fin, "сжатое эхо с RSV1");
+		UnitAssert.True(pl < 200, "нагрузка сжата");
+		UnitAssert.EqualInt(WebDeflate.ok, c.Unpack(H.bodies^, hl, SHORT(pl), 100000), "распаковка");
+		UnitAssert.EqualInt(700, c.dec.outEnd - c.dec.outBeg, "длина");
+		k := 0;
+		FOR i := 0 TO 699 DO IF c.dec.out[c.dec.outBeg + i] # m[i] THEN INC(k) END END;
+		UnitAssert.EqualInt(0, k, "данные совпали");
+		SendWsClose
+	END TestWsDeflateOverH2;
 
 	PROCEDURE TestWsSplitFrame*;
 		(* кадр WebSocket приходит двумя DATA: заголовок и нагрузка отдельно *)

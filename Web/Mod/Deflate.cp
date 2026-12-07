@@ -61,13 +61,15 @@ MODULE WebDeflate;
 			bb, nb, pad, pos, end: INTEGER;
 			lo: INTEGER;						(* ниже этого индекса вывода ссылки запрещены (начало потока) *)
 			maxOut: INTEGER;
-			final: BOOLEAN
+			final: BOOLEAN;
+			msg: BOOLEAN						(* единица — сообщение WebSocket: хвост sync flush 00 00 FF FF снят отправителем *)
 		END;
 
 		Deflater* = POINTER TO RECORD
 			out-: Bytes;							(** сжатые байты: out[0, outLen) *)
 			outLen-: INTEGER;
 			level, fmt: INTEGER;
+			maxD: INTEGER;						(* наибольшее расстояние ссылки (по окну, согласованному для потока) *)
 			maxLazy, nice, chain: INTEGER;
 			win: ARRAY winSize + 320 OF BYTE;
 			head, prev: ARRAY hashSize OF INTEGER;
@@ -336,6 +338,7 @@ MODULE WebDeflate;
 		IF back < i.pad THEN RETURN errTruncated END;
 		DEC(i.pos, back - i.pad);
 		i.bb := 0; i.nb := 0; i.pad := 0;
+		IF i.msg & (i.end = i.pos) THEN RETURN ok END;		(* пустой блок: его LEN и NLEN (хвост sync flush) отправитель снял *)
 		IF i.end - i.pos < 4 THEN RETURN errTruncated END;
 		n := src[i.pos] MOD 256 + 256 * (src[i.pos + 1] MOD 256);
 		nn := src[i.pos + 2] MOD 256 + 256 * (src[i.pos + 3] MOD 256);
@@ -494,6 +497,18 @@ MODULE WebDeflate;
 		END
 	END Inflate;
 
+	PROCEDURE (i: Inflater) InflateMsg* (IN src: ARRAY OF BYTE; beg, len, maxOut: INTEGER): INTEGER, NEW;
+		(** Сообщение permessage-deflate (RFC 7692, 7.2.2): raw-поток без хвоста 00 00 FF FF, последнего блока может
+			не быть; история предыдущих сообщений (context takeover) остаётся, Reset её забывает. Хвост не копируется
+			и массив не меняется: пустой stored-блок, чьи LEN и NLEN сняты, достраивается. *)
+		VAR res: INTEGER;
+	BEGIN
+		i.msg := TRUE;
+		res := i.Inflate(src, beg, len, fRaw, maxOut);
+		i.msg := FALSE;
+		RETURN res
+	END InflateMsg;
+
 	(* --- упаковщик ----------------------------------------------------------------------------------- *)
 
 	PROCEDURE (d: Deflater) SetLevel* (level: INTEGER), NEW;
@@ -514,12 +529,22 @@ MODULE WebDeflate;
 		END
 	END SetLevel;
 
+	PROCEDURE (d: Deflater) SetWindowBits* (bits: INTEGER), NEW;
+		(** Окно потока 2^bits байт (8..15): ссылки не дальше. Для permessage-deflate (max_window_bits) до Begin. *)
+	BEGIN
+		IF bits >= 15 THEN d.maxD := maxDist
+		ELSE
+			IF bits < 8 THEN bits := 8 END;
+			d.maxD := ASH(1, bits)
+		END
+	END SetWindowBits;
+
 	PROCEDURE NewDeflater* (level: INTEGER): Deflater;
 		(** level 0..9 (0 — без сжатия, 6 — обычный). *)
 		VAR d: Deflater;
 	BEGIN
 		NEW(d); NEW(d.out, 16384);
-		d.base := 1;
+		d.base := 1; d.maxD := maxDist;
 		d.SetLevel(level);
 		RETURN d
 	END NewDeflater;
@@ -784,7 +809,7 @@ MODULE WebDeflate;
 		maxL := look; IF maxL > 258 THEN maxL := 258 END;
 		IF best >= maxL THEN RETURN best END;
 		curAbs := d.base + cur;
-		lim := curAbs - maxDist; IF lim < d.base - 1 THEN lim := d.base - 1 END;
+		lim := curAbs - d.maxD; IF lim < d.base - 1 THEN lim := d.base - 1 END;
 		chain := d.chain;
 		LOOP
 			IF cand <= lim THEN EXIT END;

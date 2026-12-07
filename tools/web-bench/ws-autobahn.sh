@@ -4,7 +4,8 @@
 #   tools/web-bench/ws-autobahn.sh [кейсы, по умолчанию "1.* 2.* 3.* 4.* 5.* 6.* 7.* 9.* 10.*"]
 #
 # Сервер — Web_devWsEcho на порту 19001 (ядро active), отчёт — .work/autobahn/reports/servers/index.json.
-# 12.* и 13.* (permessage-deflate) исключены: расширений у нас нет.
+# 12.* и 13.* (permessage-deflate) исключены: сервер Endpoint по умолчанию без расширения (ADR 0131); включить —
+# WS_DEFLATE у Web_devWsEcho и убрать исключение.
 set -u
 BB=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$BB"

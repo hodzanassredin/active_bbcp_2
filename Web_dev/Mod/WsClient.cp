@@ -5,6 +5,7 @@ MODULE Web_devWsClient;
 
 	CONST
 		opEcho = 1; opBin = 2; opBigMsg = 3; opServerClose = 4; opBadUrl = 5; opMany = 6;
+		opDef = 7; opDefMany = 8; opDefOff = 9; opDefNoCtx = 10; opDefWin = 11;
 
 	TYPE
 		Echo = POINTER TO RECORD (WebWsServer.Listener) END;
@@ -18,6 +19,7 @@ MODULE Web_devWsClient;
 		r1, r2, r3, got: INTEGER;
 		firstByte, lastByte: INTEGER;
 		isBin: BOOLEAN;
+		compOk, dataOk: BOOLEAN;
 		serverClosed: INTEGER;
 		big: ARRAY 70000 OF BYTE;
 
@@ -40,6 +42,32 @@ MODULE Web_devWsClient;
 		t0 := Kernel.Time();
 		REPEAT Services.actionHook.Step; IF Poller.Wait(1) THEN END; srv.Expire UNTIL Kernel.Time() - t0 >= ms
 	END Pump;
+
+	PROCEDURE Deflated (op: INTEGER);
+		(* permessage-deflate: клиент предлагает сжатие, сообщения идут туда и обратно, данные сверяются *)
+		VAR c: WebWsClient.Conn; o: WebWsClient.Options; i, j, n, res, cnt: INTEGER;
+	BEGIN
+		WebWsClient.InitOptions(o);
+		o.deflate := op # opDefOff; o.minLen := 0;
+		IF op = opDefNoCtx THEN o.clientNoCtx := TRUE; o.serverNoCtx := TRUE END;
+		IF op = opDefWin THEN o.clientBits := 9; o.serverBits := 9 END;
+		r1 := WebWsClient.OpenOpt(url, 3000, NIL, o, c);
+		IF r1 # WebWsClient.ok THEN RETURN END;
+		compOk := c.Compressed(); dataOk := TRUE; got := 0;
+		cnt := 40; IF op = opDef THEN cnt := 1 END;
+		FOR i := 1 TO cnt DO
+			n := 300 + i * 150; IF op = opDef THEN n := 70000 END;
+			FOR j := 0 TO n - 1 DO big[j] := S.VAL(BYTE, 97 + (j DIV 3 + i) MOD 17) END;
+			res := c.SendBytes(big, 0, n, i MOD 2 = 0);
+			IF res = WebWsClient.ok THEN res := c.Recv(5000) END;
+			IF (res # WebWsClient.ok) OR (c.msgLen # n) OR (c.binary # (i MOD 2 = 0)) THEN dataOk := FALSE
+			ELSE
+				FOR j := 0 TO n - 1 DO IF c.msg[j] # big[j] THEN dataOk := FALSE END END;
+				INC(got)
+			END
+		END;
+		c.Close(1000)
+	END Deflated;
 
 	PROCEDURE (t: Job) Run;
 		VAR c: WebWsClient.Conn; res, i: INTEGER;
@@ -80,6 +108,8 @@ MODULE Web_devWsClient;
 				r3 := c.Recv(3000);
 				got := c.closeCode
 			END
+		| opDef, opDefMany, opDefOff, opDefNoCtx, opDefWin:
+			Deflated(t.op)
 		| opMany:
 			r1 := WebWsClient.Open(url, 3000, c);
 			IF r1 = WebWsClient.ok THEN
@@ -159,6 +189,58 @@ MODULE Web_devWsClient;
 		UnitAssert.True(RunOp(opBadUrl, 2000), "завершён");
 		UnitAssert.EqualInt(WebWsClient.errUrl, r1, "схема не ws")
 	END TestBadUrl;
+
+	PROCEDURE DefRun (op: INTEGER; srvDeflate, takeover: BOOLEAN; expectComp: BOOLEAN; expectN: INTEGER);
+	BEGIN
+		IF srvDeflate THEN ep.SetDeflate(6, 0, takeover) END;
+		UnitAssert.True(RunOp(op, 20000), "завершён");
+		UnitAssert.EqualInt(0, r1, "рукопожатие");
+		UnitAssert.True(compOk = expectComp, "сжатие согласовано как ожидалось");
+		UnitAssert.EqualInt(expectN, got, "сообщений принято");
+		UnitAssert.True(dataOk, "данные совпали")
+	END DefRun;
+
+	PROCEDURE TestDeflateBig*;
+		(* 70000 байт туда и обратно *)
+	BEGIN
+		DefRun(opDef, TRUE, TRUE, TRUE, 1);
+		UnitAssert.EqualInt(1, ep.compressed, "сервер принял сжатым")
+	END TestDeflateBig;
+
+	PROCEDURE TestDeflateMany*;
+		(* 40 сообщений разной длины с общим окном, текст и двоичные *)
+	BEGIN
+		DefRun(opDefMany, TRUE, TRUE, TRUE, 40);
+		UnitAssert.EqualInt(40, ep.compressed, "сервер принял 40 сжатыми")
+	END TestDeflateMany;
+
+	PROCEDURE TestDeflateServerOff*;
+		(* сервер сжатия не включал: клиент предлагал, ответа нет — обычный обмен *)
+	BEGIN
+		DefRun(opDefMany, FALSE, TRUE, FALSE, 40);
+		UnitAssert.EqualInt(0, ep.compressed, "сжатых нет")
+	END TestDeflateServerOff;
+
+	PROCEDURE TestDeflateClientOff*;
+		(* клиент не предлагал: сжатия нет и у сервера со включённым сжатием *)
+	BEGIN
+		DefRun(opDefOff, TRUE, TRUE, FALSE, 40);
+		UnitAssert.EqualInt(0, ep.compressed, "сжатых нет")
+	END TestDeflateClientOff;
+
+	PROCEDURE TestDeflateNoContext*;
+		(* без переноса окна в обе стороны *)
+	BEGIN
+		DefRun(opDefNoCtx, TRUE, FALSE, TRUE, 40);
+		UnitAssert.EqualInt(40, ep.compressed, "сервер принял 40 сжатыми")
+	END TestDeflateNoContext;
+
+	PROCEDURE TestDeflateWindow*;
+		(* окно 2^9 в обе стороны *)
+	BEGIN
+		ep.SetDeflateWindow(9);
+		DefRun(opDefWin, TRUE, TRUE, TRUE, 40)
+	END TestDeflateWindow;
 
 	PROCEDURE TestManyEchoes*;
 	BEGIN

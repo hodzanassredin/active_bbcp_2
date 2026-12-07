@@ -4,6 +4,9 @@
 и могут измениться (ADR 0092). `WebServer` (соединение — запись-автомат, ADR 0076), `WebSse`, `WebWsServer`, `WebStatic`, `WebTls` описаны в ADR и в
 заголовках модулей.
 
+Сжатие сообщений WebSocket (permessage-deflate, RFC 7692, ADR 0131): сервер — `Endpoint.SetDeflate(level, minLen, takeover)`, клиент —
+`WebWsClient.OpenOpt` с `Options.deflate`; по умолчанию выключено; через h2 работает без настройки (заголовки CONNECT проходят как есть).
+
 ## 1. Что где
 
 | Модуль | Назначение |
