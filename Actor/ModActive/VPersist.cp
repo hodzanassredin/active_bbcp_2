@@ -13,7 +13,10 @@ MODULE ActorVPersist;
 	и байты записи (ActorV.Pack). Восстановление по имени находит тип
 	(Kernel.ThisType) и разбирает кадр в Apply. Тип события, которого нет в
 	образе или который не расширяет Event, кадр не читается — decodeTrap.
-	Версий и перевода кадров нет: новое поле — новый тип события.
+	Версии кадра (ADR 0125): кадр начинается с целого -v, v — версия раскладки кадра (сейчас frameVersion = 1), за ним
+	длина имени, имя и запись. Кадр прежней раскладки (версия 0) начинается сразу с длины имени (положительной) и
+	читается как раньше; кадр версии, которой этот модуль не знает (v > frameVersion), не читается, и причина —
+	whyVersion (lastWhy, Why) — называет версию. Новое поле события — по-прежнему новый тип события.
 
 	Состояние — расширение State (запись с указателями допустима: вид актора
 	«в куче»). Актор создаётся процедурой Spawn с Config: журнал (NIL —
@@ -74,10 +77,14 @@ MODULE ActorVPersist;
 		mutNoFresh* = 1;	(** fresh: письмо обрабатывается без проверки свежести состояния *)
 		mutKeepOnConflict* = 2;	(** конфликт журнала не останавливает актора: событие применяется и подтверждается *)
 		mutNoCatchUp* = 3;	(** Last видит отставший поток, но догона нет: ответ по старому состоянию *)
+		mutAnyVersion* = 4;	(** версия кадра не проверяется: кадр новее известной читается как текущая раскладка *)
 
 		kEvent = 0; kSnap = 1; kReplay = 2; kLast = 3; kRefresh = 4;	(* вид запроса *)
 		nameMax = 2 * Kernel.nameLen;
-		frameMax* = 4 + 2 * nameMax + ActorV.maxMsg;	(** наибольший кадр события или снимка, байт *)
+		frameVersion* = 1;	(** версия раскладки кадра, которую пишет Put; читаются 0 (прежняя, без номера) и она сама *)
+		(** причины отказа читать кадр (lastWhy, Why) *)
+		whyNone* = 0; whyShort* = 1; whyName* = 2; whyType* = 3; whySize* = 4; whyVersion* = 5;
+		frameMax* = 8 + 2 * nameMax + ActorV.maxMsg;	(** наибольший кадр события или снимка, байт *)
 
 	TYPE
 		(** Событие и снимок: запись без указателей, расширение этого типа. *)
@@ -156,6 +163,8 @@ MODULE ActorVPersist;
 		mutations*: SET;	(** включённые мутации; пусто в рабочем пути *)
 		replayComplete: ReplayComplete; probe: Probe;
 		eventBase: Kernel.Type;
+		lastWhy-: INTEGER;	(** причина последнего отказа читать кадр (whyNone — отказов не было); для диагностики, не для выбора пути *)
+		lastBadVersion-: INTEGER;	(** версия кадра, отвергнутого последним с whyVersion *)
 		idLock, nextId: INTEGER;
 
 	PROCEDURE (VAR s: State) Apply* (IN e: Event; IN m: ActorJournal.Meta), NEW, ABSTRACT;
@@ -201,9 +210,9 @@ MODULE ActorVPersist;
 	BEGIN
 		f.len := 0;
 		t := Kernel.TypeOf(e); TypeName(t, full); n := LEN(full$);
-		S.PUT(S.ADR(f.b[0]), n);
-		FOR i := 0 TO n - 1 DO c := full[i]; S.PUT(S.ADR(f.b[0]) + 4 + 2 * i, c) END;
-		at := 4 + 2 * n;
+		S.PUT(S.ADR(f.b[0]), -frameVersion); S.PUT(S.ADR(f.b[0]) + 4, n);
+		FOR i := 0 TO n - 1 DO c := full[i]; S.PUT(S.ADR(f.b[0]) + 8 + 2 * i, c) END;
+		at := 8 + 2 * n;
 		IF ~ActorV.Pack(e, f.b, at, len) THEN RETURN FALSE END;
 		f.len := at + len;
 		RETURN TRUE
@@ -223,20 +232,55 @@ MODULE ActorVPersist;
 		RETURN t
 	END FindType;
 
+	PROCEDURE Why* (code: INTEGER; OUT text: ARRAY OF CHAR);
+	(** Пост: text — причина отказа читать кадр словами (по-русски; для журнала и трапа). *)
+	BEGIN
+		CASE code OF
+		| whyNone: text := "отказа не было"
+		| whyShort: text := "кадр короче заголовка"
+		| whyName: text := "длина имени типа в кадре неверна"
+		| whyType: text := "тип события не найден в образе или не расширяет Event"
+		| whySize: text := "запись длиннее типа события"
+		| whyVersion: text := "версия кадра новее, чем знает этот модуль"
+		ELSE text := "неизвестная причина"
+		END
+	END Why;
+
+	PROCEDURE FrameVersion* (IN b: ARRAY OF BYTE; len: INTEGER): INTEGER;
+	(** Пост: версия раскладки кадра b[0..len-1]: 0 — прежняя, без номера; v >= 1 — с номером; -1 — кадр короче заголовка. *)
+		VAR n: INTEGER;
+	BEGIN
+		IF len < 4 THEN RETURN -1 END;
+		S.GET(S.ADR(b[0]), n);
+		IF n < 0 THEN RETURN -n ELSE RETURN 0 END
+	END FrameVersion;
+
+	PROCEDURE Refuse (why: INTEGER): BOOLEAN;
+	BEGIN
+		lastWhy := why; RETURN FALSE
+	END Refuse;
+
 	PROCEDURE Decode (VAR dec: Buf; IN b: ARRAY OF BYTE; len: INTEGER; OUT t: Kernel.Type): BOOLEAN;
-	(* Пост: TRUE — запись события лежит в dec (выровнена, хвост — нули), t — её тип. *)
-		VAR n, i, at, body: INTEGER; c: CHAR; full: ARRAY nameMax OF CHAR; a: S.ADDRESS;
+	(* Пост: TRUE — запись события лежит в dec (выровнена, хвост — нули), t — её тип; иначе lastWhy — причина. *)
+		VAR n, i, at, body, ver, hdr: INTEGER; c: CHAR; full: ARRAY nameMax OF CHAR; a: S.ADDRESS;
 	BEGIN
 		t := NIL;
-		IF len < 4 THEN RETURN FALSE END;
+		IF len < 4 THEN RETURN Refuse(whyShort) END;
 		a := S.ADR(b[0]); S.GET(a, n);
-		IF (n <= 0) OR (n >= nameMax) OR (4 + 2 * n > len) THEN RETURN FALSE END;
-		FOR i := 0 TO n - 1 DO S.GET(a + 4 + 2 * i, c); full[i] := c END;
+		IF n < 0 THEN
+			ver := -n;
+			IF (ver > frameVersion) & ~(mutAnyVersion IN mutations) THEN lastBadVersion := ver; RETURN Refuse(whyVersion) END;
+			IF len < 8 THEN RETURN Refuse(whyShort) END;
+			S.GET(a + 4, n); hdr := 8
+		ELSE ver := 0; hdr := 4
+		END;
+		IF (n <= 0) OR (n >= nameMax) OR (hdr + 2 * n > len) THEN RETURN Refuse(whyName) END;
+		FOR i := 0 TO n - 1 DO S.GET(a + hdr + 2 * i, c); full[i] := c END;
 		full[n] := 0X;
 		t := FindType(full);
-		IF t = NIL THEN RETURN FALSE END;
-		at := 4 + 2 * n; body := len - at;
-		IF body > t.size THEN t := NIL; RETURN FALSE END;
+		IF t = NIL THEN RETURN Refuse(whyType) END;
+		at := hdr + 2 * n; body := len - at;
+		IF body > t.size THEN t := NIL; RETURN Refuse(whySize) END;
 		IF (dec = NIL) OR (LEN(dec^) * 8 < t.size) THEN NEW(dec, t.size DIV 8 + 2) END;
 		FOR i := 0 TO LEN(dec^) - 1 DO dec[i] := 0 END;
 		IF body > 0 THEN S.MOVE(a + at, S.ADR(dec[0]), body) END;

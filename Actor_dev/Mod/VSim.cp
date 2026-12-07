@@ -1,34 +1,54 @@
 MODULE Actor_devVSim;
 (** Тесты шагового исполнителя ActorVSim (ADR 0105): шаг — одно письмо, пустая очередь, след прогона и зерно:
-	один путь — один след, другое зерно или другой порядок — другой след; генератор одинаков на i386 и amd64. *)
+	один путь — один след, другое зерно или другой порядок — другой след; генератор одинаков на i386 и amd64.
+	Модельное время и сеть (ADR 0125): задержка, потеря, дубль, перестановка, разрыв и разделение; воспроизведение
+	прогона и провала по зерну. Порча ActorVSim.mutations — из среды SIM_MUT (0 — нет разрыва, 1 — доставка по
+	постановке, 2 — потери нет). *)
 
-	IMPORT ActorV, Sim := ActorVSim, UnitAssert;
+	IMPORT Os, ActorV, Sim := ActorVSim, UnitAssert;
 
 	CONST ring = 4;
 
 	TYPE
 		Tok = RECORD (ActorV.Msg) hops: INTEGER END;
-		Node = RECORD (ActorV.State) n: INTEGER END;
-		Get = RECORD (ActorV.Visitor) n: INTEGER END;
+		(* письмо по модельной сети: номер, остаток прыжков, откуда пришло *)
+		Pkt = RECORD (ActorV.Msg) seq, hops, at: INTEGER END;
+		Node = RECORD (ActorV.State) n, last, inv: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
+		Get = RECORD (ActorV.Visitor) n, inv: INTEGER END;
 
 	VAR
 		node: ActorV.Kind; sample: Node;
 		refs: ARRAY ring OF ActorV.Ref;
 
 	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
-		VAR t: Tok; ok: BOOLEAN;
+		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt: INTEGER;
 	BEGIN
 		WITH m: Tok DO
 			INC(s.n);
 			IF m.hops > 0 THEN t.hops := m.hops - 1; ok := ActorV.Tell(refs[Sim.Rand(ring)], t) END
+		| m: Pkt DO
+			INC(s.n);
+			IF m.seq < s.last THEN INC(s.inv) END;
+			s.last := m.seq;
+			IF m.hops > 0 THEN
+				ActorV.Clear(none); nxt := Sim.Rand(ring);
+				p.seq := m.seq; p.hops := m.hops - 1; p.at := nxt;
+				ok := Sim.Send(m.at, nxt, refs[nxt], p, none)
+			END
 		ELSE
 		END
 	END Receive;
 
 	PROCEDURE (VAR v: Get) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
 	BEGIN
-		v.n := s(Node).n
+		v.n := s(Node).n; v.inv := s(Node).inv
 	END Do;
+
+	PROCEDURE Inv (IN r: ActorV.Ref): INTEGER;
+		VAR g: Get; ok: BOOLEAN;
+	BEGIN
+		ok := ActorV.With(r, g); RETURN g.inv
+	END Inv;
 
 	PROCEDURE N (IN r: ActorV.Ref): INTEGER;
 		VAR g: Get; ok: BOOLEAN;
@@ -43,8 +63,10 @@ MODULE Actor_devVSim;
 	END Total;
 
 	PROCEDURE Setup*;
-		VAR res, i: INTEGER; none: ActorV.Ref; ok: BOOLEAN; n: INTEGER;
+		VAR res, i: INTEGER; none: ActorV.Ref; ok: BOOLEAN; n: INTEGER; mut: LONGINT;
 	BEGIN
+		mut := Os.hook.EnvInt("SIM_MUT");
+		IF mut >= 0 THEN Sim.mutations := {SHORT(mut)} ELSE Sim.mutations := {} END;
 		n := ActorV.Run(-1);
 		IF node = NIL THEN ActorV.RegisterKind(sample, node, res); ASSERT(res = ActorV.ok, 100) END;
 		ActorV.Clear(none);
@@ -55,7 +77,7 @@ MODULE Actor_devVSim;
 	PROCEDURE Teardown*;
 		VAR i, n: INTEGER; ok: BOOLEAN;
 	BEGIN
-		Sim.Uninstall;
+		Sim.Uninstall; Sim.mutations := {};
 		FOR i := 0 TO ring - 1 DO ok := ActorV.Stop(refs[i]) END;
 		n := ActorV.Run(-1)
 	END Teardown;
@@ -147,5 +169,216 @@ MODULE Actor_devVSim;
 		UnitAssert.True(s0 = Sim.steps, "после Uninstall письма не считаются");
 		UnitAssert.True(~Sim.Installed(), "снят")
 	END TestUninstallStopsCounting;
+
+	(* --- модельное время и сеть (ADR 0125) ------------------------------------------------------- *)
+
+	PROCEDURE Send (src, dst, seq, hops: INTEGER): BOOLEAN;
+		VAR p: Pkt; none: ActorV.Ref;
+	BEGIN
+		ActorV.Clear(none); p.seq := seq; p.hops := hops; p.at := dst;
+		RETURN Sim.Send(src, dst, refs[dst], p, none)
+	END Send;
+
+	PROCEDURE TestNetDelayIsModelTime*;
+		VAR n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(5, 5, 0, 0); n0 := N(refs[1]);
+		UnitAssert.True(Send(0, 1, 0, 0), "письмо принято");
+		UnitAssert.True(Sim.Drain(10), "акторам разбирать нечего");
+		UnitAssert.EqualInt(n0, N(refs[1]), "письмо в пути: модельное время не ушло");
+		UnitAssert.EqualInt(1, Sim.Pending(), "в пуле одно письмо");
+		Sim.Advance(4);
+		UnitAssert.True(Sim.Drain(10), "ещё рано");
+		UnitAssert.EqualInt(n0, N(refs[1]), "за 4 условных мс письмо не дошло");
+		Sim.Advance(1);
+		UnitAssert.True(Sim.Drain(10), "после срока");
+		UnitAssert.EqualInt(n0 + 1, N(refs[1]), "на 5-й мс письмо дошло");
+		UnitAssert.True(Sim.Now() = 5, "модельное время 5");
+		UnitAssert.EqualInt(0, Sim.Pending(), "пул пуст")
+	END TestNetDelayIsModelTime;
+
+	PROCEDURE TestSettleJumpsTime*;
+		VAR n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(10, 10, 0, 0); n0 := N(refs[2]);
+		UnitAssert.True(Send(0, 2, 0, 0), "письмо");
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n0 + 1, N(refs[2]), "письмо дошло без Advance");
+		UnitAssert.True(Sim.Now() = 10, "время скакнуло к сроку письма")
+	END TestSettleJumpsTime;
+
+	PROCEDURE TestRunToStopsAtTime*;
+		VAR n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(10, 10, 0, 0); n0 := N(refs[1]);
+		UnitAssert.True(Send(0, 1, 0, 0), "письмо");
+		UnitAssert.True(Sim.RunTo(5, 10), "до 5");
+		UnitAssert.True(Sim.Now() = 5, "время 5");
+		UnitAssert.EqualInt(n0, N(refs[1]), "письмо ещё в пути");
+		UnitAssert.EqualInt(1, Sim.Pending(), "в пуле");
+		UnitAssert.True(Sim.RunTo(10, 10), "до 10");
+		UnitAssert.EqualInt(n0 + 1, N(refs[1]), "дошло к сроку")
+	END TestRunToStopsAtTime;
+
+	PROCEDURE TestTimerSurvivesLossyNet*;
+		VAR n0: INTEGER; p: Pkt; none: ActorV.Ref;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(0, 0, 100, 0); n0 := N(refs[3]);
+		ActorV.Clear(none); p.seq := 0; p.hops := 0; p.at := 3;
+		UnitAssert.True(Sim.After(30, refs[3], p, none), "таймер");
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n0 + 1, N(refs[3]), "таймер сеть не теряет");
+		UnitAssert.True(Sim.Now() = 30, "в срок: 30 условных мс")
+	END TestTimerSurvivesLossyNet;
+
+	PROCEDURE TestLossAll*;
+		VAR i, n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(0, 0, 100, 0); n0 := N(refs[1]);
+		FOR i := 1 TO 20 DO UnitAssert.True(Send(0, 1, i, 0), "принято") END;
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n0, N(refs[1]), "ничего не дошло");
+		UnitAssert.True((Sim.sent = 20) & (Sim.dropped = 20) & (Sim.delivered = 0), "счётчики: отправлено 20, потеряно 20")
+	END TestLossAll;
+
+	PROCEDURE LossRun (seed: LONGINT): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		Sim.Begin(seed); Sim.SetNet(0, 0, 50, 0);
+		FOR i := 1 TO 40 DO IF Send(0, 1, i, 0) THEN END END;
+		IF Sim.Settle(1000) THEN END;
+		RETURN SHORT(Sim.dropped)
+	END LossRun;
+
+	PROCEDURE TestLossFollowsSeed*;
+		VAR a, b, c: INTEGER;
+	BEGIN
+		a := LossRun(3); b := LossRun(3); c := LossRun(4);
+		UnitAssert.EqualInt(a, b, "то же зерно — те же потери");
+		UnitAssert.True((a > 8) & (a < 32), "около половины из 40");
+		UnitAssert.True(Sim.delivered + Sim.dropped = 40, "каждое письмо доставлено или потеряно");
+		UnitAssert.True(a # c, "другое зерно — другие потери")
+	END TestLossFollowsSeed;
+
+	PROCEDURE TestDuplicates*;
+		VAR i, n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(1, 1, 0, 100); n0 := N(refs[1]);
+		FOR i := 1 TO 5 DO IF Send(0, 1, i, 0) THEN END END;
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n0 + 10, N(refs[1]), "каждое письмо дважды");
+		UnitAssert.True(Sim.duplicated = 5, "дублей 5")
+	END TestDuplicates;
+
+	PROCEDURE TestJitterReorders*;
+	(* Разброс задержек переставляет письма: номер поздно пришедшего письма меньше уже полученного. *)
+		VAR i0, i1: INTEGER; i: INTEGER;
+	BEGIN
+		i0 := Inv(refs[2]);
+		Sim.Begin(5); Sim.SetNet(1, 30, 0, 0);
+		FOR i := 1 TO 12 DO IF Send(0, 2, i, 0) THEN END END;
+		UnitAssert.True(Sim.Settle(1000), "покой");
+		i1 := Inv(refs[2]);
+		UnitAssert.True(i1 > i0, "порядок прихода отличается от порядка отправки")
+	END TestJitterReorders;
+
+	PROCEDURE TestFixedDelayKeepsOrder*;
+		VAR i0, i: INTEGER;
+	BEGIN
+		i0 := Inv(refs[3]);
+		Sim.Begin(5); Sim.SetNet(7, 7, 0, 0);
+		FOR i := 1 TO 12 DO IF Send(0, 3, i, 0) THEN END END;
+		UnitAssert.True(Sim.Settle(1000), "покой");
+		UnitAssert.EqualInt(i0, Inv(refs[3]), "равные задержки — порядок отправки (по постановке)")
+	END TestFixedDelayKeepsOrder;
+
+	PROCEDURE TestPartitionAndHeal*;
+		VAR n1, n2: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(1, 1, 0, 0); n1 := N(refs[1]); n2 := N(refs[2]);
+		Sim.Split({0, 1});
+		UnitAssert.True(Send(0, 1, 1, 0), "внутри группы");
+		UnitAssert.True(Send(0, 2, 2, 0), "через границу");
+		UnitAssert.True(Send(2, 0, 3, 0), "через границу назад");
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n1 + 1, N(refs[1]), "внутри группы дошло");
+		UnitAssert.EqualInt(n2, N(refs[2]), "через границу — нет");
+		UnitAssert.True(Sim.cutOff = 2, "два письма потеряны разделением");
+		Sim.Heal;
+		UnitAssert.True(Send(0, 2, 4, 0), "после снятия");
+		UnitAssert.True(Sim.Settle(100), "покой 2");
+		UnitAssert.EqualInt(n2 + 1, N(refs[2]), "после Heal дошло")
+	END TestPartitionAndHeal;
+
+	PROCEDURE TestOneWayCut*;
+		VAR n0, n1: INTEGER;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(1, 1, 0, 0); n0 := N(refs[0]); n1 := N(refs[1]);
+		Sim.Cut(0, 1, TRUE);
+		UnitAssert.True(Send(0, 1, 1, 0), "0 -> 1");
+		UnitAssert.True(Send(1, 0, 2, 0), "1 -> 0");
+		UnitAssert.True(Sim.Settle(100), "покой");
+		UnitAssert.EqualInt(n1, N(refs[1]), "0 -> 1 разорвано");
+		UnitAssert.EqualInt(n0 + 1, N(refs[0]), "1 -> 0 идёт")
+	END TestOneWayCut;
+
+	PROCEDURE TestSendRefusals*;
+		VAR i: INTEGER; p: Pkt; none: ActorV.Ref;
+	BEGIN
+		Sim.Begin(1); Sim.SetNet(100, 100, 0, 0);
+		ActorV.Clear(none); p.seq := 0; p.hops := 0; p.at := 1;
+		UnitAssert.True(~Sim.Send(0, Sim.maxNodes, refs[1], p, none), "узел вне сети");
+		UnitAssert.True(~Sim.Send(-1, 1, refs[1], p, none), "узел вне сети (минус)");
+		FOR i := 1 TO Sim.maxPending DO UnitAssert.True(Sim.After(1000, refs[1], p, none), "таймер") END;
+		UnitAssert.True(~Sim.After(1000, refs[1], p, none), "пул полон");
+		UnitAssert.True(~Send(0, 1, 0, 0), "пул полон: письмо не принято");
+		UnitAssert.EqualInt(Sim.maxPending, Sim.Pending(), "в пуле ровно предел");
+		Sim.Begin(1);
+		UnitAssert.EqualInt(0, Sim.Pending(), "Begin очищает пул")
+	END TestSendRefusals;
+
+	PROCEDURE NetRun (seed: LONGINT; OUT fp: LONGINT): BOOLEAN;
+	(* Жетон из 15 прыжков по сети с потерями 5%: выполнено, если дошли все 16 приёмов. *)
+		VAR before: INTEGER;
+	BEGIN
+		Sim.Begin(seed); Sim.SetNet(1, 9, 5, 0); before := Total();
+		IF Send(0, 0, 0, 15) THEN END;
+		IF Sim.Settle(1000) THEN END;
+		fp := Sim.Fingerprint();
+		RETURN Total() - before = 16
+	END NetRun;
+
+	PROCEDURE Scenario (seed: LONGINT): BOOLEAN;
+		VAR fp: LONGINT;
+	BEGIN
+		RETURN NetRun(seed, fp)
+	END Scenario;
+
+	PROCEDURE TestSameSeedSameNetRun*;
+		VAR a, b, c: LONGINT; ra, rb: BOOLEAN; ta, tb: ARRAY 200 OF CHAR; r: BOOLEAN;
+	BEGIN
+		ra := NetRun(11, a); Sim.Report(ta);
+		rb := NetRun(11, b); Sim.Report(tb);
+		UnitAssert.True(a # 0, "отпечаток не пуст");
+		UnitAssert.True(a = b, "то же зерно — тот же отпечаток");
+		UnitAssert.True(ra = rb, "тот же исход");
+		UnitAssert.True(ta = tb, "тот же отчёт");
+		r := NetRun(12, c);
+		UnitAssert.True(a # c, "другое зерно — другой отпечаток")
+	END TestSameSeedSameNetRun;
+
+	PROCEDURE TestFailureReproducesBySeed*;
+	(* Hunt находит зерно, на котором жетон потерян; Begin с тем же зерном повторяет провал шаг в шаг. *)
+		VAR failed, fp1, fp2: LONGINT; t1, t2: ARRAY 200 OF CHAR; found, r: BOOLEAN;
+	BEGIN
+		found := Sim.Hunt(1, 200, Scenario, failed);
+		UnitAssert.True(found, "на 200 зёрнах с потерями 5% жетон где-то потерян");
+		r := NetRun(failed, fp1); Sim.Report(t1);
+		UnitAssert.True(~r, "на найденном зерне провал");
+		r := NetRun(failed, fp2); Sim.Report(t2);
+		UnitAssert.True(~r & (fp1 = fp2) & (t1 = t2), "провал повторён с тем же отпечатком и отчётом");
+		UnitAssert.True(t1[0] = "з", "отчёт начинается с зерна");
+		UnitAssert.True(~Sim.Hunt(failed + 1, 0, Scenario, failed), "пустой диапазон — не найдено")
+	END TestFailureReproducesBySeed;
 
 END Actor_devVSim.
