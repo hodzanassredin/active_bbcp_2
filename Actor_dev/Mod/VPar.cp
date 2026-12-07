@@ -897,6 +897,32 @@ MODULE Actor_devVPar;
 		k := ActorV.Run(-1)
 	END BenchLatency;
 
+	PROCEDURE BenchWake (workers, k, rounds: INTEGER);
+	(* Пробуждение спящих нитей (ADR 0121): перед кругом нити успевают уснуть (пауза не в счёт), затем главная нить шлёт
+	   по письму k разным узлам и ждёт, пока письма разобраны. Считается только время от первого письма до разбора
+	   последнего. *)
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; r, j, n: INTEGER; h: Hop; ok: BOOLEAN; t0, sum: LONGINT;
+	BEGIN
+		NEW(refs, 64); NewNodes(64, refs^);
+		UnitAssert.True(ActorV.StartWorkers(workers), "нити");
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		sum := 0;
+		FOR r := 1 TO rounds DO
+			Os.hook.SleepUs(3000);
+			t0 := Stress.Now();
+			FOR j := 0 TO k - 1 DO
+				h.left := 0; h.token := r; h.from := -1;
+				ok := ActorV.Tell(refs[(r + j * 5) MOD 64], h); UnitAssert.True(ok, "письмо принято")
+			END;
+			n := 0; WHILE (ActorV.InFlight() # 0) & (n < 100000000) DO INC(n) END;
+			sum := sum + (Stress.Now() - t0)
+		END;
+		IF k = 1 THEN Say("пробуждение-1", workers, k * rounds, sum) ELSE Say("пробуждение-8", workers, k * rounds, sum) END;
+		StopAll(refs^, 64);
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина"); ActorV.StopWorkers;
+		n := ActorV.Run(-1)
+	END BenchWake;
+
 	PROCEDURE TestProcBench*;
 		VAR n: INTEGER;
 	BEGIN
@@ -904,7 +930,9 @@ MODULE Actor_devVPar;
 		n := 1; WHILE n <= 8 DO BenchRing(n, 4000, 4000, 500); n := n * 2 END;
 		BenchStar(0, 48, 20000);
 		n := 1; WHILE n <= 8 DO BenchStar(n, 48, 20000); n := n * 2 END;
-		BenchLatency(0); BenchLatency(1); BenchLatency(2)
+		BenchLatency(0); BenchLatency(1); BenchLatency(2);
+		n := 2; WHILE n <= 8 DO BenchWake(n, 1, 400); n := n * 2 END;
+		n := 2; WHILE n <= 8 DO BenchWake(n, 8, 400); n := n * 2 END
 	END TestProcBench;
 
 END Actor_devVPar.
