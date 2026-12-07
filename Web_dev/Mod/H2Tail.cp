@@ -836,6 +836,14 @@ MODULE Web_devH2Tail;
 		RETURN H.nOrder >= n
 	END ReleaseN;
 
+	PROCEDURE UntilOrder (n: INTEGER): BOOLEAN;
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := Kernel.Time();
+		WHILE (H.nOrder < n) & (Kernel.Time() - t0 < 3000) DO H.Wait(5) END;
+		RETURN H.nOrder >= n
+	END UntilOrder;
+
 	PROCEDURE TestIncrementalRoundRobin*;
 		(* два ждущих инкрементальных потока одной срочности делят окно соединения кусками по кругу (RFC 9218, 4.2):
 		   1, 3, 1, 3, а не весь вывод первого, потом второго *)
@@ -890,6 +898,38 @@ MODULE Web_devH2Tail;
 		UnitAssert.True(H.ended[1], "короткий ответ закончен");
 		UnitAssert.True(H.bodyLen[0] > 16384, "длинный продолжает, окно не потеряно")
 	END TestIncrementalDone;
+
+	PROCEDURE TestIncrementalImmediate*;
+		(* ответы, которые пишутся сразу (окна есть, потоки открыты одной пачкой), тоже чередуются кусками: 1, 3, 1, 3, а не
+		   первый забирает окно соединения целиком (ADR 0144) *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.auto := FALSE;
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=3, i", TRUE);
+		IF ~Must(UntilOrder(4), "данные пошли") THEN RETURN END;
+		Order4(1, 3, 1, 3, "кадры чередуются с первого")
+	END TestIncrementalImmediate;
+
+	PROCEDURE TestNonIncrementalImmediate*;
+		(* неинкрементальный ответ, который пишется сразу, по-прежнему берёт окно целиком *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.auto := FALSE;
+		H.Request(1, "GET", "/big", "priority=u=3", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=3", TRUE);
+		IF ~Must(UntilOrder(4), "данные пошли") THEN RETURN END;
+		Order4(1, 1, 1, 1, "окно — первому")
+	END TestNonIncrementalImmediate;
+
+	PROCEDURE TestIncrementalImmediateAlone*;
+		(* один инкрементальный поток, уступив после куска, продолжает в круге: ответ целиком *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		UnitAssert.True(H.Until(1, 8000), "ответ закончен");
+		UnitAssert.EqualInt(bigLen, H.bodyLen[0], "вся длина")
+	END TestIncrementalImmediateAlone;
 
 	(* --- PRIORITY_UPDATE для потока, которого ещё нет (RFC 9218, 7.1) ----------------------------------------------- *)
 

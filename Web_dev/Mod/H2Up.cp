@@ -26,7 +26,9 @@ MODULE Web_devH2Up;
 			chunks, bytes, served: INTEGER;
 			abortAt: INTEGER;
 			streamed: BOOLEAN;
-			sum: LONGINT
+			sum: LONGINT;
+			last: WebServer.Conn;		(* соединение последнего куска *)
+			same: BOOLEAN			(* Serve на том же соединении, что куски *)
 		END;
 
 		Count = POINTER TO RECORD (WebUpload.Receiver)
@@ -47,6 +49,7 @@ MODULE Web_devH2Up;
 		data: POINTER TO ARRAY OF BYTE;
 		preLen, postLen: INTEGER;
 		tmp: ARRAY 400 OF SHORTCHAR;
+		cb: ARRAY 120000 OF BYTE;	(* тело chunked для h2c по Upgrade *)
 
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
 		VAR w: WebServer.Work;
@@ -67,7 +70,7 @@ MODULE Web_devH2Up;
 	PROCEDURE (h: Cnt) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
 		VAR i: INTEGER;
 	BEGIN
-		INC(h.chunks); INC(h.bytes, end - beg);
+		INC(h.chunks); INC(h.bytes, end - beg); h.last := c;
 		FOR i := beg TO end - 1 DO INC(h.sum, x[i] MOD 256) END;
 		IF (h.abortAt > 0) & (h.bytes >= h.abortAt) THEN c.Abort(422) END
 	END Chunk;
@@ -75,7 +78,7 @@ MODULE Web_devH2Up;
 	PROCEDURE (h: Cnt) Serve (c: WebServer.Conn);
 		VAR t: ARRAY 32 OF SHORTCHAR;
 	BEGIN
-		INC(h.served); h.streamed := c.Streamed();
+		INC(h.served); h.streamed := c.Streamed(); h.same := c = h.last;
 		IF ~c.RequestTrailer("x-checksum", t) THEN t := "-" END;
 		c.ReplyStr(200, "text/plain", "ok " + t)
 	END Serve;
@@ -141,7 +144,7 @@ MODULE Web_devH2Up;
 		srv.Handle("/lim", {WebHttp.mPost}, TRUE, cnt);
 		srv.SetLimits(1000, 8192, 16384, 65536);
 		WebH2.Install(srv);
-		WebH2.EnableH2c(srv, FALSE, TRUE);
+		WebH2.EnableH2c(srv, TRUE, TRUE);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		H.idle := Pump; cli := NIL; WebUpload.mutations := {};
 		NEW(data, 3 * mb + 4096)
@@ -227,7 +230,7 @@ MODULE Web_devH2Up;
 	BEGIN
 		rcv.parts := 0; rcv.ends := 0; rcv.dones := 0; rcv.fileBytes := 0; rcv.fieldBytes := 0; rcv.bad := 0;
 		rcv.cur := FALSE; rcv.pos := 0; rcv.inLen := 0; rcv.streamed := FALSE;
-		cnt.chunks := 0; cnt.bytes := 0; cnt.served := 0; cnt.abortAt := 0; cnt.streamed := FALSE; cnt.sum := 0
+		cnt.chunks := 0; cnt.bytes := 0; cnt.served := 0; cnt.abortAt := 0; cnt.streamed := FALSE; cnt.sum := 0; cnt.last := NIL; cnt.same := FALSE
 	END Reset;
 
 	PROCEDURE BodyIs (sid: INTEGER; IN want: ARRAY OF CHAR): BOOLEAN;
@@ -480,6 +483,160 @@ MODULE Web_devH2Up;
 		UnitAssert.EqualInt(2, cnt.served, "оба обслужены");
 		UnitAssert.EqualInt(2 * n, cnt.bytes, "байты двух потоков")
 	END TestParallel;
+
+	(* --- h2c по Upgrade: тело запроса HTTP/1.1 потоком (ADR 0144) ---------------------------------------------- *)
+
+	PROCEDURE SendHead (IN s: ARRAY OF SHORTCHAR);
+		VAR b: ARRAY 1024 OF BYTE; n: INTEGER;
+	BEGIN
+		n := 0; WHILE s[n] # 0X DO b[n] := S.VAL(BYTE, ORD(s[n])); INC(n) END;
+		H.Raw(b, n)
+	END SendHead;
+
+	PROCEDURE UpHead (IN path, extra: ARRAY OF SHORTCHAR);
+		(* голова POST с Upgrade: h2c; extra — поля длины или кодирования, каждое с CRLF *)
+		VAR t: ARRAY 512 OF SHORTCHAR;
+	BEGIN
+		H.Open(cli, FALSE);
+		t := "POST "; t := t + path + " HTTP/1.1" + crlf + "Host: t" + crlf;
+		t := t + extra + "Connection: Upgrade, HTTP2-Settings" + crlf + "Upgrade: h2c" + crlf + "HTTP2-Settings: AAQAAP__" + crlf + crlf;
+		SendHead(t)
+	END UpHead;
+
+	PROCEDURE Switched (): BOOLEAN;
+		(* 101 получен, приглашение клиента послано, SETTINGS сервера и подтверждение наших пришли *)
+	BEGIN
+		IF ~Must(H.OpenUpgrade(cli), "ответ 101") THEN RETURN FALSE END;
+		RETURN Must(H.UntilCond(1, 3000) & H.UntilCond(2, 3000), "SETTINGS после перехода")
+	END Switched;
+
+	PROCEDURE NextStream;
+		(* после тела HTTP/1.1 и перехода соединение годно для новых потоков *)
+		VAR b: ARRAY 64 OF CHAR;
+	BEGIN
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "второй поток после перехода");
+		H.Body(3, b); UnitAssert.EqualStr("Hello h2", b, "ответ второго потока")
+	END NextStream;
+
+	PROCEDURE UpgradeScenario;
+		(* 3 МиБ multipart при maxBody 64 КиБ: тело идёт обработчику потоком, ответ — на потоке 1 *)
+		VAR n: INTEGER; t: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		Reset;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		n := Compose(3 * mb, TRUE);
+		Num(n, t);
+		UpHead("/up", "Content-Type: multipart/form-data; boundary=XyZ" + crlf + "Content-Length: " + t + crlf);
+		H.Raw(data^, n);
+		IF ~Switched() THEN RETURN END;
+		UnitAssert.True(H.Until(1, 8000), "ответ на поток 1");
+		UnitAssert.EqualInt(200, H.status[0], "200");
+		UnitAssert.True(BodyIs(1, "stored"), "ответ получателя");
+		UnitAssert.EqualInt(1, rcv.dones, "Done один раз");
+		UnitAssert.True(rcv.fileBytes = 3 * mb, "файл целиком");
+		UnitAssert.EqualInt(0, rcv.bad, "байты файла верны");
+		UnitAssert.True(rcv.streamed, "тело пришло потоком");
+		UnitAssert.True(rcv.inLen <= 131072, "буфер виртуального соединения не вырос вслед за телом");
+		NextStream
+	END UpgradeScenario;
+
+	PROCEDURE TestUpgradeStreamed*;
+	BEGIN UpgradeScenario
+	END TestUpgradeStreamed;
+
+	PROCEDURE TestUpgradeChunked*;
+		(* chunked-тело с заключительным полем: куски по 10000, поле X-Checksum доходит до Serve *)
+		VAR i, k, pos: INTEGER; t: ARRAY 64 OF SHORTCHAR;
+	BEGIN
+		Reset;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		pos := 0;
+		FOR k := 0 TO 9 DO
+			t := "2710" + crlf;
+			FOR i := 0 TO 5 DO cb[pos] := S.VAL(BYTE, ORD(t[i])); INC(pos) END;
+			FOR i := 0 TO 9999 DO cb[pos] := S.VAL(BYTE, (k * 10000 + i) MOD 251); INC(pos) END;
+			cb[pos] := 13; cb[pos + 1] := 10; INC(pos, 2)
+		END;
+		t := "0" + crlf + "X-Checksum: abc" + crlf + "Content-Length: 7" + crlf + crlf;
+		i := 0; WHILE t[i] # 0X DO cb[pos] := S.VAL(BYTE, ORD(t[i])); INC(pos); INC(i) END;
+		UpHead("/lim", "Transfer-Encoding: chunked" + crlf);
+		H.Raw(cb, pos);
+		IF ~Switched() THEN RETURN END;
+		UnitAssert.True(H.Until(1, 5000), "ответ на поток 1");
+		UnitAssert.EqualInt(200, H.status[0], "200");
+		UnitAssert.True(BodyIs(1, "ok abc"), "заключительное поле передано");
+		UnitAssert.EqualInt(1, cnt.served, "Serve один раз");
+		UnitAssert.EqualInt(100000, cnt.bytes, "тело целиком");
+		UnitAssert.True(cnt.chunks > 1, "кусками");
+		UnitAssert.True(cnt.streamed, "потоком");
+		UnitAssert.True(cnt.same, "куски и Serve — одно соединение");
+		NextStream
+	END TestUpgradeChunked;
+
+	PROCEDURE TestUpgradeIncremental*;
+		(* обработчик видит байты до конца тела; ответа до конца нет *)
+		VAR n, k: INTEGER; t: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		Reset;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		n := 300000; Num(n, t);
+		UpHead("/lim", "Content-Length: " + t + crlf);
+		H.Raw(data^, 200000);
+		Pump(150);
+		UnitAssert.True(cnt.bytes >= 150000, "обработчик уже видит тело");
+		UnitAssert.EqualInt(0, cnt.served, "ответа ещё нет");
+		cli.ReadBytes(cb, 0, 100, k);
+		UnitAssert.EqualInt(0, k, "101 — только после тела (curl, получив 101 посреди тела, перестаёт слать)");
+		H.Raw(data^, n - 200000);
+		IF ~Switched() THEN RETURN END;
+		UnitAssert.True(H.Until(1, 5000), "ответ");
+		UnitAssert.True(BodyIs(1, "ok -"), "ответ обработчика");
+		UnitAssert.EqualInt(n, cnt.bytes, "тело целиком");
+		UnitAssert.EqualInt(1, cnt.served, "Serve один раз");
+		UnitAssert.True(cnt.same, "куски и Serve — одно соединение")
+	END TestUpgradeIncremental;
+
+	PROCEDURE TestUpgradeEarlyReply*;
+		(* отказ из Chunk раньше конца тела: 101 и ответ уходят сразу, остаток тела HTTP/1.1 отбрасывается, после него — кадры *)
+		VAR n: INTEGER; t: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		Reset; cnt.abortAt := 50000;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		n := 300000; Num(n, t);
+		UpHead("/lim", "Content-Length: " + t + crlf);
+		H.Raw(data^, n);
+		IF ~Switched() THEN RETURN END;
+		UnitAssert.True(UntilStatus(0, 3000), "ответ");
+		UnitAssert.EqualInt(422, H.status[0], "отказ обработчика на потоке 1");
+		UnitAssert.EqualInt(0, cnt.served, "Serve не звали");
+		NextStream
+	END TestUpgradeEarlyReply;
+
+	PROCEDURE TestUpgradeBadChunk*;
+		(* неверная строка размера куска после перехода: соединение закрывается, обработчик не обслужен *)
+	BEGIN
+		Reset;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		UpHead("/lim", "Transfer-Encoding: chunked" + crlf);
+		SendHead("5" + crlf + "abcde" + crlf + "zz" + crlf + crlf);
+		Pump(100);
+		UnitAssert.EqualInt(0, cnt.served, "не обслужен");
+		UnitAssert.True(H.Closed(3000), "соединение закрыто")
+	END TestUpgradeBadChunk;
+
+	PROCEDURE TestUpgradeWholeBody*;
+		(* обработчик без потока: тело принимается целиком до перехода, как прежде *)
+		VAR b: ARRAY 64 OF CHAR;
+	BEGIN
+		Reset;
+		IF ~Must(Connect(), "клиент") THEN RETURN END;
+		UpHead("/echo", "Content-Length: 5" + crlf);
+		SendHead("abcde");
+		IF ~Switched() THEN RETURN END;
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		H.Body(1, b); UnitAssert.EqualStr("abcde", b, "эхо")
+	END TestUpgradeWholeBody;
 
 	(* --- без потока: прежнее поведение ---------------------------------------------------------------------- *)
 

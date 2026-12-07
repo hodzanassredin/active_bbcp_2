@@ -194,8 +194,8 @@ MODULE WebServer;
 	(** Вызывается, когда заголовок запроса разобран, до тела. 0 (по умолчанию) — тело копится в буфере соединения
 		до предела сервера (maxBody) и приходит в Serve целиком. Больше 0 — тело потоковое: пределом служит это число
 		(413 при превышении, по Content-Length — сразу), принятые байты отдаются в Chunk по мере прихода и в буфере не
-		копятся, Serve зовётся после последнего куска с пустым телом (c.Streamed). HTTP/2 (кроме h2c по Upgrade, где запрос
-		уже принят целиком) отдаёт тело так же: поток запроса идёт в Chunk по мере прихода DATA (ADR 0133); Serve всё
+		копятся, Serve зовётся после последнего куска с пустым телом (c.Streamed). HTTP/2 отдаёт тело так же: поток запроса
+		идёт в Chunk по мере прихода DATA (ADR 0133), у h2c по Upgrade — тело HTTP/1.1 до приглашения (ADR 0144); Serve всё
 		равно обязан понимать оба вида. Вызов не должен иметь побочных эффектов, кроме подготовки разбора тела в c.w:
 		HTTP/2 спрашивает предел заранее (Server.BodyLimitFor), и потом ещё раз — на самом соединении. ADR 0126. *)
 	BEGIN
@@ -242,6 +242,15 @@ MODULE WebServer;
 	BEGIN
 		RETURN FALSE
 	END Upgrade;
+
+	PROCEDURE (h: H2Starter) UpgradeStream* (c: Conn): BOOLEAN, NEW, EXTENSIBLE;
+	(** h2c по Upgrade с телом потоком (ADR 0144): голова запроса c разобрана, обработчик маршрута принимает тело потоком
+		(BodyLimit > 0), тело ещё не принято. TRUE — соединение отдано HTTP/2, запрос стал потоком 1, байты тела HTTP/1.1, которые
+		клиент шлёт до приглашения HTTP/2, сессия передаёт обработчику по мере прихода, а ответ 101 уходит с началом ответа потока 1;
+		FALSE — запрос идёт как обычный HTTP/1.1. *)
+	BEGIN
+		RETURN FALSE
+	END UpgradeStream;
 
 	PROCEDURE (h: H2Starter) Drain* , NEW, EXTENSIBLE;
 	(** Server.Stop: сообщить каждому соединению HTTP/2 о закрытии (GOAWAY), не обрывая начатые потоки. *)
@@ -1039,7 +1048,7 @@ MODULE WebServer;
 	PROCEDURE (c: Conn) ProcessOne (): BOOLEAN, NEW;
 		(* разобрать и обслужить один запрос из входного буфера; TRUE — продвинулись *)
 		VAR w: Work; srv: Server; res, used, hres, limit, n: INTEGER; h: Handler; matched: BOOLEAN;
-			first: BOOLEAN;
+			first, up: BOOLEAN;
 	BEGIN
 		srv := c.srv; w := c.w;
 		IF w = NIL THEN RETURN FALSE END;
@@ -1081,6 +1090,16 @@ MODULE WebServer;
 				END
 			END;
 			IF (w.req.contentLength > limit) THEN c.Fail(413); RETURN TRUE END;
+			IF c.streaming & srv.h2cUp & (srv.h2 # NIL) & ~c.virt & c.WantsH2c() THEN
+				(* h2c по Upgrade с телом потоком: сессия берёт соединение сразу после головы и принимает тело HTTP/1.1 (ADR 0144) *)
+				IF w.req.expect100 & c.Reserve(32) THEN
+					IF WebHttp.Put(w.out^, w.outLen, "HTTP/1.1 100 Continue") & WebHttp.PutCrlf(w.out^, w.outLen)
+						& WebHttp.PutCrlf(w.out^, w.outLen) THEN END
+				END;
+				w.inBeg := w.req.headEnd;
+				c.inHandler := TRUE; up := srv.h2.UpgradeStream(c); c.inHandler := FALSE;
+				IF up THEN c.streaming := FALSE; srv.Release(c); RETURN TRUE END;
+			END;
 			IF c.streaming & (LEN(w.in^) < streamBuf) THEN GrowIn(w, streamBuf) END;
 			w.body.Init(w.req, limit);
 			w.inBeg := w.req.headEnd; w.bodyBeg := w.inBeg; w.bodyOut := w.inBeg;
@@ -1111,7 +1130,7 @@ MODULE WebServer;
 				c.Fail(425); RETURN TRUE
 			END;
 			c.state := sServing; c.replied := FALSE; c.inHandler := TRUE;
-			IF srv.h2cUp & (srv.h2 # NIL) & ~c.virt & c.WantsH2c() & srv.h2.Upgrade(c) THEN
+			IF srv.h2cUp & (srv.h2 # NIL) & ~c.virt & ~c.streaming & c.WantsH2c() & srv.h2.Upgrade(c) THEN
 				c.inHandler := FALSE;
 				RETURN TRUE
 			END;
