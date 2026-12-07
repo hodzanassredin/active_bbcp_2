@@ -29,7 +29,7 @@ MODULE WebServer;
 	приложения), отвечает за него методом Delegates (ADR 0117): сторож считает такой обработчик, сессию или источник
 	кодом модуля приложения. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp,
+	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebMultipart,
 		Os, Strings;
 
 	CONST
@@ -50,6 +50,7 @@ MODULE WebServer;
 		maxRoutes = 64;
 		maxOut = 64 * 1024 * 1024;	(* потолок буфера вывода *)
 		batch = 256;			(* принятий за один вызов *)
+		streamBuf = 65536;	(* входной буфер потокового тела *)
 
 		allMethods* = {0..7};
 
@@ -83,6 +84,7 @@ MODULE WebServer;
 			outLen, outSent: INTEGER;
 			req-: WebHttp.Request;
 			body: WebHttp.Body;
+			mp*: WebMultipart.Parser;	(* разбор multipart потокового тела (WebUpload) *)
 			bodyBeg-, bodyLen-: INTEGER;
 			bodyOut: INTEGER;
 			extra: ARRAY 1024 OF BYTE;	(* дополнительные заголовки ответа *)
@@ -106,6 +108,7 @@ MODULE WebServer;
 			virt: BOOLEAN;			(* поток HTTP/2: сокета нет, запрос и ответ идут через CommStreams.Stream сессии *)
 			alpnDone: BOOLEAN;		(* протокол по ALPN уже проверен *)
 			chunked: BOOLEAN;		(* потоковый ответ с кусками *)
+			streaming: BOOLEAN;	(* тело запроса отдаётся обработчику кусками (Handler.BodyLimit > 0), не копится *)
 			src: Source;
 			srcLeft: LONGINT;		(* сколько ещё взять из src; -1 — до eof *)
 			session: Session;
@@ -178,6 +181,21 @@ MODULE WebServer;
 	PROCEDURE (h: Handler) Serve* (c: Conn), NEW, ABSTRACT;
 	(** Запрос разобран; тело (если есть) целиком в c.w.in[c.w.bodyBeg, bodyBeg+bodyLen).
 		Ответить: c.Reply, либо c.Defer и ответить позже. *)
+
+	PROCEDURE (h: Handler) BodyLimit* (c: Conn): INTEGER, NEW, EXTENSIBLE;
+	(** Вызывается, когда заголовок запроса разобран, до тела. 0 (по умолчанию) — тело копится в буфере соединения
+		до предела сервера (maxBody) и приходит в Serve целиком. Больше 0 — тело потоковое: пределом служит это число
+		(413 при превышении, по Content-Length — сразу), принятые байты отдаются в Chunk по мере прихода и в буфере не
+		копятся, Serve зовётся после последнего куска с пустым телом (c.Streamed). HTTP/2 собирает тело целиком в
+		любом случае: Serve обязан понимать оба вида. ADR 0126. *)
+	BEGIN
+		RETURN 0
+	END BodyLimit;
+
+	PROCEDURE (h: Handler) Chunk* (c: Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER), NEW, EXTENSIBLE;
+	(** Очередной кусок потокового тела x[beg, end); срез живёт до возврата. Отказать — c.Abort(статус). *)
+	BEGIN
+	END Chunk;
 
 	PROCEDURE (h: Handler) Delegates* (mod: Kernel.Module): BOOLEAN, NEW, EXTENSIBLE;
 	(** Обработчик зовёт код модуля mod через свой объект (слушатель, обратный вызов): сторож выгрузки держит mod, пока
@@ -468,7 +486,7 @@ MODULE WebServer;
 			srv.log(line)
 		END;
 		IF w.req.closeConn OR srv.stopping THEN c.closeAfter := TRUE END;
-		c.replied := FALSE; c.state := sIdle;
+		c.replied := FALSE; c.state := sIdle; c.streaming := FALSE;
 		IF c.src = NIL THEN srv.Release(c) END;	(* тело из источника ещё идёт — код источника держит модуль *)
 		w.extraLen := 0
 	END Finish;
@@ -732,8 +750,21 @@ MODULE WebServer;
 			c.PutHead(status, "text/plain", n, FALSE);
 			IF WebHttp.Put(w.out^, w.outLen, msg) THEN END
 		END;
-		c.replied := TRUE; c.state := sIdle; c.DropSrc; c.srv.Release(c)
+		c.replied := TRUE; c.state := sIdle; c.streaming := FALSE; c.DropSrc; c.srv.Release(c)
 	END Fail;
+
+	PROCEDURE (c: Conn) Abort* (status: INTEGER), NEW;
+		(** Отказать запросу с потоковым телом: ответ-ошибка и закрытие соединения после ответа (недоприня́тое тело
+			не пропускается). Зовётся из Handler.Chunk. *)
+	BEGIN
+		c.Fail(status)
+	END Abort;
+
+	PROCEDURE (c: Conn) Streamed* (): BOOLEAN, NEW;
+		(** Тело запроса пришло потоком (Handler.BodyLimit > 0) и уже отдано в Chunk: в c.w тела нет. *)
+	BEGIN
+		RETURN c.streaming
+	END Streamed;
 
 	(* --- маршрутизация --------------------------------------------------------------------------- *)
 
@@ -826,6 +857,16 @@ MODULE WebServer;
 
 	(* --- разбор и обслуживание ----------------------------------------------------------------- *)
 
+	PROCEDURE GrowIn (w: Work; n: INTEGER);
+		(* входной буфер — не меньше n байт; смещения сохраняются *)
+		VAR nb: Buf; i: INTEGER;
+	BEGIN
+		IF LEN(w.in^) >= n THEN RETURN END;
+		nb := NewBuf(n);
+		FOR i := 0 TO w.inEnd - 1 DO nb[i] := w.in[i] END;
+		w.in := nb
+	END GrowIn;
+
 	PROCEDURE (c: Conn) ReadMore (): BOOLEAN, NEW;
 		(* прочитать, что есть; TRUE — получены байты *)
 		VAR w: Work; n, i, free, need: INTEGER; nb: Buf;
@@ -834,6 +875,12 @@ MODULE WebServer;
 		IF w = NIL THEN w := c.srv.GetWork(); c.w := w END;
 		(* в sBody смещения заголовка и принятого тела живут в буфере: не двигаем, только растим *)
 		IF (c.state # sBody) & (w.inBeg = w.inEnd) THEN w.inBeg := 0; w.inEnd := 0 END;
+		IF c.streaming & (c.state = sBody) & (w.inBeg > w.req.headEnd) & ((w.inBeg = w.inEnd) OR (w.inEnd = LEN(w.in^))) THEN
+			(* потоковое тело отдано обработчику: ниже заголовка буфер освобождается, он не растёт с телом *)
+			FOR i := 0 TO w.inEnd - w.inBeg - 1 DO w.in[w.req.headEnd + i] := w.in[w.inBeg + i] END;
+			w.inEnd := w.req.headEnd + (w.inEnd - w.inBeg); w.inBeg := w.req.headEnd;
+			w.bodyBeg := w.inBeg; w.bodyOut := w.inBeg
+		END;
 		IF w.inEnd = LEN(w.in^) THEN
 			IF (c.state # sBody) & (w.inBeg > 0) THEN
 				FOR i := 0 TO w.inEnd - w.inBeg - 1 DO w.in[i] := w.in[w.inBeg + i] END;
@@ -888,7 +935,7 @@ MODULE WebServer;
 
 	PROCEDURE (c: Conn) ProcessOne (): BOOLEAN, NEW;
 		(* разобрать и обслужить один запрос из входного буфера; TRUE — продвинулись *)
-		VAR w: Work; srv: Server; res, used, hres: INTEGER; h: Handler; matched: BOOLEAN;
+		VAR w: Work; srv: Server; res, used, hres, limit, n: INTEGER; h: Handler; matched: BOOLEAN;
 			first: BOOLEAN;
 	BEGIN
 		srv := c.srv; w := c.w;
@@ -920,8 +967,19 @@ MODULE WebServer;
 			IF res = WebHttp.error THEN c.Fail(w.req.status); RETURN TRUE END;
 			(* заголовок целый *)
 			IF srv.stopping THEN c.closeAfter := TRUE END;
-			IF (w.req.contentLength > srv.maxBody) THEN c.Fail(413); RETURN TRUE END;
-			w.body.Init(w.req, srv.maxBody);
+			limit := srv.maxBody; c.streaming := FALSE;
+			IF (w.req.contentLength # 0) OR w.req.chunked THEN
+				(* обработчик маршрута может принять тело потоком (WebUpload): ему предел свой, буфер не растёт с телом *)
+				srv.Route(c, h, matched);
+				IF h # NIL THEN
+					srv.Hold(c, h);
+					n := h.BodyLimit(c);
+					IF n > 0 THEN limit := n; c.streaming := TRUE ELSE srv.Release(c) END
+				END
+			END;
+			IF (w.req.contentLength > limit) THEN c.Fail(413); RETURN TRUE END;
+			IF c.streaming & (LEN(w.in^) < streamBuf) THEN GrowIn(w, streamBuf) END;
+			w.body.Init(w.req, limit);
 			w.inBeg := w.req.headEnd; w.bodyBeg := w.inBeg; w.bodyOut := w.inBeg;
 			c.state := sBody;
 			IF w.req.expect100 & (w.body.mode # WebHttp.bodyNone) THEN
@@ -934,6 +992,13 @@ MODULE WebServer;
 		IF c.state = sBody THEN
 			w.body.Feed(w.in^, w.inBeg, w.inEnd, w.bodyOut, used, res);
 			INC(w.inBeg, used);
+			IF c.streaming & (w.bodyOut > w.bodyBeg) & (res # WebHttp.error) THEN
+				(* принятые байты тела — обработчику, не копим; срок запроса продлён: ждём не дольше ioMs между кусками *)
+				c.inHandler := TRUE; c.hh.Chunk(c, w.in^, w.bodyBeg, w.bodyOut); c.inHandler := FALSE;
+				IF c.state # sBody THEN RETURN TRUE END;	(* Abort или Close *)
+				w.bodyOut := w.bodyBeg;
+				srv.Touch(c, lstBusy)
+			END;
 			IF res = WebHttp.more THEN RETURN (used > 0) OR (w.outLen > w.outSent) END;
 			IF res = WebHttp.error THEN c.Fail(w.body.status); RETURN TRUE END;
 			w.bodyLen := w.bodyOut - w.bodyBeg;
@@ -943,7 +1008,7 @@ MODULE WebServer;
 				c.inHandler := FALSE;
 				RETURN TRUE
 			END;
-			srv.Route(c, h, matched);
+			IF c.streaming THEN h := c.hh; matched := TRUE ELSE srv.Route(c, h, matched) END;
 			IF h = NIL THEN
 				IF matched THEN c.ReplyStr(405, "text/plain", "Method Not Allowed")
 				ELSE c.ReplyStr(404, "text/plain", "Not Found") END

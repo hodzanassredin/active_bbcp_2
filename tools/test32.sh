@@ -3,7 +3,7 @@
 # StackDirs, SchedTrap), транзакции и хранилища Cas и Kv, Crypto, Async
 # (каналы, события, ввод-вывод, рабочие нити, компутоны), Actor, Raft, Web
 # (HTTP, WebSocket, WebChain/WebReply, WebElm, WebForm; только ядро active) и примеры
-# ObxEvent/ObxWebApp/ObxWebElm/ObxWebForm на 32-битной цели.
+# ObxEvent/ObxWebApp/ObxWebElm/ObxWebForm/ObxWebMulti на 32-битной цели.
 #
 # Не гоняются на i386 (причина):
 #   Check_devMain — проверки самого amd64 (ELF64, PE64, CheckMath64, формат
@@ -74,7 +74,7 @@ Crypto_devX509Modern Crypto_devMLKEM Crypto_devMLDSA Crypto_devSLHDSA Crypto_dev
 Async_devProtocol Async_devCtxSleep Async_devCtxChan Async_devIO Async_devChannels
 Async_devEvents
 Obx_devSun Raft_devSim
-Web_devHttp Web_devHpack Web_devH2 Web_devH2Tls Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor Web_devElm Web_devReload Web_devForm Web_devJson Web_devJsonPkg
+Web_devHttp Web_devHpack Web_devH2 Web_devH2Tls Web_devWs Web_devServer Web_devSse Web_devReply Web_devChain Web_devClient Web_devWsServer Web_devWsClient Web_devWsTls Web_devWsActor Web_devElm Web_devReload Web_devForm Web_devMultipart Web_devUpload Web_devJson Web_devJsonPkg
 Cas_devBench Kv_devBench Actor_devDense Actor_devDenseUnload Actor_devV Actor_devVSup Actor_devVStressUtil Actor_devVPar Actor_devVGrainPar Actor_devVGrain Actor_devGrainUnload Actor_devVJournal Actor_devVPersist Actor_devVSim Actor_devSwap Actor_devVNet Actor_devVRemind Actor_devVAntsTest Actor_devSeq Actor_devRx Actor_devFlow Actor_devVStream Actor_devVTask Actor_devVWindow Actor_devVDebug Actor_devVProf Raft_devVNode Raft_devVMembers Raft_devVNodeTcp Raft_devVPort Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
@@ -87,7 +87,7 @@ std_ok() {
 	[ "$BB_KERNEL" = active ] && return 0
 	case "$1" in
 		System_devTasks|System_devCoTests|System_devUnloadGuard*|System_devUnloadCode|System_devClock|System_devSupport|System_devCRaw|System_devCo|System_devBasic|System_devGcStack|System_devTrapStack) return 1;;
-		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxLife|ObxFile|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap|ObxTrafficBld|ObxTrafficDem|ObxTrafficLc|ObxTrafficBus|ObxTrafficPed|ObxTrafficCity|ObxWebApp|ObxWebElm|ObxWebForm) return 1;;
+		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxLife|ObxFile|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap|ObxTrafficBld|ObxTrafficDem|ObxTrafficLc|ObxTrafficBus|ObxTrafficPed|ObxTrafficCity|ObxWebApp|ObxWebElm|ObxWebForm|ObxWebMulti) return 1;;
 	esac
 	case "$(tests_line "$1")" in *"|active") return 1;; esac
 	return 0
@@ -117,11 +117,11 @@ OBXFILE=""; [ "$BB_KERNEL" = active ] && OBXFILE=ObxFile
 DEV_MOD64="ObxEvent0 ObxEvent1 ObxEvent2 ObxEvent3 ObxEvent4 ObxEvent5 Obx_devEvents
 ObxLife Obx_devLife Obx_devLifeFile $OBXFILE ObxCityMap ObxCity Obx_devCity Obx_devCityFile Obx_devCityMap
 ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed Obx_devTraffic ObxTrafficCity Obx_devTrafficCity Obx_devTrafficCityFile Obx_devTrafficTransit
-Async_devWorkers Async_devComputons ObxWebApp Obx_devWebApp ObxWebElm Obx_devWebElm ObxWebForm Obx_devWebForm
+Async_devWorkers Async_devComputons ObxWebApp Obx_devWebApp ObxWebElm Obx_devWebElm ObxWebForm Obx_devWebForm ObxWebMulti Obx_devWebMulti
 System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap
 System_devUnloadCode System_devUnload
 Async_devStacks Async_devBench"
-for m in Obx_devEvents Obx_devLife Obx_devLifeFile Obx_devCity Obx_devCityFile Obx_devCityMap Obx_devTraffic Obx_devTrafficCity Obx_devTrafficCityFile Obx_devTrafficTransit Async_devWorkers Async_devComputons Obx_devWebApp Obx_devWebElm Obx_devWebForm \
+for m in Obx_devEvents Obx_devLife Obx_devLifeFile Obx_devCity Obx_devCityFile Obx_devCityMap Obx_devTraffic Obx_devTrafficCity Obx_devTrafficCityFile Obx_devTrafficTransit Async_devWorkers Async_devComputons Obx_devWebApp Obx_devWebElm Obx_devWebForm Obx_devWebMulti \
 		System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap \
 		System_devUnload Async_devBench; do
 	std_ok "$m" || continue
