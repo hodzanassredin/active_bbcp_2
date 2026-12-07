@@ -77,7 +77,7 @@ fi
 (
 	cd "$INSTALL" &&
 	env SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-offscreen}" XDG_RUNTIME_DIR="$rt" GDK_BACKEND=broadway BROADWAY_DISPLAY=":$d" \
-		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dTrafficGui.$CMD" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-5000}" --HALF="${HALF:-0}"
+		LD_LIBRARY_PATH="$INSTALL" timeout -s KILL "$TMO" ./blackbox --BB_RUN="Gl3dTrafficGui.$CMD" --PACE_MUT="${PACE_MUT:-0}" --CARS="${CARS:-5000}" --HALF="${HALF:-0}" --THREADS="${THREADS:-0}" --POP="${POP:-100}"
 ) >"$work/out" 2>&1
 rc=$?
 

@@ -21,6 +21,7 @@ MODULE Gl3dTraffic;
 	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин; число — --CARS);
 	  Gl3dTraffic.Snap   — кадры 1280x720 Gl3d/traffic-high.ppm (с высоты) и Gl3d/traffic-low.ppm (над улицей) и traffic-x3.ppm (низко, вертикальный масштаб ×3), traffic-dawn/-night/-night-high.ppm (утро, вечер, ночь) после 600 шагов мира;
 	  Gl3dTraffic.Bench  — мс на кадр (с glFinish), машин, шагов мира в секунду.
+	Шаг мира на рабочих нитях ActorV — StartThreads (ADR 0138): кадр рисует, пока нити считают шаг.
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
 **)
 
@@ -32,7 +33,7 @@ MODULE Gl3dTraffic;
 		W* = 1280; H* = 720;
 		Floats = 9; Stride = 36;
 		LaneW = 3.2; Gap = 0.4;
-		StepSec = 0.25; MaxCars = 25000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = 60000; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
+		StepSec = 0.25; MaxCars* = 200000; MaxHeat = 120000; MaxLamps = 4000; PieceLen = 25.0; ChunkCells = 20; MaxLit = 1500; HudVerts = 120000; MaxBoxes = 8000; MaxPts = MaxCars; InstStride = 32; BoxDist = 1500.0; PtDist = 14000.0;
 		MaxBuses = 1500; MaxPeds = 3000; MaxPosts = 900; BusDist = 3000.0; PedDist = 350.0; PostDist = 700.0;
 		DynVerts = MaxHeat * 6 + MaxLamps * 60 + MaxLit * 120 + HudVerts + MaxBuses * 90 + MaxPeds * 30 + MaxPosts * 60;
 		DrawDist = 3000.0;
@@ -132,6 +133,7 @@ MODULE Gl3dTraffic;
 		debt: REAL;	(* модельных секунд, которые осталось отсчитать (набегает dt * множитель, шаг модели 0,25 с) *)
 		frame: INTEGER;
 		nCarsDrawn-: INTEGER;
+		threads-: INTEGER;	(* рабочих нитей ActorV, на которых идёт шаг мира (StartThreads); 0 — последовательно *)
 		nBusDrawn-, nPedDrawn-, nPostDrawn-: INTEGER;	(* автобусов, пешеходов, столбов остановок нарисовано на последнем кадре *)
 		aCars: ARRAY 12 OF Aud.Car; aIdx: ARRAY 12 OF INTEGER; aN: INTEGER;	(* звук: ближайшие машины (Gl3dAudio) *)
 		sx, sz: ARRAY 262 OF REAL;	(* ломаная ребра в мировых координатах *)
@@ -786,9 +788,10 @@ MODULE Gl3dTraffic;
 		IF heat THEN
 			n := 0; ribLim := (MaxHeat * 6) * Floats;
 			FOR e := 0 TO Map.ne - 1 DO
-				IF (T.eN[e] > 0) & (n < MaxHeat) THEN
+				k := T.eN[e];	(* на нитях счётчик участка меняется во время кадра: читаем один раз *)
+				IF (k > 0) & (n < MaxHeat) THEN
 					lim := Map.espeed[e] * 277.0;
-					Ramp((T.eV[e] / T.eN[e]) / lim * 1.05, r, g, b);
+					Ramp((T.eV[e] / k) / lim * 1.05, r, g, b);
 					ddx := Map.nx[Map.efrom[e]] - cx; ddz := -Map.ny[Map.efrom[e]] - cz;
 					s := 1 + Math.Sqrt(ddx * ddx + (cy - 0.2) * (cy - 0.2) + ddz * ddz) / 300; IF s > 10 THEN s := 10 END;	(* лента шире с высоты *)
 					Ribbon(e, 0.2, LaneW * Map.elanes[e] * s, r * 0.8, g * 0.8, b * 0.8, vz);
@@ -798,13 +801,14 @@ MODULE Gl3dTraffic;
 		END;
 		iv := Mem.AsFloats(instMem); nBox := 0; nPts := 0; nPtsDrawn := 0;
 		FOR i := 0 TO T.nPriv - 1 DO
-			IF T.cEdge[i] >= 0 THEN
+			e := T.cEdge[i];	(* на нитях мир пишется во время кадра: участок читаем один раз *)
+			IF e >= 0 THEN
 				T.CarPos(i, px, py, dx, dy);
 				ddx := px - cx; ddz := -py - cz;
 				d2 := ddx * ddx + (cy - 0.7) * (cy - 0.7) + ddz * ddz;
 				IF (d2 < BoxDist * BoxDist) & (nBox < MaxBoxes) THEN
 					d := Math.Sqrt(d2); s := 1 + d / 200; IF s > 8 THEN s := 8 END;
-					lim := Map.espeed[T.cEdge[i]] * 277.0;
+					lim := Map.espeed[e] * 277.0;
 					Ramp(T.cSpd[i] / lim * 1.05, r, g, b);
 					gy := Ground(px, -py) * vz + 0.15 * vz;
 					k := nBox * 8; INC(nBox);
@@ -821,7 +825,7 @@ MODULE Gl3dTraffic;
 						emis := FALSE
 					END
 				ELSIF (d2 < PtDist * PtDist) & (nPts < MaxPts) THEN
-					lim := Map.espeed[T.cEdge[i]] * 277.0;
+					lim := Map.espeed[e] * 277.0;
 					Ramp(T.cSpd[i] / lim * 1.05, r, g, b);
 					k := (MaxBoxes + nPts) * 8; INC(nPts);
 					iv[k] := SHORT(px); iv[k + 1] := SHORT(Ground(px, -py) * vz + 1.0); iv[k + 2] := SHORT(-py);
@@ -1113,6 +1117,17 @@ MODULE Gl3dTraffic;
 		END;
 		RETURN FALSE
 	END Sim;
+
+	PROCEDURE StartThreads* (n: INTEGER): BOOLEAN;
+	(** Шаг мира на n рабочих нитях ActorV (ObxTraffic.StartThreads, ADR 0079 и 0138); n = 0 — снова последовательно. Кадр не ждёт
+		шага: Sim заказывает шаг (T.Launch), когда мир затих (T.Idle доделывает вторую половину шага по номерам на этой нити),
+		а Draw рисует мир, пока нити его пишут (каждое поле машины читается один раз). Хеш мира не зависит от n. Без жителей
+		(T.driver = NIL): граница часа жителей идёт письмами исполнителя Run. Пред: мир создан, письма в пути нет. **)
+	BEGIN
+		IF (n > 0) & (T.driver # NIL) THEN RETURN FALSE END;
+		IF ~T.StartThreads(n) THEN threads := 0; RETURN FALSE END;
+		threads := n; RETURN TRUE
+	END StartThreads;
 
 	PROCEDURE SimBlocking* (dt: REAL; budgetMs: INTEGER);
 	(** То же для консольного цикла (не из обработчика ActorV): долг dt * множитель отсчитывается блокирующими шагами T.Step подряд, не

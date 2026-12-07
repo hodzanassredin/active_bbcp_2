@@ -37,6 +37,7 @@ MODULE ObxTrafficCity;
 		tMode, tStage, tLine, tSi, tSj, tStA, tStB: Ints;	(* вид поездки; этап (0 пешком до цели / до остановки, 1 ждёт автобус, 2 в автобусе, 3 пешком от остановки); маршрут, места остановок, перекрёстки остановок *)
 		fnWho: Ints; fnHead, fnCount: INTEGER;	(* закончившие поездку пешком и автобусом: кольцо, разбирается на границе минуты *)
 		wantTransit, modesOn-, busOn: BOOLEAN;
+		popScale-: INTEGER;	(* вместимость зданий, проценты от карты (SetPopScale) *)
 		wPm, bPm, cPm, walkMax, carFixed: INTEGER;	(* ...; время «дойти до машины и припарковаться», с (принято 420) *)	(* доли видов поездки (веса среди доступных) и предел пешей поездки, м *)
 		byCar-, byWalk-, byBus-, busFallback-: INTEGER;	(** поездок по видам; автобусных, у которых не нашёлся пеший путь (стали машиной) **)
 		queue, freeCars: Ints;
@@ -376,6 +377,14 @@ MODULE ObxTrafficCity;
 		RETURN TRUE
 	END Advance;
 
+	PROCEDURE SetPopScale* (pct: INTEGER);
+	(** Вместимость всех зданий (жильё, работа, школы, магазины) в процентах от файла карты: 200 — вдвое больше жителей
+		(ObxCityMap.ScaleCap, ADR 0138). Звать до Open; 100 (по умолчанию) — мир и хеш прежние. **)
+	BEGIN
+		ASSERT((pct >= 1) & (pct <= 1000), 20);
+		popScale := pct
+	END SetPopScale;
+
 	PROCEDURE Transit* (on: BOOLEAN);
 	(** Пешеходы и автобусы (ADR 0078): включить до Open. Житель выбирает вид поездки (пешком, автобусом, машиной; Choose); автобусы идут по
 		маршрутам OpenStreetMap (ObxTraffic.SetBuses), пешеходы — по улицам и тропам (ObxTrafficPed). Выключено (по умолчанию) — все поездки
@@ -418,6 +427,7 @@ MODULE ObxTrafficCity;
 			offX := MAX(0, cx - half); offY := MAX(0, cy - half);
 			CMap.Crop(offX, offY, offX + 2 * half, offY + 2 * half)
 		END;
+		IF popScale # 100 THEN CMap.ScaleCap(popScale) END;
 		CMap.Build(sd, CMap.defGrid, CMap.defCell, CMap.defWorkShare, CMap.defSchoolShare, CMap.defGravA, cases, -2, res);
 		IF res # CMap.ok THEN RETURN END;
 		City.InitMap(sd, idleTicks, days, City.defR0, City.defHome, City.defWork, City.defSchool, res);
@@ -480,5 +490,5 @@ MODULE ObxTrafficCity;
 	END Hash;
 
 BEGIN
-	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed
+	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed; popScale := 100
 END ObxTrafficCity.
