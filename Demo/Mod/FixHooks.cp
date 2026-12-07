@@ -1,7 +1,8 @@
 MODULE DemoFixHooks;
 (** Проверка: выгрузка модуля Std* не оставляет в чужих модулях ссылки на освобождённый код.
 	StdDebug ставит Kernel.InstallTrapViewer, StdFilesBrowser — Dialog.SetStdGetHook;
-	у них нет CLOSE, и после Kernel.UnloadMod обработчик или объект-хук указывает в выгруженный модуль, а следующий
+	StdStdCFrames — StdCFrames.SetDir и StdCFrames.setFocus, снять их нечем, модуль закреплён Kernel.PinMod;
+	у первых двух нет CLOSE, и после Kernel.UnloadMod обработчик или объект-хук указывает в выгруженный модуль, а следующий
 	трап или вызов хука исполняет освобождённую память.
 	Проверка: после выгрузки обходятся переменные всех загруженных модулей — слово в диапазоне кода выгруженного
 	модуля (процедурные переменные) и глобальный указатель на объект с описателем типа выгруженного модуля
@@ -63,7 +64,7 @@ BEGIN
 	Kernel.UnloadMod(m);
 	Kernel.Collect;
 	IF Kernel.ThisLoadedMod(name) # NIL THEN
-		Log.String(name); Log.String(": ok, not unloaded"); Log.Ln
+		Log.String(name); Log.String(": ok, not unloaded (pinned)"); Log.Ln
 	ELSE
 		left := CountCodeRefs(m, lo, hi) + CountHookObjects(m);
 		IF left = 0 THEN Log.String(name); Log.String(": ok, no dangling hook")
@@ -80,6 +81,7 @@ BEGIN
 	bad := FALSE;
 	Check("StdDebug", bad);
 	Check("StdFilesBrowser", bad);
+	Check("StdStdCFrames", bad);	(* хук нечем снять: модуль закреплён (Kernel.PinMod), выгрузка отказывает *)
 	IF ~bad THEN Log.String("all ok"); Log.Ln END
 END Do;
 
