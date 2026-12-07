@@ -1,0 +1,456 @@
+From 06a1135241605a6f28b38ac01d0840efd740319b Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Tue, 1 Dec 2026 23:49:26 +0300
+Subject: [PATCH 02/16] =?UTF-8?q?Kernel,=20LinKernel=20(Linux):=20NEW=20?=
+ =?UTF-8?q?=D0=B8=20=D1=81=D0=B1=D0=BE=D1=80=D0=BA=D0=B0=20=D0=BD=D0=B5=20?=
+ =?UTF-8?q?=D0=BD=D0=B0=20=D0=B3=D0=BB=D0=B0=D0=B2=D0=BD=D0=BE=D0=B9=20?=
+ =?UTF-8?q?=D0=BD=D0=B8=D1=82=D0=B8=20=D0=9E=D0=A1=20=E2=80=94=20=D1=82?=
+ =?UTF-8?q?=D1=80=D0=B0=D0=BF=20124,=20=D1=82=D1=80=D0=B0=D0=BF=20=D1=87?=
+ =?UTF-8?q?=D1=83=D0=B6=D0=BE=D0=B9=20=D0=BD=D0=B8=D1=82=D0=B8=20=E2=80=94?=
+ =?UTF-8?q?=20=D1=81=D1=82=D1=80=D0=BE=D0=BA=D0=B0=20=D0=B2=20stderr=20?=
+ =?UTF-8?q?=D0=B8=20=D0=B2=D1=8B=D1=85=D0=BE=D0=B4=203=20(=D1=83=D0=BB?=
+ =?UTF-8?q?=D1=83=D1=87=D1=88=D0=B5=D0=BD=D0=B8=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Дефект. Куча BlackBox однонитевая, но ничто этого не проверяет. Если код
+Component Pascal исполняется на чужой нити ОС (pthread; так зовёт обратные
+вызовы C-библиотека со своей нити, например Gtk4), NEW и сборка мусора идут
+параллельно с главной нитью без какой-либо защиты.
+
+Проявление. Пример DemoFixForeignNew (pthread-нить строит список из NEW,
+пока главная нить тоже выделяет): на ветке до правки процесс гибнет каждый
+раз по-разному — «Recursive trap at the same PC», трап 137 (stack overflow),
+трап 22 в Kernel.NewBlock, молчаливый выход с кодом 1 или 2. Трап чужой нити
+к тому же разбирается обработчиком главной: отчёт строится в куче, а
+siglongjmp уходит в Kernel.Try главной нити с чужого стека.
+
+Суть. Kernel (System/Mod64, System/Mod): mainThread-, threadCheck-,
+foreignThread* = 124, SetThreadCheck*, ThisThread*, InMainThread*; текущая
+нить — указатель TCB из сегментного регистра ([code] ThreadReg: mov rax,
+fs:[0] на amd64, mov eax, gs:[0] на i386; в glibc это pthread_self), одна
+загрузка без вызова. Первой строкой NewRec, NewArr, Collect, FastCollect —
+нить не главная: HALT(124) до того, как куча тронута; в заголовке отчёта
+«NEW or collection outside the main OS thread». LinKernel (Lin/Mod64,
+Lin/Mod): Init объявляет нить старта главной (SetThreadCheck(TRUE));
+HandleTrap первой строкой проверяет нить: не главная — номер трапа без кучи,
+одна строка в stderr через write(2) (буфер 256 байт с запасом на самую
+длинную строку) и exit_group(3), без atexit и stdio. Сигналы, кроме
+SIGILL/SIGFPE/SIGSEGV/SIGBUS, на чужой нити пропускаются. Windows и BSD
+проверку не включают (threadCheck = FALSE), поведение там прежнее.
+Цена на горячем NEW — в пределах шума замера (FIXES.md, Б10).
+---
+ Lin/Mod/Kernel.cp      | 73 ++++++++++++++++++++++++++++++++++++++++++
+ Lin/Mod64/Kernel.cp    | 73 ++++++++++++++++++++++++++++++++++++++++++
+ System/Mod/Kernel.cp   | 41 ++++++++++++++++++++++++
+ System/Mod64/Kernel.cp | 41 ++++++++++++++++++++++++
+ 4 files changed, 228 insertions(+)
+
+diff --git a/Lin/Mod/Kernel.cp b/Lin/Mod/Kernel.cp
+index 2627fa67..9e6a93a4 100644
+--- a/Lin/Mod/Kernel.cp
++++ b/Lin/Mod/Kernel.cp
+@@ -386,9 +386,81 @@ MODULE LinKernel;
+ 		passing := FALSE
+ 	END GetTrapInfo;
+ 	
++	PROCEDURE [code] ExitGroup
++		0BBH, 3, 0, 0, 0, 0B8H, 0FCH, 0, 0, 0, 0CDH, 80H;	(* mov ebx, 3; mov eax, 252 (exit_group); int 80h *)
++
++	PROCEDURE WorkerErr (sig, code: INTEGER; pc: S.ADDRESS): INTEGER;
++	(* Номер трапа без кучи и без IsReadable (тот не годится для чужой нити): SIGILL исполнился
++	   по pc, значит pc читаем. *)
++		VAR x, err: INTEGER;
++	BEGIN
++		err := 0;
++		IF sig = Libc.SIGILL THEN
++			err := 202; S.GET(pc, x);
++			IF x MOD 100H = 8DH THEN
++				IF x DIV 100H MOD 100H = 0F0H THEN err := x DIV 10000H MOD 100H
++				ELSIF x DIV 1000H MOD 10H = 0EH THEN err := 128 + x DIV 100H MOD 10H
++				END
++			END
++		ELSIF sig = Libc.SIGFPE THEN
++			IF code = Libc.FPE_INTDIV THEN err := 139 ELSIF code = Libc.FPE_INTOVF THEN err := 138 ELSE err := 143 END
++		ELSIF (sig = Libc.SIGSEGV) OR (sig = Libc.SIGBUS) THEN err := 203
++		END;
++		RETURN err
++	END WorkerErr;
++
++	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
++	(* Трап не на главной нити ОС: отчёт ядра (куча, Try главной нити, siglongjmp на чужой стек)
++	   здесь недопустим. Одна строка в stderr через write(2) без кучи и stdio, выход exit_group(3)
++	   (Libc.exit звал бы atexit и сброс stdio с чужой нити). *)
++		VAR b: ARRAY 256 OF SHORTCHAR;	(* строка до ~180 байт; Str/Int/Hex не пишут за LEN(b) - 1 *)
++			n, err: INTEGER; pc, val: S.ADDRESS; res: Libc.ssize_t;
++
++		PROCEDURE Str (IN s: ARRAY OF SHORTCHAR);
++			VAR i: INTEGER;
++		BEGIN
++			i := 0; WHILE (s[i] # 0X) & (n < LEN(b) - 1) DO b[n] := s[i]; INC(n); INC(i) END
++		END Str;
++
++		PROCEDURE Int (x: INTEGER);
++			VAR d: ARRAY 12 OF SHORTCHAR; i: INTEGER;
++		BEGIN
++			i := 0; REPEAT d[i] := SHORT(CHR(ORD("0") + x MOD 10)); x := x DIV 10; INC(i) UNTIL x = 0;
++			WHILE (i > 0) & (n < LEN(b) - 1) DO DEC(i); b[n] := d[i]; INC(n) END
++		END Int;
++
++		PROCEDURE Hex (x: S.ADDRESS);
++			VAR i, h: INTEGER;
++		BEGIN
++			Str("0x");
++			FOR i := SIZE(S.ADDRESS) * 2 - 1 TO 0 BY -1 DO
++				h := SHORT(S.LSH(x, -4 * i) MOD 16);
++				IF n < LEN(b) - 1 THEN
++					IF h < 10 THEN b[n] := SHORT(CHR(ORD("0") + h)) ELSE b[n] := SHORT(CHR(ORD("A") + h - 10)) END;
++					INC(n)
++				END
++			END
++		END Hex;
++
++	BEGIN
++		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
++			RETURN	(* SIGPIPE, SIGINT, SIGTERM на чужой нити: пропуск *)
++		END;
++		pc := context.uc_mcontext.gregs[Libc.REG_EIP];
++		val := siginfo._sifields._sigfault.si_addr;
++		err := WorkerErr(sig, siginfo.si_code, pc);
++		n := 0;
++		Str("TRAP in non-main OS thread: sig="); Int(sig); Str(" err="); Int(err);
++		IF err = Kernel.foreignThread THEN Str(" (NEW or collection outside the main OS thread)") END;
++		Str(" pc="); Hex(pc); Str(" val="); Hex(val); Str(". Exit 3."); b[n] := 0AX; INC(n);
++		res := Libc.write(2, S.ADR(b), n);
++		ExitGroup
++	END WorkerTrapped;
++
+ 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+ 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
+ 	BEGIN
++		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+ 		IF isReadableCheck THEN
+ 			isReadableCheck := FALSE;
+ 			Libc.siglongjmp(isReadableContext, 1)
+@@ -625,6 +697,7 @@ MODULE LinKernel;
+ 		trap.depth := 0; trap.top := -1; pc := 0;
+ 		platform.tag := S.TYP(Platform);
+ 		Kernel.SetPlatform(S.VAL(S.PTR, S.ADR(platform.p)));
++		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
+ 	END Init;
+ 
+ BEGIN Init
+diff --git a/Lin/Mod64/Kernel.cp b/Lin/Mod64/Kernel.cp
+index a50ec347..830e1df7 100644
+--- a/Lin/Mod64/Kernel.cp
++++ b/Lin/Mod64/Kernel.cp
+@@ -418,9 +418,81 @@ MODULE LinKernel;
+ 		passing := FALSE
+ 	END GetTrapInfo;
+ 	
++	PROCEDURE [code] ExitGroup
++		0BFH, 3, 0, 0, 0, 0B8H, 0E7H, 0, 0, 0, 0FH, 05H;	(* mov edi, 3; mov eax, 231 (exit_group); syscall *)
++
++	PROCEDURE WorkerErr (sig, code: INTEGER; pc: S.ADDRESS): INTEGER;
++	(* Номер трапа без кучи и без IsReadable (тот не годится для чужой нити): SIGILL исполнился
++	   по pc, значит pc читаем. *)
++		VAR x, err: INTEGER;
++	BEGIN
++		err := 0;
++		IF sig = Libc.SIGILL THEN
++			err := 202; S.GET(pc, x);
++			IF x MOD 100H = 8DH THEN
++				IF x DIV 100H MOD 100H = 0F0H THEN err := x DIV 10000H MOD 100H
++				ELSIF x DIV 1000H MOD 10H = 0EH THEN err := 128 + x DIV 100H MOD 10H
++				END
++			END
++		ELSIF sig = Libc.SIGFPE THEN
++			IF code = Libc.FPE_INTDIV THEN err := 139 ELSIF code = Libc.FPE_INTOVF THEN err := 138 ELSE err := 143 END
++		ELSIF (sig = Libc.SIGSEGV) OR (sig = Libc.SIGBUS) THEN err := 203
++		END;
++		RETURN err
++	END WorkerErr;
++
++	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
++	(* Трап не на главной нити ОС: отчёт ядра (куча, Try главной нити, siglongjmp на чужой стек)
++	   здесь недопустим. Одна строка в stderr через write(2) без кучи и stdio, выход exit_group(3)
++	   (Libc.exit звал бы atexit и сброс stdio с чужой нити). *)
++		VAR b: ARRAY 256 OF SHORTCHAR;	(* строка до ~180 байт; Str/Int/Hex не пишут за LEN(b) - 1 *)
++			n, err: INTEGER; pc, val: S.ADDRESS; res: Libc.ssize_t;
++
++		PROCEDURE Str (IN s: ARRAY OF SHORTCHAR);
++			VAR i: INTEGER;
++		BEGIN
++			i := 0; WHILE (s[i] # 0X) & (n < LEN(b) - 1) DO b[n] := s[i]; INC(n); INC(i) END
++		END Str;
++
++		PROCEDURE Int (x: INTEGER);
++			VAR d: ARRAY 12 OF SHORTCHAR; i: INTEGER;
++		BEGIN
++			i := 0; REPEAT d[i] := SHORT(CHR(ORD("0") + x MOD 10)); x := x DIV 10; INC(i) UNTIL x = 0;
++			WHILE (i > 0) & (n < LEN(b) - 1) DO DEC(i); b[n] := d[i]; INC(n) END
++		END Int;
++
++		PROCEDURE Hex (x: S.ADDRESS);
++			VAR i, h: INTEGER;
++		BEGIN
++			Str("0x");
++			FOR i := SIZE(S.ADDRESS) * 2 - 1 TO 0 BY -1 DO
++				h := SHORT(S.LSH(x, -4 * i) MOD 16);
++				IF n < LEN(b) - 1 THEN
++					IF h < 10 THEN b[n] := SHORT(CHR(ORD("0") + h)) ELSE b[n] := SHORT(CHR(ORD("A") + h - 10)) END;
++					INC(n)
++				END
++			END
++		END Hex;
++
++	BEGIN
++		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
++			RETURN	(* SIGPIPE, SIGINT, SIGTERM на чужой нити: пропуск *)
++		END;
++		pc := context.uc_mcontext.gregs[Libc.REG_EIP];
++		val := siginfo._sifields._sigfault.si_addr;
++		err := WorkerErr(sig, siginfo.si_code, pc);
++		n := 0;
++		Str("TRAP in non-main OS thread: sig="); Int(sig); Str(" err="); Int(err);
++		IF err = Kernel.foreignThread THEN Str(" (NEW or collection outside the main OS thread)") END;
++		Str(" pc="); Hex(pc); Str(" val="); Hex(val); Str(". Exit 3."); b[n] := 0AX; INC(n);
++		res := Libc.write(2, S.ADR(b), n);
++		ExitGroup
++	END WorkerTrapped;
++
+ 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+ 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
+ 	BEGIN
++		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+ 		IF isReadableCheck THEN
+ 			isReadableCheck := FALSE;	(* probe-read faulted: тихо возвращаем FALSE *)
+ 			Libc.siglongjmp(isReadableContext, 1)
+@@ -657,6 +729,7 @@ MODULE LinKernel;
+ 		trap.depth := 0; trap.top := -1; pc := 0;
+ 		platform.tag := S.VAL(LONGINT, S.TYP(Platform));
+ 		Kernel.SetPlatform(S.VAL(S.PTR, S.ADR(platform.p)));
++		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
+ 		Kernel.SetErr(ErrString, ErrLn);
+ 	END Init;
+ 
+diff --git a/System/Mod/Kernel.cp b/System/Mod/Kernel.cp
+index 5dbf2307..bb9da55d 100644
+--- a/System/Mod/Kernel.cp
++++ b/System/Mod/Kernel.cp
+@@ -45,6 +45,9 @@ MODULE Kernel;
+ 
+ 		nameLen* = 256;
+ 
++		(* Трап «NEW или сборка не на главной нити ОС». *)
++		foreignThread* = 124;
++
+ 		littleEndian* = TRUE;
+ 		timeResolution* = 1000;	(* ticks per second *)
+ 
+@@ -321,6 +324,11 @@ MODULE Kernel;
+ 		modList-: Module;	(* root of module list *)
+ 		trapCount-: INTEGER;
+ 		err-, pc-, sp-, fp-, stack-, val-: INTEGER;
++
++		(* Главная нить ОС: указатель TCB, снятый SetThreadCheck. Пока threadCheck = FALSE
++		   (Windows, BSD, ранний старт), проверка нити выключена. *)
++		mainThread-: S.ADDRESS;
++		threadCheck-: BOOLEAN;
+ 		
+ 		(* required for FreeBSD executable for Libc when ElfLinker used *)
+ 		__progname*: INTEGER;
+@@ -434,6 +442,11 @@ MODULE Kernel;
+ 	PROCEDURE [code] FLDCW 0D9H, 06DH, 0FCH;	(* -4, FP *)
+ 	PROCEDURE [code] FSTCW 0D9H, 07DH, 0FCH;	(* -4, FP *)
+ 
++	(* Текущая нить ОС — указатель TCB из сегментного регистра; верен только там,
++	   где платформа включила SetThreadCheck (Linux). Одна загрузка, без вызова. *)
++	PROCEDURE [code] ThreadReg (): S.ADDRESS
++		065H, 0A1H, 0, 0, 0, 0;	(* mov eax, gs:[0] — указатель TCB = pthread_self (glibc i386) *)
++
+ 	(* code procedure for memory erase *)
+ 
+ 	PROCEDURE [code] Erase (adr, words: INTEGER)	
+@@ -981,6 +994,29 @@ MODULE Kernel;
+ 	END ReleaseIPtrs;
+ 
+ 
++	(* --------------------- главная нить ОС -------------------- *)
++
++	PROCEDURE SetThreadCheck* (on: BOOLEAN);
++	(** Платформа (LinKernel при старте): on — текущая нить объявляется главной, NewRec, NewArr,
++		Collect и FastCollect на другой нити дают трап foreignThread. Pre: зовётся на главной нити. *)
++	BEGIN
++		IF on THEN mainThread := ThreadReg() ELSE mainThread := 0 END;
++		threadCheck := on
++	END SetThreadCheck;
++
++	PROCEDURE ThisThread* (): S.ADDRESS;
++	(** Указатель TCB текущей нити ОС (на Linux/glibc равен pthread_self); 0 — проверка нити выключена. *)
++	BEGIN
++		IF threadCheck THEN RETURN ThreadReg() ELSE RETURN 0 END
++	END ThisThread;
++
++	PROCEDURE InMainThread* (): BOOLEAN;
++	(** TRUE — текущая нить главная или проверка нити выключена. *)
++	BEGIN
++		RETURN ~threadCheck OR (ThreadReg() = mainThread)
++	END InMainThread;
++
++
+ 	(* --------------------- NEW implementation (portable) -------------------- *)
+ 
+ 	PROCEDURE^ NewBlock (size: INTEGER): Block;
+@@ -988,6 +1024,7 @@ MODULE Kernel;
+ 	PROCEDURE NewRec* (typ: INTEGER): INTEGER;	(* implementation of NEW(ptr) *)
+ 		VAR size: INTEGER; b: Block; tag: Type; l: FList;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF ODD(typ) THEN	(* record contains interface pointers *)
+ 			tag := S.VAL(Type, typ - 1);
+ 			b := NewBlock(tag.size);
+@@ -1014,6 +1051,7 @@ MODULE Kernel;
+ 	PROCEDURE NewArr* (eltyp, nofelem, nofdim: INTEGER): INTEGER;	(* impl. of NEW(ptr, dim0, dim1, ...) *)
+ 		VAR b: Block; size, headSize: INTEGER; t: Type; fin: BOOLEAN; l: FList;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (nofdim < 0) OR (nofdim > (MAX(INTEGER) - 12) DIV 4) THEN RETURN 0 END;
+ 		headSize := 4 * nofdim + 12; 
+ 		fin := FALSE;
+@@ -1923,6 +1961,7 @@ MODULE Kernel;
+ 
+ 	PROCEDURE Collect*;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (root # NIL) & ~blockCollect THEN
+ 			CallFinalizers;	(* trap cleanup *)
+ 			IF debug & (watcher # NIL) THEN watcher(1) END;
+@@ -1936,6 +1975,7 @@ MODULE Kernel;
+ 	
+ 	PROCEDURE FastCollect*;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (root # NIL) & ~blockCollect THEN
+ 			IF debug & (watcher # NIL) THEN watcher(2) END;
+ 			MarkGlobals;
+@@ -2313,6 +2353,7 @@ MODULE Kernel;
+ 		ELSE blog.Int(err);
+ 			IF err = 126 THEN blog.String(" (not yet implemented)")
+ 			ELSIF err = 125 THEN blog.String(" (call of obsolete procedure)")
++			ELSIF err = foreignThread THEN blog.String(" (NEW or collection outside the main OS thread)")
+ 			ELSIF err >= 100 THEN blog.String(" (invariant violated)")
+ 			ELSIF err >= 60 THEN blog.String(" (postcondition violated)")
+ 			ELSIF err >= 20 THEN blog.String(" (precondition violated)")
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index 94922d37..1c18caa1 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -46,6 +46,9 @@ MODULE Kernel;
+ 
+ 		nameLen* = 256;
+ 
++		(* Трап «NEW или сборка не на главной нити ОС». *)
++		foreignThread* = 124;
++
+ 		littleEndian* = TRUE;
+ 		timeResolution* = 1000;	(* ticks per second *)
+ 
+@@ -346,6 +349,11 @@ MODULE Kernel;
+ 		pc-, sp-, fp-, val-: S.ADDRESS;	(* 64-бит: адреса ловушки не влезают в INTEGER (стек 0x7FFF...) *)
+ 		
+ 		stack-: S.ADDRESS;	(* x86-64: адрес дна стека *)
++
++		(* Главная нить ОС: указатель TCB, снятый SetThreadCheck. Пока threadCheck = FALSE
++		   (Windows, BSD, ранний старт), проверка нити выключена. *)
++		mainThread-: S.ADDRESS;
++		threadCheck-: BOOLEAN;
+ 		
+ 		(* required for FreeBSD executable for Libc when ElfLinker used *)
+ 		__progname*: INTEGER;
+@@ -465,6 +473,11 @@ MODULE Kernel;
+ 	PROCEDURE [code] FLDCW 0D9H, 06DH, 0FCH;	(* -4, FP *)
+ 	PROCEDURE [code] FSTCW 0D9H, 07DH, 0FCH;	(* -4, FP *)
+ 
++	(* Текущая нить ОС — указатель TCB из сегментного регистра; верен только там,
++	   где платформа включила SetThreadCheck (Linux). Одна загрузка, без вызова. *)
++	PROCEDURE [code] ThreadReg (): S.ADDRESS
++		064H, 048H, 08BH, 004H, 025H, 0, 0, 0, 0;	(* mov rax, fs:[0] — указатель TCB = pthread_self (glibc x86-64) *)
++
+ 	(* procedure for memory erase *)
+ 
+ 	PROCEDURE Erase (adr: S.ADDRESS; words: INTEGER);
+@@ -1133,6 +1146,29 @@ MODULE Kernel;
+ 	END ReleaseIPtrs;
+ 
+ 
++	(* --------------------- главная нить ОС -------------------- *)
++
++	PROCEDURE SetThreadCheck* (on: BOOLEAN);
++	(** Платформа (LinKernel при старте): on — текущая нить объявляется главной, NewRec, NewArr,
++		Collect и FastCollect на другой нити дают трап foreignThread. Pre: зовётся на главной нити. *)
++	BEGIN
++		IF on THEN mainThread := ThreadReg() ELSE mainThread := 0 END;
++		threadCheck := on
++	END SetThreadCheck;
++
++	PROCEDURE ThisThread* (): S.ADDRESS;
++	(** Указатель TCB текущей нити ОС (на Linux/glibc равен pthread_self); 0 — проверка нити выключена. *)
++	BEGIN
++		IF threadCheck THEN RETURN ThreadReg() ELSE RETURN 0 END
++	END ThisThread;
++
++	PROCEDURE InMainThread* (): BOOLEAN;
++	(** TRUE — текущая нить главная или проверка нити выключена. *)
++	BEGIN
++		RETURN ~threadCheck OR (ThreadReg() = mainThread)
++	END InMainThread;
++
++
+ 	(* --------------------- NEW implementation (portable) -------------------- *)
+ 
+ 	PROCEDURE^ NewBlock (size: INTEGER): Block;
+@@ -1140,6 +1176,7 @@ MODULE Kernel;
+ 	PROCEDURE NewRec* (typ: S.ADDRESS): S.ADDRESS;	(* implementation of NEW(ptr) *)
+ 		VAR size: INTEGER; b: Block; tag: Type; l: FList;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF ODD(typ) THEN	(* record contains interface pointers *)
+ 			tag := S.VAL(Type, typ - 1);
+ 			b := NewBlock(tag.size);
+@@ -1166,6 +1203,7 @@ MODULE Kernel;
+ 	PROCEDURE NewArr* (eltyp, nofelem, nofdim: INTEGER): S.ADDRESS;	(* impl. of NEW(ptr, dim0, dim1, ...) *)
+ 		VAR b: Block; size, headSize: INTEGER; t: Type; fin: BOOLEAN; l: FList;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (nofdim < 0) OR (nofdim > (MAX(INTEGER) - 24) DIV 4) THEN RETURN 0 END;
+ 		headSize := 4 * nofdim + 24;	(* len[0] по +0x18 от b.last, данные по +0x18+4*nofdim (4-полевой Block: tag,last,actual,first) *)
+ 		fin := FALSE;
+@@ -2211,6 +2249,7 @@ MODULE Kernel;
+ 
+ 	PROCEDURE Collect*;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (root # NIL) & ~blockCollect THEN
+ 			CallFinalizers;	(* trap cleanup *)
+ 			IF debug & (watcher # NIL) THEN watcher(1) END;
+@@ -2224,6 +2263,7 @@ MODULE Kernel;
+ 	
+ 	PROCEDURE FastCollect*;
+ 	BEGIN
++		IF threadCheck & (ThreadReg() # mainThread) THEN HALT(foreignThread) END;	(* до кучи: нить не главная — трап, а не порча *)
+ 		IF (root # NIL) & ~blockCollect THEN
+ 			IF debug & (watcher # NIL) THEN watcher(2) END;
+ 			MarkGlobals;
+@@ -2636,6 +2676,7 @@ MODULE Kernel;
+ 		ELSE BInt(err);
+ 			IF err = 126 THEN BString(" (not yet implemented)")
+ 			ELSIF err = 125 THEN BString(" (call of obsolete procedure)")
++			ELSIF err = foreignThread THEN BString(" (NEW or collection outside the main OS thread)")
+ 			ELSIF err >= 100 THEN BString(" (invariant violated)")
+ 			ELSIF err >= 60 THEN BString(" (postcondition violated)")
+ 			ELSIF err >= 20 THEN BString(" (precondition violated)")
+-- 
+2.43.0
+
