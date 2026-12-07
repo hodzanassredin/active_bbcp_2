@@ -99,23 +99,21 @@ jobs:
           find . -maxdepth 5 -name wine -o -maxdepth 5 -name wine64 -o -maxdepth 5 -name wineboot | head
           xattr -dr com.apple.quarantine . 2>&1 | head -2
       - name: wine отладка
+        timeout-minutes: 8
         run: |
           set +e
-          W="$(ls -d "$HOME"/wine/*/Contents/Resources/wine)"; export PATH="$W/bin:$PATH"
-          ls "$W" "$W/lib" "$W/lib/wine" | head -40
-          ls "$W/lib/wine/x86_64-windows" | head -5; ls "$W/lib/wine/x86_64-unix" | head -5
-          echo "--- без WINEARCH"
-          export WINEPREFIX="$HOME/pfx1" WINEDEBUG=err+all
-          time wineboot -u 2>&1 | grep -v "^\s*VK_" | head -40
-          echo "--- WINEARCH=win64"
-          export WINEPREFIX="$HOME/pfx2" WINEARCH=win64
-          time wineboot -u 2>&1 | grep -v "^\s*VK_" | head -40
-          echo "--- loaddll"
-          export WINEPREFIX="$HOME/pfx3" WINEDEBUG=+loaddll,+module
-          wineboot -u 2>&1 | grep -v "^\s*VK_" | head -60
-          echo "--- cmd"
-          wine cmd /c echo hi 2>&1 | grep -v "^\s*VK_" | head
+          export PATH="$(ls -d "$HOME"/wine/*/Contents/Resources/wine)/bin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          for v in "A:" "B:win64"; do
+            export WINEPREFIX="$HOME/pfx${v%%:*}" WINEARCH="${v#*:}"; [ -z "$WINEARCH" ] && unset WINEARCH
+            echo "=== prefix ${v%%:*} WINEARCH=${WINEARCH:-}"
+            WINEDEBUG=err+all,+loaddll timeout 120 wineboot -u > "$HOME/wb-${v%%:*}.log" 2>&1; echo "rc=$?"
+            grep -v "^\s*VK_" "$HOME/wb-${v%%:*}.log" | cut -c1-200 | head -30
+            echo ...; grep -v "^\s*VK_" "$HOME/wb-${v%%:*}.log" | cut -c1-200 | tail -15
+            pkill wineserver
+          done
+          exit 0
       - name: Прогон tests-win.txt
+        if: false
         env: {BB_RUN_ONLY: "1"}
         run: |
           set +e
