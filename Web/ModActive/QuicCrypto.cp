@@ -23,7 +23,9 @@ MODULE WebQuicCrypto;
 			iv: ARRAY 12 OF SHORTCHAR;
 			hp: ARRAY 32 OF SHORTCHAR;
 			gcm: CryptoGcm.GcmMode;
-			hpc: CryptoCiphers.Cipher
+			hpc: CryptoCiphers.Cipher;
+			hash: ARRAY 16 OF SHORTCHAR;	(* имя хэша секрета *)
+			sec: ARRAY 48 OF SHORTCHAR; slen: INTEGER	(* секрет трафика: из него — ключи следующей фазы *)
 		END;
 
 	VAR
@@ -68,25 +70,48 @@ MODULE WebQuicCrypto;
 		ASSERT(ok, 100)
 	END Label;
 
+	PROCEDURE Packet (k: Keys; IN hash: ARRAY OF SHORTCHAR; IN secret: ARRAY OF SHORTCHAR; slen: INTEGER);
+		(* ключ и IV нагрузки из секрета; секрет запоминается для следующей фазы *)
+		VAR keyLen, i: INTEGER; c: CryptoCiphers.Cipher;
+	BEGIN
+		IF k.kind = aes128 THEN keyLen := 16 ELSE keyLen := 32 END;
+		ASSERT(slen <= LEN(k.sec), 20);
+		i := 0; WHILE hash[i] # 0X DO k.hash[i] := hash[i]; INC(i) END; k.hash[i] := 0X;
+		FOR i := 0 TO slen - 1 DO k.sec[i] := secret[i] END; k.slen := slen;
+		Label(hash, secret, slen, "quic key", k.key, keyLen);
+		Label(hash, secret, slen, "quic iv", k.iv, 12);
+		IF k.kind # chacha THEN
+			c := CryptoCiphers.NewCipher("CryptoAES");
+			c.InitKey(k.key, 8 * keyLen);
+			NEW(k.gcm); k.gcm.SetKey(c)
+		END
+	END Packet;
+
 	PROCEDURE Derive* (IN hash: ARRAY OF SHORTCHAR; IN secret: ARRAY OF SHORTCHAR; slen, kind: INTEGER; OUT k: Keys);
 		(** Ключи пакетов из секрета трафика (RFC 9001, 5.1); hash — «CryptoSHA256» или «CryptoSHA384». *)
-		VAR keyLen, i: INTEGER; c: CryptoCiphers.Cipher; hpLen: INTEGER;
+		VAR keyLen, i: INTEGER; hpLen: INTEGER;
 	BEGIN
 		NEW(k); k.kind := kind;
 		IF kind = aes128 THEN keyLen := 16 ELSE keyLen := 32 END;
 		hpLen := keyLen;
 		FOR i := 0 TO 31 DO k.key[i] := 0X; k.hp[i] := 0X END;
-		Label(hash, secret, slen, "quic key", k.key, keyLen);
-		Label(hash, secret, slen, "quic iv", k.iv, 12);
 		Label(hash, secret, slen, "quic hp", k.hp, hpLen);
 		IF kind # chacha THEN
-			c := CryptoCiphers.NewCipher("CryptoAES");
-			c.InitKey(k.key, 8 * keyLen);
-			NEW(k.gcm); k.gcm.SetKey(c);
 			k.hpc := CryptoCiphers.NewCipher("CryptoAES");
 			k.hpc.InitKey(k.hp, 8 * keyLen)
-		END
+		END;
+		Packet(k, hash, secret, slen)
 	END Derive;
+
+	PROCEDURE (k: Keys) Next* (OUT n: Keys), NEW;
+		(** Ключи следующей фазы (RFC 9001, 6.1): секрет = HKDF-Expand-Label(секрет, «quic ku», «», длина хэша); ключ и IV
+			из нового секрета, ключ защиты заголовка прежний. *)
+		VAR ns: ARRAY 48 OF SHORTCHAR;
+	BEGIN
+		Label(k.hash, k.sec, k.slen, "quic ku", ns, k.slen);
+		NEW(n); n.kind := k.kind; n.hp := k.hp; n.hpc := k.hpc;
+		Packet(n, k.hash, ns, k.slen)
+	END Next;
 
 	PROCEDURE Initial* (IN dcid: ARRAY OF BYTE; dlen: INTEGER; OUT client, server: Keys);
 		(** Начальные ключи по Destination Connection ID первого Initial клиента (RFC 9001, 5.2). *)
@@ -186,14 +211,13 @@ MODULE WebQuicCrypto;
 		FOR i := 0 TO pnLen - 1 DO p[pnOfs + i] := By(Xor(p[pnOfs + i] MOD 256, m[1 + i] MOD 256)) END
 	END Protect;
 
-	PROCEDURE (k: Keys) Unprotect* (VAR p: ARRAY OF BYTE; pnOfs, end: INTEGER; largest: LONGINT; OUT pn: LONGINT;
-			OUT pnLen, plen: INTEGER): BOOLEAN, NEW;
-		(** Пакет p[0, end) с номером пакета, начинающимся в pnOfs. Снимает защиту заголовка и открывает нагрузку на месте;
-			pn — полный номер пакета (по наибольшему принятому largest, -1 — нет). plen — длина открытой нагрузки,
-			она начинается в pnOfs + pnLen. FALSE: образец не помещается или тег неверен. *)
-		VAR m: ARRAY 5 OF BYTE; i, first: INTEGER; trunc, win, hwin, cand, exp: LONGINT; hlen: INTEGER;
+	PROCEDURE (k: Keys) Unmask* (VAR p: ARRAY OF BYTE; pnOfs, end: INTEGER; largest: LONGINT; OUT pn: LONGINT;
+			OUT pnLen: INTEGER): BOOLEAN, NEW;
+		(** Снять защиту заголовка пакета p[0, end) на месте: первый байт (с фазой ключа) и номер пакета; pn — полный номер
+			(по наибольшему принятому largest, -1 — нет). FALSE — образец не помещается. Нагрузка не тронута. *)
+		VAR m: ARRAY 5 OF BYTE; i, first: INTEGER; trunc, win, hwin, cand, exp: LONGINT;
 	BEGIN
-		pn := 0; pnLen := 0; plen := 0;
+		pn := 0; pnLen := 0;
 		IF (pnOfs + 4 + 16 > end) OR (end > maxPacket) THEN RETURN FALSE END;
 		k.Mask(p, pnOfs + 4, m);
 		first := p[0] MOD 256;
@@ -214,10 +238,26 @@ MODULE WebQuicCrypto;
 		IF (cand <= exp - hwin) & (cand < 4611686018427387904 - win) THEN cand := cand + win
 		ELSIF (cand > exp + hwin) & (cand >= win) THEN cand := cand - win END;
 		pn := cand;
-		hlen := pnOfs + pnLen;
+		RETURN TRUE
+	END Unmask;
+
+	PROCEDURE (k: Keys) OpenBody* (VAR p: ARRAY OF BYTE; pn: LONGINT; hlen, end: INTEGER; OUT plen: INTEGER): BOOLEAN, NEW;
+		(** Открыть нагрузку p[hlen, end) пакета с уже снятой защитой заголовка (Unmask) на месте; plen — длина открытой
+			нагрузки. FALSE — тег неверен, p не меняется. *)
+	BEGIN
+		plen := 0;
 		IF ~Open(k, pn, hlen, p, hlen, end - hlen) THEN RETURN FALSE END;
 		plen := end - hlen - tagLen;
 		RETURN TRUE
+	END OpenBody;
+
+	PROCEDURE (k: Keys) Unprotect* (VAR p: ARRAY OF BYTE; pnOfs, end: INTEGER; largest: LONGINT; OUT pn: LONGINT;
+			OUT pnLen, plen: INTEGER): BOOLEAN, NEW;
+		(** Unmask и OpenBody одним вызовом. plen — длина открытой нагрузки, она начинается в pnOfs + pnLen. FALSE: образец
+			не помещается или тег неверен. *)
+	BEGIN
+		plen := 0;
+		RETURN k.Unmask(p, pnOfs, end, largest, pn, pnLen) & k.OpenBody(p, pn, pnOfs + pnLen, end, plen)
 	END Unprotect;
 
 	PROCEDURE RetryTag* (IN odcid: ARRAY OF BYTE; odlen: INTEGER; IN pkt: ARRAY OF BYTE; plen: INTEGER;

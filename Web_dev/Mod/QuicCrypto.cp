@@ -172,5 +172,37 @@ MODULE Web_devQuicCrypto;
 		UnitAssert.EqualInt(n, rejected, "каждый испорченный байт отвергнут")
 	END TestAes256AndTamper;
 
+	PROCEDURE TestKeyUpdateNext*;
+		(* RFC 9001, A.5 и 6.1: секрет следующей фазы ChaCha20 — 1223504755…81f9 («quic ku»). Нагрузка, защищённая Next,
+		   совпадает с защищённой ключами из этого секрета; защита заголовка у Next прежняя (снимается старыми ключами);
+		   старые ключи нагрузку новой фазы не открывают. *)
+		VAR sec, ku: ARRAY 32 OF SHORTCHAR; k, nk, kk: WebQuicCrypto.Keys; h: ARRAY 64 OF BYTE; i, n, pl, pnl: INTEGER;
+			pn: LONGINT; ok: BOOLEAN;
+	BEGIN
+		ChaSecret(sec);
+		WebQuicCrypto.Derive("CryptoSHA256", sec, 32, WebQuicCrypto.chacha, k);
+		k.Next(nk);
+		n := Load("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9", h, 0);
+		FOR i := 0 TO 31 DO ku[i] := SHORT(CHR(h[i] MOD 256)) END;
+		WebQuicCrypto.Derive("CryptoSHA256", ku, 32, WebQuicCrypto.chacha, kk);
+		n := 1 + 4 + 20;
+		buf[0] := 47H; buf[1] := 0; buf[2] := 0; buf[3] := 0; buf[4] := 9;
+		FOR i := 0 TO 19 DO buf[5 + i] := S.VAL(BYTE, i + 1) END;
+		FOR i := 0 TO n - 1 DO ref[i] := buf[i] END;
+		nk.Protect(9, 0, 1, 4, 20, buf);
+		kk.Protect(9, 0, 1, 4, 20, ref);
+		ok := TRUE; FOR i := 5 TO n + 16 - 1 DO IF buf[i] # ref[i] THEN ok := FALSE END END;
+		UnitAssert.True(ok, "нагрузка и тег следующей фазы — по секрету RFC");
+		FOR i := 0 TO n + 15 DO ref[i] := buf[i] END;
+		ok := k.Unmask(ref, 1, n + 16, 8, pn, pnl);
+		UnitAssert.True(ok & (pn = 9) & (pnl = 4) & ((ref[0] MOD 256) DIV 4 MOD 2 = 1), "заголовок снимается прежним ключом, фаза 1");
+		UnitAssert.True(~k.OpenBody(ref, pn, 1 + pnl, n + 16, pl), "старые ключи не открывают новую фазу");
+		ok := nk.OpenBody(ref, pn, 1 + pnl, n + 16, pl);
+		UnitAssert.True(ok & (pl = 20) & (ref[5 + 19] = 20), "новые открывают");
+		k.Next(kk); kk.Next(nk); nk.Next(kk);
+		ok := kk.Unprotect(buf, 1, n + 16, 8, pn, pnl, pl);
+		UnitAssert.True(~ok, "через три фазы ключ другой")
+	END TestKeyUpdateNext;
+
 BEGIN
 END Web_devQuicCrypto.

@@ -16,8 +16,11 @@ MODULE WebQuic;
 	(3 × принятого до проверки адреса); Retry с токеном (HMAC) на сервере и обработка Retry у клиента; Version Negotiation.
 	Закрытие: CONNECTION_CLOSE, состояния closing/draining, тихое закрытие по простою.
 
+	Обновление ключей 1-RTT (RFC 9001, 6; ADR 0141): UpdateKeys или само после Config.keyUpdate пакетов фазы; ответ на
+	обновление второй стороны; прошлые ключи приёма живут 3 × PTO для опоздавших пакетов.
+
 	Чего нет (ADR 0132): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
-	обновления ключей (key phase), ECN, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
+	ECN, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
 	до 1200 байт). Одна нить.
 
 	DATAGRAM (RFC 9221, ADR 0137): параметр max_datagram_frame_size (Config.dgram, 0 — выключено), кадры 0x30 и 0x31. Отправка —
@@ -62,6 +65,7 @@ MODULE WebQuic;
 		dqSlots = 32; dqSlot = 1200;			(* кольца датаграмм: мест и байт на место *)
 		maxDgramPayload = 1100;				(* наибольшее тело своей датаграммы: влезает в пакет с заголовком, ACK и тегом *)
 		initCwnd = 12000;
+		keyLimit = 4194304;					(* 2^22 пакетов на фазу: вдвое ниже предела конфиденциальности AES-GCM (RFC 9001, 6.6) *)
 		minCwnd = 2400;
 
 	TYPE
@@ -76,7 +80,8 @@ MODULE WebQuic;
 			idleMs*: LONGINT;				(* max_idle_timeout *)
 			maxAckDelay*: LONGINT;			(* мс *)
 			sendBuf*: INTEGER;				(* предел буфера отправки на поток, байт *)
-			dgram*: INTEGER					(* max_datagram_frame_size: наибольший кадр DATAGRAM, который принимаем; 0 — не принимаем *)
+			dgram*: INTEGER;					(* max_datagram_frame_size: наибольший кадр DATAGRAM, который принимаем; 0 — не принимаем *)
+			keyUpdate*: LONGINT				(* пакетов 1-RTT на фазу ключа, после чего ключи обновляются сами; 0 — keyLimit *)
 		END;
 
 		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
@@ -172,7 +177,15 @@ MODULE WebQuic;
 			dsLen, drLen: ARRAY dqSlots OF INTEGER;
 			dsHead, dsCount, drHead, drCount: INTEGER;
 			dgramDropped-: LONGINT;			(* принятых датаграмм отброшено: кольцо приёма полно *)
-			errText-: ARRAY 96 OF SHORTCHAR
+			errText-: ARRAY 96 OF SHORTCHAR;
+			(* обновление ключей 1-RTT (RFC 9001, 6): фазы отправки и приёма, ключи следующей и прошлой фазы приёма *)
+			txPhase-, rxPhase-: INTEGER;
+			rxNext, rxPrev: C.Keys;
+			prevUntil: LONGINT;				(* прошлые ключи приёма годны до этого срока (3 × PTO после смены) *)
+			phaseStart: LONGINT;				(* первый номер, отправленный в текущей фазе; -1 — ещё не отправляли *)
+			rxPhaseStart: LONGINT;			(* первый номер, принятый в текущей фазе приёма *)
+			phasePkts: LONGINT;				(* отправлено пакетов 1-RTT в текущей фазе *)
+			keyUpdates-: INTEGER				(* сколько раз сменилась фаза отправки *)
 		END;
 
 		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
@@ -557,7 +570,7 @@ MODULE WebQuic;
 		END;
 		IF ~c.appKeysRx THEN
 			IF c.client THEN r := 3 ELSE r := 2 END;
-			IF c.MakeKeys(suite, r, k) THEN c.sp[lvApp].rx := k; c.appKeysRx := TRUE END
+			IF c.MakeKeys(suite, r, k) THEN c.sp[lvApp].rx := k; c.appKeysRx := TRUE; k.Next(c.rxNext) END
 		END
 	END CollectKeys;
 
@@ -1186,6 +1199,44 @@ MODULE WebQuic;
 		RETURN TRUE
 	END Frames;
 
+	(* --- обновление ключей (RFC 9001, 6) --- *)
+
+	PROCEDURE (c: Conn) NextTx (), NEW;
+		(* фаза отправки — следующая *)
+		VAR k: C.Keys;
+	BEGIN
+		c.sp[lvApp].tx.Next(k); c.sp[lvApp].tx := k;
+		c.txPhase := 1 - c.txPhase; c.phaseStart := -1; c.phasePkts := 0;
+		INC(c.keyUpdates)
+	END NextTx;
+
+	PROCEDURE (c: Conn) PeerPhase (pn: LONGINT), NEW;
+		(* пакет новой фазы открылся: приём переходит на неё, прошлые ключи живут 3 × PTO для опоздавших; если обновила вторая
+		   сторона, отвечаем своим (6.2) *)
+		VAR k: C.Keys;
+	BEGIN
+		c.rxPrev := c.sp[lvApp].rx; c.prevUntil := c.now + c.PtoTotal();
+		c.sp[lvApp].rx := c.rxNext; c.rxNext.Next(k); c.rxNext := k;
+		c.rxPhase := 1 - c.rxPhase; c.rxPhaseStart := pn;
+		IF c.txPhase # c.rxPhase THEN c.NextTx() END
+	END PeerPhase;
+
+	PROCEDURE (c: Conn) CanUpdate (): BOOLEAN, NEW;
+		(* 6.1, 6.5: после подтверждения рукопожатия, когда вторая сторона уже перешла на нашу фазу и подтвердила пакет в ней *)
+	BEGIN
+		RETURN (c.state = stOpen) & c.confirmed & c.appKeysTx & (c.txPhase = c.rxPhase) & (c.phaseStart >= 0)
+			& (c.sp[lvApp].largestAcked >= c.phaseStart)
+	END CanUpdate;
+
+	PROCEDURE (c: Conn) UpdateKeys* (): BOOLEAN, NEW;
+		(** Начать обновление ключей 1-RTT; FALSE — сейчас нельзя (рукопожатие не подтверждено или прошлое обновление ещё
+			не подтверждено второй стороной). Сами ключи обновляются после Config.keyUpdate пакетов фазы. *)
+	BEGIN
+		IF ~c.CanUpdate() THEN RETURN FALSE END;
+		c.NextTx();
+		RETURN TRUE
+	END UpdateKeys;
+
 	(* --- приём пакетов --- *)
 
 	PROCEDURE (c: Conn) InitKeys (IN dcid: ARRAY OF BYTE; n: INTEGER), NEW;
@@ -1229,8 +1280,9 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) RecvPacket (IN d: ARRAY OF BYTE; pos, end: INTEGER): INTEGER, NEW;
 		(* один пакет датаграммы: сколько байтов занял; 0 — остаток датаграммы не разбирается *)
-		VAR pb: ARRAY maxPktBuf OF BYTE; first, lv, p, dl, sl, typ, pnOfs, pktEnd, size, pnLen, plen, i: INTEGER;
-			ver, tl, ln, pn, oldLargest: LONGINT; sp: Space; elicit, ok: BOOLEAN; sc: ARRAY 20 OF BYTE; scl: INTEGER;
+		VAR pb: ARRAY maxPktBuf OF BYTE; first, lv, p, dl, sl, typ, pnOfs, pktEnd, size, pnLen, plen, i, ph: INTEGER;
+			ver, tl, ln, pn, oldLargest: LONGINT; sp: Space; elicit, ok, promote: BOOLEAN; sc: ARRAY 20 OF BYTE; scl: INTEGER;
+			k: C.Keys;
 	BEGIN
 		first := d[pos] MOD 256; scl := 0;
 		IF first >= 128 THEN
@@ -1268,7 +1320,23 @@ MODULE WebQuic;
 		sp := c.sp[lv];
 		IF sp.gone OR (sp.rx = NIL) THEN RETURN size END;
 		FOR i := 0 TO size - 1 DO pb[i] := d[pos + i] END;
-		IF ~sp.rx.Unprotect(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen, plen) THEN RETURN size END;
+		promote := FALSE;
+		IF lv = lvApp THEN
+			(* фаза ключа видна после снятия защиты заголовка (ключ заголовка у фаз общий) *)
+			IF ~sp.rx.Unmask(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen) THEN RETURN size END;
+			ph := (pb[0] MOD 256) DIV 4 MOD 2;
+			k := sp.rx;
+			IF ph # c.rxPhase THEN
+				IF pn < c.rxPhaseStart THEN
+					(* опоздавший пакет прошлой фазы *)
+					IF (c.rxPrev = NIL) OR (c.now >= c.prevUntil) THEN RETURN size END;
+					k := c.rxPrev
+				ELSE k := c.rxNext; promote := TRUE END
+			END;
+			IF ~k.OpenBody(pb, pn, pnOfs - pos + pnLen, size, plen) THEN RETURN size END;
+			IF promote THEN c.PeerPhase(pn) END
+		ELSIF ~sp.rx.Unprotect(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen, plen) THEN RETURN size
+		END;
 		IF (first >= 128) & (((pb[0] MOD 256) DIV 4) MOD 4 # 0) THEN
 			c.Fail(eProto, "reserved bits"); RETURN size END;
 		IF c.client & ~c.cidSet & (first >= 128) THEN
@@ -1484,7 +1552,9 @@ MODULE WebQuic;
 		pn := sp.nextPn; INC(sp.nextPn);
 		(* заголовок *)
 		IF lv = lvApp THEN
-			out[pos] := 43H;
+			out[pos] := SHORT(SHORT(43H + 4 * c.txPhase));
+			IF c.phaseStart < 0 THEN c.phaseStart := pn END;
+			INC(c.phasePkts);
 			FOR i := 0 TO c.dlen - 1 DO out[pos + 1 + i] := c.dcid[i] END;
 			pnOfs := pos + 1 + c.dlen;
 			rl := 0
@@ -1526,7 +1596,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Send* (VAR out: ARRAY OF BYTE; now: LONGINT): INTEGER, NEW;
 		(** Следующая датаграмма на отправку (длина) или 0. Звать, пока не вернёт 0. *)
-		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any: BOOLEAN; budget: LONGINT; sp: Space;
+		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any: BOOLEAN; budget, lim: LONGINT; sp: Space;
 	BEGIN
 		c.now := now; npk := 0; pos := 0;
 		IF (c.state = stDraining) OR (c.state = stClosed) THEN RETURN 0 END;
@@ -1538,6 +1608,8 @@ MODULE WebQuic;
 		END;
 		IF LEN(out) < limit THEN limit := LEN(out) END;
 		closing := (c.state = stClosing) & c.closeQ;
+		lim := c.cfg.keyUpdate; IF lim <= 0 THEN lim := keyLimit END;
+		IF (c.phasePkts >= lim) & c.CanUpdate() THEN c.NextTx() END;
 		IF c.state = stClosing THEN
 			IF ~closing THEN RETURN 0 END;
 			(* самый высокий уровень с ключами *)
@@ -1830,7 +1902,7 @@ MODULE WebQuic;
 	PROCEDURE DefaultConfig* (OUT cfg: Config);
 	BEGIN
 		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
-		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0
+		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0; cfg.keyUpdate := 0
 	END DefaultConfig;
 
 	PROCEDURE NewConn (IN cfg: Config; client: BOOLEAN; peer, now: LONGINT): Conn;
@@ -1842,7 +1914,7 @@ MODULE WebQuic;
 		c.recvMax := cfg.maxData; c.inLimit[0] := cfg.bidi; c.inLimit[1] := cfg.uni;
 		c.pAckExp := 3; c.pMaxAckDelay := 25;
 		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := -1;
-		c.lossTimer := -1; c.probeLv := -1;
+		c.lossTimer := -1; c.probeLv := -1; c.phaseStart := -1;
 		c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
 		c.idleMs := cfg.idleMs; c.idleAt := now + c.idleMs;
 		NEW(c.ready, 8);
