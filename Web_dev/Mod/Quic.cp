@@ -602,7 +602,7 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(20, cDg, "клиент получил 20")
 	END TestDatagramWithStream;
 
-	(* --- обновление ключей (RFC 9001, 6; ADR 0141) --- *)
+	(* --- обновление ключей (RFC 9001, 6; ADR 0145) --- *)
 
 	PROCEDURE TestKeyUpdate*;
 		(* клиент сам обновляет ключи посреди обмена 400 КБ: сервер отвечает своим обновлением, данные целы; второе
@@ -696,7 +696,7 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(11111, r, "по шагам: сервер обновил, клиент ответил, запрет без пакета, запрет без подтверждения, разрешение после")
 	END TestKeyUpdateNeedsAck;
 
-	(* --- миграция и проверка пути (RFC 9000, 9; ADR 0141) --- *)
+	(* --- миграция и проверка пути (RFC 9000, 9; ADR 0145) --- *)
 
 	PROCEDURE StartBig;
 		VAR c: Q.Config;
@@ -859,6 +859,118 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(cliAddr, srv.peer, "адрес прежний");
 		UnitAssert.EqualInt(0, srv.migrations, "без миграции")
 	END TestNoMigrationBeforeConfirm;
+
+	(* --- 0-RTT (RFC 9001, 4.6; ADR 0145) --- *)
+
+	PROCEDURE Ticket (stateless: BOOLEAN);
+		(* первое соединение: сервер выдаёт тикет с 0-RTT, клиент его запоминает *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup;
+		sctx.SetTickets(TRUE); sctx.SetEarlyData(1); sctx.SetStatelessTickets(stateless);
+		cctx.SetQuicEarly(TRUE);
+		Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "первое рукопожатие");
+		UnitAssert.True(~cl.EarlyOffered(), "без тикета 0-RTT нет");
+		Pump(300);
+		UnitAssert.True(cctx.HasClientTicket("localhost"), "тикет получен по 1-RTT");
+		opened := FALSE; srv := NIL; cstream := -1; sn := 0; sw := 0; cn := 0; cw := 0;
+		sfin := FALSE; cfin := FALSE; sfinQ := FALSE
+	END Ticket;
+
+	PROCEDURE ZeroStart (VAR flight: ARRAY OF BYTE; VAR lens: ARRAY OF INTEGER; OUT nf: INTEGER);
+		(* второе соединение с 0-RTT: поток с 1000 байтами открыт до рукопожатия; первый полёт клиента — в flight *)
+		VAR c: Q.Config; n, at: INTEGER;
+	BEGIN
+		Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(cl.EarlyOffered(), "0-RTT предложен");
+		Reload(1000);
+		cstream := cl.OpenStream(TRUE);
+		UnitAssert.True(cstream >= 0, "поток открыт до рукопожатия");
+		CFeed;
+		nf := 0; at := 0;
+		n := cl.Send(dg, now);
+		WHILE (n > 0) & (nf < LEN(lens)) DO
+			S.MOVE(S.ADR(dg[0]), S.ADR(flight[at]), n); lens[nf] := n; INC(nf); INC(at, n);
+			n := cl.Send(dg, now)
+		END;
+		UnitAssert.True(cl.zeroPkts > 0, "пакеты 0-RTT ушли в первом полёте")
+	END ZeroStart;
+
+	PROCEDURE Deliver (e: Q.Endpoint; IN flight: ARRAY OF BYTE; IN lens: ARRAY OF INTEGER; nf: INTEGER; from: LONGINT);
+		VAR i, at: INTEGER;
+	BEGIN
+		at := 0;
+		FOR i := 0 TO nf - 1 DO e.Datagram(flight, at, lens[i], from, now); INC(at, lens[i]) END
+	END Deliver;
+
+	PROCEDURE ZeroAccepted (stateless: BOOLEAN);
+		(* данные потока приходят серверу в первом полёте (до конца рукопожатия), эхо верно *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER;
+	BEGIN
+		Ticket(stateless);
+		ZeroStart(flight, lens, nf);
+		Deliver(ep, flight, lens, nf, cliAddr);
+		UnitAssert.True(srv # NIL, "соединение на сервере");
+		UnitAssert.True(srv.EarlyAccepted(), "сервер принял 0-RTT");
+		UnitAssert.True(srv.zeroPkts > 0, "сервер разобрал пакеты 0-RTT");
+		UnitAssert.True(~srv.Established(), "рукопожатие ещё не закончено");
+		UnitAssert.True(Run(3, 5000), "эхо");
+		UnitAssert.EqualInt(1000, cn, "длина эха");
+		UnitAssert.True(SameData(1000), "содержимое");
+		UnitAssert.True(cl.EarlyAccepted(), "клиент знает, что 0-RTT принят")
+	END ZeroAccepted;
+
+	PROCEDURE TestZeroRtt*;
+	BEGIN
+		ZeroAccepted(FALSE)
+	END TestZeroRtt;
+
+	PROCEDURE TestZeroRttStateless*;
+	BEGIN
+		ZeroAccepted(TRUE)
+	END TestZeroRttStateless;
+
+	PROCEDURE ZeroReplay (stateless: BOOLEAN);
+		(* первый полёт с 0-RTT переигран на другом экземпляре сервера с тем же контекстом TLS: 0-RTT отвергнут *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER; a: Acc; ep2: Q.Endpoint;
+	BEGIN
+		Ticket(stateless);
+		ZeroStart(flight, lens, nf);
+		Deliver(ep, flight, lens, nf, cliAddr);
+		UnitAssert.True(srv.zeroPkts > 0, "подлинный полёт принят");
+		UnitAssert.True(Run(3, 5000), "эхо");
+		NEW(a); ep2 := Q.NewEndpoint(cfgS, sctx, a); srv := NIL;
+		Deliver(ep2, flight, lens, nf, evilAddr);
+		UnitAssert.True(srv # NIL, "повтор дошёл до сервера");
+		UnitAssert.True(~srv.EarlyAccepted(), "0-RTT повтора отвергнут");
+		UnitAssert.EqualInt(0, srv.zeroPkts, "пакеты 0-RTT повтора не разобраны")
+	END ZeroReplay;
+
+	PROCEDURE TestZeroRttReplay*;
+	BEGIN
+		ZeroReplay(FALSE)
+	END TestZeroRttReplay;
+
+	PROCEDURE TestZeroRttReplayStateless*;
+	BEGIN
+		ZeroReplay(TRUE)
+	END TestZeroRttReplayStateless;
+
+	PROCEDURE TestZeroRttRejectedRetransmits*;
+		(* у сервера уменьшились пределы (контекст ранних данных другой): 0-RTT отвергнут, данные уходят заново в 1-RTT *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER;
+	BEGIN
+		Ticket(FALSE);
+		ep.cfg.maxData := 500000;
+		ZeroStart(flight, lens, nf);
+		Deliver(ep, flight, lens, nf, cliAddr);
+		UnitAssert.True(~srv.EarlyAccepted(), "0-RTT отвергнут");
+		UnitAssert.EqualInt(0, srv.zeroPkts, "пакеты 0-RTT не разобраны");
+		UnitAssert.True(Run(3, 10000), "эхо после повтора в 1-RTT");
+		UnitAssert.True(SameData(1000), "содержимое");
+		UnitAssert.True(~cl.EarlyAccepted(), "клиент знает об отказе")
+	END TestZeroRttRejectedRetransmits;
 
 BEGIN
 END Web_devQuic.

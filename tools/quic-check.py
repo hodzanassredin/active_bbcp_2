@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Внешняя сверка хвостов QUIC нашего сервера (Web_devH3Serve, ADR 0141) с независимой реализацией — aioquic без asyncio:
+"""Внешняя сверка хвостов QUIC нашего сервера (Web_devH3Serve, ADR 0145) с независимой реализацией — aioquic без asyncio:
 своя петля над QuicConnection и сокетами, чтобы менять свой адрес посреди соединения.
 
     quic-check.py <порт>
