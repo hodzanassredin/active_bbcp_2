@@ -112,6 +112,7 @@ MODULE WebServer;
 			status, sent: INTEGER;	(* для журнала *)
 			requests-: INTEGER;
 			user*: INTEGER;			(* для сессий: произвольное число *)
+			rtr: Buf; rtrLen: INTEGER;	(* заключительные поля запроса HTTP/2: строки «имя: значение» с CRLF *)
 			hh: Handler;			(* обработчик маршрута текущего запроса (сторож выгрузки) *)
 			hprev, hnext: Conn;		(* список запросов с обработчиком (Server.held) *)
 			held: BOOLEAN
@@ -620,6 +621,51 @@ MODULE WebServer;
 		IF c.state = sClosed THEN RETURN END;
 		IF on THEN c.srv.Touch(c, lstIdle) ELSE c.srv.Unlink(c) END
 	END Idle;
+
+	PROCEDURE (c: Conn) Await*, NEW;
+		(** Сессия ждёт ответа собеседника (например, PING-ACK при закрытии): соединение на срок записи/ввода (SetTimeouts,
+			ioMs), по истечении закрывается; простой keep-alive его не трогает, Stop не закрывает как простаивающее. *)
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		c.srv.Touch(c, lstBusy)
+	END Await;
+
+	PROCEDURE (c: Conn) SetRequestTrailers* (IN b: ARRAY OF BYTE; len: INTEGER), NEW;
+		(** HTTP/2: заключительные поля запроса — строки «имя: значение» CRLF в b[0, len); для виртуального соединения,
+			до его Pump. Обработчик читает их через RequestTrailer. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF len <= 0 THEN RETURN END;
+		NEW(c.rtr, len);
+		FOR i := 0 TO len - 1 DO c.rtr[i] := b[i] END;
+		c.rtrLen := len
+	END SetRequestTrailers;
+
+	PROCEDURE (c: Conn) RequestTrailer* (IN name: ARRAY OF SHORTCHAR; OUT value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		(** Значение заключительного поля запроса (имя без учёта регистра; при повторе — первое; значение обрезается по LEN).
+			Поля есть только у запроса HTTP/2 (после тела; обработчик видит их, когда запрос собран целиком): FALSE — поля нет
+			(у запроса HTTP/1.1 — всегда). *)
+		VAR i, ls, le, colon, vs, k: INTEGER;
+	BEGIN
+		value := "";
+		i := 0;
+		WHILE i < c.rtrLen DO
+			ls := i;
+			WHILE (i < c.rtrLen) & (c.rtr[i] # 13) DO INC(i) END;
+			le := i; i := i + 2;
+			colon := ls;
+			WHILE (colon < le) & (c.rtr[colon] # 58) DO INC(colon) END;
+			IF (colon < le) & WebHttp.NameIs(c.rtr^, ls, colon - ls, name) THEN
+				vs := colon + 1;
+				WHILE (vs < le) & ((c.rtr[vs] = 32) OR (c.rtr[vs] = 9)) DO INC(vs) END;
+				k := 0;
+				WHILE (vs < le) & (k < LEN(value) - 1) DO value[k] := SHORT(CHR(c.rtr[vs] MOD 256)); INC(k); INC(vs) END;
+				value[k] := 0X;
+				RETURN TRUE
+			END
+		END;
+		RETURN FALSE
+	END RequestTrailer;
 
 	PROCEDURE (c: Conn) Adr* (): CommStreams.Adr, NEW;
 		(** Адрес собеседника (NIL — закрыто). *)

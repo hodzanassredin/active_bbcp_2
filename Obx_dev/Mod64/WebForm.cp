@@ -109,6 +109,20 @@ MODULE Obx_devWebForm;
 		END
 	END Wait;
 
+	PROCEDURE WaitGone (IN pat: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* Ждёт кадра, в котором pat уже нет: Wait по образцу, который есть и в прежнем виде, возвращается на прежнем кадре
+			(гонка под wine: ответ на событие не успевает за первым опросом) *)
+		VAR t0: LONGINT; k: INTEGER;
+	BEGIN
+		t0 := Kernel.Time();
+		LOOP
+			Pump(1); cli.ReadBytes(rx, rxLen, rxCap - rxLen, k); IF k > 0 THEN INC(rxLen, k) END;
+			Frames;
+			IF ~Has(pat) THEN RETURN TRUE END;
+			IF Kernel.Time() - t0 > 3000 THEN RETURN FALSE END
+		END
+	END WaitGone;
+
 	PROCEDURE Open;
 		VAR res, p, k: INTEGER; adr: ARRAY 32 OF CHAR; t: ARRAY 12 OF CHAR;
 	BEGIN
@@ -155,7 +169,7 @@ MODULE Obx_devWebForm;
 		UnitAssert.True(Wait('id="welcome">Welcome, anna! sent=1'), "принято целиком");
 		UnitAssert.True(Has('id="form-ok"') & Has('data-click="1"'), "итог приёма и кнопка новой формы");
 		Ev("e1");
-		UnitAssert.True(Wait("<h2>Registration</h2>") & ~Has('id="welcome"') & ~Has('id="f-company"'), "новая форма пуста");
+		UnitAssert.True(WaitGone('id="welcome"') & Wait("<h2>Registration</h2>") & ~Has('id="welcome"') & ~Has('id="f-company"'), "новая форма пуста");
 		UnitAssert.True(Has('id="f-name" type="text" data-input="100" value=""'), "значение сброшено")
 	END TestRegistration;
 

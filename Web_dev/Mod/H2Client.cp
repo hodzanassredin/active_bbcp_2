@@ -48,6 +48,17 @@ MODULE Web_devH2Client;
 		interim*: ARRAY maxS OF INTEGER;			(* сколько промежуточных ответов 1xx пришло *)
 		interimStatus*: ARRAY maxS OF INTEGER;		(* статус последнего из них *)
 		connectProto*: INTEGER;					(* SETTINGS_ENABLE_CONNECT_PROTOCOL сервера (0 — не объявлено) *)
+		noPrio*: INTEGER;						(* SETTINGS_NO_RFC7540_PRIORITIES сервера (-1 — не объявлено) *)
+		dataOrder*: ARRAY 64 OF INTEGER;			(* номера потоков принятых кадров DATA по порядку прихода *)
+		nOrder*: INTEGER;
+		winUpd*: ARRAY maxS OF INTEGER;			(* WINDOW_UPDATE сервера на поток (по номеру (sid - 1) DIV 2) *)
+		connWinUpd*: INTEGER;					(* WINDOW_UPDATE сервера на соединение *)
+		goLast*: ARRAY 4 OF INTEGER;				(* GOAWAY по порядку: последний номер потока *)
+		nGoaway*: INTEGER;
+		autoPing*: BOOLEAN;					(* отвечать PING-ACK на PING сервера *)
+		serverPings*: INTEGER;					(* PING сервера (не ACK) *)
+		pingData: ARRAY 8 OF BYTE;
+		blockLen*: ARRAY maxS OF INTEGER;			(* длина блока заголовков окончательного ответа в байтах *)
 		head101*: ARRAY 512 OF CHAR;				(* ответ HTTP/1.1 на h2c Upgrade, без CRLF в конце *)
 		skipHead: BOOLEAN;
 
@@ -58,8 +69,11 @@ MODULE Web_devH2Client;
 		FOR i := 0 TO maxS - 1 DO
 			status[i] := 0; hdrs[i] := ""; ended[i] := FALSE; rst[i] := -1; bodyLen[i] := 0; dataFrames[i] := 0;
 			headersEndStream[i] := FALSE; sWin[i] := 65535; recvStream[i] := 0;
-			trailers[i] := ""; interim[i] := 0; interimStatus[i] := 0
+			trailers[i] := ""; interim[i] := 0; interimStatus[i] := 0; winUpd[i] := 0; blockLen[i] := 0
 		END;
+		FOR i := 0 TO 63 DO dataOrder[i] := 0 END;
+		FOR i := 0 TO 3 DO goLast[i] := -1 END;
+		nOrder := 0; connWinUpd := 0; nGoaway := 0; autoPing := TRUE; serverPings := 0; noPrio := -1;
 		connectProto := 0; head101 := ""; skipHead := FALSE;
 		goaway := -1; goawayLast := -1; settingsSeen := 0; settingsAcks := 0; pings := 0; srvStreams := 0;
 		sendWin := 65535; peerInit := 65535; auto := TRUE; recvConn := 0; hdrsDone := 0
@@ -178,7 +192,7 @@ MODULE Web_devH2Client;
 
 	PROCEDURE Parse;
 		(* разобрать принятые кадры *)
-		VAR len, typ, flags, sid, idx, p0, e, pad, i, res, k, id, v, at, st: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR;
+		VAR len, typ, flags, sid, idx, p0, e, pad, i, res, k, id, v, at, st, bl: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR;
 			ack: ARRAY 8 OF BYTE; ee: ARRAY 1 OF BYTE; line: ARRAY 1024 OF CHAR;
 	BEGIN
 		WHILE rxLen - rxPos >= 9 DO
@@ -196,7 +210,7 @@ MODULE Web_devH2Client;
 						FOR i := 0 TO len DIV 6 - 1 DO
 							k := p0 + 6 * i; id := (rx[k] MOD 256) * 256 + rx[k + 1] MOD 256;
 							v := U32(k + 2);
-							IF id = 3 THEN srvStreams := v ELSIF id = 8 THEN connectProto := v END
+							IF id = 3 THEN srvStreams := v ELSIF id = 8 THEN connectProto := v ELSIF id = 9 THEN noPrio := v END
 						END;
 						Frame(tSettings, 1, 0, ee, 0)
 					END
@@ -204,7 +218,7 @@ MODULE Web_devH2Client;
 					pad := 0; k := p0;
 					IF (typ = tHeaders) & (flags DIV 8 MOD 2 = 1) THEN pad := rx[k] MOD 256; INC(k) END;
 					IF (typ = tHeaders) & (flags DIV 32 MOD 2 = 1) THEN INC(k, 5) END;
-					fl.Clear;
+					fl.Clear; bl := e - pad - k;
 					res := dec.Decode(rx, k, e - pad - k, fl);
 					IF res = WebHpack.ok THEN
 						line := ""; st := -1;
@@ -223,7 +237,7 @@ MODULE Web_devH2Client;
 						ELSIF st < 200 THEN
 							INC(interim[idx]); interimStatus[idx] := st
 						ELSE
-							status[idx] := st; hdrs[idx] := line$
+							status[idx] := st; hdrs[idx] := line$; blockLen[idx] := bl
 						END;
 						INC(hdrsDone);
 						IF flags DIV 1 MOD 2 = 1 THEN ended[idx] := TRUE; headersEndStream[idx] := TRUE END
@@ -232,6 +246,7 @@ MODULE Web_devH2Client;
 					pad := 0; k := p0;
 					IF flags DIV 8 MOD 2 = 1 THEN pad := rx[k] MOD 256; INC(k) END;
 					INC(dataFrames[idx]);
+					IF nOrder < 64 THEN dataOrder[nOrder] := sid; INC(nOrder) END;
 					IF idx < bodyStreams THEN
 						FOR i := k TO e - pad - 1 DO
 							IF bodyLen[idx] < bodyCap THEN
@@ -250,13 +265,23 @@ MODULE Web_devH2Client;
 			| tRst:
 					rst[idx] := U32(p0)
 			| tPing:
-					IF flags MOD 2 = 1 THEN INC(pings) END
+					IF flags MOD 2 = 1 THEN INC(pings)
+					ELSE
+						INC(serverPings);
+						FOR i := 0 TO 7 DO pingData[i] := rx[p0 + i] END;
+						IF autoPing THEN
+							FOR i := 0 TO 7 DO ack[i] := rx[p0 + i] END;
+							Frame(tPing, 1, 0, ack, 8)
+						END
+					END
 			| tGoaway:
+					IF nGoaway < 4 THEN goLast[nGoaway] := U32(p0) END;
+					INC(nGoaway);
 					goawayLast := U32(p0);
 					goaway := U32(p0 + 4)
 			| tWindow:
 					v := U32(p0);
-					IF sid = 0 THEN INC(sendWin, v) ELSE INC(sWin[idx], v) END
+					IF sid = 0 THEN INC(sendWin, v); INC(connWinUpd) ELSE INC(sWin[idx], v); INC(winUpd[idx]) END
 			ELSE
 			END;
 			rxPos := e
@@ -407,6 +432,44 @@ MODULE Web_devH2Client;
 	BEGIN
 		Put32(p, 0, code); Frame(tRst, 0, sid, p, 4)
 	END Rst;
+
+	PROCEDURE PingAck* (v: INTEGER);
+		(** PING-ACK с нагрузкой v, v+1...; нужен, когда autoPing выключен *)
+		VAR p: ARRAY 8 OF BYTE; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO 7 DO p[i] := S.VAL(BYTE, v + i) END;
+		Frame(tPing, 1, 0, p, 8)
+	END PingAck;
+
+	PROCEDURE PingAckLast*;
+		(** PING-ACK на последний PING сервера (при выключенном autoPing) *)
+	BEGIN
+		Frame(tPing, 1, 0, pingData, 8)
+	END PingAckLast;
+
+	PROCEDURE PriorityUpdate* (prioritized: INTEGER; IN field: ARRAY OF SHORTCHAR);
+		(** PRIORITY_UPDATE (RFC 9218, 7.1) на потоке 0 для потока prioritized *)
+		VAR p: ARRAY 256 OF BYTE; n: INTEGER;
+	BEGIN
+		Put32(p, 0, prioritized); n := 4;
+		WHILE field[n - 4] # 0X DO p[n] := S.VAL(BYTE, ORD(field[n - 4])); INC(n) END;
+		Frame(16, 0, 0, p, n)
+	END PriorityUpdate;
+
+	PROCEDURE DynCount* (): INTEGER;
+		(** записей в динамической таблице декодера клиента (сколько вставил кодировщик сервера) *)
+	BEGIN
+		RETURN dec.Count()
+	END DynCount;
+
+	PROCEDURE UntilGoaways* (n, ms: INTEGER): BOOLEAN;
+		(** ждать n кадров GOAWAY *)
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := Kernel.Time();
+		WHILE (nGoaway < n) & (Kernel.Time() - t0 < ms) DO idle(2); Poll END;
+		RETURN nGoaway >= n
+	END UntilGoaways;
 
 	PROCEDURE Ping* (v: INTEGER);
 		VAR p: ARRAY 8 OF BYTE; i: INTEGER;

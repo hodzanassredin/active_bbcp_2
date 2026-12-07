@@ -7,7 +7,7 @@ set -u
 [ -x "$INTERP" ] || { echo "test-web-h2: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v openssl >/dev/null || { echo "SKIP test-web-h2: нужны curl и openssl"; exit 0; }
 curl --version | grep -q nghttp2 || { echo "SKIP test-web-h2: curl без HTTP/2"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebServer WebTls WebHpack WebH2 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebServer WebTls WebHpack WebH2 WebWs WebWsServer CryptoSHA1 CryptoBase64 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
@@ -46,4 +46,25 @@ curl -s --http2 --data-binary @"$TMP/up.bin" -H 'Content-Type: application/octet
 cmp -s "$TMP/up.bin" "$TMP/down2.bin" && check "curl --http2 POST 300 КБ по Upgrade h2c" ok || check "curl Upgrade POST" bad "не совпало"
 out=$(curl -s --http1.1 -w ' %{http_version}' "$C/hello" 2>&1)
 [ "$out" = "Hello h2 1.1" ] && check "curl --http1.1 к тому же порту" ok || check "curl http1.1 h2c-порт" bad "$out"
+# nghttp2 (ADR 0122): h2load и клиент Extended CONNECT на libnghttp2 (tools/h2ws-check.c). Собранный в ~/.local/nghttp2
+# (NGHTTP2_PREFIX); без него раздел пропускается.
+NG="${NGHTTP2_PREFIX:-$HOME/.local/nghttp2}"
+if [ -x "$NG/bin/h2load" ] && [ -f "$NG/include/nghttp2/nghttp2.h" ] && command -v gcc >/dev/null; then
+	kill $SPID 2>/dev/null
+	P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+	( echo Web_devH2Serve.ServeWs; sleep 60 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv3.log" 2>&1 &
+	SPID=$!
+	i=0; while ! grep -q ready "$TMP/srv3.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+	out=$("$NG/bin/h2load" -n 2000 -c 2 -m 10 "http://127.0.0.1:$P/hello" 2>&1)
+	echo "$out" | grep -q "2000 succeeded, 0 failed" && check "h2load: 2000 запросов h2c без ошибок" ok || check "h2load" bad "$out"
+	sav=$(echo "$out" | sed -n 's/.*space savings \([0-9]*\)\..*/\1/p' | head -1)
+	[ "${sav:-0}" -ge 40 ] && check "h2load: HPACK с динамической таблицей, экономия заголовков $sav%" ok || check "h2load: экономия заголовков" bad "${sav:-?}%"
+	gcc -O1 -o "$TMP/h2ws-check" "$BB/tools/h2ws-check.c" -I"$NG/include" -L"$NG/lib" -lnghttp2 2>"$TMP/gcc.log" || { check "сборка h2ws-check" bad "$(head -3 "$TMP/gcc.log")"; }
+	if [ -x "$TMP/h2ws-check" ]; then
+		out=$("$TMP/h2ws-check" "$P" 2>&1)
+		echo "$out" | grep -q "tests: failed 0" && check "libnghttp2: Extended CONNECT, WebSocket по h2 (эхо, pong, Close)" ok || check "libnghttp2 WebSocket по h2" bad "$out"
+	fi
+else
+	echo "SKIP nghttp2: нет $NG (сборка: configure --enable-app --prefix=\$HOME/.local/nghttp2, нужны libev и c-ares)"
+fi
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }
