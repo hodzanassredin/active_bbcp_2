@@ -184,6 +184,30 @@ MODULE Obx_devCityMap;
 		UnitAssert.EqualInt(0, SHORT(City.refused), "отказов Tell нет")
 	END TestMapPopulationConstant;
 
+	PROCEDURE ResCap (): INTEGER;
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0; FOR i := 0 TO Map.nb - 1 DO IF Map.bkind[i] = Map.kRes THEN INC(n, Map.bcap[i]) END END;
+		RETURN n
+	END ResCap;
+
+	PROCEDURE TestMapScaleMultipliesPopulation*;
+	(* ScaleCap (ADR 0138): вместимость каждого здания в pct процентов — жителей в городе втрое больше (с точностью до округления
+		по зданию), весь город Калуги вдвое — больше 325 тыс. жителей. *)
+		VAR res, p1, p3, full: INTEGER;
+	BEGIN
+		Prepare(7, Map.defGravA, 30, -2); p1 := Map.pop;
+		Map.Load(mapPath, res); UnitAssert.EqualInt(Map.ok, res, "карта загружена");
+		Window; Map.ScaleCap(300);
+		Map.Build(7, Map.defGrid, Map.defCell, Map.defWorkShare, Map.defSchoolShare, Map.defGravA, 30, -2, res);
+		UnitAssert.EqualInt(Map.ok, res, "город построен"); p3 := Map.pop;
+		UnitAssert.True((p3 <= 3 * p1) & (p3 > 3 * p1 - Map.nb), "жителей втрое больше");
+		Map.Load(mapPath, res); full := ResCap(); Map.ScaleCap(200);
+		UnitAssert.True(full > 300000, "в карте Калуги больше 300 тыс. мест жилья");
+		UnitAssert.True(ResCap() > 2 * full - Map.nb, "весь город вдвое");
+		UnitAssert.True(ResCap() > 325000, "жителей больше 325 тыс.")
+	END TestMapScaleMultipliesPopulation;
+
 	PROCEDURE TestMapSameSeedSameHash*;
 		VAR h1, a: LONGINT; k: INTEGER;
 	BEGIN

@@ -10,11 +10,13 @@ MODULE Gl3dTrafficGui;
 	  Автобусы и пешеходы (ADR 0078): в Run и Residents включены, параметр BUSES=0 выключает (автобусы ходят по маршрутам OpenStreetMap; пешеходы и выбор вида
 			поездки — только с жителями); WALK, BUS, CAR — доли видов поездки (веса, 600 300 500), WALKMAX — предел пешей поездки, м (1200);
 	  Gl3dTrafficGui.FastTransit — замер 8 с с жителями, автобусами и пешеходами (CARS, HALF); печатает «Transit, автобусов …»;
+	  параметр THREADS=n — шаг мира на n рабочих нитях ActorV, кадр его не ждёт (ADR 0138; без жителей); POP — жителей в процентах от карты (100);
+	  CARS — до Gl3dTraffic.MaxCars;
 	  параметр HIDPI=1 — поверхность GL в физических пикселях (резко на HiDPI), по умолчанию 0;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
-	IMPORT Kernel, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
+	IMPORT Kernel, Services, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
 
 	CONST
 		FrameMs = 16;
@@ -24,10 +26,12 @@ MODULE Gl3dTrafficGui;
 	TYPE
 		Frame = RECORD (ActorV.Msg) pad: INTEGER END;
 		Painter = RECORD (ActorV.State) pad: INTEGER END;
+		Poller = POINTER TO RECORD (Services.Action) chain: INTEGER END;	(* опрос главного цикла: мир на нитях *)
 
 	VAR
 		kind: ActorV.Kind; me: ActorV.Ref;
 		measure: BOOLEAN;
+		chain: INTEGER; poller: Poller;
 		lastDraw, lastSim, startT: LONGINT; stepsInFrame: INTEGER; frames, slow: INTEGER; worst: LONGINT; allocs0: LONGINT; tick0: INTEGER;
 
 	PROCEDURE Num (x: LONGINT; VAR s: ARRAY OF CHAR);
@@ -44,7 +48,7 @@ MODULE Gl3dTrafficGui;
 	END Tenths;
 
 	PROCEDURE Finish;
-		VAR s: ARRAY 320 OF CHAR; total: REAL; a: LONGINT;
+		VAR s: ARRAY 320 OF CHAR; total: REAL; a: LONGINT; ok: BOOLEAN;
 	BEGIN
 		total := Win.Ms(Win.Ticks() - startT);
 		a := Kernel.AllocCount() - allocs0;
@@ -53,7 +57,7 @@ MODULE Gl3dTrafficGui;
 			s := s + ", кадров "; Num(frames, s); s := s + ", кадр/с "; Tenths(frames * 1000 / total, s);
 			s := s + ", средний кадр "; Tenths(total / frames, s); s := s + " мс, наибольший "; Tenths(Win.Ms(worst), s);
 			s := s + " мс, кадров дольше 25 мс "; Num(slow, s);
-			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s);
+			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s); s := s + ", нитей "; Num(View.threads, s);
 			s := s + ", наездов "; Num(T.collisions, s);
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
 			s := s + ", окно "; Num(Win.winWidth, s); s := s + "x"; Num(Win.winHeight, s);
@@ -76,40 +80,58 @@ MODULE Gl3dTrafficGui;
 			TC.Close; City.Close({})
 		END;
 		View.Close;
+		IF View.threads > 0 THEN WHILE ~T.Idle() DO END; ok := View.StartThreads(0) END;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
+	PROCEDURE Pulse (): INTEGER;
+	(* Один опрос: рисуем не чаще раза в FrameMs, между кадрами заказываем шаги мира (по одному за опрос, пока не вышел бюджет
+		SimBudgetMs после кадра; первый шаг после кадра — всегда). Итог — через сколько мс опросить снова; -1 — конец (окно закрыто
+		или замер вышел). Последовательно исполнитель считает шаг между письмами; на нитях (THREADS) шаг считают нити, а кадр его
+		не ждёт (Gl3dTraffic.StartThreads). *)
+		VAR now, d: LONGINT; dt: REAL; wait, sinceDraw, toDraw: INTEGER; launched: BOOLEAN;
+	BEGIN
+		now := Win.Ticks();
+		sinceDraw := SHORT(ENTIER(Win.Ms(now - lastDraw)));
+		IF sinceDraw >= FrameMs THEN
+			dt := Win.Ms(now - lastDraw) / 1000; d := now - lastDraw; lastDraw := now;
+			IF frames > 0 THEN
+				IF d > worst THEN worst := d END;
+				IF Win.Ms(d) > 25 THEN INC(slow) END
+			END;
+			View.Step(dt, TRUE, FALSE);
+			INC(frames); stepsInFrame := 0; sinceDraw := 0
+		END;
+		launched := View.Sim(Win.Ms(now - lastSim) / 1000, (stepsInFrame = 0) OR (sinceDraw < SimBudgetMs));
+		lastSim := now;
+		IF launched THEN INC(stepsInFrame) END;
+		IF Win.quit OR measure & (Win.Ms(Win.Ticks() - startT) >= MeasureMs) THEN Finish; RETURN -1 END;
+		toDraw := FrameMs - SHORT(ENTIER(Win.Ms(Win.Ticks() - lastDraw)));
+		IF toDraw < 0 THEN toDraw := 0 END;
+		IF launched OR (View.threads > 0) THEN wait := MIN(toDraw, 1) ELSE wait := MIN(toDraw, View.WaitMs()) END;
+		RETURN wait
+	END Pulse;
+
 	PROCEDURE (VAR s: Painter) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
-	(* Письмо «Кадр» приходит чаще кадров: рисуем не чаще раза в FrameMs, между кадрами заказываем шаги мира (по одному за письмо,
-		пока не вышел бюджет SimBudgetMs после кадра; первый шаг после кадра — всегда). Исполнитель считает шаг между письмами,
-		поэтому за кадр их набегает много (x60 и x600 достижимы на малом мире). *)
-		VAR now, d: LONGINT; dt: REAL; id, wait, sinceDraw, toDraw: INTEGER; f: Frame; ok, launched: BOOLEAN;
+	(* Письмо «Кадр» приходит чаще кадров (последовательный режим): опрос Pulse и таймер After на его срок. *)
+		VAR id, wait: INTEGER; f: Frame; ok: BOOLEAN;
 	BEGIN
 		WITH m: Frame DO
-			now := Win.Ticks();
-			sinceDraw := SHORT(ENTIER(Win.Ms(now - lastDraw)));
-			IF sinceDraw >= FrameMs THEN
-				dt := Win.Ms(now - lastDraw) / 1000; d := now - lastDraw; lastDraw := now;
-				IF frames > 0 THEN
-					IF d > worst THEN worst := d END;
-					IF Win.Ms(d) > 25 THEN INC(slow) END
-				END;
-				View.Step(dt, TRUE, FALSE);
-				INC(frames); stepsInFrame := 0; sinceDraw := 0
-			END;
-			launched := View.Sim(Win.Ms(now - lastSim) / 1000, (stepsInFrame = 0) OR (sinceDraw < SimBudgetMs));
-			lastSim := now;
-			IF launched THEN INC(stepsInFrame) END;
-			IF Win.quit OR measure & (Win.Ms(Win.Ticks() - startT) >= MeasureMs) THEN Finish
-			ELSE
-				toDraw := FrameMs - SHORT(ENTIER(Win.Ms(Win.Ticks() - lastDraw)));
-				IF toDraw < 0 THEN toDraw := 0 END;
-				IF launched THEN wait := MIN(toDraw, 1) ELSE wait := MIN(toDraw, View.WaitMs()) END;
-				f.pad := 0; ok := ActorV.After(self, wait, f, id)
-			END
+			wait := Pulse();
+			IF wait >= 0 THEN f.pad := 0; ok := ActorV.After(self, wait, f, id) END
 		ELSE
 		END
 	END Receive;
+
+	PROCEDURE (p: Poller) Do;
+	(* Шаг мира на нитях (THREADS): ActorV.Run и Attach в этом режиме нельзя, кадр опрашивает главный цикл (ActorV.Poll). *)
+		VAR wait: INTEGER;
+	BEGIN
+		IF p.chain = chain THEN
+			wait := Pulse();
+			IF wait >= 0 THEN ActorV.Poll(p, wait) ELSE ActorV.PollEnd END
+		END
+	END Do;
 
 	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
 		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
@@ -120,13 +142,15 @@ MODULE Gl3dTrafficGui;
 	END GetInt;
 
 	PROCEDURE Start (meas, residents, transit: BOOLEAN; level: INTEGER);
-		VAR f: Frame; s: Painter; res, id, cars: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
+		VAR f: Frame; s: Painter; res, id, cars, threads: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		Win.HiDpi(GetInt("HIDPI", 0) # 0);	(* поверхность GL в физических пикселях (по умолчанию выкл.) *)
 		measure := meas; frames := 0; slow := 0; worst := 0;
-		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
+		IF ActorV.Workers() > 0 THEN ok := View.StartThreads(0) END;	(* нити с прошлого запуска — стоп до Init *)
+		cars := GetInt("CARS", 5000); IF cars < 1 THEN cars := 1 ELSIF cars > View.MaxCars THEN cars := View.MaxCars END;
 		IF residents THEN
-			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > 20000 THEN cars := 20000 END;
+			cars := GetInt("CARS", 8000); IF cars < 1 THEN cars := 1 ELSIF cars > View.MaxCars THEN cars := View.MaxCars END;
+			TC.SetPopScale(GetInt("POP", 100));
 			TC.Transit(transit); TC.SetShares(GetInt("WALK", 600), GetInt("BUS", 300), GetInt("CAR", 500), GetInt("WALKMAX", 1200));
 			TC.Open(1, 5, cars, 2, GetInt("DAYS", 30), GetInt("HALF", 0), res); ASSERT(res = 0, 98);
 			IF meas THEN TC.Prepare(8, 8)	(* 07:59:58: через 2 с модельного граница часа и утренние поездки *)
@@ -144,9 +168,15 @@ MODULE Gl3dTrafficGui;
 			ActorV.RegisterMsg(f, res); ASSERT(res = ActorV.ok, 101)
 		END;
 		IF ~ActorV.Alive(me) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, me); ASSERT(ok, 102) END;
-		ActorV.Attach;
+		threads := GetInt("THREADS", 0);
+		IF (threads > 0) & ~View.StartThreads(threads) THEN
+			Console.WriteStr("Gl3dTrafficGui: THREADS не включены (с жителями — только последовательно)"); Console.WriteLn; threads := 0
+		END;
 		allocs0 := Kernel.AllocCount();
 		tick0 := T.tick; startT := Win.Ticks(); lastDraw := startT; lastSim := startT; stepsInFrame := 0;
+		INC(chain);
+		IF threads > 0 THEN NEW(poller); poller.chain := chain; ActorV.Poll(poller, 0); RETURN END;
+		ActorV.Attach;
 		f.pad := 0; ok := ActorV.After(me, 0, f, id)
 	END Start;
 

@@ -400,6 +400,17 @@ MODULE ObxTraffic;
 		RETURN t
 	END Schedule;
 
+	PROCEDURE MesoPosOn (i, e, n: INTEGER): INTEGER;
+	(* Место мезо-машины i на участке e в такт n, мм: линейно от места входа к концу участка за время «вошла - выйдет».
+		Участок — параметром: вид (CarPos) читает cEdge один раз, пока нити пишут мир (Gl3dTraffic на нитях). *)
+		VAR d, k, l: INTEGER;
+	BEGIN
+		l := Lmm(e); d := cOut[i] - cIn[i]; k := n - cIn[i];
+		IF k < 0 THEN k := 0 END;
+		IF (d <= 0) OR (k >= d) THEN RETURN l END;
+		RETURN cP0[i] + SHORT(LONG(l - cP0[i]) * k DIV d)
+	END MesoPosOn;
+
 	PROCEDURE MesoPos (i, n: INTEGER): INTEGER;
 	(* Место мезо-машины i в такт n, мм: линейно от места входа к концу участка за время «вошла - выйдет». *)
 		VAR d, k, l: INTEGER;
@@ -1243,7 +1254,7 @@ MODULE ObxTraffic;
 		px[nb + 1] := Map.nx[Map.eto[e]]; py[nb + 1] := Map.ny[Map.eto[e]];
 		len := 0;
 		FOR k := 0 TO nb DO ex := px[k + 1] - px[k]; ey := py[k + 1] - py[k]; len := len + Math.Sqrt(ex * ex + ey * ey) END;
-		IF cMode[i] = 1 THEN tgt := MesoPos(i, tick) / (Lmm(e) * 1.0) * len ELSE tgt := cPos[i] / (Lmm(e) * 1.0) * len END;
+		IF cMode[i] = 1 THEN tgt := MesoPosOn(i, e, tick) / (Lmm(e) * 1.0) * len ELSE tgt := cPos[i] / (Lmm(e) * 1.0) * len END;
 		acc := 0; k := 0; ex := 1; ey := 0; ax := px[0]; ay := py[0];
 		WHILE k <= nb DO
 			ex := px[k + 1] - px[k]; ey := py[k + 1] - py[k]; seg := Math.Sqrt(ex * ex + ey * ey);

@@ -139,6 +139,15 @@ MODULE ObxCityMap;
 		F.Close(fd)
 	END Load;
 
+	PROCEDURE ScaleCap* (pct: INTEGER);
+	(** Вместимость каждого здания — в pct процентов (не меньше 1, пустые — пустые): жителей, мест работы, учеников и покупателей больше
+		во столько же раз, места зданий прежние. Пред: карта загружена, 1 <= pct <= 1000. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT((pct >= 1) & (pct <= 1000), 20);
+		FOR i := 0 TO nb - 1 DO IF bcap[i] > 0 THEN bcap[i] := MAX(1, SHORT(LONG(bcap[i]) * pct DIV 100)) END END
+	END ScaleCap;
+
 	PROCEDURE Crop* (x0, y0, x1, y1: INTEGER);
 	(** Оставляет здания с x0 <= x < x1, y0 <= y < y1; начало координат — (x0, y0).
 		Пред: карта загружена. *)

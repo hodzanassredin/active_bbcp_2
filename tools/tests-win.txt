@@ -61,7 +61,7 @@ Kv_devTree|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault
 Kv_devCrash|proc|passed 2|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devTasks|proc|passed 5|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Obx_devCity|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity|active
-Obx_devCityMap|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCity|active
+Obx_devCityMap|proc|passed 13|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity Obx_devCity|active
 Obx_devTraffic|proc|passed 27|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic|active
 Obx_devTrafficCity|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win ObxFile ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity|active
 Gl3d_devAudio||passed 16|Gl3dAudioSynth|
