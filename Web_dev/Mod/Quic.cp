@@ -362,6 +362,34 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(0, ep.Poll(dg, to, now), "нет ответа")
 	END TestShortInitialDropped;
 
+	PROCEDURE TestAmplificationLimit*;
+		VAR c: Q.Config; n, rcv, total, i: INTEGER; to, t: LONGINT;
+	BEGIN
+		(* до проверки адреса сервер отправляет не больше трёх размеров принятого (RFC 9000, 8.1), в том числе повторами по PTO *)
+		Setup; Q.DefaultConfig(c); Connect(c);
+		rcv := 0; n := cl.Send(dg, now);		(* ClientHello с гибридным обменом занимает несколько Initial *)
+		WHILE n > 0 DO
+			UnitAssert.True(n >= 1200, "Initial клиента не короче 1200");
+			INC(rcv, n); ep.Datagram(dg, 0, n, cliAddr, now);
+			n := cl.Send(dg, now)
+		END;
+		total := 0; i := 0;
+		WHILE i < 400 DO
+			INC(i);
+			n := ep.Poll(dg, to, now);
+			IF n > 0 THEN INC(total, n)
+			ELSE
+				t := ep.NextTimer();
+				IF t < 0 THEN i := 400 ELSE
+					IF t > now THEN now := t END;
+					ep.OnTimer(now)
+				END
+			END
+		END;
+		UnitAssert.True(total > 0, "сервер ответил");
+		UnitAssert.True(total <= 3 * rcv, "не больше трёх размеров принятого")
+	END TestAmplificationLimit;
+
 	PROCEDURE TestGarbage*;
 		VAR i: INTEGER; to: LONGINT;
 	BEGIN

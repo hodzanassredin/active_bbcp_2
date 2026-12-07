@@ -1070,7 +1070,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 3. ~~Хвосты TLS: отзыв промежуточного центра, цепочки глубже двух, срок собственного сертификата на живом соединении.~~
    Сделано в ADR 0118 (ветка tls3); осталось динамическое удаление отозванных центров из `issuers` и OCSP (0111).
 4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
-5. Веб дальше: HTTP/3/QUIC, WebTransport. ~~deflate/gzip, PSK/0-RTT~~ — сделано (ветка web5, ADR 0128); остаток — permessage-deflate.
+5. Веб дальше: ~~HTTP/3/QUIC~~ (сделано, ветка quic, ADR 0132), WebTransport. ~~deflate/gzip, PSK/0-RTT~~ — сделано (ветка web5, ADR 0128); остаток — permessage-deflate.
 6. ~~Windows 3D/звук/Pace~~ — ADR 0127 (не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ — ADR 0125; ~~WebForm: Meta-привязка, несколько окон, загрузка файлов~~ — ADR 0126.
 7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
 8. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): своя подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
@@ -1192,3 +1192,14 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Autobahn 12–13 не ставился (нет pip без системных пакетов).
 - Не сделано: удаление отозванных центров из `issuers` (`Actor/ModActive/VTls.cp`, каталог запрещён заданием), запрос OCSP по AIA, must-staple.
 
+
+## 07.12.2026 — QUIC и HTTP/3 (ветка quic, ADR 0132)
+
+**Решения (решил сам):**
+- Транспорт без ввода-вывода (`WebQuic.Conn`/`Endpoint`, явные часы в мс): потери и время в тестах детерминированы; сокеты — только
+  `LinQuicUdp`/`LinQuicServer` (Linux).
+- Рукопожатие — режим QUIC в том же `CryptoTLS` (`NewQuic`, `QuicFeed`, `QuicTake`, `QuicSecret`), отдельного TLS нет.
+- HTTP/3 через `WebServer.Server.NewVirtual`: запрос переписывается в HTTP/1.1, прежние обработчики не менялись. QPACK — статическая таблица.
+- Проверено: векторы RFC 9001 (приложение A), 16 тестов `Web_devQuic`, 8 `Web_devH3`, 9 `Web_devQpack`; aioquic (в том числе с Retry) и
+  `curl 8.23 --http3-only` (ngtcp2/nghttp3, собран в `~/.local/curl-h3`) — `tools/test-web-h3.sh`.
+- Не сделано: миграция, 0-RTT QUIC, WebTransport, ECN, key update, stateless reset, потоковый ответ, динамическая таблица QPACK, PMTUD.

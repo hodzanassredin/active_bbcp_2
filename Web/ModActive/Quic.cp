@@ -16,7 +16,7 @@ MODULE WebQuic;
 	(3 × принятого до проверки адреса); Retry с токеном (HMAC) на сервере и обработка Retry у клиента; Version Negotiation.
 	Закрытие: CONNECTION_CLOSE, состояния closing/draining, тихое закрытие по простою.
 
-	Чего нет (ADR 0127): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
+	Чего нет (ADR 0132): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
 	обновления ключей (key phase), ECN, DATAGRAM, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
 	до 1200 байт). Одна нить. *)
 
@@ -1564,7 +1564,7 @@ MODULE WebQuic;
 	BEGIN
 		c.now := now;
 		IF c.state >= stDraining THEN RETURN END;
-		IF from # c.peer THEN RETURN END;		(* миграции нет (ADR 0127) *)
+		IF from # c.peer THEN RETURN END;		(* миграции нет (ADR 0132) *)
 		INC(c.bytesRecv, len);
 		IF c.state = stClosing THEN c.closeQ := TRUE END;
 		c.idleArm := TRUE;

@@ -7,7 +7,7 @@ MODULE WebQuicCrypto;
 	восстанавливает номер пакета. Ключи и промежуточные буферы модуля общие, нить одна. Время постоянное: ветвлений по
 	секретам нет (сравнение тега — в CryptoGcm/CryptoChaCha20).
 
-	Ключевое обновление (key phase) не поддержано: ключ один на уровень (ADR 0127). *)
+	Ключевое обновление (key phase) не поддержано: ключ один на уровень (ADR 0132). *)
 
 	IMPORT S := SYSTEM, CryptoTLS, CryptoHKDF, CryptoGcm, CryptoCiphers, CryptoChaCha20;
 

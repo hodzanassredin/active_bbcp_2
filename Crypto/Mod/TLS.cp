@@ -496,7 +496,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
 			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
 			(* key_share из ClientHello: до MaxTLS13Shares штук. *)
-			(* QUIC (RFC 9001, ADR 0127): рукопожатие без записей TLS; сообщения идут по уровням ключей 0 (Initial),
+			(* QUIC (RFC 9001, ADR 0132): рукопожатие без записей TLS; сообщения идут по уровням ключей 0 (Initial),
 			   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
 			quic : BOOLEAN;
 			quicLocal, quicPeer : POINTER TO ARRAY OF SHORTCHAR;	(* quic_transport_parameters: свои и второй стороны *)
@@ -7687,7 +7687,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.Transition(SELF.outbuf, Handshake, 0, 0, 0)
 	END StartPushClient;
 
-	(* --- QUIC (RFC 9001, ADR 0127): рукопожатие TLS 1.3 без записей --- *)
+	(* --- QUIC (RFC 9001, ADR 0132): рукопожатие TLS 1.3 без записей --- *)
 
 	PROCEDURE (r: QuicRecv) Receive (VAR buf: ARRAY OF SHORTCHAR; ofs, size, min: AO.SIZE; VAR len: AO.SIZE; VAR res: INTEGER);
 	BEGIN
