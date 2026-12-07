@@ -676,13 +676,11 @@ MODULE Web_devH3Transport;
 	END TestTooManyPending;
 
 	PROCEDURE QpackStream (bytes: ARRAY OF BYTE; n: INTEGER);
-		(* поток кодировщика QPACK клиента (тип 2) с n байтами инструкций *)
-		VAR id: LONGINT; b: ARRAY 16 OF BYTE; i, k: INTEGER;
+		(* n байтов инструкций в поток кодировщика QPACK клиентской сессии (её кодировщик сам ничего не шлёт: таблица
+		   сервера ещё не нужна ему) *)
+		VAR k: INTEGER;
 	BEGIN
-		id := cl.OpenStream(FALSE);
-		b[0] := 2;
-		FOR i := 0 TO n - 1 DO b[1 + i] := bytes[i] END;
-		k := cl.Write(id, b, 0, n + 1, FALSE)
+		k := cl.Write(hs.encId, bytes, 0, n, FALSE)
 	END QpackStream;
 
 	PROCEDURE TestQpackCapacityZero*;
@@ -696,7 +694,7 @@ MODULE Web_devH3Transport;
 		UnitAssert.True(~cl.IsClosed(), "ёмкость 0 допустима");
 		Setup(1);
 		UnitAssert.True(Connect(), "сессия 2");
-		b[0] := 20H; b[1] := S.VAL(BYTE, 0C1H); QpackStream(b, 2);
+		b[0] := 20H; b[1] := S.VAL(BYTE, 0C1H); b[2] := 1; b[3] := 2FH; QpackStream(b, 4);		(* вставка «:path /» *)
 		Pump(300);
 		UnitAssert.True(cl.IsClosed(), "вставка при нулевой таблице закрывает соединение")
 	END TestQpackCapacityZero;

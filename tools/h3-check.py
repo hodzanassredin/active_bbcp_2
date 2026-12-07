@@ -4,13 +4,20 @@
     h3-check.py <порт> [Retry]
 
 Проверяет: рукопожатие TLS 1.3 по ALPN h3, GET, 404, POST с телом 300 КБ (эхо), загрузку 1 МБ (побайтно), несколько
-запросов вместе одним соединением. Код возврата 0 — всё прошло. Нужен aioquic (uv venv ~/.local/aioquic-venv;
+запросов вместе одним соединением; потоки (ADR 0139): ответ /sse приходит частями до конца, тело /up 2 МБ идёт в обработчик
+потоком (с content-length и без); всё это дважды — с QPACK aioquic по умолчанию (его таблица 0: наш кодировщик пишет только
+статикой, его кодировщик пишет в нашу таблицу) и с таблицей 4096 без блокированных потоков у aioquic (наш кодировщик вставляет и ссылается, проверяется
+по байтам потока кодировщика). Код возврата 0 — всё прошло. Нужен aioquic (uv venv ~/.local/aioquic-venv;
 uv pip install aioquic).
 """
 import asyncio
 import os
 import ssl
 import sys
+import time
+
+import pylsqpack
+from aioquic.h3 import connection as h3c
 from typing import Dict, List, Optional
 
 from aioquic.asyncio import QuicConnectionProtocol, connect
@@ -20,10 +27,40 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import QuicEvent
 
 
+class CountingDecoder:
+    """pylsqpack.Decoder, считающий байты нашего потока кодировщика."""
+
+    def __init__(self, cap: int, blocked: int):
+        self._d = pylsqpack.Decoder(cap, blocked, max_field_section_size=h3c.MAX_FIELD_SECTION_SIZE)
+        self.encoder_bytes = 0
+
+    def feed_encoder(self, data):
+        self.encoder_bytes += len(data)
+        return self._d.feed_encoder(data)
+
+    def __getattr__(self, name):
+        return getattr(self._d, name)
+
+
+class DynH3(H3Connection):
+    """H3Connection с динамической таблицей QPACK 4096 на своей стороне. Блокированных потоков 0: эта сборка aioquic не
+    обрабатывает StreamBlocked из pylsqpack (рассчитана на таблицу 0), поэтому наш кодировщик ссылается только на
+    подтверждённые записи."""
+
+    def _get_local_settings(self):
+        self._max_table_capacity = 4096
+        self._blocked_streams = 0
+        self._decoder = CountingDecoder(4096, 0)
+        return super()._get_local_settings()
+
+
+DYN = False
+
+
 class H3Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._http = H3Connection(self._quic)
+        self._http = DynH3(self._quic) if DYN else H3Connection(self._quic)
         self._waiters: Dict[int, asyncio.Future] = {}
         self._resp: Dict[int, dict] = {}
 
@@ -39,11 +76,13 @@ class H3Client(QuicConnectionProtocol):
         if isinstance(event, HeadersReceived):
             r["headers"] = dict(event.headers)
         elif isinstance(event, DataReceived):
+            if event.data and "first" not in r:
+                r["first"] = time.monotonic()
             r["body"] += event.data
         if getattr(event, "stream_ended", False):
             self._waiters[sid].set_result(r)
 
-    async def request(self, method: str, path: str, body: bytes = b"") -> dict:
+    async def request(self, method: str, path: str, body: bytes = b"", length: bool = True) -> dict:
         sid = self._quic.get_next_available_stream_id()
         self._resp[sid] = {"headers": {}, "body": b""}
         self._waiters[sid] = asyncio.get_event_loop().create_future()
@@ -53,7 +92,7 @@ class H3Client(QuicConnectionProtocol):
             (b":authority", b"localhost"),
             (b":path", path.encode()),
         ]
-        if body:
+        if body and length:
             headers.append((b"content-length", str(len(body)).encode()))
         self._http.send_headers(stream_id=sid, headers=headers, end_stream=not body)
         if body:
@@ -93,11 +132,33 @@ async def main(port: int) -> None:
               "%s %d" % (r["headers"], len(r["body"])))
         rs = await asyncio.gather(*[c.request("GET", "/hello") for _ in range(8)])
         check("8 запросов вместе", all(x["body"] == b"Hello h3" for x in rs))
+        t0 = time.monotonic()
+        r = await c.request("GET", "/sse")
+        t1 = time.monotonic()
+        exp = b"".join(b"tick %d\n" % i for i in range(5))
+        check("GET /sse: тело потоком", r["headers"].get(b":status") == b"200" and r["body"] == exp, repr(r))
+        check("GET /sse: первый кусок задолго до конца", "first" in r and t1 - r["first"] > 0.5,
+              "%.3f" % (t1 - r.get("first", t1)))
+        data = os.urandom(2000000)
+        r = await c.request("POST", "/up", data)
+        check("POST /up 2 МБ потоком (content-length)", r["body"] == b"got 2000000", repr(r["body"]))
+        r = await c.request("POST", "/up", data, length=False)
+        check("POST /up 2 МБ потоком (без длины)", r["body"] == b"got 2000000", repr(r["body"]))
+        r1 = await c.request("GET", "/hdr")
+        r2 = await c.request("GET", "/hdr")
+        check("GET /hdr дважды", r1["headers"].get(b"x-trace") == b"abcdefgh" and r2["headers"].get(b"x-trace") == b"abcdefgh"
+              and r2["body"] == b"hdr", repr(r2))
+        if DYN:
+            n = c._http._decoder.encoder_bytes
+            check("QPACK: наш кодировщик вставляет в таблицу aioquic", n > 20, str(n))
         # HEAD здесь не проверяется: aioquic сверяет content-length с размером данных и для HEAD (RFC 9110, 9.3.2
         # это допускает) закрывает соединение H3_MESSAGE_ERROR; HEAD покрыт тестом Web_devH3.TestHead
 
 
 if __name__ == "__main__":
+    asyncio.run(main(int(sys.argv[1])))
+    DYN = True
+    print("-- aioquic с динамической таблицей QPACK 4096")
     asyncio.run(main(int(sys.argv[1])))
     print("tests: failed %d" % fails)
     sys.exit(1 if fails else 0)

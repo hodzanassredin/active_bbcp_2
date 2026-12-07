@@ -1,7 +1,9 @@
 MODULE Web_devH3;
 (** HTTP/3 целиком в памяти: клиент WebH3 и сервер (WebServer.Server с обработчиком, Endpoint QUIC, приёмщик WebH3) обмениваются
 	датаграммами через проход с условным временем. GET, POST с телом, большой ответ (1 МБ) без потерь и с потерями, несколько
-	запросов вместе, 404, HEAD, поток по Source. Сертификат и ключ тестовые (как у Web_devH2Tls). *)
+	запросов вместе, 404, HEAD, поток по Source. Потоки (ADR 0139): ответ BeginStream виден клиенту до StreamEnd, тело запроса
+	идёт в Handler.Chunk до конца потока (по Content-Length и chunked), динамическая таблица QPACK наполняется. Сертификат и
+	ключ тестовые (как у Web_devH2Tls). *)
 
 	IMPORT S := SYSTEM, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS, UnitAssert;
 
@@ -12,6 +14,7 @@ MODULE Web_devH3;
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
+		Up = POINTER TO RECORD (WebServer.Handler) END;
 
 	VAR
 		srv: WebServer.Server;
@@ -24,6 +27,8 @@ MODULE Web_devH3;
 		cnt, dropMod, dropAt: INTEGER;
 		resp: POINTER TO ARRAY OF BYTE;
 		lastGuard: INTEGER;
+		sc: WebServer.Conn;			(* поток ответа /sse *)
+		upGot: INTEGER;				(* байт тела /up, отданных в Chunk *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -64,14 +69,35 @@ MODULE Web_devH3;
 		INC(g.pos, n); eof := g.pos >= bigLen
 	END Fill;
 
+	PROCEDURE (h: Up) BodyLimit (c: WebServer.Conn): INTEGER;
+	BEGIN
+		RETURN 100000000
+	END BodyLimit;
+
+	PROCEDURE (h: Up) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
+	BEGIN
+		INC(upGot, end - beg)
+	END Chunk;
+
+	PROCEDURE (h: Up) Serve (c: WebServer.Conn);
+	BEGIN
+		c.ReplyStr(200, "text/plain", "ok")
+	END Serve;
+
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
-		VAR w: WebServer.Work; g: Gen;
+		VAR w: WebServer.Work; g: Gen; first: ARRAY 8 OF BYTE;
 	BEGIN
 		w := c.w;
+		first[0] := ORD("f"); first[1] := ORD("i"); first[2] := ORD("r"); first[3] := ORD("s"); first[4] := ORD("t");
 		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h3")
 		ELSIF c.PathIs("/echo") THEN
 			IF w.bodyLen = 0 THEN c.ReplyStr(200, "text/plain", "empty")
 			ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
+		ELSIF c.PathIs("/sse") THEN
+			c.BeginStream(200, "text/plain", NIL); sc := c;
+			c.StreamWrite(first, 0, 5)
+		ELSIF c.PathIs("/hdr") THEN
+			c.AddHeader("x-trace", "abcdefgh"); c.ReplyStr(200, "text/plain", "hdr")
 		ELSIF c.PathIs("/big") THEN
 			NEW(g); g.pos := 0; c.ReplySource(200, "application/octet-stream", bigLen, g)
 		ELSE c.ReplyStr(404, "text/plain", "none") END
@@ -125,7 +151,7 @@ MODULE Web_devH3;
 	END Run;
 
 	PROCEDURE Setup;
-		VAR h: Hd; ok: BOOLEAN; c: Q.Config;
+		VAR h: Hd; u: Up; ok: BOOLEAN; c: Q.Config;
 	BEGIN
 		Pems;
 		sctx := CryptoTLS.NewContext();
@@ -136,7 +162,9 @@ MODULE Web_devH3;
 		UnitAssert.True(cctx.AddTrustedPem(cert), "корень клиента");
 		cctx.SetAlpn("h3");
 		srv := WebServer.NewServer(); NEW(h);
+		NEW(u); srv.Handle("/up", WebServer.allMethods, FALSE, u);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
+		sc := NIL; upGot := 0;
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		acc := H3.NewAcceptor(srv);
 		Q.DefaultConfig(c);
@@ -297,6 +325,137 @@ MODULE Web_devH3;
 		END;
 		UnitAssert.EqualInt(6, acc.Count() * 6, "сессия одна")
 	END TestParallel;
+
+
+	PROCEDURE RunPartial (id: LONGINT; want: INTEGER; limitMs: LONGINT): BOOLEAN;
+		(* до want байт тела (ответ не кончен) *)
+		VAR t0, t, t1: LONGINT; guard, st, n: INTEGER;
+	BEGIN
+		t0 := now; guard := 0;
+		WHILE (guard < 400000) & (now - t0 < limitMs) DO
+			INC(guard);
+			IF hs.Partial(id, st, resp^, n) & (n >= want) THEN RETURN TRUE END;
+			IF Exchange() THEN INC(now)
+			ELSE
+				acc.Tick;
+				t := cl.NextTimer();
+				IF ep.Count() > 0 THEN
+					t1 := ep.NextTimer();
+					IF (t < 0) OR ((t1 >= 0) & (t1 < t)) THEN t := t1 END
+				END;
+				IF t < 0 THEN RETURN FALSE END;
+				IF t > now THEN now := t END;
+				cl.OnTimer(now); ep.OnTimer(now)
+			END
+		END;
+		RETURN FALSE
+	END RunPartial;
+
+	PROCEDURE TestStreamResponse*;
+		(* ответ потоком: первый кусок дошёл, пока обработчик не закончил *)
+		VAR id: LONGINT; st, n: INTEGER; more: ARRAY 8 OF BYTE;
+	BEGIN
+		Setup;
+		UnitAssert.True(Get("/sse", id), "запрос открыт");
+		UnitAssert.True(RunPartial(id, 5, 10000), "первый кусок до конца ответа");
+		UnitAssert.True(hs.Partial(id, st, resp^, n), "заголовки");
+		UnitAssert.EqualInt(200, st, "код");
+		UnitAssert.EqualInt(ORD("f"), resp[0], "f");
+		UnitAssert.True(~(hs.Response(id, st, resp^, n)), "ответ ещё не кончен");
+		UnitAssert.True(sc # NIL, "поток обработчика");
+		more[0] := ORD("!"); more[1] := ORD("!");
+		sc.StreamWrite(more, 0, 2); sc.StreamEnd;
+		UnitAssert.True(Run(id, 10000), "конец ответа");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(7, n, "first!!");
+		UnitAssert.EqualInt(ORD("!"), resp[6], "последний байт")
+	END TestStreamResponse;
+
+	PROCEDURE Drain;
+		(* обмен без хода часов к таймерам (простой соединения не наступает) *)
+		VAR g, idle: INTEGER;
+	BEGIN
+		g := 0; idle := 0;
+		WHILE (idle < 3) & (g < 100000) DO
+			INC(g);
+			IF Exchange() THEN INC(now); idle := 0 ELSE acc.Tick; INC(idle) END
+		END
+	END Drain;
+
+	PROCEDURE StreamUp (cl: INTEGER);
+		VAR id: LONGINT; st, n, i: INTEGER; d: POINTER TO ARRAY OF BYTE;
+	BEGIN
+		Setup;
+		NEW(d, 30000);
+		FOR i := 0 TO 29999 DO d[i] := Pat(i) END;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/up", "localhost", cl, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d^, 0, 10000, FALSE), "первая часть");
+		Drain;
+		UnitAssert.True(~hs.Response(id, st, resp^, n), "ответа нет, пока тело не кончилось");
+		UnitAssert.EqualInt(10000, upGot, "первая часть уже в обработчике");
+		UnitAssert.True(hs.Send(id, d^, 10000, 20000, TRUE), "остаток");
+		UnitAssert.True(Run(id, 10000), "ответ");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(200, st, "код");
+		UnitAssert.EqualInt(30000, upGot, "всё тело")
+	END StreamUp;
+
+	PROCEDURE TestStreamRequest*;
+	BEGIN
+		StreamUp(30000)
+	END TestStreamRequest;
+
+	PROCEDURE TestStreamRequestChunked*;
+	BEGIN
+		StreamUp(-1)
+	END TestStreamRequestChunked;
+
+	PROCEDURE TestStreamRequestBig*;
+		(* 1 МБ потоком: чтение потока QUIC останавливается выше streamHigh и продолжается, когда обработчик разобрал принятое *)
+		VAR id: LONGINT; st, n, i: INTEGER; d: POINTER TO ARRAY OF BYTE;
+	BEGIN
+		Setup;
+		NEW(d, bigLen);
+		FOR i := 0 TO bigLen - 1 DO d[i] := Pat(i) END;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/up", "localhost", bigLen, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d^, 0, bigLen, TRUE), "тело");
+		UnitAssert.True(Run(id, 600000), "ответ");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(200, st, "код");
+		UnitAssert.EqualInt(bigLen, upGot, "всё тело")
+	END TestStreamRequestBig;
+
+	PROCEDURE TestStreamRequestTooLong*;
+		(* тело длиннее Content-Length: H3_MESSAGE_ERROR сразу, не дожидаясь конца потока; ответа нет (обработчику хватило бы 50 байт) *)
+		VAR id: LONGINT; d: ARRAY 100 OF BYTE; st, n: INTEGER;
+	BEGIN
+		Setup;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/up", "localhost", 50, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d, 0, 100, FALSE), "тело 100 при длине 50, поток не закончен");
+		Drain;
+		UnitAssert.True(~hs.Response(id, st, resp^, n), "ответа нет");
+		UnitAssert.True(upGot <= 50, "лишнее не отдано обработчику")
+	END TestStreamRequestTooLong;
+
+	PROCEDURE TestQpackDynamic*;
+		(* второй ответ с тем же полем берёт его из динамической таблицы *)
+		VAR id: LONGINT; st, n, ins: INTEGER;
+	BEGIN
+		Setup;
+		UnitAssert.True(Get("/hdr", id), "запрос 1");
+		UnitAssert.True(Run(id, 10000), "ответ 1");
+		ins := hs.PeerInserted();
+		UnitAssert.True(ins > 0, "сервер вставил поля в таблицу клиента");
+		UnitAssert.True(Get("/hdr", id), "запрос 2");
+		UnitAssert.True(Run(id, 10000), "ответ 2");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(200, st, "код");
+		UnitAssert.EqualInt(ins, hs.PeerInserted(), "повторных вставок нет");
+		UnitAssert.EqualInt(3, n, "тело")
+	END TestQpackDynamic;
 
 BEGIN
 END Web_devH3.

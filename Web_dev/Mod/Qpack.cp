@@ -1,7 +1,9 @@
 MODULE Web_devQpack;
 (** WebQpack (RFC 9204) без динамической таблицы: кодирование строк статической таблицей и литералами с побайтовой
 	проверкой, декодирование блока с Huffman (пример RFC 7541, C.4.1: www.example.com), круг «кодировщик → декодер»,
-	отказ при ссылках на динамическую таблицу и Required Insert Count не 0. *)
+	отказ при ссылках на динамическую таблицу и Required Insert Count не 0. Динамическая таблица (Dec, Enc, ADR 0139): примеры
+	RFC 9204, приложение B.2–B.3 (байты потоков кодировщика и декодировщика), блокированный блок, побайтовая подача инструкций,
+	ошибки потоков кодировщика и декодировщика, запрет вытеснения записи, на которую ссылается неподтверждённый блок. *)
 
 	IMPORT S := SYSTEM, WebQpack, WebHpack, UnitAssert;
 
@@ -9,6 +11,9 @@ MODULE Web_devQpack;
 		b: ARRAY 512 OF BYTE;
 		pos: INTEGER;
 		f: WebHpack.Fields;
+		dec: WebQpack.Dec;
+		enc: WebQpack.Enc;
+		x: ARRAY 4096 OF BYTE;
 
 	PROCEDURE Start;
 	BEGIN
@@ -160,6 +165,235 @@ MODULE Web_devQpack;
 		Bad(5, "значение короче объявленной длины");
 		Bad(1, "блок без Delta Base")
 	END TestTruncated;
+
+
+	(* --- динамическая таблица --- *)
+
+	PROCEDURE Hex (IN h: ARRAY OF SHORTCHAR; VAR out: ARRAY OF BYTE): INTEGER;
+		VAR i, n, d, v: INTEGER; c: SHORTCHAR;
+	BEGIN
+		i := 0; n := 0; v := 0; d := 0;
+		WHILE h[i] # 0X DO
+			c := h[i]; INC(i);
+			IF (c >= "0") & (c <= "9") THEN v := v * 16 + ORD(c) - 48; INC(d)
+			ELSIF (c >= "a") & (c <= "f") THEN v := v * 16 + ORD(c) - 87; INC(d) END;
+			IF d = 2 THEN out[n] := S.VAL(BYTE, v); INC(n); v := 0; d := 0 END
+		END;
+		RETURN n
+	END Hex;
+
+	PROCEDURE FieldIs (i: INTEGER; IN name, val: ARRAY OF SHORTCHAR; IN what: ARRAY OF CHAR);
+	BEGIN
+		UnitAssert.True(f.Is(i, name) & f.ValueIs(i, val), what)
+	END FieldIs;
+
+	PROCEDURE TestRfcB2*;
+		(* RFC 9204, B.2: ёмкость 220, две вставки по имени статической таблицы, блок с индексами после базы *)
+		VAR n: INTEGER;
+	BEGIN
+		dec.Init(220, 16); f.Init(4096);
+		n := Hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468", x);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, n), "поток кодировщика B.2");
+		UnitAssert.EqualInt(2, dec.Inserted(), "две вставки");
+		UnitAssert.EqualInt(1, dec.outLen, "одна инструкция декодировщика");
+		UnitAssert.EqualInt(2, dec.out[0] MOD 256, "Insert Count Increment 2");
+		dec.Sent(dec.outLen);
+		n := Hex("03811011", x);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(x, 0, n, 4, f), "блок B.2");
+		UnitAssert.EqualInt(2, f.n, "два поля");
+		FieldIs(0, ":authority", "www.example.com", "поле 0");
+		FieldIs(1, ":path", "/sample/path", "поле 1");
+		UnitAssert.EqualInt(1, dec.outLen, "подтверждение блока");
+		UnitAssert.EqualInt(84H, dec.out[0] MOD 256, "Section Acknowledgment потока 4");
+		dec.Sent(dec.outLen);
+		(* B.3: вставка с литеральным именем *)
+		n := Hex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565", x);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, n), "поток кодировщика B.3");
+		UnitAssert.EqualInt(3, dec.Inserted(), "третья вставка");
+		UnitAssert.EqualInt(1, dec.outLen, "приращение");
+		UnitAssert.EqualInt(1, dec.out[0] MOD 256, "Insert Count Increment 1");
+		UnitAssert.EqualInt(160, dec.Size(), "размер таблицы B.3 (57 + 49 + 54)")
+	END TestRfcB2;
+
+	PROCEDURE TestBlocked*;
+		VAR n, m: INTEGER;
+	BEGIN
+		dec.Init(220, 16); f.Init(4096);
+		n := Hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468", x);
+		m := Hex("03811011", b);
+		UnitAssert.EqualInt(WebQpack.blocked, dec.Decode(b, 0, m, 4, f), "вставок ещё нет: блок ждёт");
+		UnitAssert.EqualInt(0, f.n, "поля не тронуты");
+		UnitAssert.EqualInt(0, dec.outLen, "подтверждения нет");
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, 5), "часть инструкций");
+		UnitAssert.EqualInt(WebQpack.blocked, dec.Decode(b, 0, m, 4, f), "вставка не дочитана: ещё ждёт");
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 5, n - 5), "остаток");
+		dec.Sent(dec.outLen);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, m, 4, f), "дождался");
+		FieldIs(1, ":path", "/sample/path", "поле после ожидания")
+	END TestBlocked;
+
+	PROCEDURE TestByteByByte*;
+		VAR n, i, r: INTEGER;
+	BEGIN
+		dec.Init(220, 16);
+		n := Hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468 4a637573746f6d2d6b65790c637573746f6d2d76616c7565", x);
+		FOR i := 0 TO n - 1 DO
+			r := dec.Feed(x, i, 1);
+			IF r # WebQpack.ok THEN UnitAssert.EqualInt(WebQpack.ok, r, "байт") END
+		END;
+		UnitAssert.EqualInt(3, dec.Inserted(), "три вставки по байту");
+		UnitAssert.EqualInt(160, dec.Size(), "размер")
+	END TestByteByByte;
+
+	PROCEDURE BadEnc (IN h: ARRAY OF SHORTCHAR; IN what: ARRAY OF CHAR);
+		VAR n: INTEGER;
+	BEGIN
+		dec.Init(220, 16);
+		n := Hex(h, x);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Feed(x, 0, n), what)
+	END BadEnc;
+
+	PROCEDURE TestEncoderStreamErrors*;
+		VAR n: INTEGER;
+	BEGIN
+		BadEnc("3fbe01", "ёмкость 221 больше нашей 220");
+		BadEnc("00", "дубликат при пустой таблице");
+		BadEnc("3fbd01 80", "вставка по имени динамической таблицы, которой нет");
+		BadEnc("3fbd01 ff63", "индекс статической таблицы 99 и больше");
+		BadEnc("21 c0 0f7777772e6578616d706c652e636f6d", "запись больше ёмкости 1");
+		dec.Init(4096, 16);
+		n := Hex("20", x);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, n), "ёмкость 0 (Chromium) принимается");
+		dec.Init(0, 0);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, n), "ёмкость 0 при нашей 0");
+		n := Hex("21", x);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Feed(x, 0, n), "ёмкость 1 при нашей 0")
+	END TestEncoderStreamErrors;
+
+	PROCEDURE TestDecodeErrors*;
+		VAR n, m: INTEGER;
+	BEGIN
+		dec.Init(220, 16); f.Init(4096);
+		n := Hex("3fbd01 c00f7777772e6578616d706c652e636f6d", x);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Feed(x, 0, n), "одна вставка");
+		m := Hex("0e00", b);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Decode(b, 0, m, 0, f), "RIC больше полного круга");
+		m := Hex("020010", b);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Decode(b, 0, m, 0, f), "индекс после базы не меньше RIC");
+		m := Hex("020081", b);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Decode(b, 0, m, 0, f), "относительный индекс за пределом");
+		m := Hex("028180", b);
+		UnitAssert.EqualInt(WebQpack.malformed, dec.Decode(b, 0, m, 0, f), "база отрицательна");
+		m := Hex("020080", b);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, m, 0, f), "контроль: индекс 0 при базе 1");
+		FieldIs(0, ":authority", "www.example.com", "поле контроля")
+	END TestDecodeErrors;
+
+	PROCEDURE Pump;
+		(* инструкции кодировщика — декодеру, инструкции декодировщика — кодировщику *)
+	BEGIN
+		IF enc.outLen > 0 THEN
+			UnitAssert.EqualInt(WebQpack.ok, dec.Feed(enc.out, 0, enc.outLen), "поток кодировщика");
+			enc.Sent(enc.outLen)
+		END;
+		IF dec.outLen > 0 THEN
+			UnitAssert.EqualInt(WebQpack.ok, enc.Feed(dec.out, 0, dec.outLen), "поток декодировщика");
+			dec.Sent(dec.outLen)
+		END
+	END Pump;
+
+	PROCEDURE Section (sid: INTEGER; IN v: ARRAY OF SHORTCHAR; OUT len: INTEGER);
+	BEGIN
+		enc.Begin;
+		UnitAssert.True(enc.Field(":status", "200"), "статус");
+		UnitAssert.True(enc.Field("x-custom", v), "поле");
+		UnitAssert.True(enc.Field("server", "bb"), "server");
+		pos := 0;
+		UnitAssert.True(enc.End(sid, b, pos), "конец блока");
+		len := pos
+	END Section;
+
+	PROCEDURE TestRoundTripDynamic*;
+		VAR l1, l2, ins: INTEGER;
+	BEGIN
+		enc.Init; dec.Init(4096, 16); f.Init(4096);
+		enc.SetPeer(4096, 16);
+		Section(0, "abcdefghij", l1);
+		UnitAssert.True(enc.outLen > 0, "вставки в поток кодировщика");
+		UnitAssert.True(b[0] # 0, "блок ссылается на таблицу: RIC не 0");
+		Pump;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l1, 0, f), "первый блок");
+		FieldIs(1, "x-custom", "abcdefghij", "поле первого блока");
+		FieldIs(2, "server", "bb", "server первого блока");
+		Pump;
+		UnitAssert.EqualInt(dec.Inserted(), enc.Known(), "кодировщик знает о всех вставках");
+		ins := enc.Inserted();
+		Section(4, "abcdefghij", l2);
+		UnitAssert.EqualInt(0, enc.outLen, "второй раз без вставок");
+		UnitAssert.EqualInt(ins, enc.Inserted(), "таблица та же");
+		UnitAssert.True(l2 <= l1, "второй блок не длиннее");
+		UnitAssert.True(l1 < 12, "поля — индексами, без литералов");
+		f.Clear;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l2, 4, f), "второй блок");
+		FieldIs(1, "x-custom", "abcdefghij", "поле второго блока");
+		Pump
+	END TestRoundTripDynamic;
+
+	PROCEDURE TestNoBlockingWhenPeerForbids*;
+		VAR l1: INTEGER;
+	BEGIN
+		enc.Init; dec.Init(4096, 0); f.Init(4096);
+		enc.SetPeer(4096, 0);
+		Section(0, "abcdefghij", l1);
+		UnitAssert.EqualInt(0, b[0] MOD 256, "без подтверждения ссылок нет: RIC 0");
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l1, 0, f), "блок без ожидания");
+		Pump;
+		f.Clear;
+		Section(4, "abcdefghij", l1);
+		UnitAssert.True(b[0] # 0, "после подтверждения — ссылки");
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l1, 4, f), "второй блок");
+		FieldIs(1, "x-custom", "abcdefghij", "поле")
+	END TestNoBlockingWhenPeerForbids;
+
+	PROCEDURE TestEvictionGuard*;
+		(* ёмкость 100: запись ~60 байт; вторая вытеснила бы первую, на которую ссылается неподтверждённый блок *)
+		VAR l1, ins, n: INTEGER;
+	BEGIN
+		enc.Init; dec.Init(100, 16); f.Init(4096);
+		enc.SetPeer(100, 16);
+		enc.Begin; UnitAssert.True(enc.Field("x-a", "aaaaaaaaaaaaaaaaaaaa"), "a"); pos := 0; UnitAssert.True(enc.End(0, b, pos), "блок a");
+		ins := enc.Inserted();
+		UnitAssert.EqualInt(1, ins, "одна вставка");
+		enc.Begin; UnitAssert.True(enc.Field("x-b", "bbbbbbbbbbbbbbbbbbbb"), "b"); pos := 0; UnitAssert.True(enc.End(4, b, pos), "блок b");
+		UnitAssert.EqualInt(1, enc.Inserted(), "вытеснить нельзя: вставки нет, литерал");
+		Pump;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, pos, 4, f), "блок b литералом");
+		Pump;
+		(* блок a ещё не подтверждён (его не декодировали): запись a держится *)
+		enc.Begin; UnitAssert.True(enc.Field("x-b", "bbbbbbbbbbbbbbbbbbbb"), "b2"); pos := 0; UnitAssert.True(enc.End(8, b, pos), "блок b2");
+		UnitAssert.EqualInt(1, enc.Inserted(), "всё ещё нельзя");
+		n := Hex("40", x);
+		UnitAssert.EqualInt(WebQpack.ok, enc.Feed(x, 0, n), "отмена потока 0");
+		enc.Begin; UnitAssert.True(enc.Field("x-b", "bbbbbbbbbbbbbbbbbbbb"), "b3"); pos := 0; UnitAssert.True(enc.End(12, b, pos), "блок b3");
+		UnitAssert.EqualInt(2, enc.Inserted(), "поток a отменён: запись вытеснена, b вставлена")
+	END TestEvictionGuard;
+
+	PROCEDURE TestDecoderStreamErrors*;
+		VAR n: INTEGER;
+	BEGIN
+		enc.Init; enc.SetPeer(4096, 16);
+		n := Hex("00", x);
+		UnitAssert.EqualInt(WebQpack.malformed, enc.Feed(x, 0, n), "приращение 0");
+		enc.Init; enc.SetPeer(4096, 16);
+		n := Hex("01", x);
+		UnitAssert.EqualInt(WebQpack.malformed, enc.Feed(x, 0, n), "приращение больше числа вставок");
+		enc.Init; enc.SetPeer(4096, 16);
+		n := Hex("84", x);
+		UnitAssert.EqualInt(WebQpack.malformed, enc.Feed(x, 0, n), "подтверждение блока, которого не было");
+		enc.Init; enc.SetPeer(4096, 16);
+		n := Hex("44", x);
+		UnitAssert.EqualInt(WebQpack.ok, enc.Feed(x, 0, n), "отмена неизвестного потока — не ошибка")
+	END TestDecoderStreamErrors;
 
 BEGIN
 	f.Init(4096)

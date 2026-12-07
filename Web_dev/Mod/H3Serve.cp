@@ -1,13 +1,16 @@
 MODULE Web_devH3Serve;
 (** Сервер HTTP/3 для внешних клиентов (curl --http3, aioquic): UDP-порт WEB_PORT (по умолчанию 18443); tools/test-web-h3.sh.
-	Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), остальные 404. Сертификат и ключ тестовые (localhost).
+	Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
+	/up (тело потоком в Handler.Chunk, ответ «got N»), /hdr (своё поле x-trace), остальные 404. Сертификат и ключ тестовые (localhost).
 	Только Linux. *)
 
-	IMPORT S := SYSTEM, WebServer, LinQuicServer, LinQuicUdp, CryptoTLS, Libc := LinLibc, Console;
+	IMPORT S := SYSTEM, Services, WebServer, LinQuicServer, LinQuicUdp, CryptoTLS, Libc := LinLibc, Console;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
+		Up = POINTER TO RECORD (WebServer.Handler) got: INTEGER END;
+		Ticker = POINTER TO RECORD (Services.Action) c: WebServer.Conn; n: INTEGER END;
 
 	CONST bigLen = 1000000;
 
@@ -55,14 +58,51 @@ MODULE Web_devH3Serve;
 		INC(g.pos, n); eof := g.pos >= bigLen
 	END Fill;
 
+	PROCEDURE (t: Ticker) Do;
+		VAR b: ARRAY 16 OF BYTE;
+	BEGIN
+		b[0] := ORD("t"); b[1] := ORD("i"); b[2] := ORD("c"); b[3] := ORD("k"); b[4] := ORD(" ");
+		b[5] := S.VAL(BYTE, 48 + t.n); b[6] := 10;
+		t.c.StreamWrite(b, 0, 7);
+		INC(t.n);
+		IF t.n = 5 THEN t.c.StreamEnd ELSE Services.DoLater(t, Services.Ticks() + 200 * Services.resolution DIV 1000) END
+	END Do;
+
+	PROCEDURE (h: Up) BodyLimit (c: WebServer.Conn): INTEGER;
+	BEGIN
+		h.got := 0;
+		RETURN 100000000
+	END BodyLimit;
+
+	PROCEDURE (h: Up) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
+	BEGIN
+		INC(h.got, end - beg)
+	END Chunk;
+
+	PROCEDURE (h: Up) Serve (c: WebServer.Conn);
+		VAR s: ARRAY 32 OF SHORTCHAR; d: ARRAY 12 OF SHORTCHAR; i, k, v: INTEGER;
+	BEGIN
+		v := h.got; i := 0;
+		REPEAT d[i] := SHORT(CHR(48 + v MOD 10)); v := v DIV 10; INC(i) UNTIL v = 0;
+		s := "got "; k := 4;
+		WHILE i > 0 DO DEC(i); s[k] := d[i]; INC(k) END;
+		s[k] := 0X;
+		c.ReplyStr(200, "text/plain", s)
+	END Serve;
+
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
-		VAR w: WebServer.Work; g: Gen;
+		VAR w: WebServer.Work; g: Gen; t: Ticker;
 	BEGIN
 		w := c.w;
 		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h3")
 		ELSIF c.PathIs("/echo") THEN
 			IF w.bodyLen = 0 THEN c.ReplyStr(200, "text/plain", "empty")
 			ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
+		ELSIF c.PathIs("/sse") THEN
+			c.BeginStream(200, "text/plain", NIL);
+			NEW(t); t.c := c; t.n := 0; Services.DoLater(t, Services.Ticks() + 200 * Services.resolution DIV 1000)
+		ELSIF c.PathIs("/hdr") THEN
+			c.AddHeader("x-trace", "abcdefgh"); c.ReplyStr(200, "text/plain", "hdr")
 		ELSIF c.PathIs("/big") THEN
 			NEW(g); g.pos := 0; c.ReplySource(200, "application/octet-stream", bigLen, g)
 		ELSE c.ReplyStr(404, "text/plain", "none") END
@@ -83,7 +123,7 @@ MODULE Web_devH3Serve;
 
 	PROCEDURE Serve*;
 		(** Сервер на 127.0.0.1:WEB_PORT. *)
-		VAR h: Hd; ctx: CryptoTLS.Context; ok: BOOLEAN; port: INTEGER;
+		VAR h: Hd; u: Up; ctx: CryptoTLS.Context; ok: BOOLEAN; port: INTEGER;
 	BEGIN
 		Pems;
 		ctx := CryptoTLS.NewContext();
@@ -91,6 +131,7 @@ MODULE Web_devH3Serve;
 		IF ~ctx.LoadPrivateKeyPem(key) THEN ok := ctx.LoadEcPrivateKeyPem(key) END;
 		ctx.SetAlpn("h3");
 		srv := WebServer.NewServer(); NEW(h);
+		NEW(u); srv.Handle("/up", WebServer.allMethods, FALSE, u);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		port := Port();
