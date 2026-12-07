@@ -232,12 +232,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutNoStrike* = 9;	(* реестр повторов ранних данных (тикеты без хранения) выключен *)
 		mutNoPrevKey* = 10;	(* тикет под прежним ключом после ротации не принимается *)
 		mutClientBadTicket* = 11;	(* клиент портит последний байт состояния в тикете: подлинность проверяет сервер *)
-	(* Тикеты без хранения (ADR 0140): версия 1, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. *)
-		TkVersion = 1X;
+	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
+	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
+		TkVersion = 2X;
+		EctxLen = 16;	(* отпечаток контекста ранних данных QUIC: начало SHA-256 *)
 		TkNameLen = 8;
 		TkHead = 1 + TkNameLen + 12;
 		TkOverhead = TkHead + 16;
-		TkMaxState = 2 + 8 + 4 + 4 + 1 + 1 + 31 + 1 + MaxTLS13Secret;
+		TkMaxState = 2 + 8 + 4 + 4 + 1 + 1 + 31 + 1 + MaxTLS13Secret + EctxLen;
 		StrikeSlots = 4096;	(* реестр отпечатков ClientHello с ранними данными: открытая адресация *)
 		StrikeProbe = 16;
 		StrikeKeepMs = 2 * AgeWindowMs;	(* повтор старше этого отвергнет проверка возраста *)
@@ -385,6 +387,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			ticketsOn : BOOLEAN;	(* сервер выдаёт тикеты возобновления (по умолчанию нет) *)
 			ticketLifetime : LONGINT;	(* срок тикета, секунды *)
 			earlyMax : LONGINT;	(* сервер принимает ранние данные до стольких байтов; 0 — выключено (по умолчанию) *)
+			quicEarly : BOOLEAN;	(* клиент QUIC предлагает 0-RTT, если тикет позволяет (ADR 0145) *)
 			srvTickets : ServerTickets; srvNext, issued : INTEGER;
 			cliTickets : ClientTickets; cliNext : INTEGER;
 			stateless : BOOLEAN;	(* тикеты без хранения: состояние зашифровано в самом тикете (ADR 0140) *)
@@ -405,7 +408,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			suite : AO.SIGNED32;
 			ageAdd, issued : LONGINT;
 			lifetime : LONGINT;
-			alpn : ARRAY 32 OF SHORTCHAR
+			alpn : ARRAY 32 OF SHORTCHAR;
+			ectx : ARRAY EctxLen OF SHORTCHAR	(* отпечаток контекста ранних данных QUIC при выдаче (нули вне QUIC) *)
 		END;
 		ServerTickets = POINTER TO ARRAY OF ServerTicket;
 		(* Ключ тикетов без хранения: имя (по нему сервер узнаёт ключ) и ключ шифрования выводятся из исходных 32 байтов, поэтому
@@ -430,7 +434,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			psk : ARRAY MaxTLS13Secret OF SHORTCHAR;
 			pskLen : AO.SIZE;
 			suite : AO.SIGNED32;
-			ageAdd, received, lifetime, maxEarly : LONGINT
+			ageAdd, received, lifetime, maxEarly : LONGINT;
+			qp : POINTER TO ARRAY OF SHORTCHAR	(* QUIC: параметры транспорта сервера на момент тикета (RFC 9000, 7.4.1) *)
 		END;
 		ClientTickets = POINTER TO ARRAY OF ClientTicket;
 		(** Приёмник открытого текста автомата: вместо трубы приложения. *)
@@ -535,7 +540,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			quicBuf : ARRAY 3 OF POINTER TO ARRAY OF SHORTCHAR;
 			quicLen : ARRAY 3 OF INTEGER;
 			quicAlert : INTEGER;
-			quicHave : SET	(* 0 c hs, 1 s hs, 2 c ap, 3 s ap: секрет выведен *)
+			quicHave : SET;	(* 0 c hs, 1 s hs, 2 c ap, 3 s ap, 4 c early: секрет выведен *)
+			quicEctx : ARRAY EctxLen OF SHORTCHAR;	(* отпечаток контекста ранних данных (QuicEarlyContext) *)
+			quicRemembered : POINTER TO ARRAY OF SHORTCHAR	(* клиент: параметры сервера из тикета, по которым идёт 0-RTT *)
 		END;
 		
 		ConnectionReceiver = POINTER TO RECORD(Streams.Receiver) conn: Connection END;
@@ -2697,6 +2704,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 3 TO 0 BY -1 DO b[pos + i] := SHORT(CHR(SHORT(v MOD 256))); v := v DIV 256 END
 	END d4;
 
+	PROCEDURE U32 (IN b : ARRAY OF SHORTCHAR; pos : AO.SIZE): LONGINT;
+	(* 32 бита без знака; по шагам в LONGINT: выражение ((ORD * 256 + ...) * 256 ...) считается в INTEGER и даёт -1 для
+	   0xffffffff, даже с LONG у первого множителя (ADR 0145) *)
+		VAR v : LONGINT; i : INTEGER;
+	BEGIN
+		v := 0; FOR i := 0 TO 3 DO v := v * 256 + ORD(b[pos + i]) END;
+		RETURN v
+	END U32;
+
 	(* early_secret = HKDF-Extract(0, PSK); без PSK — от нулей (RFC 8446, 7.1). *)
 	PROCEDURE EarlySecret (IN hashName : ARRAY OF SHORTCHAR; IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE;
 			VAR early : ARRAY OF SHORTCHAR);
@@ -2800,7 +2816,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	END FindServerTicket;
 
 	PROCEDURE (SELF: Context) AddServerTicket (IN id, psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE; suite : AO.SIGNED32;
-			ageAdd : LONGINT; earlyOk : BOOLEAN; IN alpn : ARRAY OF SHORTCHAR), NEW;
+			ageAdd : LONGINT; earlyOk : BOOLEAN; IN alpn, ectx : ARRAY OF SHORTCHAR), NEW;
 		VAR i, n : INTEGER;
 	BEGIN
 		IF SELF.srvTickets = NIL THEN NEW(SELF.srvTickets, TicketSlots); SELF.srvNext := 0 END;
@@ -2813,11 +2829,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.srvTickets[n].lifetime := SELF.ticketLifetime;
 		i := 0; WHILE (i < 31) & (i < LEN(alpn)) & (alpn[i] # 0X) DO SELF.srvTickets[n].alpn[i] := alpn[i]; INC(i) END;
 		SELF.srvTickets[n].alpn[i] := 0X;
+		FOR i := 0 TO EctxLen - 1 DO SELF.srvTickets[n].ectx[i] := ectx[i] END;
 		INC(SELF.issued)
 	END AddServerTicket;
 
 	PROCEDURE (SELF: Context) AddClientTicket (IN name : ARRAY OF SHORTCHAR; IN ticket : ARRAY OF SHORTCHAR; tofs, ticketLen : AO.SIZE;
-			IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE; suite : AO.SIGNED32; ageAdd, lifetime, maxEarly : LONGINT), NEW;
+			IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE; suite : AO.SIGNED32; ageAdd, lifetime, maxEarly : LONGINT;
+			qp : POINTER TO ARRAY OF SHORTCHAR), NEW;
 		VAR i, n : INTEGER; found : BOOLEAN;
 	BEGIN
 		IF SELF.cliTickets = NIL THEN NEW(SELF.cliTickets, ClientTicketSlots); SELF.cliNext := 0 END;
@@ -2835,7 +2853,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 0 TO pskLen - 1 DO SELF.cliTickets[n].psk[i] := psk[i] END;
 		SELF.cliTickets[n].pskLen := pskLen; SELF.cliTickets[n].suite := suite;
 		SELF.cliTickets[n].ageAdd := ageAdd; SELF.cliTickets[n].received := NowMs();
-		SELF.cliTickets[n].lifetime := lifetime; SELF.cliTickets[n].maxEarly := maxEarly
+		SELF.cliTickets[n].lifetime := lifetime; SELF.cliTickets[n].maxEarly := maxEarly;
+		SELF.cliTickets[n].qp := NIL;
+		IF qp # NIL THEN
+			NEW(SELF.cliTickets[n].qp, LEN(qp^));
+			FOR i := 0 TO LEN(qp^) - 1 DO SELF.cliTickets[n].qp[i] := qp[i] END
+		END
 	END AddClientTicket;
 
 	PROCEDURE (SELF: Context) HasClientTicket* (IN name : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
@@ -2941,6 +2964,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		plain[n] := SHORT(CHR(st.pskLen)); INC(n);
 		FOR i := 0 TO st.pskLen - 1 DO plain[n + i] := st.psk[i] END;
 		INC(n, st.pskLen);
+		FOR i := 0 TO EctxLen - 1 DO plain[n + i] := st.ectx[i] END;
+		INC(n, EctxLen);
 		Rng.Generate(nonce, 0, 12);
 		aad[0] := TkVersion;
 		FOR i := 0 TO TkNameLen - 1 DO aad[1 + i] := SELF.tkKeys[0].name[i] END;
@@ -2986,8 +3011,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 0 TO al - 1 DO st.alpn[i] := plain[20 + i] END;
 		st.alpn[al] := 0X;
 		st.pskLen := ORD(plain[20 + al]);
-		IF (st.pskLen = 0) OR (st.pskLen > MaxTLS13Secret) OR (21 + al + st.pskLen # n) THEN RETURN FALSE END;
+		IF (st.pskLen = 0) OR (st.pskLen > MaxTLS13Secret) OR (21 + al + st.pskLen + EctxLen # n) THEN RETURN FALSE END;
 		FOR i := 0 TO st.pskLen - 1 DO st.psk[i] := plain[21 + al + i]; plain[21 + al + i] := 0X END;
+		FOR i := 0 TO EctxLen - 1 DO st.ectx[i] := plain[21 + al + st.pskLen + i] END;
 		st.used := TRUE; st.earlyUsed := FALSE;
 		RETURN TRUE
 	END OpenTicket;
@@ -3217,7 +3243,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		ELSE
 			SELF.InitAEAD13(SELF.writeAEAD, SELF.hs.serverHsSecret, hl, keyLen);
 			SELF.InitAEAD13(SELF.readAEAD, SELF.hs.clientHsSecret, hl, keyLen);
-			IF SELF.hs.earlyAccepted THEN
+			IF SELF.hs.earlyAccepted & ~SELF.quic THEN
 				(* ранние данные принятые: до EndOfEarlyData читаем ранними ключами, ключи рукопожатия ждут *)
 				SELF.hs.hsReadAEAD := SELF.readAEAD;
 				SELF.InitAEAD13(SELF.readAEAD, SELF.hs.earlyTraffic, hl, keyLen);
@@ -4246,10 +4272,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 
 	PROCEDURE (SELF: Connection) QuicEmit (VAR data : ARRAY OF SHORTCHAR; hsType : AO.SIGNED32; ofs, len : AO.SIZE), NEW;
-		(* сообщение рукопожатия — в очередь своего уровня: ClientHello и ServerHello (и HRR) — Initial, остальное — Handshake *)
+		(* сообщение рукопожатия — в очередь своего уровня: ClientHello и ServerHello (и HRR) — Initial, NewSessionTicket — 1-RTT,
+		   остальное — Handshake *)
 		VAR lv, i : INTEGER; nb : POINTER TO ARRAY OF SHORTCHAR;
 	BEGIN
-		IF (hsType = ClientHello) OR (hsType = ServerHello) THEN lv := 0 ELSE lv := 1 END;
+		IF (hsType = ClientHello) OR (hsType = ServerHello) THEN lv := 0
+		ELSIF hsType = NewSessionTicket THEN lv := 2
+		ELSE lv := 1 END;
 		IF (SELF.quicBuf[lv] = NIL) OR (SELF.quicLen[lv] + len > LEN(SELF.quicBuf[lv]^)) THEN
 			NEW(nb, 2 * (SELF.quicLen[lv] + SHORT(len)) + 256);
 			FOR i := 0 TO SELF.quicLen[lv] - 1 DO nb[i] := SELF.quicBuf[lv][i] END;
@@ -4714,6 +4743,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				& (SELF.hs.tk.earlyOk OR (mutEarlyOff IN mutations))
 				& ((t < 0) OR ~c.srvTickets[t].earlyUsed OR (mutReplay IN mutations))
 				& NamesEq(SELF.hs.tk.alpn, SELF.alpnChosen);
+			(* QUIC: ранние данные — только при том же контексте (параметры транспорта не уменьшены, RFC 9000, 7.4.1) *)
+			i := 0; WHILE ok & (i < EctxLen) DO ok := SELF.hs.tk.ectx[i] = SELF.quicEctx[i]; INC(i) END;
 			IF ok & ~(mutNoAge IN mutations) THEN
 				age := (SELF.hs.pskAgeObf - SELF.hs.tk.ageAdd) MOD 4294967296;
 				d := age - (NowMs() - SELF.hs.tk.issued);
@@ -4728,7 +4759,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				hl := SELF.HashLen13();
 				SELF.TranscriptHash13(digest, dl);
 				EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
-				SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic)
+				SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic);
+				INCL(SELF.quicHave, 4)
 			END
 		END
 	END AcceptPsk;
@@ -4754,6 +4786,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			c.TicketKeysTick;
 			st.suite := SELF.pendingSecurityParameters.cipherSuite; st.issued := NowMs(); st.lifetime := c.ticketLifetime;
 			st.ageAdd := ageAdd; st.earlyOk := c.earlyMax > 0; st.pskLen := hl;
+			FOR i := 0 TO EctxLen - 1 DO st.ectx[i] := SELF.quicEctx[i] END;
 			FOR i := 0 TO hl - 1 DO st.psk[i] := psk[i] END;
 			i := 0; WHILE (i < 31) & (i < LEN(SELF.alpnChosen)) & (SELF.alpnChosen[i] # 0X) DO st.alpn[i] := SELF.alpnChosen[i]; INC(i) END;
 			st.alpn[i] := 0X;
@@ -4761,13 +4794,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			FOR i := 0 TO hl - 1 DO st.psk[i] := 0X END;
 			INC(c.issued)
 		ELSE
-			c.AddServerTicket(id, psk, hl, SELF.pendingSecurityParameters.cipherSuite, ageAdd, c.earlyMax > 0, SELF.alpnChosen);
+			c.AddServerTicket(id, psk, hl, SELF.pendingSecurityParameters.cipherSuite, ageAdd, c.earlyMax > 0, SELF.alpnChosen,
+				SELF.quicEctx);
 			tl := TicketIdLen;
 			FOR i := 0 TO TicketIdLen - 1 DO data[pos + 2 + i] := id[i] END
 		END;
 		data[pos] := SHORT(CHR(tl DIV 256)); data[pos + 1] := SHORT(CHR(tl MOD 256)); INC(pos, 2 + tl);
 		IF SELF.context.earlyMax > 0 THEN
-			maxE := SELF.context.earlyMax; IF maxE > 4294967295 THEN maxE := 4294967295 END;
+			maxE := SELF.context.earlyMax; IF (maxE > 4294967295) OR SELF.quic THEN maxE := 4294967295 END;	(* QUIC: только 0xffffffff (RFC 9001, 4.6.1) *)
 			data[pos] := 0X; data[pos + 1] := 8X; INC(pos, 2);
 			data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 4X; INC(pos, 4);
 			d4(data, pos, maxE); INC(pos, 4)
@@ -4800,7 +4834,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			et := 256 * ORD(data[i]) + ORD(data[i + 1]); el := 256 * ORD(data[i + 2]) + ORD(data[i + 3]);
 			IF i + 4 + el > e THEN SELF.SendError(DecodeError); RETURN END;
 			IF (et = 42) & (el = 4) THEN
-				maxEarly := ((ORD(data[i + 4]) * 256 + ORD(data[i + 5])) * 256 + ORD(data[i + 6])) * 256 + ORD(data[i + 7])
+				maxEarly := U32(data, i + 4)
 			END;
 			INC(i, 4 + el)
 		END;
@@ -4809,7 +4843,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		hl := SELF.HashLen13();
 		IF (hl = 0) OR ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, nl, psk, hl) THEN RETURN END;
 		IF SELF.pendingSecurityParameters # NIL THEN suite := SELF.pendingSecurityParameters.cipherSuite ELSE suite := SELF.doneSuite END;
-		SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly)
+		IF SELF.quic THEN SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly, SELF.quicPeer)
+		ELSE SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly, NIL) END
 	END ReceiveNewSessionTicket;
 
 	PROCEDURE (SELF: Connection) TakeTicket , NEW;
@@ -4829,7 +4864,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.hs.ticket := c.cliTickets[i].ticket; SELF.hs.ticketLen := c.cliTickets[i].ticketLen;
 					SELF.hs.pskAgeAdd := c.cliTickets[i].ageAdd; SELF.hs.pskReceived := c.cliTickets[i].received;
 					SELF.hs.pskMaxEarly := c.cliTickets[i].maxEarly;
-					c.cliTickets[i].ticket := NIL
+					SELF.quicRemembered := c.cliTickets[i].qp;
+					c.cliTickets[i].ticket := NIL; c.cliTickets[i].qp := NIL
 				END
 			END
 		END
@@ -6263,7 +6299,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END
 		END;
 		IF pskOn THEN
-			SELF.hs.earlyOffered := (SELF.earlyBuf # NIL) & (SELF.earlyLen > 0) & ((SELF.hs.pskMaxEarly >= SELF.earlyLen) OR (mutClientEarlyForce IN mutations));
+			SELF.hs.earlyOffered := (SELF.earlyBuf # NIL) & (SELF.earlyLen > 0) & ((SELF.hs.pskMaxEarly >= SELF.earlyLen) OR (mutClientEarlyForce IN mutations))
+				OR SELF.quic & SELF.context.quicEarly & (SELF.hs.pskMaxEarly = 4294967295) & (SELF.quicRemembered # NIL);
 			IF SELF.hs.earlyOffered THEN
 				data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 0X; INC(pos, 4)
 			END;
@@ -6325,7 +6362,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				RETURN
 			END;
 			NEW(SELF.earlySeq); SELF.earlySeq.Init;
-			SELF.SendEarlyRecords
+			IF SELF.quic THEN INCL(SELF.quicHave, 4) ELSE SELF.SendEarlyRecords END
 		END
 	END SendClientHello;
 
@@ -7198,7 +7235,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						SELF.DeriveAppSecrets13();
 						SELF.writeAEAD := SELF.appWriteAEAD;
 						SELF.writeSeq.Init;
-						IF SELF.hs.earlyAccepted THEN
+						IF SELF.hs.earlyAccepted & ~SELF.quic THEN	(* в QUIC EndOfEarlyData нет (RFC 9001, 8.3) *)
 							SELF.handshakeState := AwaitEndOfEarlyData13
 						ELSIF SELF.context.requireClientCert THEN
 							SELF.handshakeState := AwaitClientCertificate13
@@ -7389,7 +7426,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						   Finished; клиент — после отправки своего. *)
 						SELF.readAEAD := SELF.appReadAEAD;
 						SELF.readSeq.Init;
-						IF SELF.hs.earlyAccepted THEN SELF.SendEndOfEarlyData END;
+						IF SELF.hs.earlyAccepted & ~SELF.quic THEN SELF.SendEndOfEarlyData END;
 						SELF.SendClientFlight13;
 						SELF.writeAEAD := SELF.appWriteAEAD;
 						SELF.writeSeq.Init;
@@ -7962,8 +7999,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	END QuicTake;
 
 	PROCEDURE (SELF: Connection) QuicSecret* (which : INTEGER; VAR s : ARRAY OF SHORTCHAR): INTEGER, NEW;
-	(** Секрет трафика: 0 клиента Handshake, 1 сервера Handshake, 2 клиента 1-RTT, 3 сервера 1-RTT. Длина или 0, если
-		ещё не выведен (или после QuicTrim). *)
+	(** Секрет трафика: 0 клиента Handshake, 1 сервера Handshake, 2 клиента 1-RTT, 3 сервера 1-RTT, 4 клиента 0-RTT. Длина
+		или 0, если ещё не выведен (или после QuicTrim). *)
 		VAR i, n : INTEGER;
 	BEGIN
 		IF (SELF.hs = NIL) OR ~(which IN SELF.quicHave) THEN RETURN 0 END;
@@ -7974,6 +8011,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			| 1: s[i] := SELF.hs.serverHsSecret[i]
 			| 2: s[i] := SELF.hs.clientAppSecret[i]
 			| 3: s[i] := SELF.hs.serverAppSecret[i]
+			| 4: s[i] := SELF.hs.earlyTraffic[i]
 			END
 		END;
 		RETURN n
@@ -7988,6 +8026,43 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 0 TO SHORT(LEN(SELF.quicPeer^)) - 1 DO buf[i] := SELF.quicPeer[i] END;
 		RETURN SHORT(LEN(SELF.quicPeer^))
 	END QuicParams;
+
+	PROCEDURE (SELF: Connection) QuicEarlyContext* (IN ctx : ARRAY OF SHORTCHAR; n : INTEGER), NEW;
+	(** Сервер, до первого QuicFeed: контекст ранних данных (параметры транспорта и приложения, от которых зависит 0-RTT).
+		Отпечаток уходит в тикет; 0-RTT принимается только с тикетом того же отпечатка (RFC 9000, 7.4.1). *)
+		VAR d : ARRAY 64 OF SHORTCHAR; dl : AO.SIZE; i : INTEGER;
+	BEGIN
+		IF TranscriptHashWith("CryptoSHA256", ctx, n, d, dl) THEN
+			FOR i := 0 TO EctxLen - 1 DO SELF.quicEctx[i] := d[i] END
+		END
+	END QuicEarlyContext;
+
+	PROCEDURE (SELF: Connection) QuicEarlyOffered* (): BOOLEAN, NEW;
+	(** Клиент: ClientHello предложил 0-RTT (QuicSecret(4) готов, параметры сервера — QuicRemembered). *)
+	BEGIN
+		RETURN (SELF.hs # NIL) & SELF.hs.earlyOffered OR SELF.earlyAcc
+	END QuicEarlyOffered;
+
+	PROCEDURE (SELF: Connection) QuicEarlyAccepted* (): BOOLEAN, NEW;
+	(** 0-RTT принят: у сервера — после ClientHello, у клиента — после EncryptedExtensions. *)
+	BEGIN
+		RETURN SELF.earlyAcc
+	END QuicEarlyAccepted;
+
+	PROCEDURE (SELF: Connection) QuicRemembered* (VAR buf : ARRAY OF SHORTCHAR): INTEGER, NEW;
+	(** Клиент с 0-RTT: параметры транспорта сервера, запомненные с тикетом; длина или -1. *)
+		VAR i : INTEGER;
+	BEGIN
+		IF (SELF.quicRemembered = NIL) OR (LEN(SELF.quicRemembered^) > LEN(buf)) THEN RETURN -1 END;
+		FOR i := 0 TO LEN(SELF.quicRemembered^) - 1 DO buf[i] := SELF.quicRemembered[i] END;
+		RETURN LEN(SELF.quicRemembered^)
+	END QuicRemembered;
+
+	PROCEDURE (SELF: Context) SetQuicEarly* (on : BOOLEAN), NEW;
+	(** Клиент QUIC: предлагать 0-RTT по тикету, если сервер разрешил (max_early_data_size = 0xffffffff). *)
+	BEGIN
+		SELF.quicEarly := on
+	END SetQuicEarly;
 
 	PROCEDURE (SELF: Connection) QuicAlert* (): INTEGER, NEW;
 	(** Код тревоги TLS, по которому рукопожатие оборвано (0 — не оборвано); QUIC закрывает соединение кодом 0x100 + код. *)

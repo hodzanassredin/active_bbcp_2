@@ -33,7 +33,7 @@ out=$("$PY" "$BB/tools/h3-check.py" "$P" 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [Retry] /; s/^FAIL /FAIL [Retry] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
 kill $SPID 2>/dev/null; SPID=""
-# хвосты QUIC (ADR 0141): обновление ключей, миграция, 0-RTT — tools/quic-check.py (aioquic без asyncio)
+# хвосты QUIC (ADR 0145): обновление ключей, миграция, 0-RTT — tools/quic-check.py (aioquic без asyncio)
 start Web_devH3Serve.Serve
 out=$("$PY" "$BB/tools/quic-check.py" "$P" ${QUIC_CHECK_ARGS:-} 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [quic] /; s/^FAIL /FAIL [quic] /'

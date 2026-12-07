@@ -1,6 +1,6 @@
 MODULE Web_devH3Serve;
 (** Сервер HTTP/3 для внешних клиентов (curl --http3, aioquic): UDP-порт WEB_PORT (по умолчанию 18443); tools/test-web-h3.sh.
-	Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
+	Тикеты TLS с 0-RTT (ADR 0145). Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
 	/up (тело потоком в Handler.Chunk, ответ «got N»), /hdr (своё поле x-trace), остальные 404. Сертификат и ключ тестовые (localhost).
 	Только Linux. *)
 
@@ -130,6 +130,7 @@ MODULE Web_devH3Serve;
 		ok := ctx.LoadCertificatePem(cert);
 		IF ~ctx.LoadPrivateKeyPem(key) THEN ok := ctx.LoadEcPrivateKeyPem(key) END;
 		ctx.SetAlpn("h3");
+		ctx.SetTickets(TRUE); ctx.SetEarlyData(1);		(* тикеты с 0-RTT (ADR 0145): GET из ранних данных *)
 		srv := WebServer.NewServer(); NEW(h);
 		NEW(u); srv.Handle("/up", WebServer.allMethods, FALSE, u);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);

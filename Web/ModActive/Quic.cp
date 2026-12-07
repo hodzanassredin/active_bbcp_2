@@ -16,10 +16,10 @@ MODULE WebQuic;
 	(3 × принятого до проверки адреса); Retry с токеном (HMAC) на сервере и обработка Retry у клиента; Version Negotiation.
 	Закрытие: CONNECTION_CLOSE, состояния closing/draining, тихое закрытие по простою.
 
-	Обновление ключей 1-RTT (RFC 9001, 6; ADR 0141): UpdateKeys или само после Config.keyUpdate пакетов фазы; ответ на
+	Обновление ключей 1-RTT (RFC 9001, 6; ADR 0145): UpdateKeys или само после Config.keyUpdate пакетов фазы; ответ на
 	обновление второй стороны; прошлые ключи приёма живут 3 × PTO для опоздавших пакетов.
 
-	Миграция (RFC 9000, 9; ADR 0141): обе стороны выдают по два запасных идентификатора (NEW_CONNECTION_ID), отзывают
+	Миграция (RFC 9000, 9; ADR 0145): обе стороны выдают по два запасных идентификатора (NEW_CONNECTION_ID), отзывают
 	(RETIRE_CONNECTION_ID); сервер переходит на новый адрес второй стороны по наибольшему незондирующему пакету, проверяет
 	путь PATH_CHALLENGE/RESPONSE (до проверки — не больше трёх принятых, окно и RTT сначала), при неудаче возвращается;
 	на зонд с чужого адреса отвечает туда же. Клиент: Migrate (новый идентификатор сервера и PING), ProbePath. Адрес
@@ -132,6 +132,7 @@ MODULE WebQuic;
 		Sent = POINTER TO RECORD
 			pn, time: LONGINT; size: INTEGER;
 			elicit, inflight: BOOLEAN;
+			zero: BOOLEAN;						(* пакет 0-RTT *)
 			ni: INTEGER;
 			ik: ARRAY maxItems OF INTEGER;
 			ia, ib, ic: ARRAY maxItems OF LONGINT
@@ -223,7 +224,13 @@ MODULE WebQuic;
 			migrations-: INTEGER;				(* сколько раз сменился адрес второй стороны *)
 			pathOk-: BOOLEAN;					(* последний PATH_CHALLENGE подтверждён *)
 			moveCand: BOOLEAN;					(* в датаграмме был наибольший незондирующий пакет 1-RTT *)
-			fromLen: INTEGER					(* длина обрабатываемой датаграммы *)
+			fromLen: INTEGER;					(* длина обрабатываемой датаграммы *)
+			(* 0-RTT (RFC 9001, 4.6; ADR 0145) *)
+			zTx, zRx: C.Keys;					(* ключи 0-RTT: клиента на отправку, сервера на приём *)
+			zeroOn: BOOLEAN;					(* клиент шлёт 0-RTT (до ключей 1-RTT) *)
+			zeroPkt, inZero: BOOLEAN;			(* строится / разбирается пакет 0-RTT *)
+			zeroPkts-: INTEGER;				(* сервер: принято пакетов 0-RTT; клиент: отправлено *)
+			zeroLost: BOOLEAN					(* клиент: сервер отверг 0-RTT — его пакеты считать потерянными *)
 		END;
 
 		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
@@ -244,7 +251,7 @@ MODULE WebQuic;
 	VAR
 		rng: BOOLEAN;
 		hb: Chars;							(* сообщения рукопожатия на подачу в TLS и обратно *)
-		pk: ARRAY 4 OF RECORD lv, start, pnOfs, lenPos, plen: INTEGER; pn: LONGINT; sent: Sent END;
+		pk: ARRAY 4 OF RECORD lv, start, pnOfs, lenPos, plen: INTEGER; pn: LONGINT; sent: Sent; key: C.Keys; long: BOOLEAN END;
 		npk: INTEGER;
 		ackr: W.Ranges;
 
@@ -510,13 +517,13 @@ MODULE WebQuic;
 		RETURN pos
 	END EncodeParams;
 
-	PROCEDURE (c: Conn) ApplyParams (): INTEGER, NEW;
-		(* разобрать и проверить параметры второй стороны (RFC 9000, 7.4, 18.2): 0 — ещё не пришли, 1 — приняты, 2 — неверны *)
-		VAR raw: ARRAY 1024 OF SHORTCHAR; b: ARRAY 1024 OF BYTE; n, pos, i, vl: INTEGER; id, len, v: LONGINT;
+	PROCEDURE (c: Conn) ParseParams (IN raw: ARRAY OF SHORTCHAR; n: INTEGER; remembered: BOOLEAN): INTEGER, NEW;
+		(* разобрать и проверить параметры второй стороны (RFC 9000, 7.4, 18.2): 1 — приняты, 2 — неверны. remembered —
+		   запомненные с тикетом для 0-RTT (7.4.1): берутся пределы, идентификаторы не сверяются *)
+		VAR b: ARRAY 1024 OF BYTE; pos, i, vl: INTEGER; id, len, v: LONGINT;
 			gotO, gotS, gotR: BOOLEAN; seen: SET; ci: INTEGER;
 	BEGIN
-		n := c.tls.QuicParams(raw);
-		IF n < 0 THEN RETURN 0 END;
+		IF n > LEN(b) THEN RETURN 2 END;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
 		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2;
@@ -530,6 +537,7 @@ MODULE WebQuic;
 			END;
 			vl := pos + SHORT(len);
 			IF id > 64 THEN ci := 64 ELSE ci := SHORT(id) END;
+			IF remembered & ((ci = 0) OR (ci = 2) OR (ci = 13) OR (ci = 15) OR (ci = 16)) THEN ci := 64 END;
 			CASE ci OF
 				0: IF c.client THEN
 						IF (len # c.olen) THEN RETURN 2 END;
@@ -568,11 +576,32 @@ MODULE WebQuic;
 			END;
 			pos := vl
 		END;
-		IF ~gotS THEN RETURN 2 END;
-		IF c.client & (~gotO OR (c.hasRetry & ~gotR)) THEN RETURN 2 END;
+		IF ~remembered & ~gotS THEN RETURN 2 END;
+		IF ~remembered & c.client & (~gotO OR (c.hasRetry & ~gotR)) THEN RETURN 2 END;
 		c.sendMax := c.pMaxData;
 		c.peerLimit[0] := c.pMaxBidi; c.peerLimit[1] := c.pMaxUni;
 		RETURN 1
+	END ParseParams;
+
+	PROCEDURE (c: Conn) ApplyParams (): INTEGER, NEW;
+		(* параметры второй стороны из рукопожатия: 0 — ещё не пришли, 1 — приняты, 2 — неверны. Потоки, открытые в 0-RTT
+		   по запомненным пределам, получают объявленные теперь *)
+		VAR raw: ARRAY 1024 OF SHORTCHAR; n, k, t: INTEGER; i: LONGINT; f: Stream;
+	BEGIN
+		n := c.tls.QuicParams(raw);
+		IF n < 0 THEN RETURN 0 END;
+		k := c.ParseParams(raw, n, FALSE);
+		IF (k = 1) & c.client THEN
+			FOR t := 0 TO 2 BY 2 DO
+				FOR i := 0 TO c.cnt[t] - 1 DO
+					f := c.st[t][SHORT(i)];
+					IF f # NIL THEN
+						IF t = 0 THEN f.smax := Max(f.smax, c.pBidiRemote) ELSE f.smax := Max(f.smax, c.pUni) END
+					END
+				END
+			END
+		END;
+		RETURN k
 	END ApplyParams;
 
 	(* --- идентификаторы соединения (RFC 9000, 5.1) --- *)
@@ -679,6 +708,9 @@ MODULE WebQuic;
 	BEGIN
 		suite := c.tls.QuicSuite();
 		IF suite = 0 THEN RETURN END;
+		IF ~c.hsDone & (c.zTx = NIL) & (c.zRx = NIL) & c.MakeKeys(suite, 4, k) THEN
+			IF c.client THEN c.zTx := k ELSE c.zRx := k END
+		END;
 		IF ~c.hsKeys THEN
 			IF c.client THEN w := 0; r := 1 ELSE w := 1; r := 0 END;
 			IF c.MakeKeys(suite, w, k) THEN
@@ -700,7 +732,7 @@ MODULE WebQuic;
 		(* то, что TLS приготовил, — в потоки CRYPTO уровней *)
 		VAR lv, n: INTEGER; bb: Buf;
 	BEGIN
-		FOR lv := 0 TO 1 DO
+		FOR lv := 0 TO 2 DO		(* 2 — NewSessionTicket после рукопожатия *)
 			IF c.tls.QuicPending(lv) > 0 THEN
 				c.tls.QuicTake(lv, hb^, n);
 				NEW(bb, n);
@@ -742,6 +774,9 @@ MODULE WebQuic;
 			IF ~c.paramsOk THEN c.Fail(eCrypto + 109, "no quic_transport_parameters"); RETURN END;
 			IF a[0] = 0X THEN c.Fail(eCrypto + 120, "no ALPN"); RETURN END;
 			c.hsDone := TRUE;
+			(* конец 0-RTT: сервер забывает ключи приёма; клиент, если сервер не принял, повторит кадры в 1-RTT *)
+			c.zeroOn := FALSE; c.zRx := NIL;
+			IF c.client & (c.zTx # NIL) & ~c.tls.QuicEarlyAccepted() THEN c.zeroLost := TRUE END;
 			c.pc[0].len := c.dlen; Copy(c.dcid, 0, c.pc[0].id, 0, c.dlen); c.pc[0].seq := 0; c.pc[0].live := TRUE;
 			c.IssueCids();
 			c.CollectKeys();
@@ -1237,6 +1272,10 @@ MODULE WebQuic;
 			END;
 			IF ~((ft = fPadding) OR (ft = fAck) OR (ft = fAckEcn) OR (ft = fCloseT) OR (ft = fCloseA)) THEN elicit := TRUE END;
 			IF ~((ft = fPadding) OR (ft = fPathChallenge) OR (ft = fPathResponse) OR (ft = fNewCid)) THEN c.nonProbe := TRUE END;
+			IF c.inZero & ((ft = fAck) OR (ft = fAckEcn) OR (ft = fCrypto) OR (ft = fHsDone) OR (ft = fToken)
+				OR (ft = fPathResponse) OR (ft = fRetireCid)) THEN
+				c.Fail(eProto, "frame not allowed in 0-RTT"); RETURN FALSE
+			END;
 			CASE ft OF
 				fPadding:
 					WHILE (p < end) & (b[p] = 0) DO INC(p) END
@@ -1427,6 +1466,34 @@ MODULE WebQuic;
 		IF c.client THEN c.sp[lvInit].tx := ck; c.sp[lvInit].rx := sk ELSE c.sp[lvInit].tx := sk; c.sp[lvInit].rx := ck END
 	END InitKeys;
 
+	PROCEDURE (c: Conn) LoseZero (), NEW;
+		(* отправленные пакеты 0-RTT — потеряны: их кадры снова ждут отправки (в 1-RTT или новым 0-RTT после Retry) *)
+		VAR sp: Space; i, j: INTEGER; s: Sent;
+	BEGIN
+		sp := c.sp[lvApp]; j := 0;
+		FOR i := 0 TO sp.ns - 1 DO
+			s := sp.sent[i];
+			IF s.zero THEN
+				IF s.inflight THEN DEC(c.inflight, s.size) END;
+				c.Requeue(lvApp, s)
+			ELSE sp.sent[j] := s; INC(j) END
+		END;
+		FOR i := j TO sp.ns - 1 DO sp.sent[i] := NIL END;
+		sp.ns := j
+	END LoseZero;
+
+	PROCEDURE (c: Conn) EarlyOffered* (): BOOLEAN, NEW;
+		(** Клиент: ClientHello предложил 0-RTT, данные потоков до рукопожатия уходят в пакетах 0-RTT. *)
+	BEGIN
+		RETURN c.zTx # NIL
+	END EarlyOffered;
+
+	PROCEDURE (c: Conn) EarlyAccepted* (): BOOLEAN, NEW;
+		(** 0-RTT принят (сервер — после ClientHello, клиент — после EncryptedExtensions). *)
+	BEGIN
+		RETURN (c.tls # NIL) & c.tls.QuicEarlyAccepted()
+	END EarlyAccepted;
+
 	PROCEDURE (c: Conn) OnRetry (IN d: ARRAY OF BYTE; pos, end: INTEGER), NEW;
 		(* RFC 9000, 17.2.5: Retry принимается один раз, до первого пакета сервера, с верным тегом целостности *)
 		VAR p, dl, sl, n, i, tl: INTEGER; tag, want: ARRAY 16 OF BYTE; sp: Space; ok: BOOLEAN; pkt: ARRAY 1500 OF BYTE;
@@ -1455,6 +1522,7 @@ MODULE WebQuic;
 		sp.ns := 0; sp.lossTime := -1;
 		sp.cr.snext := 0; sp.cr.slost.Clear();
 		c.InitKeys(c.dcid, c.dlen);
+		c.LoseZero();		(* 0-RTT до Retry сервер отбросил: кадры — заново (17.2.5.3) *)
 		c.ptoCount := 0;
 		c.SetLossTimer()
 	END OnRetry;
@@ -1462,10 +1530,10 @@ MODULE WebQuic;
 	PROCEDURE (c: Conn) RecvPacket (IN d: ARRAY OF BYTE; pos, end: INTEGER): INTEGER, NEW;
 		(* один пакет датаграммы: сколько байтов занял; 0 — остаток датаграммы не разбирается *)
 		VAR pb: ARRAY maxPktBuf OF BYTE; first, lv, p, dl, sl, typ, pnOfs, pktEnd, size, pnLen, plen, i, ph: INTEGER;
-			ver, tl, ln, pn, oldLargest: LONGINT; sp: Space; elicit, ok, promote: BOOLEAN; sc: ARRAY 20 OF BYTE; scl: INTEGER;
+			ver, tl, ln, pn, oldLargest: LONGINT; sp: Space; elicit, ok, promote, zero: BOOLEAN; sc: ARRAY 20 OF BYTE; scl: INTEGER;
 			k: C.Keys;
 	BEGIN
-		first := d[pos] MOD 256; scl := 0;
+		first := d[pos] MOD 256; scl := 0; zero := FALSE;
 		IF first >= 128 THEN
 			IF end - pos < 7 THEN RETURN 0 END;
 			ver := W.GetU32(d, pos + 1);
@@ -1490,8 +1558,11 @@ MODULE WebQuic;
 			END;
 			IF ~W.GetVar(d, p, end, ln) OR (p + ln > end) THEN RETURN 0 END;
 			pnOfs := p; pktEnd := p + SHORT(ln);
-			IF typ = 1 THEN RETURN pktEnd - pos END;		(* 0-RTT не поддержан *)
-			IF typ = 0 THEN lv := lvInit ELSE lv := lvHs END
+			IF typ = 1 THEN
+				(* 0-RTT: только сервер, пока есть ключи (до конца рукопожатия) *)
+				IF c.client OR (c.zRx = NIL) THEN RETURN pktEnd - pos END;
+				lv := lvApp; zero := TRUE
+			ELSIF typ = 0 THEN lv := lvInit ELSE lv := lvHs END
 		ELSE
 			IF (first DIV 64) MOD 2 = 0 THEN RETURN 0 END;
 			lv := lvApp; pnOfs := pos + 1 + cidLen; pktEnd := end;
@@ -1500,10 +1571,12 @@ MODULE WebQuic;
 		size := pktEnd - pos;
 		IF (pnOfs >= pktEnd) OR (size > maxPktBuf) THEN RETURN size END;
 		sp := c.sp[lv];
-		IF sp.gone OR (sp.rx = NIL) THEN RETURN size END;
+		IF sp.gone OR (sp.rx = NIL) & ~zero THEN RETURN size END;
 		FOR i := 0 TO size - 1 DO pb[i] := d[pos + i] END;
 		promote := FALSE;
-		IF lv = lvApp THEN
+		IF zero THEN
+			IF ~c.zRx.Unprotect(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen, plen) THEN RETURN size END
+		ELSIF lv = lvApp THEN
 			(* фаза ключа видна после снятия защиты заголовка (ключ заголовка у фаз общий) *)
 			IF ~sp.rx.Unmask(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen) THEN RETURN size END;
 			ph := (pb[0] MOD 256) DIV 4 MOD 2;
@@ -1531,7 +1604,11 @@ MODULE WebQuic;
 		c.largest := pn > oldLargest; c.nonProbe := FALSE;
 		sp.recvd.Add(pn, pn); sp.recvd.Trim(100);
 		IF pn > sp.largestRecv THEN sp.largestRecv := pn; sp.largestRecvTime := c.now END;
+		c.inZero := zero;
 		ok := c.Frames(lv, pb, pnOfs - pos + pnLen, pnOfs - pos + pnLen + plen, elicit);
+		c.inZero := FALSE;
+		IF ok & zero THEN INC(c.zeroPkts) END;
+		IF c.zeroLost THEN c.zeroLost := FALSE; c.LoseZero() END;
 		IF elicit & (c.state = stOpen) THEN
 			sp.ackPending := TRUE;
 			IF (lv < lvApp) OR ((oldLargest >= 0) & (pn # oldLargest + 1)) THEN sp.ackNow := TRUE
@@ -1725,10 +1802,11 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Build (lv: INTEGER; VAR out: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER; closing: BOOLEAN): BOOLEAN, NEW;
 		VAR sp: Space; hl, p0, p, pend, i, typ, pnOfs: INTEGER; s: Sent; elicit, probe, room: BOOLEAN; pn: LONGINT; n: INTEGER;
-			ns: SentArr; a: Sent; rl: INTEGER;
+			ns: SentArr; a: Sent; rl: INTEGER; zero: BOOLEAN;
 	BEGIN
 		sp := c.sp[lv];
-		hl := c.HdrSize(lv);
+		zero := c.zeroPkt;
+		IF zero THEN hl := c.HdrSize(lvHs) ELSE hl := c.HdrSize(lv) END;
 		IF pos + hl + 1 + C.tagLen + 16 > limit THEN RETURN FALSE END;
 		p0 := pos + hl; p := p0; pend := limit - C.tagLen;
 		NEW(s); elicit := FALSE;
@@ -1748,6 +1826,9 @@ MODULE WebQuic;
 			out[p] := fPathResponse; INC(p);
 			FOR i := 0 TO 7 DO out[p + i] := c.pathResp[i] END; INC(p, 8);
 			WHILE p < pend DO out[p] := 0; INC(p) END
+		ELSIF zero THEN
+			(* 0-RTT: без ACK и CRYPTO (RFC 9000, 12.5) *)
+			c.WriteApp(out, p, pend, s, elicit, room)
 		ELSE
 			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now))) THEN
 				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
@@ -1763,7 +1844,7 @@ MODULE WebQuic;
 		IF probe & elicit THEN DEC(c.probes) END;
 		pn := sp.nextPn; INC(sp.nextPn);
 		(* заголовок *)
-		IF lv = lvApp THEN
+		IF (lv = lvApp) & ~zero THEN
 			out[pos] := SHORT(SHORT(43H + 4 * c.txPhase));
 			IF c.phaseStart < 0 THEN c.phaseStart := pn END;
 			INC(c.phasePkts);
@@ -1771,7 +1852,7 @@ MODULE WebQuic;
 			pnOfs := pos + 1 + c.dlen;
 			rl := 0
 		ELSE
-			IF lv = lvInit THEN typ := 0 ELSE typ := 2 END;
+			IF lv = lvInit THEN typ := 0 ELSIF zero THEN typ := 1 ELSE typ := 2 END;
 			out[pos] := S.VAL(BYTE, 0C0H + typ * 16 + 3);
 			W.PutU32(out, pos + 1, version);
 			out[pos + 5] := SHORT(SHORT(c.dlen));
@@ -1791,9 +1872,11 @@ MODULE WebQuic;
 			pnOfs := i + 2
 		END;
 		W.PutU32(out, pnOfs, pn MOD 4294967296);
-		IF lv # lvApp THEN W.PutVar2(out, rl, 4 + (p - p0) + C.tagLen) END;
+		IF (lv # lvApp) OR zero THEN W.PutVar2(out, rl, 4 + (p - p0) + C.tagLen) END;
 		pk[npk].lv := lv; pk[npk].start := pos; pk[npk].pnOfs := pnOfs; pk[npk].lenPos := rl; pk[npk].plen := p - p0;
-		pk[npk].pn := pn; pk[npk].sent := s; INC(npk);
+		pk[npk].pn := pn; pk[npk].sent := s; pk[npk].long := (lv # lvApp) OR zero;
+		IF zero THEN pk[npk].key := c.zTx; s.zero := TRUE; INC(c.zeroPkts) ELSE pk[npk].key := sp.tx END;
+		INC(npk);
 		s.pn := pn; s.time := c.now; s.elicit := elicit; s.inflight := elicit; s.size := p - pos + C.tagLen;
 		IF sp.ns = LEN(sp.sent^) THEN
 			NEW(ns, 2 * sp.ns);
@@ -1849,6 +1932,12 @@ MODULE WebQuic;
 				IF ~sp.gone & (sp.tx # NIL) THEN
 					IF c.Build(lv, out, pos, limit, FALSE) THEN END;
 				END
+			END;
+			IF c.zeroOn & ~c.appKeysTx & (npk < LEN(pk)) THEN
+				(* клиент до ключей 1-RTT: данные приложения — пакетом 0-RTT вслед за Initial *)
+				c.zeroPkt := TRUE;
+				IF c.Build(lvApp, out, pos, limit, FALSE) THEN END;
+				c.zeroPkt := FALSE
 			END
 		END;
 		IF npk = 0 THEN RETURN 0 END;
@@ -1864,10 +1953,10 @@ MODULE WebQuic;
 			INC(pk[i].plen, pad); INC(pos, pad);
 			INC(pk[i].sent.size, pad);
 			IF pk[i].sent.inflight THEN INC(c.inflight, pad) END;
-			IF pk[i].lv # lvApp THEN W.PutVar2(out, pk[i].lenPos, 4 + pk[i].plen + C.tagLen) END
+			IF pk[i].long THEN W.PutVar2(out, pk[i].lenPos, 4 + pk[i].plen + C.tagLen) END
 		END;
 		FOR i := 0 TO npk - 1 DO
-			c.sp[pk[i].lv].tx.Protect(pk[i].pn, pk[i].start, pk[i].pnOfs, 4, pk[i].plen, out)
+			pk[i].key.Protect(pk[i].pn, pk[i].start, pk[i].pnOfs, 4, pk[i].plen, out)
 		END;
 		(* ключи Handshake отбрасываются после защиты пакетов этой датаграммы *)
 		IF c.dropHs & ~c.sp[lvHs].gone THEN c.dropHs := FALSE; c.DropSpace(lvHs) END;
@@ -1896,7 +1985,7 @@ MODULE WebQuic;
 		a := c.app;
 		IF a = NIL THEN c.nready := 0; RETURN END;
 		IF (c.state = stOpen) & c.hsDone & ~c.opened THEN c.opened := TRUE; a.Opened(c); a := c.app END;
-		WHILE (a # NIL) & (c.nready > 0) DO
+		WHILE (a # NIL) & (c.nready > 0) & c.hsDone DO		(* данные 0-RTT ждут Opened *)
 			(* очередь могут пополнять вызовы приложения: берём с конца и повторяем *)
 			DEC(c.nready); id := c.ready[c.nready];
 			f := c.Find(id);
@@ -2035,10 +2124,11 @@ MODULE WebQuic;
 	(* --- потоки для приложения --- *)
 
 	PROCEDURE (c: Conn) OpenStream* (bidi: BOOLEAN): LONGINT, NEW;
-		(** Новый поток; -1 — предел потоков второй стороны исчерпан. *)
+		(** Новый поток; -1 — предел потоков второй стороны исчерпан. Клиент с 0-RTT (EarlyOffered) открывает потоки до
+			рукопожатия: данные уходят в 0-RTT по запомненным пределам. *)
 		VAR k, t: INTEGER; idx: LONGINT;
 	BEGIN
-		IF (c.state # stOpen) OR ~c.hsDone THEN RETURN -1 END;
+		IF (c.state # stOpen) OR ~c.hsDone & ~c.zeroOn THEN RETURN -1 END;
 		IF bidi THEN k := 0 ELSE k := 1 END;
 		IF c.client THEN t := 2 * k ELSE t := 2 * k + 1 END;
 		idx := c.cnt[t];
@@ -2168,8 +2258,9 @@ MODULE WebQuic;
 	END NewConn;
 
 	PROCEDURE NewClient* (IN cfg: Config; ctx: CryptoTLS.Context; IN name: ARRAY OF SHORTCHAR; peer, now: LONGINT): Conn;
-		(** Клиент: ClientHello готов к отправке (Send). ctx — контекст TLS с ALPN и доверенными корнями. *)
-		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n: INTEGER;
+		(** Клиент: ClientHello готов к отправке (Send). ctx — контекст TLS с ALPN и доверенными корнями. С тикетом сервера
+			и ctx.SetQuicEarly(TRUE) — 0-RTT (EarlyOffered): потоки можно открывать и писать сразу. *)
+		VAR c: Conn; pr: ARRAY 1024 OF SHORTCHAR; n: INTEGER;
 	BEGIN
 		c := NewConn(cfg, TRUE, peer, now);
 		Rand(c.scid, cidLen); Rand(c.odcid, cidLen); c.InitOwn();
@@ -2179,8 +2270,25 @@ MODULE WebQuic;
 		n := c.EncodeParams(pr);
 		c.tls := CryptoTLS.NewQuic(ctx, TRUE, name, pr, n);
 		c.CryptoOut();
+		IF c.tls.QuicEarlyOffered() THEN
+			(* 0-RTT по тикету: ключи из секрета ранних данных, пределы — запомненные параметры сервера (RFC 9000, 7.4.1) *)
+			c.CollectKeys();
+			n := c.tls.QuicRemembered(pr);
+			IF (c.zTx # NIL) & (n > 0) & (c.ParseParams(pr, n, TRUE) = 1) THEN c.zeroOn := TRUE END
+		END;
 		RETURN c
 	END NewClient;
+
+	PROCEDURE EarlyCtx (IN cfg: Config; VAR out: ARRAY OF SHORTCHAR): INTEGER;
+		(* контекст ранних данных сервера: пределы, которые клиент запоминает для 0-RTT (RFC 9000, 7.4.1) *)
+		VAR b: ARRAY 64 OF BYTE; pos, i: INTEGER;
+	BEGIN
+		pos := 0;
+		W.PutVar(b, pos, cfg.maxData); W.PutVar(b, pos, cfg.streamData); W.PutVar(b, pos, cfg.bidi);
+		W.PutVar(b, pos, cfg.uni); W.PutVar(b, pos, cfg.dgram);
+		FOR i := 0 TO pos - 1 DO out[i] := SHORT(CHR(b[i] MOD 256)) END;
+		RETURN pos
+	END EarlyCtx;
 
 	PROCEDURE NewServer (IN cfg: Config; ctx: CryptoTLS.Context; peer, now: LONGINT; IN initCid: ARRAY OF BYTE; icl: INTEGER;
 			IN clientCid: ARRAY OF BYTE; ccl: INTEGER; IN odcid: ARRAY OF BYTE; ol: INTEGER; retry: BOOLEAN): Conn;
@@ -2199,6 +2307,8 @@ MODULE WebQuic;
 		c.InitKeys(initCid, icl);
 		n := c.EncodeParams(pr);
 		c.tls := CryptoTLS.NewQuic(ctx, FALSE, "", pr, n);
+		n := EarlyCtx(cfg, pr);
+		c.tls.QuicEarlyContext(pr, n);
 		RETURN c
 	END NewServer;
 
