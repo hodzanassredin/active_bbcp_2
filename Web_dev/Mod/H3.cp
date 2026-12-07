@@ -266,6 +266,19 @@ MODULE Web_devH3;
 		Big(11, 4)
 	END TestBigWithLoss;
 
+	PROCEDURE TestHead*;
+		VAR id: LONGINT; st, n: INTEGER; none: ARRAY 1 OF BYTE; ok: BOOLEAN;
+	BEGIN
+		Setup;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		ok := hs.Request("HEAD", "/hello", "localhost", none, 0, id);
+		UnitAssert.True(ok, "запрос открыт");
+		UnitAssert.True(Run(id, 10000), "ответ получен");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(200, st, "код");
+		UnitAssert.EqualInt(0, n, "тела нет")
+	END TestHead;
+
 	PROCEDURE TestParallel*;
 		VAR ids: ARRAY 6 OF LONGINT; i, st, n, k: INTEGER; none: ARRAY 1 OF BYTE; ok: BOOLEAN;
 	BEGIN
