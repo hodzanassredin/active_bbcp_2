@@ -30,7 +30,8 @@ MODULE Web_devUpload;
 			inLen: INTEGER;				(* размер входного буфера соединения при Done *)
 			streamed: BOOLEAN;
 			refuse: ARRAY 16 OF SHORTCHAR;
-			started: BOOLEAN; a0, a1: LONGINT	(* выделений кучи на первом и последнем куске файла *)
+			started: BOOLEAN; a0, a1: LONGINT;	(* выделений кучи на первом и последнем куске файла *)
+			sum: ARRAY 16 OF SHORTCHAR		(* заключительное поле X-Sum запроса, пришедшее после потокового тела *)
 		END;
 
 	VAR
@@ -80,6 +81,7 @@ MODULE Web_devUpload;
 	PROCEDURE (r: Count) Done (c: WebServer.Conn);
 	BEGIN
 		INC(r.dones); r.inLen := LEN(c.w.in^); r.streamed := c.Streamed();
+		IF ~c.RequestTrailer("x-sum", r.sum) THEN r.sum := "" END;
 		c.ReplyStr(200, "text/plain", "stored")
 	END Done;
 
@@ -232,7 +234,7 @@ MODULE Web_devUpload;
 	PROCEDURE ResetRcv;
 	BEGIN
 		rcv.parts := 0; rcv.ends := 0; rcv.dones := 0; rcv.fileBytes := 0; rcv.fieldBytes := 0; rcv.bad := 0;
-		rcv.cur := FALSE; rcv.pos := 0; rcv.inLen := 0; rcv.started := FALSE; rcv.a0 := 0; rcv.a1 := 0; rcv.refuse := "";
+		rcv.cur := FALSE; rcv.pos := 0; rcv.inLen := 0; rcv.started := FALSE; rcv.a0 := 0; rcv.a1 := 0; rcv.refuse := ""; rcv.sum := "";
 		rxLen := 0
 	END ResetRcv;
 
@@ -303,6 +305,21 @@ MODULE Web_devUpload;
 		UnitAssert.EqualInt(0, rcv.bad, "байты верны");
 		UnitAssert.True(rcv.streamed, "потоком")
 	END ChunkedScenario;
+
+	PROCEDURE TrailerScenario;
+		(* потоковый chunked-приём: заключительные поля после нулевого куска видны получателю в Done (ADR 0133) *)
+		VAR pos: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ResetRcv;
+		UnitAssert.True(Connect(0), "клиент");
+		ok := SendS(0, "POST /up HTTP/1.1" + crlf + "Host: t" + crlf + ctype + "Transfer-Encoding: chunked" + crlf + crlf);
+		pos := 0;
+		ok := ok & Chunk(0, pre) & ChunkPattern(0, 3000, pos) & Chunk(0, post)
+			& SendS(0, "0" + crlf + "X-Sum: 3000" + crlf + "Host: x" + crlf + crlf);
+		UnitAssert.True(ok & WaitFor(0, "HTTP/1.1 200 OK", 1, 3000), "ответ 200");
+		UnitAssert.True(rcv.streamed, "потоком");
+		UnitAssert.True(rcv.sum = "3000", "заключительное поле дошло до Serve")
+	END TrailerScenario;
 
 	PROCEDURE LimitsScenario;
 		VAR ok: BOOLEAN; pos: INTEGER; i: INTEGER;
@@ -423,6 +440,10 @@ MODULE Web_devUpload;
 	PROCEDURE TestChunkedSplitBoundary*;
 	BEGIN ChunkedScenario
 	END TestChunkedSplitBoundary;
+
+	PROCEDURE TestChunkedTrailer*;
+	BEGIN TrailerScenario
+	END TestChunkedTrailer;
 
 	PROCEDURE TestLimits*;
 	BEGIN LimitsScenario

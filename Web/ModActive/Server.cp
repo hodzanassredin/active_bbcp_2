@@ -194,8 +194,10 @@ MODULE WebServer;
 	(** Вызывается, когда заголовок запроса разобран, до тела. 0 (по умолчанию) — тело копится в буфере соединения
 		до предела сервера (maxBody) и приходит в Serve целиком. Больше 0 — тело потоковое: пределом служит это число
 		(413 при превышении, по Content-Length — сразу), принятые байты отдаются в Chunk по мере прихода и в буфере не
-		копятся, Serve зовётся после последнего куска с пустым телом (c.Streamed). HTTP/2 собирает тело целиком в
-		любом случае: Serve обязан понимать оба вида. ADR 0126. *)
+		копятся, Serve зовётся после последнего куска с пустым телом (c.Streamed). HTTP/2 (кроме h2c по Upgrade, где запрос
+		уже принят целиком) отдаёт тело так же: поток запроса идёт в Chunk по мере прихода DATA (ADR 0133); Serve всё
+		равно обязан понимать оба вида. Вызов не должен иметь побочных эффектов, кроме подготовки разбора тела в c.w:
+		HTTP/2 спрашивает предел заранее (Server.BodyLimitFor), и потом ещё раз — на самом соединении. ADR 0126. *)
 	BEGIN
 		RETURN 0
 	END BodyLimit;
@@ -749,29 +751,38 @@ MODULE WebServer;
 		c.rtrLen := len
 	END SetRequestTrailers;
 
-	PROCEDURE (c: Conn) RequestTrailer* (IN name: ARRAY OF SHORTCHAR; OUT value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
-		(** Значение заключительного поля запроса (имя без учёта регистра; при повторе — первое; значение обрезается по LEN).
-			Поля есть только у запроса HTTP/2 (после тела; обработчик видит их, когда запрос собран целиком): FALSE — поля нет
-			(у запроса HTTP/1.1 — всегда). *)
+	PROCEDURE FindTrailer (IN b: ARRAY OF BYTE; len: INTEGER; IN name: ARRAY OF SHORTCHAR; OUT value: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* b[0, len) — строки «имя: значение» CRLF: первое поле с этим именем *)
 		VAR i, ls, le, colon, vs, k: INTEGER;
 	BEGIN
-		value := "";
 		i := 0;
-		WHILE i < c.rtrLen DO
+		WHILE i < len DO
 			ls := i;
-			WHILE (i < c.rtrLen) & (c.rtr[i] # 13) DO INC(i) END;
+			WHILE (i < len) & (b[i] # 13) DO INC(i) END;
 			le := i; i := i + 2;
 			colon := ls;
-			WHILE (colon < le) & (c.rtr[colon] # 58) DO INC(colon) END;
-			IF (colon < le) & WebHttp.NameIs(c.rtr^, ls, colon - ls, name) THEN
+			WHILE (colon < le) & (b[colon] # 58) DO INC(colon) END;
+			IF (colon < le) & WebHttp.NameIs(b, ls, colon - ls, name) THEN
 				vs := colon + 1;
-				WHILE (vs < le) & ((c.rtr[vs] = 32) OR (c.rtr[vs] = 9)) DO INC(vs) END;
+				WHILE (vs < le) & ((b[vs] = 32) OR (b[vs] = 9)) DO INC(vs) END;
 				k := 0;
-				WHILE (vs < le) & (k < LEN(value) - 1) DO value[k] := SHORT(CHR(c.rtr[vs] MOD 256)); INC(k); INC(vs) END;
+				WHILE (vs < le) & (k < LEN(value) - 1) DO value[k] := SHORT(CHR(b[vs] MOD 256)); INC(k); INC(vs) END;
 				value[k] := 0X;
 				RETURN TRUE
 			END
 		END;
+		RETURN FALSE
+	END FindTrailer;
+
+	PROCEDURE (c: Conn) RequestTrailer* (IN name: ARRAY OF SHORTCHAR; OUT value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		(** Значение заключительного поля запроса (имя без учёта регистра; при повторе — первое; значение обрезается по LEN).
+			Поля идут после тела: у HTTP/1.1 — после нулевого куска chunked (обработчик видит их в Serve, когда тело
+			принято целиком или отдано потоком), у HTTP/2 — заключительный HEADERS. Поля, которым нельзя быть заключительными
+			(длина, адрес, учётные данные, условия, управление кэшем и запросом: RFC 9110, 6.5.1), отброшены. FALSE — поля нет. *)
+	BEGIN
+		value := "";
+		IF (c.rtr # NIL) & FindTrailer(c.rtr^, c.rtrLen, name, value) THEN RETURN TRUE END;
+		IF (c.w # NIL) & (c.w.body.trLen > 0) & FindTrailer(c.w.body.tr, c.w.body.trLen, name, value) THEN RETURN TRUE END;
 		RETURN FALSE
 	END RequestTrailer;
 
@@ -1491,6 +1502,30 @@ MODULE WebServer;
 		INC(srv.conns);
 		RETURN c
 	END NewVirtual;
+
+	PROCEDURE (srv: Server) BodyLimitFor* (IN head: ARRAY OF BYTE; hlen: INTEGER; IN tail: ARRAY OF BYTE; tlen: INTEGER): INTEGER, NEW;
+		(** HTTP/2: пойдёт ли тело запроса потоком. Запрос — текст HTTP/1.1: head[0, hlen) и tail[0, tlen) подряд (заголовки,
+			потом строка длины или chunked и пустая строка; тела нет). Результат — Handler.BodyLimit маршрута запроса:
+			0 — тело придёт целиком (обработчика нет, маршрут не принимает поток или запрос не разобран), больше 0 — предел
+			потокового тела. Не создаёт соединения и ничего не отвечает. *)
+		VAR c: Conn; w: Work; res, n: INTEGER; h: Handler; matched: BOOLEAN;
+	BEGIN
+		n := 0;
+		NEW(c); c.srv := srv; c.virt := TRUE; c.fd := -1; c.state := sBody;
+		c.w := srv.GetWork(); w := c.w;
+		GrowIn(w, hlen + tlen);
+		S.MOVE(S.ADR(head[0]), S.ADR(w.in[0]), hlen);
+		IF tlen > 0 THEN S.MOVE(S.ADR(tail[0]), S.ADR(w.in[hlen]), tlen) END;
+		w.inBeg := 0; w.inEnd := hlen + tlen;
+		w.req.Parse(w.in^, 0, w.inEnd, srv.maxLine, srv.maxHeader, res);
+		IF (res = WebHttp.done) & ((w.req.contentLength # 0) OR w.req.chunked) THEN
+			srv.Route(c, h, matched);
+			IF h # NIL THEN n := h.BodyLimit(c) END
+		END;
+		srv.PutWork(w); c.w := NIL;
+		IF n < 0 THEN n := 0 END;
+		RETURN n
+	END BodyLimitFor;
 
 	PROCEDURE (srv: Server) Port* (): INTEGER, NEW;
 		VAR a: CommStreams.Adr; i, p: INTEGER;

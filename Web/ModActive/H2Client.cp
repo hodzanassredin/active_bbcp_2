@@ -78,6 +78,8 @@ MODULE WebH2Client;
 			requests-: INTEGER;
 			rx: Bytes; rxPos, rxEnd: INTEGER;
 			dec: WebHpack.Decoder;
+			he: WebHpack.Encoder;			(* динамическая таблица заголовков запросов (ADR 0133), одна на соединение *)
+			headBlock-: INTEGER;			(* длина блока заголовков последнего запроса, байт *)
 			fields: WebHpack.Fields;
 			sendWin, peerInit: LONGINT;
 			peerMax: INTEGER;
@@ -314,7 +316,9 @@ MODULE WebH2Client;
 			k := p0 + 6 * i;
 			id := (c.rx[k] MOD 256) * 256 + c.rx[k + 1] MOD 256;
 			v := (((c.rx[k + 2] MOD 256) * 256 + c.rx[k + 3] MOD 256) * 256 + c.rx[k + 4] MOD 256) * 256 + c.rx[k + 5] MOD 256;
-			IF id = 4 THEN
+			IF id = 1 THEN
+				c.he.SetPeerLimit(v)		(* SETTINGS_HEADER_TABLE_SIZE сервера: размер таблицы кодировщика (больше 2^31-1 — не больше tableMax) *)
+			ELSIF id = 4 THEN
 				IF v < 0 THEN RETURN errProto END;
 				delta := v - c.peerInit; c.peerInit := v;
 				FOR k := 0 TO c.nstreams - 1 DO
@@ -481,26 +485,27 @@ MODULE WebH2Client;
 		RETURN FALSE
 	END HasField;
 
-	PROCEDURE (c: Conn) EncodeHead (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
+	PROCEDURE (c: Conn) EncodeHead1 (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
 			OUT hl: INTEGER): BOOLEAN, NEW;
 		(* :method :scheme :path :authority [:protocol], user-agent и строки extra «Имя: значение» CRLF в c.enc *)
 		VAR ok1: BOOLEAN; i, ns, ne, vs, ve: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR; k: INTEGER; num: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		hl := 0;
 		IF c.enc = NIL THEN NEW(c.enc, 65536) END;
-		ok1 := WebHpack.EncodeStr(c.enc^, hl, ":method", method) & WebHpack.EncodeStr(c.enc^, hl, ":scheme", c.scheme)
-			& WebHpack.EncodeStr(c.enc^, hl, ":path", path) & WebHpack.EncodeStr(c.enc^, hl, ":authority", c.authority);
-		IF protocol # "" THEN ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, ":protocol", protocol) END;
-		ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, "user-agent", "abb-h2client");
+		ok1 := c.he.BeginBlock(c.enc^, hl)
+			& c.he.EncodeStr(c.enc^, hl, ":method", method) & c.he.EncodeStr(c.enc^, hl, ":scheme", c.scheme)
+			& c.he.EncodeStr(c.enc^, hl, ":path", path) & c.he.EncodeStr(c.enc^, hl, ":authority", c.authority);
+		IF protocol # "" THEN ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, ":protocol", protocol) END;
+		ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "user-agent", "abb-h2client");
 		IF c.compress & ~HasField(extra, "accept-encoding") THEN
-			ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate")
+			ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate")
 		END;
 		IF (bodyLen > 0) OR (method = "POST") OR (method = "PUT") THEN
 			k := 0; i := bodyLen;
 			REPEAT num[k] := SHORT(CHR(48 + i MOD 10)); i := i DIV 10; INC(k) UNTIL i = 0;
 			FOR i := 0 TO k - 1 DO vl[i] := num[k - 1 - i] END;
 			vl[k] := 0X;
-			ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, "content-length", vl)
+			ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "content-length", vl)
 		END;
 		(* extra *)
 		i := 0;
@@ -523,10 +528,28 @@ MODULE WebH2Client;
 			vl[ve - vs] := 0X;
 			IF extra[i] = 0DX THEN INC(i) END;
 			IF extra[i] = 0AX THEN INC(i) END;
-			ok1 := WebHpack.EncodeStr(c.enc^, hl, nm, vl)
+			ok1 := c.he.EncodeStr(c.enc^, hl, nm, vl)
 		END;
 		RETURN ok1
+	END EncodeHead1;
+
+	PROCEDURE (c: Conn) EncodeHead (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
+			OUT hl: INTEGER): BOOLEAN, NEW;
+		(* Блок оборван посередине (заголовок не поместился), его поля уже могли лечь в таблицу, а до сервера блок не
+		   дойдёт: таблицей больше не пользуемся. Блоки уходят по порядку кодирования: запрос после EncodeHead сразу
+		   отправляется (SendBlock), соединение — на одну задачу. *)
+		VAR ok: BOOLEAN;
+	BEGIN
+		ok := c.EncodeHead1(method, path, protocol, extra, bodyLen, hl);
+		IF ok THEN c.headBlock := hl ELSE c.he.Poison END;
+		RETURN ok
 	END EncodeHead;
+
+	PROCEDURE (c: Conn) EncodedFields* (): INTEGER, NEW;
+		(** Записей в динамической таблице кодировщика (мера: запросы сжимаются). *)
+	BEGIN
+		RETURN c.he.Count()
+	END EncodedFields;
 
 	PROCEDURE (c: Conn) SendBody (st: Stream; IN body: ARRAY OF BYTE; len: INTEGER; deadline: LONGINT): INTEGER, NEW;
 		(* DATA с учётом окон потока и соединения; последний кадр с END_STREAM *)
@@ -624,6 +647,7 @@ MODULE WebH2Client;
 		st := c.NewStream(FALSE);
 		INC(c.requests);
 		res := c.SendBlock(st.id, hl, bodyLen = 0, deadline);
+		IF res # ok THEN c.he.Poison END;	(* блок мог уйти не весь: таблица собеседника отстала *)
 		IF (res = ok) & (bodyLen > 0) THEN res := c.SendBody(st, body, bodyLen, deadline) END;
 		WHILE (res = ok) & (st.state = stOpen) DO res := c.Step(Min(deadline, Kernel.Time() + c.readMs)) END;
 		res := c.Fin(st, res);
@@ -670,6 +694,7 @@ MODULE WebH2Client;
 		IF ~c.EncodeHead("CONNECT", path, protocol, extra, 0, hl) THEN RETURN errUrl END;
 		t := c.NewStream(TRUE);
 		res := c.SendBlock(t.id, hl, FALSE, deadline);
+		IF res # ok THEN c.he.Poison END;
 		WHILE (res = ok) & ~t.gotFinal & (t.state = stOpen) DO res := c.Step(Min(deadline, Kernel.Time() + c.readMs)) END;
 		res := c.Fin(t, res);
 		IF res = ok THEN
@@ -801,7 +826,7 @@ MODULE WebH2Client;
 		c.goaway := -1; c.goawayLast := -1;
 		NEW(c.rx, 32768);
 		NEW(c.hb, 4096);
-		c.dec.Init(WebHpack.tableMax); c.fields.Init(262144);
+		c.dec.Init(WebHpack.tableMax); c.he.Init; c.fields.Init(262144);
 		c.sendWin := 65535; c.peerInit := 65535; c.peerMax := 16384;
 		c.nextId := 1;
 		RETURN c

@@ -402,6 +402,7 @@ MODULE Web_devH2Client;
 			w := sendWin; IF sWin[idx] < w THEN w := sWin[idx] END;
 			k := n - sent; IF k > 16384 THEN k := 16384 END;
 			IF k > w THEN k := SHORT(w) END;
+			IF rst[idx] >= 0 THEN RETURN FALSE END;		(* поток сброшен сервером: слать нечего *)
 			IF k > 0 THEN
 				FOR i := 0 TO k - 1 DO buf[i] := data[sent + i] END;
 				IF last & (sent + k = n) THEN Frame(tData, 1, sid, buf, k) ELSE Frame(tData, 0, sid, buf, k) END;
