@@ -30,6 +30,7 @@ MODULE Actor_devVGrainPar;
 		Peek = RECORD (ActorV.Msg) END;
 		Arm = RECORD (ActorV.Msg) x: INTEGER END;
 		Hop = RECORD (ActorV.Msg) left, pad: INTEGER END;
+		HopC = RECORD (ActorV.Msg) left, want: INTEGER END;	(* жетон кольца со сверкой: want — ключ адресата, зерно сверяет со своим *)
 		HopP = RECORD (ActorV.Msg) left, pad: INTEGER END;	(* жетон кольца с выгрузкой: передал дальше и выгрузился *)
 		Info = RECORD (ActorV.Msg) n, sum, started, passes: INTEGER END;
 
@@ -46,10 +47,11 @@ MODULE Actor_devVGrainPar;
 		acc: VG.Kind; st: VG.MemStore; sample: Acc; tmp: Tmp;
 		rpKind: ActorV.Kind; rpSample: Rp;
 		ringBase, ringN: INTEGER;	(* кольцо зёрен: первый ключ, число зёрен *)
+		misrouted: INTEGER;	(* писем, дошедших не тому зерну (TestProcLookupNoMisroute) *)
 		base: INTEGER;	(* ключи теста: тесты идут в одном процессе, хранилище общее *)
 
 	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
-		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER; h: Hop; hp: HopP; nid: VG.Id;
+		VAR i: Info; a: Add; ok: BOOLEAN; tid: INTEGER; h: Hop; hp: HopP; hc: HopC; nid: VG.Id; nxt: INTEGER;
 	BEGIN
 		WITH m: ActorV.Started DO INC(s.started)
 		| m: Hop DO
@@ -58,6 +60,15 @@ MODULE Actor_devVGrainPar;
 				h.left := m.left - 1; h.pad := 0;
 				VG.IdOf(acc, ringBase + (SHORT(self.key) - ringBase + 1) MOD ringN, nid);
 				ok := VG.Tell(nid, h)
+			END
+		| m: HopC DO
+			INC(s.n);
+			IF m.want # SHORT(self.key) THEN ActorV.AtomicAdd(misrouted, 1) END;
+			IF m.left > 0 THEN
+				nxt := ringBase + (SHORT(self.key) - ringBase + 1) MOD ringN;
+				hc.left := m.left - 1; hc.want := nxt;
+				VG.IdOf(acc, nxt, nid);
+				ok := VG.Tell(nid, hc)
 			END
 		| m: HopP DO
 			INC(s.n);
@@ -291,6 +302,51 @@ MODULE Actor_devVGrainPar;
 		UnitAssert.True(acc.activations - act0 + ringN >= acc.passivations - pas0, "каждая выгрузка, кроме последних, — подъём");
 		ActorV.StopWorkers
 	END TestProcRingChurn;
+
+	PROCEDURE TestProcLookupNoMisroute*;
+	(* Tell зерну без замка (поиск по версии шарда, ADR 0124) при подъёмах и выгрузках тех же ключей: письмо дошло тому
+	   зерну, чей ключ в адресе, — не соседнему, чью запись сдвиг при удалении поставил на то же место. Жетоны несут ключ
+	   адресата (want), зерно сверяет его со своим. Гонка редкая: красную даёт TableVersion, а этот тест стерегёт целость. *)
+		VAR k, j, r, tot, rounds: INTEGER; h: HopC; i: Info; ok: BOOLEAN; id: VG.Id;
+	BEGIN
+		base := 0; ringBase := 30000; ringN := 200; rounds := 4000; misrouted := 0;
+		Start(4);
+		FOR j := 0 TO 15 DO
+			VG.IdOf(acc, ringBase + j * 12, id); h.left := rounds; h.want := ringBase + j * 12;
+			UnitAssert.True(VG.Tell(id, h), "жетон")
+		END;
+		FOR r := 1 TO 6000 DO
+			FOR k := 1 TO 8 DO ok := PassK(ringBase + (r * 7 + k * 13) MOD ringN) END
+		END;
+		Settle;
+		tot := 0;
+		FOR k := 0 TO ringN - 1 DO Look(ringBase + k, i); INC(tot, i.n) END;
+		UnitAssert.EqualInt(16 * (rounds + 1), tot, "жетоны прошли все шаги");
+		UnitAssert.EqualInt(0, misrouted, "письма дошли тем зёрнам, чей ключ в адресе");
+		ActorV.StopWorkers
+	END TestProcLookupNoMisroute;
+
+	PROCEDURE TestProcTableVersion*;
+	(* Версия таблицы шарда (ADR 0124): подъём ключа и выгрузка меняют её на чётное число, письмо поднятому зерну — нет.
+	   Читатель без замка опирается на это: порча VGRAIN_MUT=26 (запись не меняет версию) делает чтение рваным. *)
+		VAR id: VG.Id; v0, v1, v2, v3: INTEGER; a: Add; p: Pass;
+	BEGIN
+		base := 0; Start(2);
+		VG.IdOf(acc, 70001, id);
+		v0 := VG.TableVersion(id);
+		UnitAssert.True(VG.Tell(id, a), "письмо с подъёмом"); Settle;
+		v1 := VG.TableVersion(id);
+		UnitAssert.True(v1 > v0, "подъём записал в таблицу: версия выросла");
+		UnitAssert.True(~ODD(v1), "запись окончена: версия чётная");
+		UnitAssert.True(VG.Tell(id, a), "письмо поднятому"); Settle;
+		v2 := VG.TableVersion(id);
+		UnitAssert.EqualInt(v1, v2, "письмо поднятому таблицу не пишет");
+		UnitAssert.True(VG.Tell(id, p), "самовыгрузка"); Settle;
+		v3 := VG.TableVersion(id);
+		UnitAssert.True(v3 > v2, "выгрузка убрала запись: версия выросла");
+		UnitAssert.True(~ODD(v3), "запись окончена: версия чётная");
+		ActorV.StopWorkers
+	END TestProcTableVersion;
 
 	PROCEDURE TestProcUnderRingRepeat*;
 	(* Повтор TestProcPassivateUnderRing на новых ключах: гонка редкая. *)
