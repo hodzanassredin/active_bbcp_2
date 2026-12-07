@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-13, macos-15-intel, macos-14]
+        os: [macos-13, macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 60
@@ -87,23 +87,25 @@ jobs:
           ./hello-native
           tools/macho-check.sh --selftest hello-x86_64 hello-native
           which otool lld ld64.lld llvm-objdump || true
-      - name: wine
+      - name: wine (сборка Gcenx, cask wine-stable отключён в brew с 01.09.2026)
         run: |
           set +e
           brew install coreutils
-          time brew install --cask wine-stable
-          echo "rc=$?"
-          ls /Applications | grep -i wine
-          which wine wine64 wineboot wineserver
-          wine --version
-          wine64 --version
+          mkdir -p "$HOME/wine" && cd "$HOME/wine"
+          time curl -fsSL -o w.tar.xz https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz
+          ls -la w.tar.xz
+          time tar xf w.tar.xz
+          ls
+          find . -maxdepth 5 -name wine -o -maxdepth 5 -name wine64 -o -maxdepth 5 -name wineboot | head
+          xattr -dr com.apple.quarantine . 2>&1 | head -2
       - name: Прогон tests-win.txt
         env: {BB_RUN_ONLY: "1"}
         run: |
           set +e
           tar xzf world.tgz
           export PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:/usr/local/opt/coreutils/libexec/gnubin:$PATH"
-          W=$(ls -d "/Applications/Wine Stable.app/Contents/Resources/wine/bin" 2>/dev/null); [ -n "$W" ] && export PATH="$W:$PATH"
+          W=$(ls -d "$HOME"/wine/*/Contents/Resources/wine/bin | head -1); echo "wine bin: $W"; export PATH="$W:$PATH"
+          wine --version; arch; file "$W/wine"*
           date +%s > t0
           tools/test-win64.sh --kernel active --run-only 2>&1 | tee mac-wine.log
           echo "время прогона: $(( $(date +%s) - $(cat t0) )) с"
