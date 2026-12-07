@@ -461,6 +461,8 @@ MODULE ActorV;
 
 		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
 		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
+		(* Последними в списке: раскладка прежних глобальных не сдвигается (замеры ADR 0130: ложное разделение строки кеша) *)
+		simOn: BOOLEAN; simNow: LONGINT;	(* часы таймеров: модельные (SetSimClock, ADR 0130) или Services.Ticks *)
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма; m лежит в блоке и действует до возврата. Из
@@ -2511,6 +2513,8 @@ MODULE ActorV;
 		RETURN TRUE
 	END GrowArea;
 
+	PROCEDURE ^ Clock (): LONGINT;
+
 	PROCEDURE NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
 		VAR s: INTEGER; p: TS; e: TE;
 	BEGIN
@@ -2522,7 +2526,7 @@ MODULE ActorV;
 		END;
 		IF (thCount = thCap) & ~GrowArea(th, thCap, SIZE(TEntry)) THEN TSAt(s).pos := tsFree; tsFree := s; RETURN FALSE END;
 		p := TSAt(s); p.gen := p.gen MOD 255 + 1; p.what := what; p.blk := blk; p.to := to;
-		e := TEAt(thCount); e.dl := Services.Ticks() + ms; e.slot := s; p.pos := thCount; INC(thCount);
+		e := TEAt(thCount); e.dl := Clock() + ms; e.slot := s; p.pos := thCount; INC(thCount);
 		Up(thCount - 1);
 		id := s * 256 + p.gen;
 		PubDl;
@@ -2672,7 +2676,7 @@ MODULE ActorV;
 		VAR now: LONGINT; s, n: INTEGER; p: TS; k: Kind; c: Cell; to: Ref; t: Timeout; none: Ref; b: BH; e: Ext;
 	BEGIN
 		IF thCount = 0 THEN RETURN END;
-		now := Services.Ticks();
+		now := Clock();
 		WHILE (thCount > 0) & (TEAt(0).dl <= now) DO
 			s := TEAt(0).slot; p := TSAt(s); to := p.to;
 			IF p.what = sTimer THEN
@@ -2704,7 +2708,7 @@ MODULE ActorV;
 	END FireTimers;
 
 	PROCEDURE NextDeadline* (): LONGINT;
-	(** Пост: срок ближайшего таймера по Services.Ticks; -1 — таймеров нет. *)
+	(** Пост: срок ближайшего таймера по часам таймеров (Services.Ticks, под SetSimClock — модельные); -1 — таймеров нет. *)
 	BEGIN
 		IF thCount = 0 THEN RETURN -1 END;
 		RETURN TEAt(0).dl
@@ -2756,7 +2760,7 @@ MODULE ActorV;
 	BEGIN
 		e := ExtOf(c, TRUE);
 		IF (bmin <= 0) OR (e = NIL) OR (mutNoBackoff IN mutations) THEN RestartCell(k, i, c); RETURN END;
-		now := SHORT(Services.Ticks() MOD ms30);
+		now := SHORT(Clock() MOD ms30);
 		IF (e.bo = 0) OR ((now - e.lf) MOD ms30 > breset) & ~(mutNoReset IN mutations) THEN e.bo := bmin
 		ELSIF ~(mutNoGrowth IN mutations) THEN
 			IF e.bo > bmax DIV bf THEN e.bo := bmax ELSE e.bo := MIN(e.bo * bf, bmax) END
@@ -2807,7 +2811,7 @@ MODULE ActorV;
 			st := rootStrategy; max := rootMax; within := rootWithin; e.pk := 0;
 			bmin := rootBoMin; bmax := rootBoMax; bf := rootBoFactor; breset := rootBoReset
 		END;
-		now := SHORT(Services.Ticks() MOD ms30);
+		now := SHORT(Clock() MOD ms30);
 		IF (within > 0) & ((e.wfails = 0) OR ((now - e.since) MOD ms30 > within)) THEN e.wfails := 0; e.since := now END;
 		INC(e.wfails);
 		IF (st = oneForAll) OR (st = restForOne) THEN Group(pk, pc, me, st, e.wfails > max); RETURN END;
@@ -3386,7 +3390,7 @@ MODULE ActorV;
 				IF (k # NIL) & (i < k.hi) THEN ProcessPar(w, k, i) END;
 				idle := 0; tick := (tick + 1) MOD 64
 			END;
-			IF ((tick = 0) OR ~got) & (nextDl >= 0) & (Services.Ticks() >= nextDl) & TrySlow() THEN
+			IF ((tick = 0) OR ~got) & (nextDl >= 0) & (Clock() >= nextDl) & TrySlow() THEN
 				FireTimers; SlowUnlock
 			END;
 			IF ((tick = 0) OR ~got) & (recvLimit > 0) THEN x := WatchHung() END;
@@ -4603,6 +4607,58 @@ MODULE ActorV;
 		tDead := Learn(Kernel.TypeOf(dl), res); ASSERT(res = ok, 100);
 		Kernel.AddUnloadGuard(ModuleInUse)
 	END Init;
+
+	(* --- часы таймеров под симуляцией (ADR 0130): в конце модуля, чтобы не сдвигать код горячего пути --- *)
+
+	PROCEDURE Clock (): LONGINT;
+	(* Часы таймеров, перезапуска с задержкой и окон перезапусков: реальные (Services.Ticks) или, пока
+	   включён SetSimClock, модельные. Один признак и одна ветка — без потерь в обычном режиме (ADR 0130). *)
+	BEGIN
+		IF simOn THEN RETURN simNow END;
+		RETURN Services.Ticks()
+	END Clock;
+
+	PROCEDURE Rebase (from, to: LONGINT);
+	(* Сроки таймеров переносятся между часами: остаток до срока (не меньше 0) сохраняется. Порядок кучи не меняется. *)
+		VAR i: INTEGER; r: LONGINT;
+	BEGIN
+		FOR i := 0 TO thCount - 1 DO
+			r := TEAt(i).dl - from; IF r < 0 THEN r := 0 END;
+			TEAt(i).dl := to + r
+		END;
+		PubDl
+	END Rebase;
+
+	PROCEDURE SetSimClock* (t: LONGINT);
+	(** Модельные часы таймеров ActorV (ADR 0130): After, Request, перезапуск после задержки и окно перезапусков идут по t
+		условных мс, а не по Services.Ticks; время меняется только этим вызовом. Первый вызов включает режим: уже заведённые
+		таймеры сохраняют остаток до срока. Таймеры, срок которых наступил, срабатывают при следующем Run или FireDueTimers.
+		Пост: SimClockOn. *)
+	BEGIN
+		SlowLock;
+		IF ~simOn THEN Rebase(Services.Ticks(), t); simNow := t; simOn := TRUE
+		ELSE simNow := t END;
+		SlowUnlock
+	END SetSimClock;
+
+	PROCEDURE SimClockOff*;
+	(** Часы таймеров снова реальные; оставшиеся таймеры сохраняют остаток до срока. Пост: ~SimClockOn. *)
+	BEGIN
+		SlowLock;
+		IF simOn THEN simOn := FALSE; Rebase(simNow, Services.Ticks()) END;
+		SlowUnlock
+	END SimClockOff;
+
+	PROCEDURE SimClockOn* (): BOOLEAN;
+	BEGIN
+		RETURN simOn
+	END SimClockOn;
+
+	PROCEDURE FireDueTimers*;
+	(** Сработавшие по часам таймеры кладут письма в ящики (Run делает то же, когда готовых писем нет). Пред: не из Receive. *)
+	BEGIN
+		SlowLock; FireTimers; SlowUnlock
+	END FireDueTimers;
 
 BEGIN
 	Init

@@ -1169,3 +1169,13 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Факты: arm64-раннеры (`macos-15`, `macos-26`) имеют Rosetta сразу, 64–65 из 68 тестов под wine, падают TestProcListenOnBusyPortFails (bind), Obx_devWebElm (гонка теста), таймауты Traffic/Audio; Intel `macos-15-intel`: wineboot виснет; `macos-13`/`macos-14` недоступны.
 - Заготовка `tools/macho-check.sh` с самопроверкой; рекомендация и оценка подсистемы macOS — в ADR.
 - Не сделано: причина зависания wine на Intel; код подсистемы macOS.
+
+## 07.12.2026 — ActorVSim: хвосты 0125 (ветка vsim3, ADR 0130)
+
+**Решения (решил сам):**
+- Крючок часов в `V.cp`: `Clock()` (реальные `Services.Ticks` или модельные `SetSimClock`) только в таймерах, срабатывании, проверке срока рабочей нитью и окнах перезапуска; путь письма не тронут. `SimClockOff`, `SimClockOn`, `FireDueTimers`.
+- `ActorVSim.Begin` включает модельные часы `ActorV`, `Uninstall` снимает; `Advance`/`RunTo`/`Settle` прыгают к ближайшему сроку пула или таймера `ActorV`.
+- Провод `ActorVSimNet` (новый модуль): кадры `ActorVNet` идут через `ActorVSim.SendFrame`/`Bind` (задержка, потеря, дубль, перестановка, разрыв по зерну).
+- `ActorVPersist.Upgrade`: перевод старых типов событий в новые, цепочкой, отказ — `whyUpgrade`.
+- Порчи `SIM_MUT=3`, `PERSIST_MUT=5`; тесты `Actor_devVSim` 27, `Actor_devVSimNet` 7, `Actor_devVPersist` 42.
+- Не сделано: см. ADR 0130 (перевод писем между узлами, рукопожатие и несколько процессов в модели, `Raft_devVPort`).

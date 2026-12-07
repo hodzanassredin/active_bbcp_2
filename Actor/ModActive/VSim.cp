@@ -4,24 +4,25 @@ MODULE ActorVSim;
 
 	Последовательный исполнитель ActorV (Run) без нитей и вытеснения уже даёт порядок, зависящий только от порядка
 	писем; Step доводит его до шага: ровно одно письмо одного актора за вызов, и между шагами тест вмешивается
-	(рвёт связь, роняет узел, шлёт письмо). Реальное время — таймеры After, Request и перезапуск после задержки —
-	в шаге не участвует: Run срабатывает только готовые письма, а срок таймера наступает по часам; в
-	детерминированном прогоне ими не пользуются (повторы идут по шагам водителя, как у прежнего ActorSim).
+	(рвёт связь, роняет узел, шлёт письмо). Таймеры ActorV — After, Request и перезапуск после задержки — идут по
+	часам ActorV: реальным, пока прогон начат Install, и модельным (Now), когда прогон начат Begin (ADR 0130).
 
 	След прогона — Trace: хеш пар (адресат, тип письма) по порядку разбора, снятый крючком ActorV.SetDebugHook.
 	Два прогона с одним зерном дают один след: «шаг в шаг» проверяется сравнением двух чисел. Зерно для сбоев
 	(Seed, Rand) — линейный конгруэнтный генератор на 31 бит, одинаковый на i386 и amd64.
 
-	Модельное время и модельная сеть (ADR 0125). Часы ActorV (таймеры After, Request) в прогон не входят; вместо них —
-	модельное время Now (целое число условных мс, идёт только по воле водителя) и модельная сеть: письмо, отданное
+	Модельное время и модельная сеть (ADR 0125, 0130). Begin переводит часы таймеров ActorV на модельные
+	(ActorV.SetSimClock): After, Request и перезапуск после задержки срабатывают по Now, когда водитель двигает время
+	(Advance, RunTo, Settle), и никак иначе; Uninstall возвращает реальные часы. Модельное время Now (целое число условных мс, идёт только по воле водителя) и модельная сеть: письмо, отданное
 	Send, не уходит сразу, а ждёт в пуле до своего срока — случайной задержки minDelay..maxDelay по зерну; по дороге
 	его может потерять (loss, процентов), размножить (dup), не пропустить разрыв связи (Cut) или разделение узлов
 	(Split). Перестановка писем — следствие разброса задержек (письмо с меньшей задержкой обгоняет раньше
-	отправленное). After — модельный таймер: письмо через delay условных мс, без сбоев сети. Узлы сети — числа
+	отправленное). After здесь — модельный таймер без сбоев сети (письмо через delay условных мс; то же даёт
+	ActorV.After под Begin). Кадры провода ActorVNet идут той же сетью (SendFrame, Bind; адаптер — ActorVSimNet). Узлы сети — числа
 	0..nodes-1, которые называет водитель (адрес ActorV.Ref узла сети не знает).
 
 	Settle и RunTo ведут прогон: разобрать все готовые письма, потом перескочить модельным временем к ближайшему
-	сроку пула, доставить созревшее (TellFrom) и так далее. Всё решается зерном: порядок обращений к Rand фиксирован
+	сроку (пул сети или таймер ActorV), доставить созревшее (TellFrom, таймеры) и так далее. Всё решается зерном: порядок обращений к Rand фиксирован
 	(Send: потеря, задержка, дубль; перечень в описании Send), поэтому прогон с тем же зерном и теми же вызовами
 	водителя даёт тот же Fingerprint (хеш разбора писем и решений сети). Провал по зерну воспроизводится заново с
 	Begin(seed): Report печатает зерно, время и счётчики, Hunt ищет первое зерно, на котором сценарий не выполнен.
@@ -39,11 +40,15 @@ MODULE ActorVSim;
 		maxPending* = 256;	(** писем в пуле сети и таймеров вместе *)
 		slotBytes = 512;	(* наибольшая запись письма в пуле *)
 		slotWords = slotBytes DIV 8;
+		maxFrames* = 64;	(** кадров провода в сети одновременно *)
+		frameBytes* = 4096;	(** наибольший кадр провода, байт *)
+		maxJumps = 100000;	(* скачков времени в Settle: периодический таймер не даёт покоя *)
 		kSend = 1; kDrop = 2; kCut = 3; kDup = 4; kDeliver = 5; kTimer = 6;	(* события для хеша сети *)
 		(** переключатели мутаций — только для тестов *)
 		mutNoCut* = 0;	(** разрыв связи не учитывается: письмо идёт сквозь Cut и Split *)
 		mutFifo* = 1;	(** доставка по порядку постановки, а не по сроку: задержки не переставляют письма *)
 		mutNoLoss* = 2;	(** потеря не срабатывает: loss игнорируется *)
+		mutNoClock* = 3;	(** часы таймеров ActorV не ведутся: таймеры стоят на нуле и не наступают *)
 		hmod = 1099511627776;	(* 2^40: след — по модулю степени двойки (деление не на степень двойки на i386 — трап 143) *)
 
 	TYPE
@@ -52,16 +57,26 @@ MODULE ActorVSim;
 			due, ord: LONGINT;	(* срок (модельное время) и порядковый номер постановки *)
 			to, from: ActorV.Ref;
 			t: Kernel.Type;
+			fr, dst, flen: INTEGER;	(* кадр провода: номер в frames (-1 — письмо), узел-получатель, длина *)
 			w: ARRAY slotWords OF LONGINT
 		END;
 
 		(** Сценарий для Hunt: TRUE — свойство выполнено на этом зерне. *)
 		Scenario* = PROCEDURE (seed: LONGINT): BOOLEAN;
 
+		(** Получатель кадров узла сети: кадр b[0 .. len-1], доставленный по сроку. *)
+		Receiver* = PROCEDURE (IN b: ARRAY OF BYTE; len: INTEGER);
+
 	VAR
 		mutations*: SET;	(** включённые мутации; пусто в рабочем пути *)
 		on: BOOLEAN;
 		pkt: ARRAY maxPending OF Pkt;
+		frames: ARRAY maxFrames OF ARRAY frameBytes OF BYTE;
+		fused: ARRAY maxFrames OF BOOLEAN;
+		rx: ARRAY maxNodes OF Receiver;
+		fbuf: ARRAY frameBytes OF BYTE;
+		simClock: BOOLEAN;
+		unbound-: LONGINT;	(** кадров доставлено узлу без получателя (Bind) *)
 		tmp: ARRAY slotBytes OF BYTE;
 		clock-: LONGINT;	(** модельное время, условных мс *)
 		order: LONGINT;
@@ -92,8 +107,9 @@ MODULE ActorVSim;
 	END Install;
 
 	PROCEDURE Uninstall*;
-	(** Пост: крючок снят; steps и trace остаются для чтения. *)
+	(** Пост: крючок снят, часы таймеров ActorV снова реальные; steps и trace остаются для чтения. *)
 	BEGIN
+		IF simClock THEN ActorV.SimClockOff; simClock := FALSE END;
 		IF on THEN ActorV.SetDebugHook(NIL); on := FALSE END
 	END Uninstall;
 
@@ -153,7 +169,10 @@ MODULE ActorVSim;
 	PROCEDURE NetReset;
 		VAR i: INTEGER;
 	BEGIN
-		FOR i := 0 TO maxPending - 1 DO pkt[i].used := FALSE END;
+		FOR i := 0 TO maxPending - 1 DO pkt[i].used := FALSE; pkt[i].fr := -1 END;
+		FOR i := 0 TO maxFrames - 1 DO fused[i] := FALSE END;
+		FOR i := 0 TO maxNodes - 1 DO rx[i] := NIL END;
+		unbound := 0;
 		FOR i := 0 TO maxNodes - 1 DO cut[i] := {} END;
 		pending := 0; clock := 0; order := 0; netTrace := 0;
 		sent := 0; delivered := 0; dropped := 0; cutOff := 0; duplicated := 0;
@@ -162,10 +181,19 @@ MODULE ActorVSim;
 
 	PROCEDURE Begin* (seed: LONGINT);
 	(** Пост: новый прогон: крючок поставлен заново (счёт шагов и след обнулены), генератор — с зерна seed, сеть пуста и
-		исправна (задержка 0, потерь и дублей нет, разрывов нет), модельное время 0. Пред — как у Install. *)
+		исправна (задержка 0, потерь и дублей нет, разрывов нет, получатели кадров сняты), модельное время 0; часы таймеров
+		ActorV — модельные, с нуля (заведённые таймеры сохраняют остаток до срока). Пред — как у Install. *)
 	BEGIN
-		Uninstall; Install; Seed(seed); seed0 := seed; NetReset
+		Uninstall; Install; Seed(seed); seed0 := seed; NetReset;
+		IF ~(mutNoClock IN mutations) THEN ActorV.SetSimClock(0) END;
+		simClock := TRUE
 	END Begin;
+
+	PROCEDURE Sync;
+	(* Часы ActorV — на модельное время. *)
+	BEGIN
+		IF simClock & ~(mutNoClock IN mutations) THEN ActorV.SetSimClock(clock) END
+	END Sync;
 
 	PROCEDURE Now* (): LONGINT;
 	BEGIN
@@ -225,7 +253,7 @@ MODULE ActorVSim;
 		FOR k := 0 TO slotWords - 1 DO pkt[i].w[k] := 0 END;
 		IF len > 0 THEN S.MOVE(S.ADR(tmp[0]), S.ADR(pkt[i].w[0]), len) END;
 		pkt[i].used := TRUE; pkt[i].due := due; pkt[i].ord := order; INC(order);
-		pkt[i].to := to; pkt[i].from := from; pkt[i].t := t;
+		pkt[i].to := to; pkt[i].from := from; pkt[i].t := t; pkt[i].fr := -1;
 		INC(pending);
 		RETURN TRUE
 	END Put;
@@ -258,6 +286,51 @@ MODULE ActorVSim;
 		RETURN TRUE
 	END Send;
 
+	PROCEDURE Bind* (node: INTEGER; r: Receiver);
+	(** Получатель кадров узла node (NIL — снять). Begin снимает всех.
+		Пред: узел в 0..maxNodes-1 — 20. *)
+	BEGIN
+		ASSERT((node >= 0) & (node < maxNodes), 20);
+		rx[node] := r
+	END Bind;
+
+	PROCEDURE PutFrame (due: LONGINT; dst: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+		VAR i, f: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < maxPending) & pkt[i].used DO INC(i) END;
+		IF i = maxPending THEN RETURN FALSE END;
+		f := 0; WHILE (f < maxFrames) & fused[f] DO INC(f) END;
+		IF f = maxFrames THEN RETURN FALSE END;
+		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(frames[f][0]), len) END;
+		fused[f] := TRUE;
+		pkt[i].used := TRUE; pkt[i].due := due; pkt[i].ord := order; INC(order);
+		pkt[i].fr := f; pkt[i].dst := dst; pkt[i].flen := len;
+		INC(pending);
+		RETURN TRUE
+	END PutFrame;
+
+	PROCEDURE SendFrame* (src, dst: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+	(** Кадр b[0 .. len-1] провода от узла src к узлу dst: те же решения, в том же порядке, что у Send (разрыв, потеря,
+		задержка, дубль); по сроку кадр отдаётся получателю узла dst (Bind). Пост: TRUE — сеть приняла кадр (в том числе
+		тут же потеряла); FALSE — не принят: len < 0 или больше frameBytes или len(b), пул кадров полон, узел вне
+		0..maxNodes-1. *)
+		VAR d: INTEGER;
+	BEGIN
+		IF (src < 0) OR (src >= maxNodes) OR (dst < 0) OR (dst >= maxNodes) THEN RETURN FALSE END;
+		IF (len < 0) OR (len > frameBytes) OR (len > LEN(b)) THEN RETURN FALSE END;
+		INC(sent);
+		IF (dst IN cut[src]) & ~(mutNoCut IN mutations) THEN INC(cutOff); Mix(kCut, src, dst, clock); RETURN TRUE END;
+		IF (loss > 0) & ~(mutNoLoss IN mutations) & Chance(loss) THEN INC(dropped); Mix(kDrop, src, dst, clock); RETURN TRUE END;
+		d := Delay();
+		IF ~PutFrame(clock + d, dst, b, len) THEN DEC(sent); RETURN FALSE END;
+		Mix(kSend, src, dst, clock + d);
+		IF (dup > 0) & Chance(dup) THEN
+			d := Delay();
+			IF PutFrame(clock + d, dst, b, len) THEN INC(duplicated); Mix(kDup, src, dst, clock + d) END
+		END;
+		RETURN TRUE
+	END SendFrame;
+
 	PROCEDURE After* (delay: INTEGER; IN to: ActorV.Ref; IN m: ActorV.Msg; IN from: ActorV.Ref): BOOLEAN;
 	(** Модельный таймер: письмо m актору to через delay условных мс; сеть его не теряет и не размножает.
 		Пред: delay >= 0 — 20. Пост: FALSE — пул полон или запись не помещается. *)
@@ -283,57 +356,86 @@ MODULE ActorVSim;
 	END Next;
 
 	PROCEDURE DeliverDue (upTo: LONGINT);
-	(* Доставить письма со сроком <= upTo по порядку (срок, постановка); письмо, поставленное при доставке и уже
-		созревшее, идёт в тот же проход. *)
-		VAR i: INTEGER; due: LONGINT; ok: BOOLEAN; to, from: ActorV.Ref; t: Kernel.Type;
+	(* Доставить письма и кадры со сроком <= upTo по порядку (срок, постановка); поставленное при доставке и уже
+		созревшее идёт в тот же проход. *)
+		VAR i, f, n, dst: INTEGER; due: LONGINT; ok: BOOLEAN; to, from: ActorV.Ref; t: Kernel.Type; r: Receiver;
 	BEGIN
 		i := Next(due);
 		WHILE (i >= 0) & (due <= upTo) DO
 			IF due > clock THEN clock := due END;
-			to := pkt[i].to; from := pkt[i].from; t := pkt[i].t;
-			pkt[i].used := FALSE; DEC(pending);
-			ok := ActorV.TellFrom(to, S.THISRECORD(S.ADR(pkt[i].w[0]), S.VAL(S.ADDRESS, t)), from);
-			INC(delivered); Mix(kDeliver, to.kind, to.i, due);
+			IF pkt[i].fr >= 0 THEN
+				f := pkt[i].fr; n := pkt[i].flen; dst := pkt[i].dst;
+				S.MOVE(S.ADR(frames[f][0]), S.ADR(fbuf[0]), n);
+				fused[f] := FALSE; pkt[i].fr := -1; pkt[i].used := FALSE; DEC(pending);
+				r := rx[dst];
+				INC(delivered); Mix(kDeliver, dst, n, due);
+				IF r # NIL THEN Sync; r(fbuf, n) ELSE INC(unbound) END
+			ELSE
+				to := pkt[i].to; from := pkt[i].from; t := pkt[i].t;
+				pkt[i].used := FALSE; DEC(pending);
+				ok := ActorV.TellFrom(to, S.THISRECORD(S.ADR(pkt[i].w[0]), S.VAL(S.ADDRESS, t)), from);
+				INC(delivered); Mix(kDeliver, to.kind, to.i, due)
+			END;
 			i := Next(due)
 		END
 	END DeliverDue;
 
+	PROCEDURE NextEvent (OUT t: LONGINT): BOOLEAN;
+	(* Ближайший срок: письмо или кадр пула, таймер ActorV (его часы — модельные). FALSE — событий нет. *)
+		VAR i: INTEGER; dl: LONGINT; has: BOOLEAN;
+	BEGIN
+		i := Next(t); has := i >= 0;
+		IF simClock & ~(mutNoClock IN mutations) THEN
+			dl := ActorV.NextDeadline();
+			IF (dl >= 0) & (~has OR (dl < t)) THEN t := dl; has := TRUE END
+		END;
+		RETURN has
+	END NextEvent;
+
+	PROCEDURE Jump (t: LONGINT);
+	(* Время — к t (назад не идёт); созревшее: письма и кадры сети доставлены, таймеры ActorV сработали. *)
+	BEGIN
+		IF t > clock THEN clock := t END;
+		Sync; DeliverDue(clock); Sync;
+		IF simClock & ~(mutNoClock IN mutations) THEN ActorV.FireDueTimers END
+	END Jump;
+
 	PROCEDURE Advance* (dt: INTEGER);
-	(** Пост: модельное время увеличено на dt, доставлены созревшие письма (разбор их акторами — Step или Drain).
-		Пред: dt >= 0 — 20. *)
+	(** Пост: модельное время увеличено на dt, доставлены созревшие письма и кадры, сработали созревшие таймеры ActorV (разбор
+		письма акторами — Step или Drain). Пред: dt >= 0 — 20. *)
 		VAR t: LONGINT;
 	BEGIN
 		ASSERT(dt >= 0, 20);
-		t := clock + dt; DeliverDue(t); clock := t
+		t := clock + dt; DeliverDue(t); Jump(t)
 	END Advance;
 
 	PROCEDURE RunTo* (t: LONGINT; max: INTEGER): BOOLEAN;
 	(** Прогон до модельного времени t: акторы разбирают готовые письма (не больше max шагов на отрезок), время
-		перескакивает к ближайшему сроку пула не дальше t, созревшее доставляется. Пост: время = t (или позже, если
-		доставка поставила письмо на срок раньше); TRUE — готовых писем нет. Пред: Install — 20. *)
-		VAR i: INTEGER; due: LONGINT; idle: BOOLEAN;
+		перескакивает к ближайшему сроку не дальше t (пул сети или таймер ActorV), созревшее доставляется. Пост: время = t
+		(или позже, если доставка поставила письмо на срок раньше); TRUE — готовых писем нет. Пред: Install — 20. *)
+		VAR e: LONGINT; idle: BOOLEAN;
 	BEGIN
 		ASSERT(on, 20);
 		idle := Drain(max);
-		i := Next(due);
-		WHILE (i >= 0) & (due <= t) DO
-			DeliverDue(due); idle := Drain(max); i := Next(due)
+		WHILE NextEvent(e) & (e <= t) DO
+			Jump(e); idle := Drain(max)
 		END;
-		IF clock < t THEN clock := t END;
+		IF clock < t THEN clock := t; Sync END;
 		RETURN idle
 	END RunTo;
 
 	PROCEDURE Settle* (max: INTEGER): BOOLEAN;
-	(** Прогон до покоя: разбор готовых писем и скачок времени к срокам пула, пока что-то есть. Пост: TRUE — писем
-		готовых и в пуле нет (покой); FALSE — упёрлись в max шагов на отрезок. Пред: Install — 20. *)
-		VAR i: INTEGER; due: LONGINT; idle: BOOLEAN;
+	(** Прогон до покоя: разбор готовых писем и скачок времени к срокам пула и таймеров ActorV, пока что-то есть. Пост: TRUE —
+		готовых писем нет, пул пуст, таймеров нет (покой); FALSE — упёрлись в max шагов на отрезок или актор заводит таймер
+		за таймером без конца (предел скачков — 100000). Пред: Install — 20. *)
+		VAR e: LONGINT; idle: BOOLEAN; n: INTEGER;
 	BEGIN
 		ASSERT(on, 20);
-		idle := Drain(max); i := Next(due);
-		WHILE idle & (i >= 0) DO
-			DeliverDue(due); idle := Drain(max); i := Next(due)
+		idle := Drain(max); n := 0;
+		WHILE idle & NextEvent(e) & (n < maxJumps) DO
+			Jump(e); idle := Drain(max); INC(n)
 		END;
-		RETURN idle & (pending = 0)
+		RETURN idle & ~NextEvent(e)
 	END Settle;
 
 	PROCEDURE Fingerprint* (): LONGINT;
@@ -374,6 +476,7 @@ MODULE ActorVSim;
 		Txt(s, at, " потеряно="); Num(s, at, dropped);
 		Txt(s, at, " разрезано="); Num(s, at, cutOff);
 		Txt(s, at, " дублей="); Num(s, at, duplicated);
+		Txt(s, at, " без получателя="); Num(s, at, unbound);
 		f := Fingerprint();
 		Txt(s, at, " след="); Num(s, at, SHORT(f MOD 1073741824));
 		s[at] := 0X

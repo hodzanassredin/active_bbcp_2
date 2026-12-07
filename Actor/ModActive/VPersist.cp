@@ -18,6 +18,14 @@ MODULE ActorVPersist;
 	читается как раньше; кадр версии, которой этот модуль не знает (v > frameVersion), не читается, и причина —
 	whyVersion (lastWhy, Why) — называет версию. Новое поле события — по-прежнему новый тип события.
 
+	Версии типов событий (ADR 0130). Новая раскладка события — новый тип (ИмяV2); старый тип остаётся в образе, пока в
+	журнале есть его кадры, а перевод старого в новый регистрирует Upgrade: Converter получает старую запись и заполняет
+	новую. Decode (а с ним Apply, Restore, читатель Read) переводит кадр старого типа в новый до того, как его увидит
+	состояние: Apply знает только последний тип. Цепочка V1 -> V2 -> V3 идёт переводом за переводом (не больше maxUpgrades
+	подряд, цикл — отказ whyUpgrade); отказ Converter тоже whyUpgrade. Журнал не переписывается: старые кадры читаются
+	переводом каждый раз, новые события пишутся новым типом. Upgrade зовут при загрузке модуля, до первого актора:
+	таблица читается без замка.
+
 	Состояние — расширение State (запись с указателями допустима: вид актора
 	«в куче»). Актор создаётся процедурой Spawn с Config: журнал (NIL —
 	ActorJournal.dir), имя потока (обязательно), частота снимков, свежесть.
@@ -78,12 +86,16 @@ MODULE ActorVPersist;
 		mutKeepOnConflict* = 2;	(** конфликт журнала не останавливает актора: событие применяется и подтверждается *)
 		mutNoCatchUp* = 3;	(** Last видит отставший поток, но догона нет: ответ по старому состоянию *)
 		mutAnyVersion* = 4;	(** версия кадра не проверяется: кадр новее известной читается как текущая раскладка *)
+		mutNoUpgrade* = 5;	(** перевод старых типов событий не применяется: состояние получает старый тип *)
 
 		kEvent = 0; kSnap = 1; kReplay = 2; kLast = 3; kRefresh = 4;	(* вид запроса *)
 		nameMax = 2 * Kernel.nameLen;
 		frameVersion* = 1;	(** версия раскладки кадра, которую пишет Put; читаются 0 (прежняя, без номера) и она сама *)
 		(** причины отказа читать кадр (lastWhy, Why) *)
-		whyNone* = 0; whyShort* = 1; whyName* = 2; whyType* = 3; whySize* = 4; whyVersion* = 5;
+		whyNone* = 0; whyShort* = 1; whyName* = 2; whyType* = 3; whySize* = 4; whyVersion* = 5; whyUpgrade* = 6;
+		maxUpgrades* = 16;	(** переводов типов в таблице и подряд в одной цепочке *)
+		(** итог Upgrade *)
+		upOk* = 0; upBadType* = 1; upFull* = 2;
 		frameMax* = 8 + 2 * nameMax + ActorV.maxMsg;	(** наибольший кадр события или снимка, байт *)
 
 	TYPE
@@ -91,6 +103,10 @@ MODULE ActorVPersist;
 		Event* = ABSTRACT RECORD (ActorV.Msg) END;
 
 		Probe = RECORD (Event) END;
+
+		(** Перевод старого типа события в новый: old — запись старого типа, new — нулевая запись нового (тип — тот, что
+			назван в Upgrade). FALSE — запись не переводится (отказ whyUpgrade). Без писем, записей и выделений. *)
+		Converter* = PROCEDURE (IN old: Event; VAR new: Event): BOOLEAN;
 
 		(** Письмо обработчику после восстановления; в ящик не кладётся. *)
 		ReplayComplete* = RECORD (ActorV.Msg) END;
@@ -166,6 +182,7 @@ MODULE ActorVPersist;
 		lastWhy-: INTEGER;	(** причина последнего отказа читать кадр (whyNone — отказов не было); для диагностики, не для выбора пути *)
 		lastBadVersion-: INTEGER;	(** версия кадра, отвергнутого последним с whyVersion *)
 		idLock, nextId: INTEGER;
+		upFrom, upTo: ARRAY maxUpgrades OF Kernel.Type; upConv: ARRAY maxUpgrades OF Converter; nUp: INTEGER;
 
 	PROCEDURE (VAR s: State) Apply* (IN e: Event; IN m: ActorJournal.Meta), NEW, ABSTRACT;
 	(** Пост: состояние s изменено событием e (m — его метаданные). Без писем, записей и трапов. *)
@@ -232,6 +249,23 @@ MODULE ActorVPersist;
 		RETURN t
 	END FindType;
 
+	PROCEDURE Upgrade* (IN old, new: Event; conv: Converter; OUT res: INTEGER);
+	(** Тип записи old переводится в тип записи new процедурой conv (old и new — образцы, любые значения этих типов). Тот же
+		old второй раз — перевод заменяется. Пред: conv # NIL — 20. Пост: res = upOk; upBadType — типы одинаковы или не события
+		(или длиннее ActorV.maxMsg); upFull — таблица на maxUpgrades переводов полна. *)
+		VAR a, b: Kernel.Type; i: INTEGER;
+	BEGIN
+		ASSERT(conv # NIL, 20);
+		a := Kernel.TypeOf(old); b := Kernel.TypeOf(new);
+		IF (a = b) OR (Kernel.LevelOf(a) < 2) OR (a.base[1] # eventBase) OR (a.size > ActorV.maxMsg)
+			OR (Kernel.LevelOf(b) < 2) OR (b.base[1] # eventBase) OR (b.size > ActorV.maxMsg) THEN res := upBadType; RETURN END;
+		i := 0; WHILE (i < nUp) & (upFrom[i] # a) DO INC(i) END;
+		IF (i = nUp) & (nUp = maxUpgrades) THEN res := upFull; RETURN END;
+		upFrom[i] := a; upTo[i] := b; upConv[i] := conv;
+		IF i = nUp THEN INC(nUp) END;
+		res := upOk
+	END Upgrade;
+
 	PROCEDURE Why* (code: INTEGER; OUT text: ARRAY OF CHAR);
 	(** Пост: text — причина отказа читать кадр словами (по-русски; для журнала и трапа). *)
 	BEGIN
@@ -242,6 +276,7 @@ MODULE ActorVPersist;
 		| whyType: text := "тип события не найден в образе или не расширяет Event"
 		| whySize: text := "запись длиннее типа события"
 		| whyVersion: text := "версия кадра новее, чем знает этот модуль"
+		| whyUpgrade: text := "перевод старого типа события в новый отказал или зациклился"
 		ELSE text := "неизвестная причина"
 		END
 	END Why;
@@ -259,6 +294,23 @@ MODULE ActorVPersist;
 	BEGIN
 		lastWhy := why; RETURN FALSE
 	END Refuse;
+
+	PROCEDURE Upgraded (VAR dec: Buf; VAR t: Kernel.Type): BOOLEAN;
+	(* Запись типа t в dec переводится по таблице Upgrade, пока для её типа есть перевод. Пост: TRUE — в dec запись
+		последнего типа t; иначе t = NIL, lastWhy = whyUpgrade. Выделяет буфер только для переведённой записи. *)
+		VAR i, hops: INTEGER; nb: Buf;
+	BEGIN
+		hops := 0;
+		LOOP
+			i := 0; WHILE (i < nUp) & (upFrom[i] # t) DO INC(i) END;
+			IF i = nUp THEN RETURN TRUE END;
+			IF hops >= maxUpgrades THEN t := NIL; RETURN Refuse(whyUpgrade) END;
+			NEW(nb, upTo[i].size DIV 8 + 2);
+			IF ~upConv[i](S.THISRECORD(S.ADR(dec[0]), S.VAL(S.ADDRESS, t)),
+				S.THISRECORD(S.ADR(nb[0]), S.VAL(S.ADDRESS, upTo[i]))) THEN t := NIL; RETURN Refuse(whyUpgrade) END;
+			dec := nb; t := upTo[i]; INC(hops)
+		END
+	END Upgraded;
 
 	PROCEDURE Decode (VAR dec: Buf; IN b: ARRAY OF BYTE; len: INTEGER; OUT t: Kernel.Type): BOOLEAN;
 	(* Пост: TRUE — запись события лежит в dec (выровнена, хвост — нули), t — её тип; иначе lastWhy — причина. *)
@@ -284,6 +336,7 @@ MODULE ActorVPersist;
 		IF (dec = NIL) OR (LEN(dec^) * 8 < t.size) THEN NEW(dec, t.size DIV 8 + 2) END;
 		FOR i := 0 TO LEN(dec^) - 1 DO dec[i] := 0 END;
 		IF body > 0 THEN S.MOVE(a + at, S.ADR(dec[0]), body) END;
+		IF (nUp > 0) & ~(mutNoUpgrade IN mutations) THEN RETURN Upgraded(dec, t) END;
 		RETURN TRUE
 	END Decode;
 

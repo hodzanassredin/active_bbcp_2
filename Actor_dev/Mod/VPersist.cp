@@ -25,6 +25,11 @@ MODULE Actor_devVPersist;
 		Withdrawn = RECORD (VP.Event) sum, pad: INTEGER; op: LONGINT END;
 		AccSnap = RECORD (VP.Event) balance, nOps: INTEGER; ops: ARRAY maxOps OF LONGINT END;
 		Pointed = RECORD (VP.Event) p: POINTER TO ARRAY OF INTEGER END;
+		(* прежние типы вклада (ADR 0130): V0 — рубли, V1 — копейки; нынешний Deposited — тоже копейки; Cyc* — цикл переводов *)
+		DepositedV0 = RECORD (VP.Event) rub: INTEGER END;
+		DepositedV1 = RECORD (VP.Event) kop: INTEGER END;
+		CycA = RECORD (VP.Event) x: INTEGER END;
+		CycB = RECORD (VP.Event) x: INTEGER END;
 
 		(* команды *)
 		Deposit = RECORD (ActorV.Msg) sum, boomBefore, boomAfter, answer: INTEGER END;
@@ -578,6 +583,109 @@ MODULE Actor_devVPersist;
 		ReadSum(jr, stream, 1, sm, last, res);
 		UnitAssert.EqualInt(VP.whyType, VP.lastWhy, "причина — тип, а не версия")
 	END TestUnknownTypeHasOwnReason;
+
+	(* --- версии типов событий (ADR 0130) ----------------------------------- *)
+
+	PROCEDURE UpV0 (IN old: VP.Event; VAR new: VP.Event): BOOLEAN;
+	BEGIN
+		WITH old: DepositedV0 DO
+			WITH new: DepositedV1 DO
+				IF old.rub < 0 THEN RETURN FALSE END;
+				new.kop := old.rub * 100; RETURN TRUE
+			END
+		END;
+		RETURN FALSE
+	END UpV0;
+
+	PROCEDURE UpV1 (IN old: VP.Event; VAR new: VP.Event): BOOLEAN;
+	BEGIN
+		WITH old: DepositedV1 DO
+			WITH new: Deposited DO new.sum := old.kop; RETURN TRUE END
+		END;
+		RETURN FALSE
+	END UpV1;
+
+	PROCEDURE UpCycA (IN old: VP.Event; VAR new: VP.Event): BOOLEAN;
+	BEGIN
+		WITH old: CycA DO WITH new: CycB DO new.x := old.x; RETURN TRUE END END;
+		RETURN FALSE
+	END UpCycA;
+
+	PROCEDURE UpCycB (IN old: VP.Event; VAR new: VP.Event): BOOLEAN;
+	BEGIN
+		WITH old: CycB DO WITH new: CycA DO new.x := old.x; RETURN TRUE END END;
+		RETURN FALSE
+	END UpCycB;
+
+	PROCEDURE Register;
+		VAR v0: DepositedV0; v1: DepositedV1; d: Deposited; ca: CycA; cb: CycB; res: INTEGER;
+	BEGIN
+		VP.Upgrade(v0, v1, UpV0, res); UnitAssert.EqualInt(VP.upOk, res, "перевод V0 -> V1");
+		VP.Upgrade(v1, d, UpV1, res); UnitAssert.EqualInt(VP.upOk, res, "перевод V1 -> нынешний");
+		VP.Upgrade(ca, cb, UpCycA, res); VP.Upgrade(cb, ca, UpCycB, res)
+	END Register;
+
+	PROCEDURE TestUpgradeSingleHop*;
+		VAR v1: DepositedV1; d: Deposited; res: INTEGER; sm: Sum; last: LONGINT;
+	BEGIN
+		Register;
+		v1.kop := 250; VP.Append(jr, stream, v1, "test", res);
+		UnitAssert.EqualInt(ActorJournal.ok, res, "append V1");
+		d.sum := 7; VP.Append(jr, stream, d, "test", res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.ok, res, "читатель принял оба кадра");
+		UnitAssert.EqualInt(257, sm.deposits, "старый тип прочитан как нынешний");
+		UnitAssert.EqualInt(2, sm.events, "два события");
+		StartBank;
+		UnitAssert.EqualInt(257, Balance(), "актор восстановился: Apply не видел старого типа")
+	END TestUpgradeSingleHop;
+
+	PROCEDURE TestUpgradeChain*;
+		VAR v0: DepositedV0; v1: DepositedV1; res: INTEGER; sm: Sum; last: LONGINT;
+	BEGIN
+		Register;
+		v0.rub := 5; VP.Append(jr, stream, v0, "test", res);
+		v1.kop := 30; VP.Append(jr, stream, v1, "test", res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.ok, res, "читатель");
+		UnitAssert.EqualInt(530, sm.deposits, "V0 прошёл два перевода: 5 руб = 500 коп, плюс 30");
+		StartBank;
+		UnitAssert.EqualInt(530, Balance(), "актор из журнала разных версий")
+	END TestUpgradeChain;
+
+	PROCEDURE TestUpgradeRefusalHasReason*;
+		VAR v0: DepositedV0; res: INTEGER; sm: Sum; last: LONGINT; text: ARRAY 100 OF CHAR;
+	BEGIN
+		Register;
+		v0.rub := -1; VP.Append(jr, stream, v0, "test", res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.corrupt, res, "перевод отказал — кадр не читается");
+		UnitAssert.EqualInt(VP.whyUpgrade, VP.lastWhy, "причина — перевод");
+		VP.Why(VP.lastWhy, text); UnitAssert.True(text # "", "причина словами");
+		ActorV.SetRootStrategy(ActorV.stop, 0);
+		StartBank;
+		UnitAssert.True(~ActorV.Alive(acct), "актор не поднялся");
+		UnitAssert.EqualInt(VP.decodeTrap, reason, "восстановление — decodeTrap")
+	END TestUpgradeRefusalHasReason;
+
+	PROCEDURE TestUpgradeCycleRefused*;
+		VAR ca: CycA; res: INTEGER; sm: Sum; last: LONGINT;
+	BEGIN
+		Register;
+		ca.x := 1; VP.Append(jr, stream, ca, "test", res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.corrupt, res, "цикл переводов отвергнут");
+		UnitAssert.EqualInt(VP.whyUpgrade, VP.lastWhy, "причина — перевод")
+	END TestUpgradeCycleRefused;
+
+	PROCEDURE TestUpgradeRegistrationChecks*;
+		VAR d: Deposited; res: INTEGER; v0: DepositedV0; v1: DepositedV1;
+	BEGIN
+		VP.Upgrade(d, d, UpV1, res);
+		UnitAssert.EqualInt(VP.upBadType, res, "тип сам в себя не переводится");
+		VP.Upgrade(v0, v1, UpV0, res); VP.Upgrade(v0, v1, UpV0, res);
+		UnitAssert.EqualInt(VP.upOk, res, "повтор заменяет перевод, а не занимает строку")
+	END TestUpgradeRegistrationChecks;
 
 	(* --- восстановление ---------------------------------------------------- *)
 
