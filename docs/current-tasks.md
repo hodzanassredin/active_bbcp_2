@@ -1159,3 +1159,9 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Тесты красные на базе до кода; порчи (сжатие, TLS-возобновление, ранние данные) ловятся.
 - Внешние проверки: gzip, python zlib, curl --compressed, nghttp2, openssl35 (`-sess_out/-sess_in/-early_data`) — все PASS.
 - Не сделано: permessage-deflate (RFC 7692), stateless-тикеты, br/zstd — см. ADR 0128.
+## 07.12.2026 — macOS: разведка (ветка maccheck, ADR 0129)
+
+**Решения (решил сам):** workflow `macos-scout.yml` только по `workflow_dispatch`; мир Windows собирается на ubuntu, на Mac — `test-win64.sh --run-only`; wine — сборка Gcenx (cask `wine-stable` отключён в brew).
+- Факты: arm64-раннеры (`macos-15`, `macos-26`) имеют Rosetta сразу, 64–65 из 68 тестов под wine, падают TestProcListenOnBusyPortFails (bind), Obx_devWebElm (гонка теста), таймауты Traffic/Audio; Intel `macos-15-intel`: wineboot виснет; `macos-13`/`macos-14` недоступны.
+- Заготовка `tools/macho-check.sh` с самопроверкой; рекомендация и оценка подсистемы macOS — в ADR.
+- Не сделано: причина зависания wine на Intel; код подсистемы macOS.

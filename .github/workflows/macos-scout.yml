@@ -1,10 +1,8 @@
-# Разведка macOS без своих Mac (ADR 0128). Только ручной запуск: Mac-раннеры дорогие.
+# Разведка macOS без своих Mac (ADR 0129). Только ручной запуск: Mac-раннеры дорогие.
 #   gh workflow run macos-scout.yml --ref <ветка>
 name: macos-scout
 on:
   workflow_dispatch:
-  push:
-    branches: [maccheck]
 
 jobs:
   world:
@@ -59,10 +57,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     continue-on-error: true
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -98,22 +96,16 @@ jobs:
           ls
           find . -maxdepth 5 -name wine -o -maxdepth 5 -name wine64 -o -maxdepth 5 -name wineboot | head
           xattr -dr com.apple.quarantine . 2>&1 | head -2
-      - name: wine отладка
+      - name: wine, проба wineboot (диагностика)
         timeout-minutes: 8
         run: |
           set +e
           export PATH="$(ls -d "$HOME"/wine/*/Contents/Resources/wine)/bin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
-          for v in "A:" "B:win64"; do
-            export WINEPREFIX="$HOME/pfx${v%%:*}" WINEARCH="${v#*:}"; [ -z "$WINEARCH" ] && unset WINEARCH
-            echo "=== prefix ${v%%:*} WINEARCH=${WINEARCH:-}"
-            WINEDEBUG=err+all,+loaddll timeout 120 wineboot -u > "$HOME/wb-${v%%:*}.log" 2>&1; echo "rc=$?"
-            grep -v "^\s*VK_" "$HOME/wb-${v%%:*}.log" | cut -c1-200 | head -30
-            echo ...; grep -v "^\s*VK_" "$HOME/wb-${v%%:*}.log" | cut -c1-200 | tail -15
-            pkill wineserver
-          done
-          exit 0
+          export WINEPREFIX="$HOME/pfxprobe" WINEDEBUG=err+all,+loaddll
+          timeout 120 wineboot -u > "$HOME/wb.log" 2>&1; echo "wineboot rc=$? (124 — завис)"
+          grep -v "^\s*VK_" "$HOME/wb.log" | cut -c1-200 | tail -15
+          pkill wineserver; exit 0
       - name: Прогон tests-win.txt
-        if: false
         env: {BB_RUN_ONLY: "1"}
         run: |
           set +e
