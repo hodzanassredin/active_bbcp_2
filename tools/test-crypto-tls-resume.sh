@@ -18,6 +18,7 @@ OPENSSL="${OPENSSL35:-$HOME/.local/bin/openssl35}"
 TMP=$(mktemp -d); PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null; done; rm -rf "$TMP"' EXIT
 FAILS=0
+TKEY=""
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
 port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 cd "$TMP"
@@ -28,7 +29,7 @@ serve() { # $1 — лог; окружение TICKETS, EARLY, N задано в�
 	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Serve\n' | LD_LIBRARY_PATH="$INSTALL" timeout 60 "$INTERP" \
 		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CERT="$TMP/c.pem" --CRYPTO_TLS_KEY="$TMP/k.pem" \
 		--CRYPTO_TLS_ALPN="http/1.1" --CRYPTO_TLS_N="$N" --CRYPTO_TLS_SECS=40 \
-		${TICKETS:+--CRYPTO_TLS_TICKETS=1} ${EARLY:+--CRYPTO_TLS_EARLY=$EARLY} ) >"$1" 2>&1 &
+		${TICKETS:+--CRYPTO_TLS_TICKETS=1} ${EARLY:+--CRYPTO_TLS_EARLY=$EARLY} ${TKEY:+--CRYPTO_TLS_TICKETKEY=$TKEY} ) >"$1" 2>&1 &
 	PIDS="$PIDS $!"; SPID=$!
 	i=0; while ! grep -q ready "$1" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
 }
@@ -64,6 +65,33 @@ out=$(sc -sess_out s3.pem)
 out=$($OPENSSL s_client -connect 127.0.0.1:$P -servername localhost -CAfile c.pem -tls1_3 -sess_in s3.pem -early_data req.txt -ign_eof </dev/null 2>&1)
 echo "$out" | grep -q "Early data was not sent" && echo "$out" | grep -q "Reused, TLSv1.3" && check "сервер: ранние данные выключены по умолчанию — в тикете нет early_data, OpenSSL их не шлёт, возобновление цело" ok || check "ранние данные выключены" bad "$out"
 wait $SPID 2>/dev/null
+
+# 5. тикеты без хранения (ADR 0140): тикет одного процесса годен другому с тем же ключом; чужой ключ — полное рукопожатие
+K1=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+K2=ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+P=$(port); TICKETS=1; EARLY=16384; TKEY=$K1; N=1; serve "$TMP/s5a.log"
+out=$(sc -sess_out s5.pem)
+echo "$out" | grep -q "resumed=no" && [ -s s5.pem ] && check "без хранения: процесс A выдал тикет" ok || check "без хранения: тикет" bad "$out"
+wait $SPID 2>/dev/null
+P=$(port); N=3; serve "$TMP/s5b.log"
+out=$(sc -sess_in s5.pem)
+echo "$out" | grep -q "Reused, TLSv1.3" && echo "$out" | grep -q "resumed=yes" && check "без хранения: процесс B (тот же ключ) возобновил тикет A" ok || check "без хранения: другой процесс" bad "$out"
+out=$($OPENSSL s_client -connect 127.0.0.1:$P -servername localhost -CAfile c.pem -tls1_3 -sess_in s5.pem -early_data req.txt -ign_eof </dev/null 2>&1)
+echo "$out" | grep -q "Early data was accepted" && echo "$out" | grep -q "early=yes" && check "без хранения: ранние данные по тикету A приняты процессом B" ok || check "без хранения: ранние данные" bad "$out"
+wait $SPID 2>/dev/null
+P=$(port); TKEY=$K2; N=1; serve "$TMP/s5c.log"
+out=$(sc -sess_in s5.pem)
+echo "$out" | grep -q "Reused" && check "без хранения: чужой ключ" bad "$out" || { echo "$out" | grep -q "resumed=no" && check "без хранения: процесс с чужим ключом — полное рукопожатие" ok || check "без хранения: чужой ключ" bad "$out"; }
+wait $SPID 2>/dev/null
+TKEY=""
+# curl: два запроса подряд в одном вызове, второй — новое соединение по тикету без хранения
+if command -v curl >/dev/null 2>&1; then
+	P=$(port); TICKETS=1; EARLY=""; TKEY=$K1; N=2; serve "$TMP/s5d.log"
+	out=$(timeout 20 curl -s --tlsv1.3 --cacert c.pem --resolve localhost:$P:127.0.0.1 -H "Connection: close" \
+		"https://localhost:$P/a" "https://localhost:$P/b" 2>&1)
+	echo "$out" | grep -q "resumed=no" && echo "$out" | grep -q "resumed=yes" && check "curl: второе соединение возобновлено тикетом без хранения" ok || check "curl" bad "$out"
+	wait $SPID 2>/dev/null; TKEY=""
+fi
 
 # 4. наш клиент против openssl s_server
 P=$(port)
