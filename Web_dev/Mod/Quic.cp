@@ -593,5 +593,100 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(20, cDg, "клиент получил 20")
 	END TestDatagramWithStream;
 
+	(* --- обновление ключей (RFC 9001, 6; ADR 0141) --- *)
+
+	PROCEDURE TestKeyUpdate*;
+		(* клиент сам обновляет ключи посреди обмена 400 КБ: сервер отвечает своим обновлением, данные целы; второе
+		   обновление до подтверждения пакета новой фазы запрещено *)
+	BEGIN
+		DgConnect(1200, 1200); Reload(big);
+		UnitAssert.True(~cl.UpdateKeys(), "без подтверждённого пакета 1-RTT обновлять нельзя");
+		UnitAssert.True(DgSend(10, cl), "пакет 1-RTT");
+		Pump(100);
+		UnitAssert.True(cl.UpdateKeys(), "обновление разрешено");
+		UnitAssert.True(~cl.UpdateKeys(), "второе — до подтверждения новой фазы — нет");
+		UnitAssert.True(Run(1, 60000), "обмен после обновления");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.EqualInt(1, cl.keyUpdates, "клиент: одно обновление");
+		UnitAssert.EqualInt(1, srv.keyUpdates, "сервер ответил обновлением")
+	END TestKeyUpdate;
+
+	PROCEDURE TestKeyUpdateAutoWithLoss*;
+		(* предел пакетов на фазу 30 у обеих сторон и потеря каждой 7-й датаграммы: много обновлений, поток цел *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup; ep.cfg.keyUpdate := 30;
+		Q.DefaultConfig(c); c.keyUpdate := 30; Connect(c); Reload(big);
+		dropMod := 7; dropAt := 3;
+		UnitAssert.True(Run(1, 600000), "обмен");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.True(cl.keyUpdates >= 5, "клиент обновлял ключи");
+		UnitAssert.True(srv.keyUpdates >= 5, "сервер обновлял ключи")
+	END TestKeyUpdateAutoWithLoss;
+
+	PROCEDURE TestKeyPhaseForged*;
+		(* пакет с перевёрнутым битом фазы не открывается ключами следующей фазы: фаза сервера не меняется, обмен идёт *)
+		VAR c: Q.Config; n: INTEGER;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(1000);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Pump(100);
+		cstream := cl.OpenStream(TRUE); CFeed;
+		n := cl.Send(dg, now);
+		UnitAssert.True((n > 0) & (dg[0] MOD 256 < 128), "короткий заголовок");
+		dg[0] := S.VAL(BYTE, SHORT(ORD(BITS(dg[0] MOD 256) / {2})));
+		ep.Datagram(dg, 0, n, cliAddr, now);
+		UnitAssert.EqualInt(0, srv.keyUpdates, "фаза сервера не сменилась");
+		UnitAssert.True(Run(3, 5000), "эхо после подделки");
+		UnitAssert.True(SameData(1000), "содержимое")
+	END TestKeyPhaseForged;
+
+	PROCEDURE TestKeyUpdateReorder*;
+		(* датаграмма старой фазы пришла после пакетов новой: сервер открывает её прежними ключами (DATAGRAM не повторяется,
+		   так что дошли обе только если старая принята) *)
+		VAR held: ARRAY 1300 OF BYTE; hn, n, i: INTEGER; to: LONGINT;
+	BEGIN
+		DgConnect(1200, 1200);
+		UnitAssert.True(DgSend(10, cl), "пакет 1-RTT");
+		Pump(100);
+		UnitAssert.True(DgSend(50, cl), "первая");
+		hn := cl.Send(held, now);
+		UnitAssert.True(hn > 0, "пакет старой фазы задержан");
+		UnitAssert.True(cl.UpdateKeys(), "обновление");
+		UnitAssert.True(DgSend(60, cl), "вторая");
+		n := cl.Send(dg, now);
+		UnitAssert.True(n > 0, "пакет новой фазы");
+		ep.Datagram(dg, 0, n, cliAddr, now);
+		UnitAssert.EqualInt(1, srv.keyUpdates, "сервер перешёл на новую фазу");
+		ep.Datagram(held, 0, hn, cliAddr, now);
+		UnitAssert.EqualInt(3, sDg, "обе датаграммы приняты");
+		UnitAssert.EqualInt(120, sDgBytes, "длины");
+		i := 0; WHILE (i < 50) & (ep.Poll(dg, to, now) > 0) DO INC(i) END
+	END TestKeyUpdateReorder;
+
+	PROCEDURE TestKeyUpdateNeedsAck*;
+		(* 6.5: сервер обновил ключи, клиент ответил новой фазой; пока пакет клиента в новой фазе не отправлен или не
+		   подтверждён, следующее обновление клиента запрещено; после подтверждения — разрешено *)
+		VAR n, r: INTEGER; to: LONGINT;
+	BEGIN
+		DgConnect(1200, 1200);
+		UnitAssert.True(DgSend(10, cl) & DgSend(10, srv), "пакеты 1-RTT");
+		Pump(100);
+		r := 0;
+		IF srv.UpdateKeys() THEN INC(r, 1) END;
+		UnitAssert.True(DgSend(30, srv), "пакет сервера");
+		n := ep.Poll(dg, to, now);
+		cl.Recv(dg, 0, n, srvAddr, now);
+		IF (cl.keyUpdates = 1) & (cl.rxPhase = 1) THEN INC(r, 10) END;
+		IF ~cl.UpdateKeys() THEN INC(r, 100) END;
+		UnitAssert.True(DgSend(20, cl), "пакет клиента в новой фазе");
+		n := cl.Send(dg, now);
+		IF ~cl.UpdateKeys() THEN INC(r, 1000) END;
+		ep.Datagram(dg, 0, n, cliAddr, now);
+		Pump(200);
+		IF cl.UpdateKeys() THEN INC(r, 10000) END;
+		UnitAssert.EqualInt(11111, r, "по шагам: сервер обновил, клиент ответил, запрет без пакета, запрет без подтверждения, разрешение после")
+	END TestKeyUpdateNeedsAck;
+
 BEGIN
 END Web_devQuic.
