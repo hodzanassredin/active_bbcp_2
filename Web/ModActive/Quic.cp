@@ -19,7 +19,13 @@ MODULE WebQuic;
 	Обновление ключей 1-RTT (RFC 9001, 6; ADR 0141): UpdateKeys или само после Config.keyUpdate пакетов фазы; ответ на
 	обновление второй стороны; прошлые ключи приёма живут 3 × PTO для опоздавших пакетов.
 
-	Чего нет (ADR 0132): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
+	Миграция (RFC 9000, 9; ADR 0141): обе стороны выдают по два запасных идентификатора (NEW_CONNECTION_ID), отзывают
+	(RETIRE_CONNECTION_ID); сервер переходит на новый адрес второй стороны по наибольшему незондирующему пакету, проверяет
+	путь PATH_CHALLENGE/RESPONSE (до проверки — не больше трёх принятых, окно и RTT сначала), при неудаче возвращается;
+	на зонд с чужого адреса отвечает туда же. Клиент: Migrate (новый идентификатор сервера и PING), ProbePath. Адрес
+	получателя датаграммы — dest после Send.
+
+	Чего нет (ADR 0132): 0-RTT (пакеты отбрасываются),
 	ECN, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
 	до 1200 байт). Одна нить.
 
@@ -57,7 +63,9 @@ MODULE WebQuic;
 
 		(* отправленные кадры, что надо повторить *)
 		kCrypto = 1; kStream = 2; kStreamFin = 3; kMaxData = 4; kMaxStream = 5; kMaxStreams = 6; kHsDone = 7;
-		kReset = 8; kStop = 9; kPathResp = 10; kPing = 11;
+		kReset = 8; kStop = 9; kPathChal = 10; kPing = 11; kNewCid = 12; kRetireCid = 13;
+		maxCids = 4;							(* своих и чужих идентификаторов соединения в ходу *)
+		liveCids = 3;							(* своих живых: нулевой и два выданных NEW_CONNECTION_ID *)
 		maxItems = 14;
 
 		initialRtt = 333;
@@ -71,6 +79,15 @@ MODULE WebQuic;
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
 		Chars = POINTER TO ARRAY OF SHORTCHAR;
+
+		(* идентификатор соединения с номером (RFC 9000, 5.1) *)
+		Cid = RECORD
+			id: ARRAY 20 OF BYTE; len: INTEGER;
+			seq: LONGINT;
+			live: BOOLEAN;						(* в ходу *)
+			sent: BOOLEAN;						(* свой: NEW_CONNECTION_ID отправлен *)
+			tok: ARRAY 16 OF BYTE				(* stateless reset token *)
+		END;
 
 		(** Параметры соединения и пределы (RFC 9000, 18.2). *)
 		Config* = RECORD
@@ -185,7 +202,28 @@ MODULE WebQuic;
 			phaseStart: LONGINT;				(* первый номер, отправленный в текущей фазе; -1 — ещё не отправляли *)
 			rxPhaseStart: LONGINT;			(* первый номер, принятый в текущей фазе приёма *)
 			phasePkts: LONGINT;				(* отправлено пакетов 1-RTT в текущей фазе *)
-			keyUpdates-: INTEGER				(* сколько раз сменилась фаза отправки *)
+			keyUpdates-: INTEGER;				(* сколько раз сменилась фаза отправки *)
+			(* идентификаторы и миграция (RFC 9000, 5.1, 8.2, 9) *)
+			own, pc: ARRAY maxCids OF Cid;		(* свои выданные и полученные от второй стороны *)
+			ownNext: LONGINT;					(* номер следующего своего *)
+			pcSeq: LONGINT;					(* номер текущего DCID (из pc) *)
+			pAcl: LONGINT;						(* active_connection_id_limit второй стороны *)
+			retireQ: ARRAY 8 OF LONGINT; nRetire: INTEGER;
+			from: LONGINT;						(* адрес обрабатываемой датаграммы *)
+			nonProbe, largest: BOOLEAN;		(* пакет: есть кадры кроме зондирующих; номер — наибольший *)
+			pktSeq, peerSeq: LONGINT;			(* номер своего идентификатора в пакете и в последнем наибольшем *)
+			chal: ARRAY 8 OF BYTE; chalQ, chalPad: BOOLEAN;
+			validating-: BOOLEAN;				(* новый путь ещё не проверен *)
+			chalAt: LONGINT;					(* срок проверки пути *)
+			prevPeer: LONGINT;					(* прежний проверенный адрес *)
+			pathRecv, pathSent: LONGINT;		(* байты на непроверенном пути: предел 3x *)
+			respTo: LONGINT; respLen: INTEGER; respOnly: BOOLEAN;	(* PATH_RESPONSE на адрес зонда *)
+			pingQ: BOOLEAN;
+			dest-: LONGINT;					(* адрес получателя последней датаграммы Send *)
+			migrations-: INTEGER;				(* сколько раз сменился адрес второй стороны *)
+			pathOk-: BOOLEAN;					(* последний PATH_CHALLENGE подтверждён *)
+			moveCand: BOOLEAN;					(* в датаграмме был наибольший незондирующий пакет 1-RTT *)
+			fromLen: INTEGER					(* длина обрабатываемой датаграммы *)
 		END;
 
 		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
@@ -465,7 +503,7 @@ MODULE WebQuic;
 		PutParam(b, pos, 5, c.cfg.streamData); PutParam(b, pos, 6, c.cfg.streamData); PutParam(b, pos, 7, c.cfg.streamData);
 		PutParam(b, pos, 8, c.cfg.bidi); PutParam(b, pos, 9, c.cfg.uni);
 		PutParam(b, pos, 11, c.cfg.maxAckDelay);
-		PutParam(b, pos, 14, 2);
+		PutParam(b, pos, 14, maxCids);
 		IF c.cfg.dgram > 0 THEN PutParam(b, pos, 32, c.cfg.dgram) END;
 		PutParamBytes(b, pos, 15, c.scid, cidLen);
 		FOR i := 0 TO pos - 1 DO out[i] := SHORT(CHR(b[i] MOD 256)) END;
@@ -481,7 +519,7 @@ MODULE WebQuic;
 		IF n < 0 THEN RETURN 0 END;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
-		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0;
+		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2;
 		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
 		pos := 0;
 		WHILE pos < n DO
@@ -520,7 +558,7 @@ MODULE WebQuic;
 					| 9: IF v > 1152921504606846976 THEN RETURN 2 END; c.pMaxUni := v
 					| 10: IF v > 20 THEN RETURN 2 END; c.pAckExp := v
 					| 11: IF v >= 16384 THEN RETURN 2 END; c.pMaxAckDelay := v
-					| 14: IF v < 2 THEN RETURN 2 END
+					| 14: IF v < 2 THEN RETURN 2 END; c.pAcl := v
 					ELSE
 					END
 			| 32: IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END; c.pDgram := v
@@ -536,6 +574,90 @@ MODULE WebQuic;
 		c.peerLimit[0] := c.pMaxBidi; c.peerLimit[1] := c.pMaxUni;
 		RETURN 1
 	END ApplyParams;
+
+	(* --- идентификаторы соединения (RFC 9000, 5.1) --- *)
+
+	PROCEDURE (c: Conn) OwnSeq (IN d: ARRAY OF BYTE; pos: INTEGER): LONGINT, NEW;
+		(* номер своего идентификатора в коротком заголовке; -1 — не наш *)
+		VAR i, j: INTEGER; ok: BOOLEAN;
+	BEGIN
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.own[i].live THEN
+				ok := TRUE; FOR j := 0 TO cidLen - 1 DO IF d[pos + j] # c.own[i].id[j] THEN ok := FALSE END END;
+				IF ok THEN RETURN c.own[i].seq END
+			END
+		END;
+		RETURN -1
+	END OwnSeq;
+
+	PROCEDURE (c: Conn) IssueCids (), NEW;
+		(* свои идентификаторы до liveCids (и не больше предела второй стороны) — к отправке NEW_CONNECTION_ID *)
+		VAR i, n: INTEGER;
+	BEGIN
+		n := 0; FOR i := 0 TO maxCids - 1 DO IF c.own[i].live THEN INC(n) END END;
+		i := 0;
+		WHILE (i < maxCids) & (n < liveCids) & (n < c.pAcl) DO
+			IF ~c.own[i].live THEN
+				Rand(c.own[i].id, cidLen); c.own[i].len := cidLen; Rand(c.own[i].tok, 16);
+				c.own[i].seq := c.ownNext; INC(c.ownNext); c.own[i].live := TRUE; c.own[i].sent := FALSE;
+				INC(n)
+			END;
+			INC(i)
+		END
+	END IssueCids;
+
+	PROCEDURE (c: Conn) RetireOwn (seq: LONGINT), NEW;
+		(* вторая сторона больше не пользуется своим идентификатором seq: взамен — новый *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.own[i].live & (c.own[i].seq = seq) THEN c.own[i].live := FALSE END
+		END;
+		IF c.hsDone THEN c.IssueCids() END
+	END RetireOwn;
+
+	PROCEDURE (c: Conn) QueueRetire (seq: LONGINT), NEW;
+	BEGIN
+		IF c.nRetire < LEN(c.retireQ) THEN c.retireQ[c.nRetire] := seq; INC(c.nRetire) END
+	END QueueRetire;
+
+	PROCEDURE (c: Conn) SwitchCid (): BOOLEAN, NEW;
+		(* DCID — следующий из полученных, текущий отозвать (RETIRE_CONNECTION_ID); FALSE — запасного нет *)
+		VAR i, k: INTEGER;
+	BEGIN
+		k := -1;
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.pc[i].live & (c.pc[i].seq # c.pcSeq) & ((k < 0) OR (c.pc[i].seq < c.pc[k].seq)) THEN k := i END
+		END;
+		IF k < 0 THEN RETURN FALSE END;
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.pc[i].live & (c.pc[i].seq = c.pcSeq) THEN c.pc[i].live := FALSE; c.QueueRetire(c.pcSeq) END
+		END;
+		Copy(c.pc[k].id, 0, c.dcid, 0, c.pc[k].len); c.dlen := c.pc[k].len; c.pcSeq := c.pc[k].seq;
+		RETURN TRUE
+	END SwitchCid;
+
+	PROCEDURE (c: Conn) PeerCid (seq, rpt: LONGINT; IN b: ARRAY OF BYTE; p, cl: INTEGER): BOOLEAN, NEW;
+		(* NEW_CONNECTION_ID: запомнить; отозвать номера ниже retire_prior_to; FALSE — нет места (CONNECTION_ID_LIMIT) *)
+		VAR i, k: INTEGER;
+	BEGIN
+		k := -1;
+		FOR i := 0 TO maxCids - 1 DO
+			IF (c.pc[i].len > 0) & (c.pc[i].seq = seq) THEN k := -2 END
+		END;
+		IF k = -1 THEN
+			FOR i := 0 TO maxCids - 1 DO IF (k < 0) & ~c.pc[i].live THEN k := i END END;
+			IF k < 0 THEN RETURN FALSE END;
+			Copy(b, p, c.pc[k].id, 0, cl); c.pc[k].len := cl; c.pc[k].seq := seq; c.pc[k].live := seq >= rpt;
+			Copy(b, p + cl, c.pc[k].tok, 0, 16);
+			IF seq < rpt THEN c.QueueRetire(seq) END
+		END;
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.pc[i].live & (c.pc[i].seq < rpt) & (c.pc[i].seq # c.pcSeq) THEN c.pc[i].live := FALSE; c.QueueRetire(c.pc[i].seq) END
+		END;
+		IF (c.pcSeq < rpt) & ~c.SwitchCid() THEN RETURN FALSE END;
+		RETURN TRUE
+	END PeerCid;
 
 	(* --- ключи и рукопожатие --- *)
 
@@ -620,6 +742,8 @@ MODULE WebQuic;
 			IF ~c.paramsOk THEN c.Fail(eCrypto + 109, "no quic_transport_parameters"); RETURN END;
 			IF a[0] = 0X THEN c.Fail(eCrypto + 120, "no ALPN"); RETURN END;
 			c.hsDone := TRUE;
+			c.pc[0].len := c.dlen; Copy(c.dcid, 0, c.pc[0].id, 0, c.dlen); c.pc[0].seq := 0; c.pc[0].live := TRUE;
+			c.IssueCids();
 			c.CollectKeys();
 			c.tls.QuicTrim();
 			IF ~c.client THEN c.confirmed := TRUE; c.hsDoneQ := TRUE; c.dropHs := TRUE; c.validated := TRUE END
@@ -698,7 +822,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Requeue (lv: INTEGER; s: Sent), NEW;
 		(* кадры потерянного пакета снова ждут отправки *)
-		VAR i: INTEGER; f: Stream;
+		VAR i, k: INTEGER; f: Stream;
 	BEGIN
 		FOR i := 0 TO s.ni - 1 DO
 			CASE s.ik[i] OF
@@ -715,6 +839,9 @@ MODULE WebQuic;
 			| kHsDone: c.hsDoneQ := TRUE
 			| kReset: f := c.Find(s.ia[i]); IF f # NIL THEN f.resetSent := FALSE END
 			| kStop: f := c.Find(s.ia[i]); IF f # NIL THEN f.stopSent := FALSE END
+			| kNewCid: FOR k := 0 TO maxCids - 1 DO IF c.own[k].live & (c.own[k].seq = s.ia[i]) THEN c.own[k].sent := FALSE END END
+			| kRetireCid: c.QueueRetire(s.ia[i])
+			| kPathChal: IF c.chalAt > 0 THEN c.chalQ := TRUE END
 			ELSE
 			END
 		END
@@ -1035,6 +1162,54 @@ MODULE WebQuic;
 		IF a # NIL THEN c.app := NIL; a.Closed(c, code, TRUE, app) END
 	END RemoteClose;
 
+	(* --- идентификаторы соединения и проверка пути (RFC 9000, 5.1, 8.2, 9) --- *)
+
+	PROCEDURE (c: Conn) Challenge (), NEW;
+		(* PATH_CHALLENGE на текущий адрес; срок проверки — 3 × PTO, не меньше 6 начальных RTT (8.2.4) *)
+	BEGIN
+		Rand(c.chal, 8); c.chalQ := TRUE; c.pathOk := FALSE;
+		c.chalAt := c.now + Max(c.PtoTotal(), 6 * initialRtt)
+	END Challenge;
+
+	PROCEDURE (c: Conn) PathValid (), NEW;
+	BEGIN
+		c.pathOk := TRUE; c.chalAt := 0; c.chalQ := FALSE;
+		IF c.validating THEN c.validating := FALSE; c.prevPeer := c.peer END
+	END PathValid;
+
+	PROCEDURE (c: Conn) MoveTo (addr: LONGINT; len: INTEGER), NEW;
+		(* сервер: наибольший незондирующий пакет пришёл с нового адреса (9.3): отвечаем туда, проверяем путь, окно и RTT
+		   сначала; на прежний проверенный адрес возвращаемся без проверки *)
+	BEGIN
+		IF c.validating & (addr = c.prevPeer) THEN
+			c.peer := addr; c.validating := FALSE; c.chalAt := 0; c.chalQ := FALSE; c.pathOk := TRUE; INC(c.migrations); RETURN
+		END;
+		IF ~c.validating THEN c.prevPeer := c.peer END;
+		c.peer := addr; c.validating := TRUE; c.pathRecv := len; c.pathSent := 0;
+		c.Challenge();
+		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := c.now;
+		c.hasRtt := FALSE; c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
+		(* вторая сторона перешла на другой наш идентификатор — и мы на другой её (9.5) *)
+		IF c.pktSeq # c.peerSeq THEN IF c.SwitchCid() THEN END END;
+		INC(c.migrations)
+	END MoveTo;
+
+	PROCEDURE (c: Conn) Migrate* (): BOOLEAN, NEW;
+		(** Клиент: перед сменой своего адреса перейти на новый идентификатор сервера (9.5) и послать PING; FALSE — запасного
+			идентификатора нет. Адрес меняет сам вызывающий (сокет). *)
+	BEGIN
+		IF ~c.client OR ~c.hsDone OR (c.state # stOpen) THEN RETURN FALSE END;
+		IF ~c.SwitchCid() THEN RETURN FALSE END;
+		c.pingQ := TRUE;
+		RETURN TRUE
+	END Migrate;
+
+	PROCEDURE (c: Conn) ProbePath* (), NEW;
+		(** Послать PATH_CHALLENGE (проверка пути со своей стороны); ответ — pathOk. *)
+	BEGIN
+		IF c.hsDone & (c.state = stOpen) THEN c.Challenge() END
+	END ProbePath;
+
 	(* --- разбор кадров --- *)
 
 	PROCEDURE (c: Conn) PutDatagram (IN b: ARRAY OF BYTE; pos, n: INTEGER), NEW;
@@ -1049,7 +1224,7 @@ MODULE WebQuic;
 	END PutDatagram;
 
 	PROCEDURE (c: Conn) Frames (lv: INTEGER; IN b: ARRAY OF BYTE; p, end: INTEGER; OUT elicit: BOOLEAN): BOOLEAN, NEW;
-		VAR t, v, id, off, len, code, fsz, lim: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin: BOOLEAN;
+		VAR t, v, id, off, len, code, fsz, lim: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin, ok: BOOLEAN;
 			sp: Space; delta, e: LONGINT; k, fp: INTEGER;
 	BEGIN
 		elicit := FALSE; sp := c.sp[lv];
@@ -1061,6 +1236,7 @@ MODULE WebQuic;
 				c.Fail(eProto, "frame not allowed at this level"); RETURN FALSE
 			END;
 			IF ~((ft = fPadding) OR (ft = fAck) OR (ft = fAckEcn) OR (ft = fCloseT) OR (ft = fCloseA)) THEN elicit := TRUE END;
+			IF ~((ft = fPadding) OR (ft = fPathChallenge) OR (ft = fPathResponse) OR (ft = fNewCid)) THEN c.nonProbe := TRUE END;
 			CASE ft OF
 				fPadding:
 					WHILE (p < end) & (b[p] = 0) DO INC(p) END
@@ -1161,15 +1337,20 @@ MODULE WebQuic;
 					IF ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, id) OR (p >= end) THEN c.Fail(eFrame, "bad NEW_CONNECTION_ID"); RETURN FALSE END;
 					cl := b[p] MOD 256; INC(p);
 					IF (cl < 1) OR (cl > 20) OR (p + cl + 16 > end) OR (id > v) THEN c.Fail(eFrame, "bad NEW_CONNECTION_ID"); RETURN FALSE END;
+					IF (c.dlen = 0) OR ~c.PeerCid(v, id, b, p, cl) THEN c.Fail(eCidLimit, "connection ID limit"); RETURN FALSE END;
 					INC(p, cl + 16)
 			| fRetireCid:
-					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad RETIRE_CONNECTION_ID"); RETURN FALSE END
+					IF ~W.GetVar(b, p, end, v) THEN c.Fail(eFrame, "bad RETIRE_CONNECTION_ID"); RETURN FALSE END;
+					IF v >= c.ownNext THEN c.Fail(eProto, "RETIRE_CONNECTION_ID of unissued"); RETURN FALSE END;
+					c.RetireOwn(v)
 			| fPathChallenge:
 					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_CHALLENGE"); RETURN FALSE END;
 					FOR i := 0 TO 7 DO c.pathResp[i] := b[p + i] END;
-					c.pathRespQ := TRUE; INC(p, 8)
+					c.pathRespQ := TRUE; c.respTo := c.from; c.respLen := c.fromLen; INC(p, 8)
 			| fPathResponse:
 					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_RESPONSE"); RETURN FALSE END;
+					ok := TRUE; FOR i := 0 TO 7 DO IF b[p + i] # c.chal[i] THEN ok := FALSE END END;
+					IF ok & (c.chalAt > 0) THEN c.PathValid() END;
 					INC(p, 8)
 			| fCloseT, fCloseA:
 					IF ~W.GetVar(b, p, end, code) THEN c.Fail(eFrame, "bad CONNECTION_CLOSE"); RETURN FALSE END;
@@ -1313,7 +1494,8 @@ MODULE WebQuic;
 			IF typ = 0 THEN lv := lvInit ELSE lv := lvHs END
 		ELSE
 			IF (first DIV 64) MOD 2 = 0 THEN RETURN 0 END;
-			lv := lvApp; pnOfs := pos + 1 + cidLen; pktEnd := end
+			lv := lvApp; pnOfs := pos + 1 + cidLen; pktEnd := end;
+			c.pktSeq := c.OwnSeq(d, pos + 1)
 		END;
 		size := pktEnd - pos;
 		IF (pnOfs >= pktEnd) OR (size > maxPktBuf) THEN RETURN size END;
@@ -1346,6 +1528,7 @@ MODULE WebQuic;
 		IF c.idleMs > 0 THEN c.idleAt := c.now + c.idleMs END;
 		IF sp.recvd.Contains(pn) THEN sp.ackPending := TRUE; sp.ackNow := TRUE; RETURN size END;
 		oldLargest := sp.largestRecv;
+		c.largest := pn > oldLargest; c.nonProbe := FALSE;
 		sp.recvd.Add(pn, pn); sp.recvd.Trim(100);
 		IF pn > sp.largestRecv THEN sp.largestRecv := pn; sp.largestRecvTime := c.now END;
 		ok := c.Frames(lv, pb, pnOfs - pos + pnLen, pnOfs - pos + pnLen + plen, elicit);
@@ -1359,6 +1542,7 @@ MODULE WebQuic;
 			END
 		END;
 		IF ok & ~c.client & (lv = lvHs) & ~c.validated THEN c.validated := TRUE; c.DropSpace(lvInit) END;
+		IF ok & (lv = lvApp) & c.largest & c.nonProbe THEN c.moveCand := TRUE END;
 		RETURN size
 	END RecvPacket;
 
@@ -1479,10 +1663,33 @@ MODULE WebQuic;
 			b[p] := fHsDone; INC(p); c.hsDoneQ := FALSE;
 			s.ik[s.ni] := kHsDone; INC(s.ni); elicit := TRUE
 		END;
-		IF c.pathRespQ & (pend - p >= 10) THEN
+		IF c.pathRespQ & (c.respTo = c.peer) & (pend - p >= 10) THEN
 			b[p] := fPathResponse; INC(p);
 			FOR k := 0 TO 7 DO b[p + k] := c.pathResp[k] END;
 			INC(p, 8); c.pathRespQ := FALSE; elicit := TRUE
+		END;
+		IF c.chalQ & (pend - p >= 10) & (s.ni < maxItems) THEN
+			b[p] := fPathChallenge; INC(p);
+			FOR k := 0 TO 7 DO b[p + k] := c.chal[k] END;
+			INC(p, 8); c.chalQ := FALSE; c.chalPad := TRUE;
+			s.ik[s.ni] := kPathChal; INC(s.ni); elicit := TRUE
+		END;
+		IF c.pingQ & (pend - p >= 1) THEN b[p] := fPing; INC(p); c.pingQ := FALSE; elicit := TRUE END;
+		FOR k := 0 TO maxCids - 1 DO
+			IF c.own[k].live & ~c.own[k].sent & (pend - p >= 2 + 16 + 1 + cidLen + 16) & (s.ni < maxItems) THEN
+				b[p] := fNewCid; INC(p);
+				W.PutVar(b, p, c.own[k].seq); W.PutVar(b, p, 0);
+				b[p] := cidLen; INC(p);
+				Copy(c.own[k].id, 0, b, p, cidLen); INC(p, cidLen);
+				Copy(c.own[k].tok, 0, b, p, 16); INC(p, 16);
+				c.own[k].sent := TRUE;
+				s.ik[s.ni] := kNewCid; s.ia[s.ni] := c.own[k].seq; INC(s.ni); elicit := TRUE
+			END
+		END;
+		WHILE (c.nRetire > 0) & (pend - p >= 10) & (s.ni < maxItems) DO
+			DEC(c.nRetire);
+			b[p] := fRetireCid; INC(p); W.PutVar(b, p, c.retireQ[c.nRetire]);
+			s.ik[s.ni] := kRetireCid; s.ia[s.ni] := c.retireQ[c.nRetire]; INC(s.ni); elicit := TRUE
 		END;
 		IF c.needMaxData & (pend - p >= 12) & (s.ni < maxItems) THEN
 			b[p] := fMaxData; INC(p); W.PutVar(b, p, c.recvMax); c.needMaxData := FALSE;
@@ -1536,6 +1743,11 @@ MODULE WebQuic;
 			W.PutVar(out, p, n);
 			FOR i := 0 TO n - 1 DO out[p + i] := S.VAL(BYTE, ORD(c.closeReason[i])) END;
 			INC(p, n)
+		ELSIF c.respOnly THEN
+			(* ответ на зонд с чужого адреса: только PATH_RESPONSE и PADDING (8.2.2) *)
+			out[p] := fPathResponse; INC(p);
+			FOR i := 0 TO 7 DO out[p + i] := c.pathResp[i] END; INC(p, 8);
+			WHILE p < pend DO out[p] := 0; INC(p) END
 		ELSE
 			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now))) THEN
 				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
@@ -1596,11 +1808,20 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Send* (VAR out: ARRAY OF BYTE; now: LONGINT): INTEGER, NEW;
 		(** Следующая датаграмма на отправку (длина) или 0. Звать, пока не вернёт 0. *)
-		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any: BOOLEAN; budget, lim: LONGINT; sp: Space;
+		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any, resp: BOOLEAN; budget, lim: LONGINT; sp: Space;
 	BEGIN
-		c.now := now; npk := 0; pos := 0;
+		c.now := now; npk := 0; pos := 0; c.dest := c.peer;
 		IF (c.state = stDraining) OR (c.state = stClosed) THEN RETURN 0 END;
 		limit := maxDgram;
+		resp := c.pathRespQ & (c.respTo # c.peer) & c.hsDone & (c.state = stOpen);
+		IF resp THEN
+			IF 3 * c.respLen < limit THEN limit := 3 * c.respLen END
+		ELSIF c.validating THEN
+			(* новый адрес второй стороны не проверен: не больше трёх принятых с него (8.2) *)
+			budget := 3 * c.pathRecv - c.pathSent;
+			IF budget < 60 THEN RETURN 0 END;
+			IF budget < limit THEN limit := SHORT(budget) END
+		END;
 		IF ~c.client & ~c.validated THEN
 			budget := 3 * c.bytesRecv - c.bytesSent;
 			IF budget < 60 THEN RETURN 0 END;
@@ -1610,7 +1831,11 @@ MODULE WebQuic;
 		closing := (c.state = stClosing) & c.closeQ;
 		lim := c.cfg.keyUpdate; IF lim <= 0 THEN lim := keyLimit END;
 		IF (c.phasePkts >= lim) & c.CanUpdate() THEN c.NextTx() END;
-		IF c.state = stClosing THEN
+		IF resp THEN
+			c.respOnly := TRUE;
+			IF c.Build(lvApp, out, pos, limit, FALSE) THEN c.dest := c.respTo END;
+			c.respOnly := FALSE; c.pathRespQ := FALSE
+		ELSIF c.state = stClosing THEN
 			IF ~closing THEN RETURN 0 END;
 			(* самый высокий уровень с ключами *)
 			lv := lvApp;
@@ -1631,8 +1856,8 @@ MODULE WebQuic;
 		FOR i := 0 TO npk - 1 DO
 			IF pk[i].lv = lvInit THEN hasInit := TRUE; IF pk[i].sent.elicit THEN initElicit := TRUE END END
 		END;
-		IF hasInit & (c.client OR initElicit) & (pos < minInitial) & (limit >= minInitial) THEN
-			(* RFC 9000, 14.1: датаграмма с Initial не короче 1200 байт: PADDING в последнем пакете *)
+		IF (hasInit & (c.client OR initElicit) OR c.chalPad) & (pos < minInitial) & (limit >= minInitial) THEN
+			(* RFC 9000, 14.1: датаграмма с Initial не короче 1200 байт: PADDING в последнем пакете; так же — с PATH_CHALLENGE (8.2.1) *)
 			pad := minInitial - pos;
 			i := npk - 1;
 			FOR k := 0 TO pad - 1 DO out[pos - C.tagLen + k] := 0 END;
@@ -1649,7 +1874,8 @@ MODULE WebQuic;
 		any := FALSE;
 		FOR i := 0 TO npk - 1 DO IF pk[i].sent.elicit THEN any := TRUE END END;
 		IF any & c.idleArm & (c.idleMs > 0) THEN c.idleAt := now + c.idleMs; c.idleArm := FALSE END;
-		INC(c.bytesSent, pos);
+		INC(c.bytesSent, pos); c.chalPad := FALSE;
+		IF c.validating & ~resp THEN INC(c.pathSent, pos) END;
 		(* клиент отбрасывает Initial, отправив первый пакет Handshake (RFC 9001, 4.9.1) *)
 		IF c.client THEN
 			FOR i := 0 TO npk - 1 DO
@@ -1692,11 +1918,14 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Recv* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
 		(** Датаграмма d[pos, pos+len) с адреса from. *)
-		VAR n, end: INTEGER;
+		VAR n, end: INTEGER; other: BOOLEAN;
 	BEGIN
 		c.now := now;
 		IF c.state >= stDraining THEN RETURN END;
-		IF from # c.peer THEN RETURN END;		(* миграции нет (ADR 0132) *)
+		other := from # c.peer;
+		(* чужой адрес: у клиента и до подтверждения рукопожатия отбрасывается (9) *)
+		IF other & (c.client OR ~c.confirmed) THEN RETURN END;
+		c.from := from; c.fromLen := len; c.moveCand := FALSE;
 		INC(c.bytesRecv, len);
 		IF c.state = stClosing THEN c.closeQ := TRUE END;
 		c.idleArm := TRUE;
@@ -1706,6 +1935,9 @@ MODULE WebQuic;
 			IF n <= 0 THEN pos := end ELSE INC(pos, n) END;
 			IF c.state >= stDraining THEN pos := end END
 		END;
+		IF other & c.moveCand & (c.state = stOpen) THEN c.MoveTo(from, len)
+		ELSIF ~other & c.validating THEN INC(c.pathRecv, len) END;
+		IF c.moveCand THEN c.peerSeq := c.pktSeq END;
 		c.Epilogue()
 	END Recv;
 
@@ -1722,6 +1954,7 @@ MODULE WebQuic;
 		IF c.state >= stClosing THEN RETURN c.closeAt END;
 		Upd(c.lossTimer);
 		IF c.idleMs > 0 THEN Upd(c.idleAt) END;
+		IF c.chalAt > 0 THEN Upd(c.chalAt) END;
 		FOR lv := 0 TO 2 DO
 			sp := c.sp[lv];
 			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & ~sp.ackNow THEN Upd(sp.ackDue) END
@@ -1750,6 +1983,11 @@ MODULE WebQuic;
 			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & (sp.ackDue <= now) THEN sp.ackNow := TRUE END
 		END;
 		IF (c.lossTimer >= 0) & (now >= c.lossTimer) THEN c.OnLossTimeout() END;
+		IF (c.chalAt > 0) & (now >= c.chalAt) THEN
+			(* путь не подтвердился: назад на прежний проверенный адрес (9.3.2) *)
+			c.chalAt := 0; c.chalQ := FALSE;
+			IF c.validating THEN c.validating := FALSE; c.peer := c.prevPeer END
+		END;
 		c.Epilogue()
 	END OnTimer;
 
@@ -1899,6 +2137,13 @@ MODULE WebQuic;
 
 	(* --- создание соединений --- *)
 
+	PROCEDURE (c: Conn) InitOwn (), NEW;
+		(* свой идентификатор номер 0 — SCID рукопожатия *)
+	BEGIN
+		Copy(c.scid, 0, c.own[0].id, 0, cidLen); c.own[0].len := cidLen; c.own[0].seq := 0;
+		c.own[0].live := TRUE; c.own[0].sent := TRUE; c.ownNext := 1; c.pAcl := 2
+	END InitOwn;
+
 	PROCEDURE DefaultConfig* (OUT cfg: Config);
 	BEGIN
 		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
@@ -1927,7 +2172,7 @@ MODULE WebQuic;
 		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n: INTEGER;
 	BEGIN
 		c := NewConn(cfg, TRUE, peer, now);
-		Rand(c.scid, cidLen); Rand(c.odcid, cidLen);
+		Rand(c.scid, cidLen); Rand(c.odcid, cidLen); c.InitOwn();
 		c.olen := cidLen; c.dlen := cidLen;
 		Copy(c.odcid, 0, c.dcid, 0, cidLen);
 		c.InitKeys(c.odcid, cidLen);
@@ -1944,7 +2189,7 @@ MODULE WebQuic;
 		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n, i: INTEGER;
 	BEGIN
 		c := NewConn(cfg, FALSE, peer, now);
-		Rand(c.scid, cidLen);
+		Rand(c.scid, cidLen); c.InitOwn();
 		FOR i := 0 TO ccl - 1 DO c.dcid[i] := clientCid[i] END; c.dlen := ccl;
 		FOR i := 0 TO ol - 1 DO c.odcid[i] := odcid[i] END; c.olen := ol;
 		c.hasRetry := retry;
@@ -1961,11 +2206,7 @@ MODULE WebQuic;
 		(* идентификатор — один из наших (в том числе DCID первого Initial, пока клиент не перешёл на наш) *)
 		VAR i: INTEGER; ok: BOOLEAN;
 	BEGIN
-		IF n = cidLen THEN
-			ok := TRUE;
-			FOR i := 0 TO cidLen - 1 DO IF cid[pos + i] # c.scid[i] THEN ok := FALSE END END;
-			IF ok THEN RETURN TRUE END
-		END;
+		IF (n = cidLen) & (c.OwnSeq(cid, pos) >= 0) THEN RETURN TRUE END;
 		IF c.initLen = n THEN
 			ok := TRUE;
 			FOR i := 0 TO n - 1 DO IF cid[pos + i] # c.initCid[i] THEN ok := FALSE END END;
@@ -2177,7 +2418,7 @@ MODULE WebQuic;
 		FOR k := 0 TO e.n - 1 DO
 			i := (e.rr + k) MOD e.n;
 			n := e.conns[i].Send(out, now);
-			IF n > 0 THEN e.rr := (i + 1) MOD e.n; to := e.conns[i].peer; RETURN n END
+			IF n > 0 THEN e.rr := (i + 1) MOD e.n; to := e.conns[i].dest; RETURN n END
 		END;
 		RETURN 0
 	END Poll;

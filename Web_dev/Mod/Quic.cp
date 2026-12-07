@@ -7,7 +7,7 @@ MODULE Web_devQuic;
 
 	CONST
 		big = 400000;
-		cliAddr = 7; srvAddr = 9;
+		cliAddr = 7; srvAddr = 9; cliAddr2 = 17; evilAddr = 66;
 
 	TYPE
 		SApp = POINTER TO RECORD (Q.App) END;
@@ -29,6 +29,10 @@ MODULE Web_devQuic;
 		cfgS: Q.Config;
 		sDg, cDg, sDgBytes, cDgBytes, sDgBad: INTEGER;		(* принято датаграмм сервером и клиентом: число, сумма длин, неверных по содержимому *)
 		echoDg: BOOLEAN;										(* сервер возвращает каждую принятую датаграмму *)
+		cAddr: LONGINT;										(* текущий адрес клиента: сервер доходит до клиента только по нему *)
+		spoofNext: BOOLEAN;									(* следующая датаграмма клиента придёт с evilAddr *)
+		evilIn, evilOut, mark: INTEGER;						(* байты с evilAddr и на него; mark — порог принятого сервером *)
+		lastDcid: ARRAY 8 OF BYTE;							(* DCID последнего короткого пакета сервера *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -173,18 +177,21 @@ MODULE Web_devQuic;
 	END Lost;
 
 	PROCEDURE Exchange (): BOOLEAN;
-		VAR n: INTEGER; to: LONGINT; moved: BOOLEAN;
+		VAR n, i: INTEGER; to: LONGINT; moved: BOOLEAN;
 	BEGIN
 		moved := FALSE;
 		n := cl.Send(dg, now);
 		IF n > 0 THEN
 			moved := TRUE;
-			IF ~Lost() THEN ep.Datagram(dg, 0, n, cliAddr, now) END
+			IF spoofNext THEN spoofNext := FALSE; INC(evilIn, n); ep.Datagram(dg, 0, n, evilAddr, now)
+			ELSIF ~Lost() THEN ep.Datagram(dg, 0, n, cAddr, now) END
 		END;
 		n := ep.Poll(dg, to, now);
 		IF n > 0 THEN
 			moved := TRUE;
-			IF ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
+			IF to = evilAddr THEN INC(evilOut, n) END;
+			IF dg[0] MOD 256 < 128 THEN FOR i := 0 TO 7 DO lastDcid[i] := dg[1 + i] END END;
+			IF (to = cAddr) & ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
 		END;
 		RETURN moved
 	END Exchange;
@@ -198,6 +205,7 @@ MODULE Web_devQuic;
 		| 3: RETURN cfin
 		| 5: RETURN sclosed
 		| 6: RETURN cl.IsClosed() & (ep.Count() = 0)
+		| 7: RETURN sn >= mark
 		END
 	END Done;
 
@@ -243,6 +251,7 @@ MODULE Web_devQuic;
 		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
+		cAddr := cliAddr; spoofNext := FALSE; evilIn := 0; evilOut := 0; mark := 0;
 		Q.DefaultConfig(cfgS);
 		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
 		NEW(ca)
@@ -600,7 +609,6 @@ MODULE Web_devQuic;
 		   обновление до подтверждения пакета новой фазы запрещено *)
 	BEGIN
 		DgConnect(1200, 1200); Reload(big);
-		UnitAssert.True(~cl.UpdateKeys(), "без подтверждённого пакета 1-RTT обновлять нельзя");
 		UnitAssert.True(DgSend(10, cl), "пакет 1-RTT");
 		Pump(100);
 		UnitAssert.True(cl.UpdateKeys(), "обновление разрешено");
@@ -687,6 +695,170 @@ MODULE Web_devQuic;
 		IF cl.UpdateKeys() THEN INC(r, 10000) END;
 		UnitAssert.EqualInt(11111, r, "по шагам: сервер обновил, клиент ответил, запрет без пакета, запрет без подтверждения, разрешение после")
 	END TestKeyUpdateNeedsAck;
+
+	(* --- миграция и проверка пути (RFC 9000, 9; ADR 0141) --- *)
+
+	PROCEDURE StartBig;
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(big);
+		UnitAssert.True(Run(0, 5000), "рукопожатие")
+	END StartBig;
+
+	PROCEDURE SameDcid (IN a: ARRAY OF BYTE): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < 8) & (a[i] = lastDcid[i]) DO INC(i) END;
+		RETURN i = 8
+	END SameDcid;
+
+	PROCEDURE TestMigrationRebind*;
+		(* NAT поменял адрес клиента посреди эха 400 КБ (идентификатор тот же): сервер переходит на новый адрес, проверяет
+		   путь, отвечает туда; старый адрес больше не доходит *)
+	BEGIN
+		StartBig;
+		mark := big DIV 3;
+		UnitAssert.True(Run(7, 60000), "треть отправлена");
+		cAddr := cliAddr2;
+		UnitAssert.True(Run(1, 120000), "обмен после смены адреса");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.EqualInt(cliAddr2, srv.peer, "сервер на новом адресе");
+		UnitAssert.EqualInt(1, srv.migrations, "одна миграция");
+		UnitAssert.True(srv.pathOk, "путь проверен")
+	END TestMigrationRebind;
+
+	PROCEDURE TestMigrationNewCid*;
+		(* клиент трижды уходит на новый адрес с новым идентификатором сервера (Migrate): сервер каждый раз переходит на
+		   новый идентификатор клиента; третий раз возможен только с идентификатором, выданным взамен отозванного *)
+		VAR k: INTEGER; before: ARRAY 8 OF BYTE; i: INTEGER;
+	BEGIN
+		StartBig;
+		FOR k := 1 TO 3 DO
+			mark := big * k DIV 4;
+			UnitAssert.True(Run(7, 60000), "часть отправлена");
+			Pump(50);
+			FOR i := 0 TO 7 DO before[i] := lastDcid[i] END;
+			UnitAssert.True(cl.Migrate(), "есть запасной идентификатор сервера");
+			cAddr := cliAddr + 100 * k;
+			mark := sn + 20000;
+			UnitAssert.True(Run(7, 60000), "обмен на новом адресе");
+			UnitAssert.EqualInt(cAddr, srv.peer, "сервер на новом адресе");
+			UnitAssert.True(~SameDcid(before), "сервер сменил идентификатор клиента");
+		END;
+		UnitAssert.True(Run(1, 120000), "обмен до конца");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.EqualInt(3, srv.migrations, "три миграции")
+	END TestMigrationNewCid;
+
+	PROCEDURE TestMigrationSpoofed*;
+		(* датаграмма клиента пришла с подменённым адресом: сервер шлёт туда не больше трёх её размеров (проверка пути),
+		   следующая с настоящего адреса возвращает его обратно; обмен цел *)
+	BEGIN
+		StartBig;
+		mark := big DIV 3;
+		UnitAssert.True(Run(7, 60000), "треть отправлена");
+		spoofNext := TRUE;
+		UnitAssert.True(Run(1, 120000), "обмен после подмены");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.True(evilIn > 0, "подменённая дошла");
+		UnitAssert.True(evilOut > 0, "сервер проверял подменённый адрес");
+		UnitAssert.True(evilOut <= 3 * evilIn, "на подменённый не больше трёх принятых");
+		UnitAssert.EqualInt(cliAddr, srv.peer, "сервер вернулся на настоящий адрес")
+	END TestMigrationSpoofed;
+
+	PROCEDURE TestPathProbe*;
+		(* клиент зондирует новый путь (ProbePath с другого адреса): датаграмма зонда не короче 1200, сервер отвечает на адрес
+		   зонда, сам адрес второй стороны не меняет; клиент получает подтверждение пути *)
+		VAR n: INTEGER; to: LONGINT;
+	BEGIN
+		StartBig;
+		Pump(300);
+		cl.ProbePath();
+		n := cl.Send(dg, now);
+		UnitAssert.True(n >= 1200, "зонд дополнен до 1200");
+		ep.Datagram(dg, 0, n, cliAddr2, now);
+		n := ep.Poll(dg, to, now);
+		UnitAssert.True(n > 0, "ответ сервера");
+		UnitAssert.EqualInt(cliAddr2, to, "ответ — на адрес зонда");
+		UnitAssert.EqualInt(cliAddr, srv.peer, "адрес второй стороны прежний");
+		cl.Recv(dg, 0, n, srvAddr, now);
+		UnitAssert.True(cl.pathOk, "путь подтверждён");
+		UnitAssert.EqualInt(0, srv.migrations, "без миграции")
+	END TestPathProbe;
+
+	PROCEDURE SpoofOne;
+		(* датаграмма клиента с DATAGRAM-кадром приходит с подменённого адреса *)
+		VAR n: INTEGER;
+	BEGIN
+		UnitAssert.True(DgSend(10, cl), "датаграмма");
+		n := cl.Send(dg, now);
+		UnitAssert.True(n > 0, "пакет клиента");
+		INC(evilIn, n); ep.Datagram(dg, 0, n, evilAddr, now);
+		UnitAssert.EqualInt(evilAddr, srv.peer, "сервер перешёл на подменённый адрес");
+		UnitAssert.True(srv.validating, "и проверяет его")
+	END SpoofOne;
+
+	PROCEDURE TestMigrationRevert*;
+		(* после подмены следующий пакет с прежнего проверенного адреса возвращает сервер туда сразу, без новой проверки *)
+		VAR n: INTEGER;
+	BEGIN
+		DgConnect(1200, 1200);
+		Pump(100);
+		SpoofOne;
+		UnitAssert.True(DgSend(11, cl), "датаграмма");
+		n := cl.Send(dg, now);
+		ep.Datagram(dg, 0, n, cliAddr, now);
+		UnitAssert.EqualInt(cliAddr, srv.peer, "сервер вернулся");
+		UnitAssert.True(~srv.validating, "без новой проверки");
+		UnitAssert.True(srv.pathOk, "путь проверен")
+	END TestMigrationRevert;
+
+	PROCEDURE TestMigrationTimeoutRevert*;
+		(* после подмены клиент молчит: проверка пути не проходит, по сроку сервер возвращается на прежний адрес; на
+		   подменённый ушло не больше трёх принятых с него *)
+		VAR n, i: INTEGER; t, to: LONGINT;
+	BEGIN
+		DgConnect(1200, 1200);
+		Pump(100);
+		SpoofOne;
+		i := 0;
+		WHILE (i < 200) & (now < 20000) DO
+			INC(i);
+			n := ep.Poll(dg, to, now);
+			IF n > 0 THEN
+				IF to = evilAddr THEN INC(evilOut, n) END
+			ELSE
+				t := ep.NextTimer();
+				IF t < 0 THEN i := 200 ELSE IF t > now THEN now := t END; ep.OnTimer(now) END
+			END
+		END;
+		UnitAssert.EqualInt(cliAddr, srv.peer, "сервер вернулся по сроку");
+		UnitAssert.True(~srv.validating, "проверка закончена");
+		UnitAssert.True(evilOut > 0, "проверял подменённый");
+		UnitAssert.True(evilOut <= 3 * evilIn, "не больше трёх принятых")
+	END TestMigrationTimeoutRevert;
+
+	PROCEDURE TestNoMigrationBeforeConfirm*;
+		(* вторая половина рукопожатия клиента пришла с другого адреса: до подтверждения рукопожатия такое отбрасывается
+		   (9), сервер не завершает рукопожатие и не меняет адрес *)
+		VAR c: Q.Config; n, i: INTEGER; to, from: LONGINT;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c);
+		FOR i := 1 TO 60 DO
+			n := cl.Send(dg, now);
+			IF n > 0 THEN
+				IF cl.Established() THEN from := cliAddr2 ELSE from := cliAddr END;
+				ep.Datagram(dg, 0, n, from, now)
+			END;
+			n := ep.Poll(dg, to, now);
+			IF n > 0 THEN cl.Recv(dg, 0, n, srvAddr, now) END;
+			INC(now, 20); cl.OnTimer(now); ep.OnTimer(now)
+		END;
+		UnitAssert.True(cl.Established(), "клиент завершил свою часть");
+		UnitAssert.True((srv # NIL) & ~srv.Established(), "сервер — нет");
+		UnitAssert.EqualInt(cliAddr, srv.peer, "адрес прежний");
+		UnitAssert.EqualInt(0, srv.migrations, "без миграции")
+	END TestNoMigrationBeforeConfirm;
 
 BEGIN
 END Web_devQuic.
