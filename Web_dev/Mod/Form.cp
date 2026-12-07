@@ -27,6 +27,17 @@ MODULE Web_devForm;
 
 		Other = RECORD a: INTEGER END;
 
+		(** вложенные записи и массивы записей (ADR 0143): поля разворачиваются в имена с точкой *)
+		Addr* = RECORD city*: ARRAY 16 OF CHAR; zip*: INTEGER; note: INTEGER END;
+		Line* = RECORD qty*: INTEGER; ok*: BOOLEAN END;
+		Order* = RECORD
+			id*: INTEGER;
+			home*: Addr;
+			lines*: ARRAY 2 OF Line;
+			hid: Addr;				(* не экспортировано — пропускается целиком *)
+			tail*: SHORTINT
+		END;
+
 	VAR
 		form, big: WebForm.Form;
 		body: WebReply.Body;
@@ -500,6 +511,54 @@ MODULE Web_devForm;
 		a1 := Kernel.AllocCount();
 		UnitAssert.EqualInt(0, a1 - a0, "Load, Submit и Store — без выделений")
 	END AllocScenario;
+
+	(* --- вложенные записи (ADR 0143) ------------------------------------------------------------------- *)
+
+	PROCEDURE NestScenario;
+		VAR f: WebForm.Form; s: WebForm.State; o, q: Order; n: INTEGER; k: ARRAY 32 OF SHORTCHAR;
+			a0, a1: LONGINT; i: INTEGER; ok: BOOLEAN; j: WebReply.Json;
+	BEGIN
+		f.Init(300, "Save");
+		n := f.FromRecord(o);
+		UnitAssert.EqualInt(8, n, "id, home.city, home.zip, lines.0.qty, lines.0.ok, lines.1.qty, lines.1.ok, tail");
+		f.Name(1, k); UnitAssert.True(k = "home.city", "поле вложенной записи — имя с точкой");
+		f.Name(2, k); UnitAssert.True(k = "home.zip", "второе поле вложенной записи");
+		f.Name(5, k); UnitAssert.True(k = "lines.1.qty", "элемент массива записей — номер в имени");
+		f.Name(7, k); UnitAssert.True(k = "tail", "после вложенных — поле внешней записи");
+		UnitAssert.EqualInt(-1, f.Index("home.note"), "неэкспортированное поле вложенной пропущено");
+		UnitAssert.EqualInt(-1, f.Index("hid.zip"), "неэкспортированная вложенная запись пропущена");
+		UnitAssert.EqualInt(WebForm.check, f.Kind(f.Index("lines.0.ok")), "BOOLEAN в элементе массива — check");
+		f.Range(f.Index("lines.1.qty"), 1, 9);
+		o.id := 7; o.home.city := "Тверь"; o.home.zip := 170000; o.lines[0].qty := 3; o.lines[0].ok := TRUE;
+		o.lines[1].qty := 4; o.lines[1].ok := FALSE; o.tail := -2;
+		s.Init(f); s.Load(f, o);
+		UnitAssert.EqualInt(170000, s.Int(2), "home.zip из записи");
+		UnitAssert.EqualInt(4, s.Int(5), "lines.1.qty из записи");
+		UnitAssert.True(s.Checked(4) & ~s.Checked(6), "флажки элементов массива");
+		s.Str(1, k); UnitAssert.EqualInt(10, LEN(k$), "home.city (UTF-8)");
+		s.Set(f, 3, "5"); s.Set(f, 6, "1"); s.Set(f, 2, "101000");
+		UnitAssert.True(s.Submit(f), "принято");
+		q.home.note := 77; q.hid.zip := 55;
+		UnitAssert.True(s.Store(f, q), "Store");
+		UnitAssert.True((q.id = 7) & (q.home.city = "Тверь") & (q.home.zip = 101000), "вложенная запись записана");
+		UnitAssert.True((q.lines[0].qty = 5) & q.lines[0].ok & (q.lines[1].qty = 4) & q.lines[1].ok, "массив записей записан");
+		UnitAssert.EqualInt(-2, q.tail, "хвост записан");
+		UnitAssert.True((q.home.note = 77) & (q.hid.zip = 55), "неэкспортированное не тронуто");
+		body.Reset(); j.Init(body); s.WriteJson(f, j);
+		UnitAssert.True(body.Find('"home.city":"') > 0, "JSON: ключ с точкой");
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 200 DO s.Load(f, o); ok := s.Submit(f); ok := s.Store(f, q) END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(0, a1 - a0, "вложенные — без выделений")
+	END NestScenario;
+
+	PROCEDURE TestNestedRecords*;
+	BEGIN NestScenario
+	END TestNestedRecords;
+
+	PROCEDURE TestMutNestOffset*;
+	BEGIN UnitAssert.True(Red(WebForm.mutNestOffset, NestScenario), "смещение вложенного поля без смещения записи ловится")
+	END TestMutNestOffset;
 
 	(* --- порчи ------------------------------------------------------------------------------------------- *)
 
