@@ -135,6 +135,8 @@ MODULE ActorV;
 		mut2SwapSameNoRollback* = 9;	(** 41: отказ замены тем же именем не выгружает новый модуль под временным именем *)
 		mut2SwapKindsFirst* = 10;	(** 42: SwapKinds заменяет только первый вид, прочие виды модуля не трогает (ADR 0117) *)
 		mut2SwapArrWhole* = 11;	(** 43: массив записей другой раскладки и массив слов (указатели, процедуры) не переносятся по элементам — ноль (ADR 0117) *)
+		mut2SwapRelinkOwnKind* = 12;	(** 44: пересвязка адреса видит только куски своего вида, не других видов SwapKinds (ADR 0142) *)
+		mut2SwapDeadlinePerKind* = 13;	(** 45: срок тихой точки SwapKinds — на каждый вид заново, а не общий (ADR 0142) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -268,6 +270,7 @@ MODULE ActorV;
 		(* пересвязка ссылок состояния при Swap (ADR 0113): прежние куски состояний, прежний модуль, схемы *)
 		SwapCtx = RECORD
 			all: SwapPreps; nk: INTEGER;	(* все заменяемые виды (ADR 0117): адрес в прежнее состояние любого из них *)
+			cur: INTEGER;	(* вид, чьё состояние пересвязывается (только для порчи mut2SwapRelinkOwnKind) *)
 			oldM, newM: Kernel.Module; dAdr: S.ADDRESS; dSize: INTEGER
 		END;
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -4150,10 +4153,11 @@ MODULE ActorV;
 		WHILE p + SIZE(S.ADDRESS) <= size DO
 			S.GET(to + p, v); kind := 0; done := FALSE;
 			r := 0; c := -1;
+			IF mut2SwapRelinkOwnKind IN mutations2 THEN r := x.cur END;
 			WHILE (r < x.nk) & (c < 0) DO
 				kr := x.all[r].k; c := 0;
 				WHILE (c < kr.nch) & ~((v >= kr.sts[c]) & (v < kr.sts[c] + chunkCells * kr.sstride)) DO INC(c) END;
-				IF c = kr.nch THEN c := -1; INC(r) END
+				IF c = kr.nch THEN c := -1; INC(r); IF mut2SwapRelinkOwnKind IN mutations2 THEN r := x.nk END END
 			END;
 			IF c >= 0 THEN
 				kind := refOldState;
@@ -4211,15 +4215,14 @@ MODULE ActorV;
 		END
 	END ReleaseClaims;
 
-	PROCEDURE Quieten (k: Kind; timeoutMs: INTEGER; VAR gens: Ints; OUT n: INTEGER): BOOLEAN;
+	PROCEDURE Quieten (k: Kind; deadline: LONGINT; VAR gens: Ints; OUT n: INTEGER): BOOLEAN;
 	(* Тихая точка вида k: каждая занятая ячейка занята Claim (её обработчик не идёт и не начнётся), выдача ячеек под замком
 	   fl (Spawn вида ждёт). Письма копятся в ящиках. Пост: TRUE — так, gens[i] # 0 — поколение занятой ячейки i < n;
-	   FALSE — срок вышел, всё отпущено. *)
-		VAR i, x, g: INTEGER; deadline: LONGINT; all: BOOLEAN; r: Ref; ng: Ints;
+	   FALSE — срок deadline (Services.Ticks) вышел, всё отпущено. *)
+		VAR i, x, g: INTEGER; all: BOOLEAN; r: Ref; ng: Ints;
 	BEGIN
 		n := 0;
 		IF ~par OR (mut2SwapNoQuiet IN mutations2) THEN LockAt(S.ADR(k.fl)); RETURN TRUE END;
-		deadline := Services.Ticks() + timeoutMs;
 		LOOP
 			IF k.hi > n THEN
 				NEW(ng, k.hi); FOR i := 0 TO n - 1 DO ng[i] := gens[i] END; gens := ng; n := k.hi
@@ -4296,8 +4299,8 @@ MODULE ActorV;
 		состояния из одного модуля (несколько приложений WebElm в модуле). Все виды тихие одновременно, состояния
 		переносятся как в Swap, затем один раз передаётся имя (замена тем же именем, ADR 0115) и выгружается прежний
 		модуль. Отказ любого вида — ничего не изменилось ни у одного; одноимённая новая версия выгружается.
-		Пред: nk > 0, ks[i] # NIL, виды различны — 20; не из Receive и не с рабочей нити — 22. Срок тихой точки — на
-		каждый вид. Пост: как Swap; swapModule — и виды из разных модулей. *)
+		Пред: nk > 0, ks[i] # NIL, виды различны — 20; не из Receive и не с рабочей нити — 22. Срок тихой точки
+		timeoutMs — общий на все виды (ADR 0142). Пост: как Swap; swapModule — и виды из разных модулей. *)
 		VAR on: Kernel.Name; same, done: BOOLEAN; n: INTEGER;
 	BEGIN
 		ASSERT((nk > 0) & (nk <= LEN(ks)) & (ks[0] # NIL), 20);
@@ -4362,7 +4365,8 @@ MODULE ActorV;
 		newMod, состояния живых ячеек перенесены по именам полей (новое — ноль, удалённое отброшено, сменившее тип —
 		State.Migrate; вложенные записи и массивы записей — по полям, массивы слов — по словам), письма в ящиках, таймеры,
 		наблюдатели, имена и адреса (Ref) не меняются; прежний модуль выгружается. Тихая точка: в режиме нитей каждая
-		ячейка каждого вида занимается (Claim) — ждём конца текущих обработчиков не дольше timeoutMs на вид; рождение
+		ячейка каждого вида занимается (Claim) — ждём конца текущих обработчиков не дольше timeoutMs на все виды вместе
+		(ADR 0142); рождение
 		ячеек видов ждёт. Модуль поведения (State, Receive) никто не импортирует; письма — в отдельном модуле договора.
 		Пред: виды заданы и различны — 20; вызов не из Receive и не с рабочей нити — 22.
 		Ссылки внутри состояния (ADR 0113; цепочки ActorRx, ActorSeq): адрес в прежнем месте состояния любой ячейки вида
@@ -4373,7 +4377,7 @@ MODULE ActorV;
 		(в т. ч. newMod — имя прежнего модуля, виды из разных модулей), swapInUse, hasPointers (указатели в прежнем или
 		новом типе), noMemory, swapDesc (swapRefOffs, swapRefKind). *)
 		VAR oldM: Kernel.Module; on, tn: Kernel.Name; p: SwapPreps; k: Kind;
-			q, n, i, j, nch: INTEGER; c: Cell; x: SwapCtx; a: S.ADDRESS;
+			q, n, i, j, nch: INTEGER; c: Cell; x: SwapCtx; a: S.ADDRESS; deadline: LONGINT;
 	BEGIN
 		ASSERT(~running & (WorkerIndex() < 0), 22);
 		FOR q := 0 TO nk - 1 DO
@@ -4398,9 +4402,11 @@ MODULE ActorV;
 			p[q].old := Schema(p[q].oldT); p[q].new := Schema(p[q].newT);
 			p[q].stride := (p[q].newT.size + 7) DIV 8 * 8; IF p[q].stride = 0 THEN p[q].stride := 8 END
 		END;
+		deadline := Services.Ticks() + timeoutMs;
 		FOR q := 0 TO nk - 1 DO
 			k := p[q].k;
-			IF ~Quieten(k, timeoutMs, p[q].gens, p[q].n) THEN SwapAbort(p, q); res := swapBusy; RETURN FALSE END;
+			IF mut2SwapDeadlinePerKind IN mutations2 THEN deadline := Services.Ticks() + timeoutMs END;
+			IF ~Quieten(k, deadline, p[q].gens, p[q].n) THEN SwapAbort(p, q); res := swapBusy; RETURN FALSE END;
 			p[q].quiet := TRUE;
 			NEW(p[q].nsts, LEN(k.sts)); p[q].nmap := 0;
 			WHILE p[q].nmap < k.nch DO
@@ -4412,7 +4418,7 @@ MODULE ActorV;
 		swapRefOffs := -1; swapRefKind := 0;
 		x.all := p; x.nk := nk; x.oldM := oldM; x.newM := p[0].newT.mod; Kernel.DescRange(oldM, x.dAdr, x.dSize);
 		FOR q := 0 TO nk - 1 DO
-			k := p[q].k;
+			k := p[q].k; x.cur := q;
 			FOR i := 0 TO k.hi - 1 DO
 				c := CellOf(k, i);
 				IF ODD(c.gen) THEN
