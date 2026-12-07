@@ -1254,3 +1254,14 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - `docs/gl3d.md`: `Gl3dCity0Gui` с коммита 8b5280ef в `Gl3d/ModActive` — сборка с `--kernel active`.
 - Не сделано: HiDPI в своём EGL; проверка на машине без NVIDIA (Mesa идёт первым способом, как раньше).
 
+
+## 07.12.2026 — WebTransport (ветка webtransport, ADR 0137)
+
+**Решения (решил сам):**
+- Общий слой `WebTransport` и две привязки: `WebH3Transport` (QUIC DATAGRAM, потоки 0x54/0x41) и `WebTransportH2` (капсулы, кредит).
+  Оба кода SETTINGS (draft-02, draft-17), оба `:protocol`. Предел сессий на соединение 1 (429), 403 при отказе слушателя.
+- Внешняя сверка нашла дефект ядра HTTP/3: Chrome шлёт на потоке кодировщика QPACK «ёмкость 0» (байт 20H), мы закрывали соединение 0x201.
+  Принято только 20H; вставка при нулевой таблице по-прежнему ошибка.
+- `Quic.Conn.Read` повторно уведомлял о сброшенном потоке: `Epilogue` зацикливался; поправлено.
+- Сверка: aioquic (`tools/test-web-wt.sh`), Chrome 158 (`tools/wt-chrome.sh`). h2 — только тестами.
+- Не сделано: pooling, приоритеты, RESET_STREAM_AT, BLOCKED-капсулы, экспортёр.

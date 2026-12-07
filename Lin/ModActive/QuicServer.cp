@@ -67,15 +67,18 @@ MODULE LinQuicServer;
 		Services.DoLater(t, Services.Ticks() + tickMs * Services.resolution DIV 1000)
 	END Do;
 
-	(** Запустить: ip — адрес привязки (LinQuicUdp.Peer без порта, 0 — любой), port 0 — любой. FALSE — сокет не открылся. *)
-	PROCEDURE Start* (srv: WebServer.Server; ctx: CryptoTLS.Context; ip: LONGINT; port: INTEGER; OUT s: Server): BOOLEAN;
+	(** То же с расширением HTTP/3 (WebH3.Ext: WebTransport — WebH3Transport.NewExt) и датаграммами QUIC размером dgram (0 — без). *)
+	PROCEDURE StartExt* (srv: WebServer.Server; ctx: CryptoTLS.Context; ip: LONGINT; port: INTEGER; dgram: INTEGER; ext: H3.Ext;
+			OUT s: Server): BOOLEAN;
 		VAR cfg: Q.Config; w: Waiter; t: Tick;
 	BEGIN
 		NEW(s);
 		IF ~LinQuicUdp.Open(ip, port, s.sock) THEN s := NIL; RETURN FALSE END;
 		s.port := s.sock.port;
 		Q.DefaultConfig(cfg);
+		IF dgram > 0 THEN cfg.dgram := dgram END;
 		s.acc := H3.NewAcceptor(srv);
+		IF ext # NIL THEN s.acc.SetExt(ext) END;
 		s.ep := Q.NewEndpoint(cfg, ctx, s.acc);
 		s.running := TRUE;
 		NEW(w); w.s := s; s.w := w;
@@ -83,8 +86,13 @@ MODULE LinQuicServer;
 		NEW(t); t.s := s; s.tick := t;
 		Services.DoLater(t, Services.Ticks() + tickMs * Services.resolution DIV 1000);
 		RETURN TRUE
-	END Start;
+	END StartExt;
 
+	(** Запустить: ip — адрес привязки (LinQuicUdp.Peer без порта, 0 — любой), port 0 — любой. FALSE — сокет не открылся. *)
+	PROCEDURE Start* (srv: WebServer.Server; ctx: CryptoTLS.Context; ip: LONGINT; port: INTEGER; OUT s: Server): BOOLEAN;
+	BEGIN
+		RETURN StartExt(srv, ctx, ip, port, 0, NIL, s)
+	END Start;
 	(** Требовать проверку адреса (Retry) до создания соединения. *)
 	PROCEDURE (s: Server) RequireRetry* (on: BOOLEAN), NEW;
 	BEGIN

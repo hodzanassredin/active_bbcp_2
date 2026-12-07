@@ -47,6 +47,7 @@ MODULE Web_devH2Client;
 		trailers*: ARRAY maxS OF ARRAY 256 OF CHAR;	(* HEADERS без :status — заключительные поля, как hdrs *)
 		interim*: ARRAY maxS OF INTEGER;			(* сколько промежуточных ответов 1xx пришло *)
 		interimStatus*: ARRAY maxS OF INTEGER;		(* статус последнего из них *)
+		wtSet*: ARRAY 8 OF INTEGER;				(* параметры WebTransport сервера 0x2b60..0x2b66 (0 — не объявлено) *)
 		connectProto*: INTEGER;					(* SETTINGS_ENABLE_CONNECT_PROTOCOL сервера (0 — не объявлено) *)
 		noPrio*: INTEGER;						(* SETTINGS_NO_RFC7540_PRIORITIES сервера (-1 — не объявлено) *)
 		dataOrder*: ARRAY 64 OF INTEGER;			(* номера потоков принятых кадров DATA по порядку прихода *)
@@ -75,6 +76,7 @@ MODULE Web_devH2Client;
 		FOR i := 0 TO 3 DO goLast[i] := -1 END;
 		nOrder := 0; connWinUpd := 0; nGoaway := 0; autoPing := TRUE; serverPings := 0; noPrio := -1;
 		connectProto := 0; head101 := ""; skipHead := FALSE;
+		FOR i := 0 TO 7 DO wtSet[i] := 0 END;
 		goaway := -1; goawayLast := -1; settingsSeen := 0; settingsAcks := 0; pings := 0; srvStreams := 0;
 		sendWin := 65535; peerInit := 65535; auto := TRUE; recvConn := 0; hdrsDone := 0
 	END Reset;
@@ -116,7 +118,7 @@ MODULE Web_devH2Client;
 	PROCEDURE Settings* (id, v: INTEGER);
 		VAR p: ARRAY 6 OF BYTE;
 	BEGIN
-		p[0] := 0; p[1] := S.VAL(BYTE, id); Put32(p, 2, v);
+		p[0] := S.VAL(BYTE, ASH(id, -8) MOD 256); p[1] := S.VAL(BYTE, id MOD 256); Put32(p, 2, v);
 		Frame(tSettings, 0, 0, p, 6)
 	END Settings;
 
@@ -210,7 +212,8 @@ MODULE Web_devH2Client;
 						FOR i := 0 TO len DIV 6 - 1 DO
 							k := p0 + 6 * i; id := (rx[k] MOD 256) * 256 + rx[k + 1] MOD 256;
 							v := U32(k + 2);
-							IF id = 3 THEN srvStreams := v ELSIF id = 8 THEN connectProto := v ELSIF id = 9 THEN noPrio := v END
+							IF id = 3 THEN srvStreams := v ELSIF id = 8 THEN connectProto := v ELSIF id = 9 THEN noPrio := v
+							ELSIF (id >= 2B60H) & (id <= 2B66H) THEN wtSet[id - 2B60H] := v END
 						END;
 						Frame(tSettings, 1, 0, ee, 0)
 					END

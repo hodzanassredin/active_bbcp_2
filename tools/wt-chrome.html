@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- WebTransport по HTTP/3 из Chrome против Web_devWtServe: tools/wt-chrome.sh --><pre id=o></pre><script>
+const o=document.getElementById('o');const log=s=>{o.textContent+=s+"\n";fetch("/log?"+encodeURIComponent(s),{method:"POST"})};
+(async()=>{try{
+const port=location.hash.slice(1);
+const wt=new WebTransport("https://127.0.0.1:"+port+"/wt/echo");await wt.ready;log("ready");
+const dr=wt.datagrams.readable.getReader();
+const w=wt.datagrams.writable.getWriter();await w.write(new TextEncoder().encode("dg1"));
+const r=await dr.read();log("datagram "+new TextDecoder().decode(r.value));
+const bs=await wt.createBidirectionalStream();const bw=bs.writable.getWriter();
+const data=new Uint8Array(50000).map((_,i)=>i%251);await bw.write(data);await bw.close();
+const br=bs.readable.getReader();let n=0,ok=true;for(;;){const x=await br.read();if(x.done)break;for(const v of x.value){if(v!==n%251)ok=false;n++}}
+log("bidi echo "+n+" "+ok);
+const sr=wt.incomingUnidirectionalStreams.getReader();const s1=await sr.read();const rr=s1.value.getReader();const t=await rr.read();log("server uni "+new TextDecoder().decode(t.value));
+wt.close({closeCode:7,reason:"bye"});const c=await wt.closed;log("closed "+c.closeCode);log("DONE");
+}catch(e){log("ERR "+e)}})();
+</script>
