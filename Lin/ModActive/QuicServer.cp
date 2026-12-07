@@ -1,5 +1,5 @@
 MODULE LinQuicServer;
-(** Сервер HTTP/3 на UDP-сокете (ADR 0127): LinQuicUdp + WebQuic.Endpoint + приёмщик WebH3. Сокет ждёт Poller, сроки
+(** Сервер HTTP/3 на UDP-сокете (ADR 0132): LinQuicUdp + WebQuic.Endpoint + приёмщик WebH3. Сокет ждёт Poller, сроки
 	QUIC и продвижение запросов идёт по таймеру Services (каждые 10 мс). Одна нить. Контекст TLS обязан быть с ALPN "h3". *)
 
 	IMPORT Services, Poller, LinQuicUdp, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS;
