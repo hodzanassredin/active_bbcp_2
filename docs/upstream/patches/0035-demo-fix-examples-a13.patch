@@ -1,0 +1,113 @@
+From 4789220ba6d99d658a6695e971e1da8cdb045e7d Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 7 Dec 2026 11:03:59 +0300
+Subject: [PATCH 12/16] =?UTF-8?q?Demo:=20=D0=BF=D1=80=D0=B8=D0=BC=D0=B5?=
+ =?UTF-8?q?=D1=80=20=D0=BA=20=D0=9013=20=E2=80=94=20=D0=B2=D1=8B=D0=B3?=
+ =?UTF-8?q?=D1=80=D1=83=D0=B7=D0=BA=D0=B0=20StdDebug=20=D0=B8=20StdFilesBr?=
+ =?UTF-8?q?owser=20=D0=BD=D0=B5=20=D0=BE=D1=81=D1=82=D0=B0=D0=B2=D0=BB?=
+ =?UTF-8?q?=D1=8F=D0=B5=D1=82=20=D0=B2=D0=B8=D1=81=D1=8F=D1=87=D0=B5=D0=B3?=
+ =?UTF-8?q?=D0=BE=20=D1=85=D1=83=D0=BA=D0=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Demo/Mod/FixHooks.cp | 86 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+ create mode 100644 Demo/Mod/FixHooks.cp
+
+diff --git a/Demo/Mod/FixHooks.cp b/Demo/Mod/FixHooks.cp
+new file mode 100644
+index 00000000..ab6d11d4
+--- /dev/null
++++ b/Demo/Mod/FixHooks.cp
+@@ -0,0 +1,86 @@
++MODULE DemoFixHooks;
++(** Проверка: выгрузка модуля Std* не оставляет в чужих модулях ссылки на освобождённый код.
++	StdDebug ставит Kernel.InstallTrapViewer, StdFilesBrowser — Dialog.SetStdGetHook;
++	у них нет CLOSE, и после Kernel.UnloadMod обработчик или объект-хук указывает в выгруженный модуль, а следующий
++	трап или вызов хука исполняет освобождённую память.
++	Проверка: после выгрузки обходятся переменные всех загруженных модулей — слово в диапазоне кода выгруженного
++	модуля (процедурные переменные) и глобальный указатель на объект с описателем типа выгруженного модуля
++	(объекты-хуки). До правки для каждого модуля печатается "FAILED: dangling hook"; после — "ok" по каждому. *)
++
++IMPORT SYSTEM, Kernel, Log;
++
++CONST wordSize = SIZE(SYSTEM.ADDRESS);
++
++PROCEDURE CountCodeRefs (m: Kernel.Module; lo, hi: SYSTEM.ADDRESS): INTEGER;
++	VAR p: Kernel.Module; a, e, w: SYSTEM.ADDRESS; n: INTEGER;
++BEGIN
++	n := 0; p := Kernel.modList;
++	WHILE p # NIL DO
++		IF (p.refcnt >= 0) & (p # m) & (p.dsize > 0) & (p.data # 0) & Kernel.IsReadable(p.data, p.data + p.dsize) THEN
++			a := p.data; e := p.data + p.dsize - wordSize;
++			WHILE a <= e DO
++				SYSTEM.GET(a, w);
++				IF (w >= lo) & (w < hi) THEN INC(n) END;
++				INC(a, wordSize)
++			END
++		END;
++		p := p.next
++	END;
++	RETURN n
++END CountCodeRefs;
++
++PROCEDURE CountHookObjects (m: Kernel.Module): INTEGER;
++	VAR p: Kernel.Module; i: INTEGER; w, tg: SYSTEM.ADDRESS; t: Kernel.Type; n: INTEGER;
++BEGIN
++	n := 0; p := Kernel.modList;
++	WHILE p # NIL DO
++		IF (p.refcnt >= 0) & (p # m) & (p.varBase # 0) THEN
++			i := 0;
++			WHILE i < p.nofptrs DO
++				SYSTEM.GET(p.varBase + p.ptrs[i], w);
++				IF (w # 0) & (w MOD wordSize = 0) & Kernel.IsReadable(w - wordSize, w) THEN
++					SYSTEM.GET(w - wordSize, tg);
++					tg := tg - tg MOD 8;
++					IF (tg # 0) & Kernel.IsReadable(tg, tg + 4 * wordSize) THEN
++						t := SYSTEM.VAL(Kernel.Type, tg);
++						IF t.mod = m THEN INC(n) END
++					END
++				END;
++				INC(i)
++			END
++		END;
++		p := p.next
++	END;
++	RETURN n
++END CountHookObjects;
++
++PROCEDURE Check (IN name: ARRAY OF CHAR; VAR bad: BOOLEAN);
++	VAR m: Kernel.Module; lo, hi: SYSTEM.ADDRESS; left: INTEGER;
++BEGIN
++	m := Kernel.ThisMod(name);
++	IF m = NIL THEN Log.String(name); Log.String(": FAILED, module not loaded"); Log.Ln; bad := TRUE; RETURN END;
++	lo := m.code; hi := m.code + m.csize;
++	Kernel.UnloadMod(m);
++	Kernel.Collect;
++	IF Kernel.ThisLoadedMod(name) # NIL THEN
++		Log.String(name); Log.String(": ok, not unloaded"); Log.Ln
++	ELSE
++		left := CountCodeRefs(m, lo, hi) + CountHookObjects(m);
++		IF left = 0 THEN Log.String(name); Log.String(": ok, no dangling hook")
++		ELSE
++			Log.String(name); Log.String(": FAILED: dangling hook, references left: "); Log.Int(left); bad := TRUE
++		END;
++		Log.Ln
++	END
++END Check;
++
++PROCEDURE Do*;
++	VAR bad: BOOLEAN;
++BEGIN
++	bad := FALSE;
++	Check("StdDebug", bad);
++	Check("StdFilesBrowser", bad);
++	IF ~bad THEN Log.String("all ok"); Log.Ln END
++END Do;
++
++END DemoFixHooks.
+-- 
+2.43.0
+

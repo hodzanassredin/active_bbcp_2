@@ -1,0 +1,329 @@
+From 62801ac4f5ec49625e6ad47aefc824e2593955ef Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Wed, 2 Dec 2026 15:44:04 +0300
+Subject: [PATCH 09/16] =?UTF-8?q?DevCPCamd64:=20=D0=B2=D0=B5=D1=89=D0=B5?=
+ =?UTF-8?q?=D1=81=D1=82=D0=B2=D0=B5=D0=BD=D0=BD=D1=8B=D0=B5=20=D0=B0=D1=80?=
+ =?UTF-8?q?=D0=B3=D1=83=D0=BC=D0=B5=D0=BD=D1=82=D1=8B=20=D0=B8=20=D1=80?=
+ =?UTF-8?q?=D0=B5=D0=B7=D1=83=D0=BB=D1=8C=D1=82=D0=B0=D1=82=20=D0=B2=20?=
+ =?UTF-8?q?=D0=B2=D1=8B=D0=B7=D0=BE=D0=B2=D0=B5=20[ms64]=20(Microsoft=20x6?=
+ =?UTF-8?q?4:=20xmm0..3=20=D0=BF=D0=BE=20=D0=BF=D0=BE=D0=B7=D0=B8=D1=86?=
+ =?UTF-8?q?=D0=B8=D0=B8,=20=D0=B4=D1=83=D0=B1=D0=BB=D1=8C=20=D0=B2=20?=
+ =?UTF-8?q?=D1=86=D0=B5=D0=BB=D1=8B=D0=B9=20=D1=80=D0=B5=D0=B3=D0=B8=D1=81?=
+ =?UTF-8?q?=D1=82=D1=80,=20xmm0=20=D0=BD=D0=B0=20=D0=B2=D1=8B=D1=85=D0=BE?=
+ =?UTF-8?q?=D0=B4=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Demo/Mod/FixCFloatWin.cp           | 87 ++++++++++++++++++++++++++++++
+ Demo/Mod/FixCFloatWinCrt.cp        | 14 +++++
+ Demo/Mod/FixCFloatWinUcrt.cp       | 14 +++++
+ Dev/Docu/Compiler64-Windows-ABI.md | 14 +++--
+ Dev/Mod/CPCamd64.cp                | 32 +++++++----
+ tools/fix-examples-win.sh          | 41 ++++++++++++++
+ tools/fix-examples.sh              |  1 +
+ 7 files changed, 191 insertions(+), 12 deletions(-)
+ create mode 100644 Demo/Mod/FixCFloatWin.cp
+ create mode 100644 Demo/Mod/FixCFloatWinCrt.cp
+ create mode 100644 Demo/Mod/FixCFloatWinUcrt.cp
+ create mode 100755 tools/fix-examples-win.sh
+
+diff --git a/Demo/Mod/FixCFloatWin.cp b/Demo/Mod/FixCFloatWin.cp
+new file mode 100644
+index 00000000..a227dd0a
+--- /dev/null
++++ b/Demo/Mod/FixCFloatWin.cp
+@@ -0,0 +1,87 @@
++MODULE DemoFixCFloatWin;
++(** Проверка: вещественные аргументы и результат процедур [ms64] (Windows x64, Microsoft x64 calling convention):
++	float и double в xmm0..xmm3 по номеру позиции (не по порядку среди вещественных), целые — в rcx, rdx, r8, r9;
++	аргументы после четвёртого — на стек; у вариадической _snprintf вещественное дублируется в целый регистр;
++	результат float/double — xmm0. Библиотеки — ucrtbase.dll и msvcrt.dll, своих C-модулей не нужно.
++	Запуск (tools/fix-examples-win.sh): PE-приложение под wine; в каждой строке ожидается "ok".
++	Модуль — парный к DemoFixCFloat (SysV, Linux); без правки генератора (FIXES.md, А12) не компилируется
++	(ошибка 200 в Ms64PreCall). *)
++
++	IMPORT S := SYSTEM, Kernel, WinKernel, U := DemoFixCFloatWinUcrt, C := DemoFixCFloatWinCrt;
++
++	VAR fails: INTEGER;
++
++	PROCEDURE Out (IN s: ARRAY OF CHAR);
++		VAR t: ARRAY 200 OF CHAR;
++	BEGIN
++		t := s$; WinKernel.WkWrite(S.ADR(t), LEN(t$))
++	END Out;
++
++	PROCEDURE Num (x: REAL; VAR s: ARRAY OF CHAR);	(* x с тремя знаками после точки *)
++		VAR n, i, j: INTEGER; d: ARRAY 24 OF CHAR;
++	BEGIN
++		i := 0;
++		IF x < 0 THEN s[i] := "-"; INC(i); x := -x END;
++		n := SHORT(ENTIER(x * 1000 + 0.5)); j := 0;
++		REPEAT d[j] := CHR(ORD("0") + n MOD 10); n := n DIV 10; INC(j);
++			IF j = 3 THEN d[j] := "."; INC(j) END
++		UNTIL (n = 0) & (j > 4);
++		WHILE j > 0 DO DEC(j); s[i] := d[j]; INC(i) END;
++		s[i] := 0X
++	END Num;
++
++	PROCEDURE Check (IN name: ARRAY OF CHAR; got, want: REAL);
++		VAR line, v: ARRAY 200 OF CHAR;
++	BEGIN
++		line := name$; line := line + " = "; Num(got, v); line := line + v;
++		IF ABS(got - want) < 1.0E-4 * (1 + ABS(want)) THEN line := line + ": ok"
++		ELSE line := line + ": FAILED, want "; Num(want, v); line := line + v; INC(fails)
++		END;
++		line := line + 0AX; Out(line)
++	END Check;
++
++	PROCEDURE CheckStr (IN name: ARRAY OF CHAR; IN got, want: ARRAY OF SHORTCHAR);
++		VAR line: ARRAY 200 OF CHAR;
++	BEGIN
++		line := name$; line := line + ' = "' + LONG(got$) + '"';
++		IF got = want THEN line := line + ": ok"
++		ELSE line := line + ": FAILED, want " + LONG(want$); INC(fails)
++		END;
++		line := line + 0AX; Out(line)
++	END CheckStr;
++
++	PROCEDURE Run (a1, a2, a3: S.ADDRESS);
++		VAR a, b: SHORTREAL; e: INTEGER; buf: ARRAY 160 OF SHORTCHAR; fmt: ARRAY 80 OF SHORTCHAR; n: INTEGER;
++	BEGIN
++		a := 2.25; b := 7.25;
++		Check("sqrtf(2.25): SHORTREAL -> SHORTREAL", U.sqrtf(a), 1.5);
++		Check("powf(2, 0.5): xmm0, xmm1", U.powf(2, 0.5), 1.4142135);
++		Check("powf(0.5, 2): порядок", U.powf(0.5, 2), 0.25);
++		Check("fmaxf(2.5, 7.25)", U.fmaxf(2.5, b), 7.25);
++		Check("fmaxf(7.25, 2.5) (порядок)", U.fmaxf(b, 2.5), 7.25);
++		Check("fmaf(2, 3, 4): три SHORTREAL, xmm0..2", U.fmaf(2, 3, 4), 10);
++		Check("fmaf(a, b, 0.5)", U.fmaf(a, b, 0.5), 16.8125);
++		Check("scalbnf(1.5, 3): SHORTREAL xmm0, INTEGER edx", U.scalbnf(1.5, 3), 12);
++		Check("_jn(1, 2.0): INTEGER ecx, REAL xmm1", U._jn(1, 2.0), 0.5767248);
++		Check("_jn(0, 1.0)", U._jn(0, 1.0), 0.7651977);
++		Check("pow(2, 10): REAL, REAL", U.pow(2, 10), 1024);
++		Check("ldexp(1.5, 3): REAL xmm0, INTEGER edx", U.ldexp(1.5, 3), 12);
++		Check("fma(2, 3, 4): три REAL", U.fma(2, 3, 4), 10);
++		Check("frexpf(12, e): SHORTREAL xmm0, адрес rdx", C.frexpf(12, e), 0.75);
++		Check("  e", e, 4);
++		fmt := "%.1f";
++		n := C.Snp1(S.ADR(buf), LEN(buf), S.ADR(fmt), 1.5);
++		CheckStr("_snprintf(%.1f): REAL в позиции 3 (xmm3 и r9)", buf, "1.5");
++		fmt := "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f";
++		n := C.Snp10(S.ADR(buf), LEN(buf), S.ADR(fmt), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
++		CheckStr("_snprintf, 10 REAL (первый в xmm3, остальные на стеке)", buf, "1 2 3 4 5 6 7 8 9 10");
++		fmt := "%d %.1f %d %.1f";
++		n := C.SnpMix(S.ADR(buf), LEN(buf), S.ADR(fmt), 7, 3.5, 9, 0.5);
++		CheckStr("_snprintf(%d %.1f %d %.1f): целые и REAL вперемешку", buf, "7 3.5 9 0.5")
++	END Run;
++
++BEGIN
++	Kernel.Try(Run, 0, 0, 0);
++	IF (Kernel.trapCount # 0) OR (fails # 0) THEN Out("FAILED"); Kernel.Quit(1) END;
++	Out("all ok"); Kernel.Quit(0)
++END DemoFixCFloatWin.
+diff --git a/Demo/Mod/FixCFloatWinCrt.cp b/Demo/Mod/FixCFloatWinCrt.cp
+new file mode 100644
+index 00000000..b986bacd
+--- /dev/null
++++ b/Demo/Mod/FixCFloatWinCrt.cp
+@@ -0,0 +1,14 @@
++MODULE DemoFixCFloatWinCrt ["msvcrt.dll"];
++(** Привязка к msvcrt.dll для DemoFixCFloatWin: вариадическая _snprintf под тремя сигнатурами
++	(double дублируется в целый регистр той же позиции) и frexpf (float в xmm0, адрес в rdx). *)
++
++	IMPORT SYSTEM;
++
++	PROCEDURE [ms64] Snp1* ["_snprintf"] (buf: SYSTEM.ADDRESS; n: INTEGER; fmt: SYSTEM.ADDRESS; a: REAL): INTEGER;
++	PROCEDURE [ms64] Snp10* ["_snprintf"] (buf: SYSTEM.ADDRESS; n: INTEGER; fmt: SYSTEM.ADDRESS;
++		a, b, c, d, e, f, g, h, i, j: REAL): INTEGER;
++	PROCEDURE [ms64] SnpMix* ["_snprintf"] (buf: SYSTEM.ADDRESS; n: INTEGER; fmt: SYSTEM.ADDRESS;
++		a: INTEGER; x: REAL; b: INTEGER; y: REAL): INTEGER;
++	PROCEDURE [ms64] frexpf* (x: SHORTREAL; VAR e: INTEGER): SHORTREAL;
++
++END DemoFixCFloatWinCrt.
+diff --git a/Demo/Mod/FixCFloatWinUcrt.cp b/Demo/Mod/FixCFloatWinUcrt.cp
+new file mode 100644
+index 00000000..b51bb7cb
+--- /dev/null
++++ b/Demo/Mod/FixCFloatWinUcrt.cp
+@@ -0,0 +1,14 @@
++MODULE DemoFixCFloatWinUcrt ["ucrtbase.dll"];
++(** Привязка к вещественным функциям ucrtbase.dll для DemoFixCFloatWin (Windows x64, [ms64]). *)
++
++	PROCEDURE [ms64] sqrtf* (x: SHORTREAL): SHORTREAL;
++	PROCEDURE [ms64] powf* (x, y: SHORTREAL): SHORTREAL;
++	PROCEDURE [ms64] fmaxf* (x, y: SHORTREAL): SHORTREAL;
++	PROCEDURE [ms64] fmaf* (x, y, z: SHORTREAL): SHORTREAL;
++	PROCEDURE [ms64] scalbnf* (x: SHORTREAL; n: INTEGER): SHORTREAL;
++	PROCEDURE [ms64] _jn* (n: INTEGER; x: REAL): REAL;
++	PROCEDURE [ms64] pow* (x, y: REAL): REAL;
++	PROCEDURE [ms64] ldexp* (x: REAL; n: INTEGER): REAL;
++	PROCEDURE [ms64] fma* (x, y, z: REAL): REAL;
++
++END DemoFixCFloatWinUcrt.
+diff --git a/Dev/Docu/Compiler64-Windows-ABI.md b/Dev/Docu/Compiler64-Windows-ABI.md
+index 3afb01f0..f4ad8e7a 100644
+--- a/Dev/Docu/Compiler64-Windows-ABI.md
++++ b/Dev/Docu/Compiler64-Windows-ABI.md
+@@ -23,8 +23,10 @@ procedure pointer is not interchangeable with an `[ms64]` procedure pointer.
+ Pass the address of a named callback with `SYSTEM.ADR(Handler)`; for a procedural
+ variable use its value, not the address of its storage slot.
+ 
+-Floating arguments/results, by-value aggregates, tagged VAR records/open arrays,
+-and nested callbacks requiring a static link are rejected with error 200.
++Calls to `[ms64]` procedures (imported from a DLL or through a procedural variable) also pass
++`SHORTREAL`/`REAL` arguments and return a `SHORTREAL`/`REAL` result (XMM0, see below).
++Floating arguments/results in a procedure *defined* in CP (the callee side), by-value aggregates,
++tagged VAR records/open arrays, and nested callbacks requiring a static link are rejected with error 200.
+ The internal CP ABI is unchanged. `[ccall]` still means SysV AMD64.
+ This does not make the runtime thread-safe or implement COM guarded procedures.
+ 
+@@ -35,7 +37,13 @@ The exported/code-pointer address refers to the wrapper. It saves RBX, RBP, RSI,
+ RDI, R12–R15 and XMM6–XMM15, copies RCX/RDX/R8/R9 and subsequent stack arguments
+ into CP's eight-byte stack slots, and calls the CP body. The CP body removes its
+ arguments. The wrapper restores the Windows nonvolatile registers and returns
+-RAX to Windows. Floating-point register arguments are intentionally unsupported.
++RAX to Windows. Floating-point register arguments of a CP-defined `[ms64]` callee are intentionally unsupported.
++
++`DevCPCamd64.Ms64PreCall` (caller side) follows the Microsoft x64 calling convention
++(https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention): argument position 0..3 goes to RCX/RDX/R8/R9
++or, for `SHORTREAL`/`REAL`, to XMM0..XMM3 by position (`movss`/`movsd`); a floating argument in position 0..3 is also
++copied to the integer register of that position (varargs rule); further arguments go on the stack in 8-byte slots
++above 32 bytes of shadow space. A `SHORTREAL`/`REAL` result is taken from XMM0 into the x87 stack.
+ 
+ The wrapper's fixed frame is 232 bytes including eight saved GPRs; 168 bytes
+ hold ten XMM values, the saved x87 control word and MXCSR, and alignment.
+diff --git a/Dev/Mod/CPCamd64.cp b/Dev/Mod/CPCamd64.cp
+index d322b64c..05825542 100644
+--- a/Dev/Mod/CPCamd64.cp
++++ b/Dev/Mod/CPCamd64.cp
+@@ -2020,19 +2020,29 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 	END SysVPreCall;
+ 
+ 	PROCEDURE Ms64PreCall (proc: DevCPT.Object; typ: DevCPT.Struct; nslots: INTEGER);
+-		VAR p: DevCPT.Object; i, n, src: INTEGER;
++		(* Microsoft x64 (learn.microsoft.com/en-us/cpp/build/x64-calling-convention): первые четыре позиции — rcx, rdx,
++		   r8, r9 для целых и адресов, xmm0..xmm3 для float (movss) и double (movsd) — по НОМЕРУ позиции, не по порядку
++		   среди вещественных; остальные — на стек, по 8 байт на аргумент; перед ними 32 байта теневого пространства.
++		   Вещественный в позиции 0..3 дублируется и в целый регистр той же позиции: так его прочитает вариадическая
++		   или непрототипированная функция (printf, _snprintf); для прототипированной дубль безвреден. *)
++		VAR p: DevCPT.Object; i, n, src: INTEGER; fl: ARRAY 4 OF INTEGER;	(* 0 целый, 1 float, 2 double *)
+ 	BEGIN
+ 		IF proc # NIL THEN p := proc.link ELSE p := typ.link END;
+-		(* The first implementation accepts scalar integer/address parameters and
+-		   untagged VAR parameters. Reject aggregates and floating point rather
+-		   than silently emitting a different ABI. *)
++		(* Агрегаты по значению и тегированные VAR не принимаются: лучше ошибка, чем чужая ABI. *)
+ 		IF proc # NIL THEN typ := proc.typ ELSE typ := typ.BaseTyp END;
+-		IF typ.form IN {Real32, Real64, Comp} THEN DevCPM.err(200) END;
++		IF typ.form = Comp THEN DevCPM.err(200) END;	(* результат float/double — xmm0, см. Call *)
+ 		i := 0;
+ 		WHILE p # NIL DO
+ 			IF (p.mode = VarPar) THEN
+ 				IF (p.typ.comp IN {Record, DynArr}) & ~p.typ.untagged THEN DevCPM.err(200) END
+-			ELSIF p.typ.form IN {Real32, Real64, Comp} THEN DevCPM.err(200)
++			ELSIF p.typ.form = Comp THEN DevCPM.err(200)
++			END;
++			IF i < 4 THEN
++				IF p.mode = VarPar THEN fl[i] := 0
++				ELSIF p.typ.form = Real32 THEN fl[i] := 1
++				ELSIF p.typ.form = Real64 THEN fl[i] := 2
++				ELSE fl[i] := 0
++				END
+ 			END;
+ 			INC(i); p := p.link
+ 		END;
+@@ -2049,7 +2059,11 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 		n := nslots; IF n > 4 THEN n := 4 END;
+ 		FOR i := 0 TO n - 1 DO
+ 			src := 8 + i * 8;
+-			CASE i OF
++			IF fl[i] # 0 THEN	(* movss / movsd xmm<i>, [r12+src] *)
++				IF fl[i] = 1 THEN GenB(0F3H) ELSE GenB(0F2H) END;
++				GenB(41H); GenB(0FH); GenB(10H); GenB(44H + i * 8); GenB(24H); GenB(src)
++			END;
++			CASE i OF	(* целый регистр позиции: аргумент или дубль вещественного *)
+ 			| 0: GenB(49H); GenB(8BH); GenB(4CH); GenB(24H) (* rcx *)
+ 			| 1: GenB(49H); GenB(8BH); GenB(54H); GenB(24H) (* rdx *)
+ 			| 2: GenB(4DH); GenB(8BH); GenB(44H); GenB(24H) (* r8 *)
+@@ -2156,7 +2170,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 			IF x.typ.sysflag = ms64 THEN
+ 				Load(x, {AX}, wreg - {AX});
+ 				GenB(49H); GenB(89H); GenB(0C3H); Free(x); (* r11 = target *)
+-				Ms64PreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
++				cc := TRUE; Ms64PreCall(NIL, x.typ, CCallSlots(NIL, x.typ));
+ 				GenB(41H); GenB(0FFH); GenB(0D3H);
+ 				ExternalPostCall(CCallSlots(NIL, x.typ))
+ 			ELSIF x.typ.sysflag = ccall THEN
+@@ -2184,7 +2198,7 @@ lx	:= LONG(SHORT(ly))	y b+	y w*	x w	*
+ 		CheckReg;
+ 		IF x.typ.form # NoTyp THEN GetReg(x, x.typ.form, {}, wreg - {AX} + {high}) END;
+ 		IF cc & (x.typ.form IN {Real32, Real64}) THEN
+-			(* SysV returns float/double in XMM0; CP expressions use the x87 stack. *)
++			(* SysV и Microsoft x64 отдают float/double в XMM0; выражения CP живут на стеке x87. *)
+ 			GenB(48H); GenB(83H); GenB(0ECH); GenB(8);
+ 			IF x.typ.form = Real64 THEN GenB(0F2H) ELSE GenB(0F3H) END;
+ 			GenB(0FH); GenB(11H); GenB(04H); GenB(24H); (* movsd/movss [rsp], xmm0 *)
+diff --git a/tools/fix-examples-win.sh b/tools/fix-examples-win.sh
+new file mode 100755
+index 00000000..590501b0
+--- /dev/null
++++ b/tools/fix-examples-win.sh
+@@ -0,0 +1,41 @@
++#!/bin/sh
++# tools/fix-examples-win.sh — проверка Windows x64 под wine: DemoFixCFloatWin (А12, вещественные аргументы [ms64]).
++#
++# Использование (из любого места; сценарий сам переходит в корень репозитория):
++#   tools/fix-examples-win.sh            собрать консоль x64 (tools/fix-examples.sh), PE-приложение, запустить под wine
++#   tools/fix-examples-win.sh --no-build не пересобирать консоль, взять build/BB64LIN/blackbox-console
++#
++# Шаги: 1) консоль Linux из исходников ветки (с текущим генератором DevCPCamd64) — tools/fix-examples.sh;
++# 2) рабочий каталог .work/win/ws: копия build/BB64LIN (код компилятора) и ссылки на исходники подсистем;
++# 3) консоль компилирует модули Windows (Kernel WinKernel ... DemoFixCFloatWin) в .work/win/out и
++#    линкует DevLinker1.LinkPeExe64 test.exe; 4) wine запускает test.exe со своим префиксом .work/wineprefix,
++#    без окон (WINEDEBUG=-all, консольное приложение, графика не нужна). По окончании — wineserver -k префикса.
++# Код выхода 0 только если exe собран и вывод заканчивается "all ok" без FAILED.
++set -u
++ROOT=$(cd "$(dirname "$0")/.." && pwd)
++cd "$ROOT" || exit 2
++if [ "${1:-}" != --no-build ]; then tools/fix-examples.sh >/dev/null 2>&1 || { echo "tools/fix-examples.sh красный"; exit 1; }; fi
++[ -x build/BB64LIN/blackbox-console ] || { echo "нет build/BB64LIN/blackbox-console"; exit 1; }
++WORK="$ROOT/.work/win"
++rm -rf "$WORK/ws" "$WORK/out"; mkdir -p "$WORK/out"
++cp -a build/BB64LIN "$WORK/ws"
++for d in "$ROOT"/*/; do
++	n=$(basename "$d"); [ -d "$d/Mod" ] || continue
++	mkdir -p "$WORK/ws/$n"
++	for m in Mod Mod64 Rsrc; do
++		[ -e "$d/$m" ] && { rm -f "$WORK/ws/$n/$m"; ln -s "$d/$m" "$WORK/ws/$n/$m"; }
++	done
++done
++OUT="$WORK/out"
++printf "DevCompiler64.InitLogMarks\nDevLibrarian.EnableDevLib('%s', 'Mod64');\nDevCompiler64.CompileThis Kernel WinApi WinOle WinNtdll WinTrace WinKernel DemoFixCFloatWinUcrt DemoFixCFloatWinCrt DemoFixCFloatWin\nDevLinker1.LinkPeExe64 '%s/test.exe' := Kernel+ WinKernel DemoFixCFloatWin\$ ~\n" "$OUT" "$OUT" |
++	( cd "$WORK/ws" && timeout -k 10 300 ./blackbox-console ) > "$WORK/build.log" 2>&1
++if grep -qi 'error\|err \|failed\|not found' "$WORK/build.log" || [ ! -f "$OUT/test.exe" ]; then
++	cat "$WORK/build.log"; echo "ошибки компиляции или линковки Windows-примера"; exit 1
++fi
++export WINEPREFIX="$WORK/../wineprefix" WINEDEBUG=-all WINEARCH=win64
++timeout -k 10 120 wine "$OUT/test.exe" > "$WORK/run.out" 2>&1; rc=$?
++wineserver -k 2>/dev/null
++cat "$WORK/run.out"; echo
++echo "код выхода $rc"
++if [ $rc = 0 ] && tail -c 20 "$WORK/run.out" | grep -q 'all ok' && ! grep -q 'FAILED\|TRAP' "$WORK/run.out"; then echo "ВСЁ ok"; exit 0; fi
++echo "FAIL"; exit 1
+diff --git a/tools/fix-examples.sh b/tools/fix-examples.sh
+index 55267628..afc9c1ac 100755
+--- a/tools/fix-examples.sh
++++ b/tools/fix-examples.sh
+@@ -68,6 +68,7 @@ mkdir -p "$OUT/Demo"
+ [ -e "$OUT/Demo/Mod" ] || ln -s ../../../Demo/Mod "$OUT/Demo/Mod"
+ MODS=""
+ for f in Demo/Mod/Fix*.cp; do
++	case $f in *Win*) continue ;; esac	# Windows-примеры — tools/fix-examples-win.sh
+ 	m=Demo$(basename "$f" .cp); MODS="$MODS $m"
+ done
+ echo "== компиляция примеров консолью $TAG:$MODS"
+-- 
+2.43.0
+
