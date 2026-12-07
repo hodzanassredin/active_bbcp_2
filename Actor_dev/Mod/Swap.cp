@@ -15,7 +15,10 @@ MODULE Actor_devSwap;
 	Порчи — переменная среды SWAP_MUT (n: ActorV.mutations2 = {n}): 2 — нет тихой точки, 3 — перенос по смещению,
 	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112), 6 — нет пересвязки ссылок, 7 — сторож
 	ссылок молчит (ADR 0113), 8 — замена тем же именем не передаёт имя, 9 — отказ замены тем же именем не выгружает
-	новую версию (ADR 0115), 10 — SwapKinds заменяет только первый вид, 11 — массивы не по элементам (ADR 0117).
+	новую версию (ADR 0115), 10 — SwapKinds заменяет только первый вид, 11 — массивы не по элементам (ADR 0117),
+	12 — пересвязка видит только свой вид, 13 — срок тихой точки на каждый вид (ADR 0142).
+	Два вида одного модуля (Actor_devSwapK1 -> K2, ADR 0142): адрес из состояния вида A в состояние вида B переводится
+	по карте полей B; срок тихой точки SwapKinds общий на все виды.
 	Массивы в состоянии (ADR 0117): массив записей другой раскладки — по элементам и полям (Migrate("pts[i].x")), массив
 	процедур — по словам (Actor_devSwapArr1 -> Arr2); процедура прежнего модуля в массиве — отказ swapDesc (Arr3).
 	Цепочка ActorSeq в состоянии над массивом, который вырос (Actor_devSwapSeq1 -> Seq2): адреса в массив пересвязаны
@@ -30,6 +33,7 @@ MODULE Actor_devSwap;
 		rx1 = "Actor_devSwapRx1"; rx2 = "Actor_devSwapRx2"; rx3 = "Actor_devSwapRx3";
 		arr1 = "Actor_devSwapArr1"; arr2 = "Actor_devSwapArr2"; arr3 = "Actor_devSwapArr3";
 		seq1 = "Actor_devSwapSeq1"; seq2 = "Actor_devSwapSeq2";
+		k1 = "Actor_devSwapK1"; k2 = "Actor_devSwapK2";
 		same = "Actor_devSwapSame"; sameFile = "Actor_devSwapSameB"; sameTmp = "Actor_devSwapSame~2"; sameUse = "Actor_devSwapSameUse";
 
 	VAR refs, refs2: ARRAY cells OF ActorV.Ref;
@@ -447,5 +451,54 @@ MODULE Actor_devSwap;
 		Get(refs[0]); UnitAssert.True((M.version = 2) & (M.count = 3), "первый вид — V2, счёт сохранён");
 		Get(refs2[0]); UnitAssert.True((M.version = 2) & (M.count = 4), "второй вид — V2, счёт сохранён")
 	END TestSwapKindsTogether;
+
+	PROCEDURE NewAB (OUT ka, kb: ActorV.Kind);
+		VAR res: INTEGER; none: ActorV.Ref;
+	BEGIN
+		ActorV.RegisterKindByName(k1, "A", ka, res); ASSERT(res = ActorV.ok, 100);
+		ActorV.RegisterKindByName(k1, "B", kb, res); ASSERT(res = ActorV.ok, 100);
+		ActorV.Clear(none);
+		ASSERT(ActorV.Spawn(ka, none, refs[0]), 101); ASSERT(ActorV.Spawn(kb, none, refs2[0]), 101)
+	END NewAB;
+
+	PROCEDURE TestSwapKindsCrossRef*;
+	(** Вид A держит адрес поля x ячейки вида B того же модуля (ADR 0142): SwapKinds K1 -> K2 (x в B сдвинулся)
+		переводит адрес в новое место x той же ячейки B. *)
+		VAR ka, kb: ActorV.Kind; ks: ARRAY 2 OF ActorV.Kind; res: INTEGER; e: M.Expose; l: M.Link; pk: M.Peek;
+			old, want: S.ADDRESS;
+	BEGIN
+		NewAB(ka, kb);
+		ASSERT(ActorV.Tell(refs2[0], e), 102); Drain; old := M.addr;
+		ASSERT(ActorV.Tell(refs[0], l), 102); Drain;
+		ks[0] := ka; ks[1] := kb;
+		UnitAssert.True(ActorV.SwapKinds(ks, 2, k2, 1000, res) & (res = ActorV.ok), "оба вида заменены, K1 выгружен");
+		M.addr := 0; ASSERT(ActorV.Tell(refs2[0], e), 102); Drain;
+		UnitAssert.True(M.version = 2, "B — новый код"); want := M.addr;
+		UnitAssert.True(want # old, "x в новом месте");
+		M.addr := 0; ASSERT(ActorV.Tell(refs[0], pk), 102); Drain;
+		UnitAssert.True(M.version = 2, "A — новый код");
+		UnitAssert.True(M.addr = want, "адрес в A переведён в новое место x")
+	END TestSwapKindsCrossRef;
+
+	PROCEDURE TestProcSwapKindsDeadline*;
+	(** Срок тихой точки SwapKinds общий на все виды (ADR 0142): ячейка A занята 500 мс, ячейка B — 1300 мс, срок
+		1000 мс — отказ swapBusy (срок на вид дал бы B ещё 1000 мс после A и замену); после — замена идёт. *)
+		VAR ka, kb: ActorV.Kind; ks: ARRAY 2 OF ActorV.Kind; res: INTEGER; h: M.HangFor; t: LONGINT;
+	BEGIN
+		NewAB(ka, kb);
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены");
+		M.count := 0; M.gone := 0;
+		h.ms := 500; ASSERT(ActorV.Tell(refs[0], h), 102);
+		h.ms := 1300; ASSERT(ActorV.Tell(refs2[0], h), 102);
+		t := Services.Ticks() + 5000;
+		WHILE ((M.count = 0) OR (M.gone = 0)) & (Services.Ticks() < t) DO ActorV.Yield END;
+		UnitAssert.True((M.count = 1) & (M.gone = 1), "обе ячейки заняты");
+		ks[0] := ka; ks[1] := kb;
+		UnitAssert.True(~ActorV.SwapKinds(ks, 2, k2, 1000, res), "срок общий — отказ");
+		UnitAssert.True(res = ActorV.swapBusy, "причина — срок");
+		UnitAssert.True(Loaded(k1), "K1 на месте");
+		UnitAssert.True(ActorV.Quiesce(5000), "отпущены");
+		UnitAssert.True(ActorV.SwapKinds(ks, 2, k2, 5000, res) & (res = ActorV.ok), "без занятых — замена")
+	END TestProcSwapKindsDeadline;
 
 END Actor_devSwap.

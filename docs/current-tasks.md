@@ -1077,7 +1077,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    Raft и несколько процессов на модельной сети, сторож Receive на модельных часах (0130).
 5. Прочие хвосты: QUIC миграция/0-RTT/key update, UDP-сервер Windows и 32 бит (0132); h2c Upgrade потоком, круг для
    сразу пишущихся ответов (0133); OCSP по AIA, nonce, must-staple (0131); администратор TLS из двух потоков (0134);
-   «Не сделано» 0117; Windows — проверка на настоящей машине, Gl3dTest/Bench, i386 (0127); WebForm вложенные записи (0126).
+   «Не сделано» 0117 (частично — 0142: общий срок SwapKinds, тест ссылки между видами); Windows — проверка на настоящей машине, Gl3dTest/Bench, i386 (0127); WebForm вложенные записи (0126).
 6. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
    или codesign -s - в CI) и загрузчик Mach-O → консольное ядро Darwin и Unit на macos-15 (Rosetta) → сеть kqueue → Cocoa;
    оценка 6,5–9 тыс. строк CP. Стенд — .github/workflows/macos-scout.yml (ручной запуск), tools/macho-check.sh.
@@ -1296,3 +1296,10 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Дефект RaftVNode: Stopping прежнего воплощения (Stop и Start без Run между ними) снимал running у нового — узел глох, водитель поднимал второй раз, старое жило «призраком»; исправлено сверкой с cfg.ref, тест TestStopStartAtOnce красный на базе, порча mutStopAny.
 - Порчи: RaftCore 0, 4, 5, 3; RaftVNode.mutEarlyReply, mutStopAny; RaftVStore.mutNoHard, mutLeaderNoLog; ActorVSim.mutNoCut — пойманы.
 - Не сделано: см. ADR 0141 (mutOldTermCommit хаосом не находится, срез потока, падение посреди Save, состав и ReadIndex в хаосе, i386).
+
+## 07.12.2026 — хвосты 0117: общий срок SwapKinds, ссылка между видами (ветка swap4, ADR 0142)
+
+- Срок тихой точки `SwapKinds` общий на все виды (был на каждый вид); тест `TestProcSwapKindsDeadline`, порча `SWAP_MUT=13`.
+- Пересвязка адреса между видами одного модуля проверена тестом `TestSwapKindsCrossRef` (`Actor_devSwapK1/K2`), порча 12.
+- Не сделано: массивы указателей на записи кучи и многомерные массивы другой формы; ссылки между модулями; `Delegates`
+  у `Source`, `WebH2`, `WebForm`.
