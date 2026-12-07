@@ -1222,12 +1222,15 @@ MODULE WebServer;
 				any := c.Process();
 				IF c.state = sClosed THEN RETURN END;
 				IF ~any THEN
+					(* предел чтений за подход (честность между соединениями) проверяется до чтения: всё прочитанное уже
+					   разобрано, а остаток ждёт в сокете и будит опрос. После чтения предел оставил бы хвост в буфере
+					   неразобранным и без нового события сокета (ADR 0135) *)
+					IF loops >= 8 THEN c.Arm(Poller.In); RETURN END;
 					IF ~c.ReadMore() THEN
 						IF c.state # sClosed THEN c.Park END;
 						RETURN
 					END;
-					INC(loops);
-					IF loops > 8 THEN c.Arm(Poller.In); RETURN END
+					INC(loops)
 				ELSIF (c.w # NIL) & (c.w.outLen >= highWater) THEN
 					(* вывод вырос: сбросить до следующего разбора (начало цикла) *)
 				END

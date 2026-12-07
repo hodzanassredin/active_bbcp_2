@@ -2,7 +2,8 @@ MODULE Web_devUpload;
 (** WebUpload (ADR 0126): загрузка файлов потоком по HTTP/1.1 на localhost. Тело в 3 МиБ при пределе тела сервера в 1 МиБ
 	доходит до получателя целиком и верно, не копясь в буфере соединения; chunked с границей, разрезанной между
 	кусками; пределы (сразу по Content-Length, по ходу chunked, по файлу) — 413 и закрытие; не multipart — 415;
-	оборванное тело — 400; отказ получателя — 422; keep-alive после загрузки. Порча WebUpload.mutNoStream (тело копится
+	оборванное тело — 400; отказ получателя — 422; keep-alive после загрузки; сервер, читающий сокет малыми кусками (предел
+	чтений за один подход, ADR 0135), не оставляет прочитанный хвост неразобранным. Порча WebUpload.mutNoStream (тело копится
 	целиком) краснит сценарий большой загрузки. Клиент — «сырые» неблокирующие потоки, как у Web_devServer. *)
 
 	IMPORT S := SYSTEM, Kernel, Console, Strings, CommStreams, CommTCP, Poller, WebHttp, WebMultipart, WebServer, WebUpload,
@@ -20,6 +21,12 @@ MODULE Web_devUpload;
 
 	TYPE
 		Hello = POINTER TO RECORD (WebServer.Handler) END;
+
+		Dribble = POINTER TO RECORD (CommStreams.Stream)		(* принятый сокет, отдающий не больше lim байт за чтение *)
+			in: CommStreams.Stream
+		END;
+
+		DribbleWrap = POINTER TO RECORD (WebServer.StreamWrap) END;
 
 		Count = POINTER TO RECORD (WebUpload.Receiver)
 			parts, ends, dones: INTEGER;
@@ -44,6 +51,40 @@ MODULE Web_devUpload;
 		buf: ARRAY 16384 OF BYTE;
 		preLen, postLen: INTEGER;
 		noName, tmp: ARRAY 400 OF SHORTCHAR;
+		lim: INTEGER;	(* сколько байт за чтение отдаёт Dribble *)
+
+	PROCEDURE (s: Dribble) RemoteAdr (): CommStreams.Adr;
+	BEGIN RETURN s.in.RemoteAdr()
+	END RemoteAdr;
+
+	PROCEDURE (s: Dribble) IsConnected (): BOOLEAN;
+	BEGIN RETURN s.in.IsConnected()
+	END IsConnected;
+
+	PROCEDURE (s: Dribble) WriteBytes (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
+	BEGIN s.in.WriteBytes(x, beg, len, written)
+	END WriteBytes;
+
+	PROCEDURE (s: Dribble) ReadBytes (VAR x: ARRAY OF BYTE; beg, len: INTEGER; OUT read: INTEGER);
+	BEGIN
+		IF len > lim THEN len := lim END;
+		s.in.ReadBytes(x, beg, len, read)
+	END ReadBytes;
+
+	PROCEDURE (s: Dribble) Close;
+	BEGIN s.in.Close
+	END Close;
+
+	PROCEDURE (s: Dribble) Handle (): INTEGER;
+	BEGIN RETURN s.in.Handle()
+	END Handle;
+
+	PROCEDURE (w: DribbleWrap) Wrap (s: CommStreams.Stream): CommStreams.Stream;
+		VAR d: Dribble;
+	BEGIN
+		NEW(d); d.in := s;
+		RETURN d
+	END Wrap;
 
 	PROCEDURE (h: Hello) Serve (c: WebServer.Conn);
 	BEGIN c.ReplyStr(200, "text/plain", "Hello, World!")
@@ -464,6 +505,21 @@ MODULE Web_devUpload;
 		WholeBodyScenario;
 		WebUpload.mutations := {}
 	END TestWholeBody;
+
+	PROCEDURE TestSmallReads*;
+		(* сокет отдаётся по 1000 байт за чтение, весь запрос уже в сокете: девятое чтение за подход исчерпывает предел чтений
+		   (ADR 0135); прочитанный хвост разбирается, ответ приходит, а не ждёт байтов, которых больше не будет *)
+		VAR ok: BOOLEAN; w: DribbleWrap;
+	BEGIN
+		ResetRcv;
+		lim := 1000;
+		NEW(w); srv.SetWrap(w);
+		UnitAssert.True(Connect(0), "клиент");
+		ok := Upload(0, "/up", 8000);
+		UnitAssert.True(ok & WaitFor(0, "HTTP/1.1 200 OK", 1, 3000), "ответ 200");
+		UnitAssert.True(rcv.fileBytes = 8000, "файл целиком");
+		UnitAssert.EqualInt(0, rcv.bad, "байты верны")
+	END TestSmallReads;
 
 	PROCEDURE TestNoAllocationsPerChunk*;
 		(* между первым и последним куском файла сервер и разбор ничего не выделяют *)
