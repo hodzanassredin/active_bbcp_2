@@ -139,6 +139,7 @@ MODULE StdMenus;
 		
 		targetTypeName: Stores.TypeName;
 		actor: Actor;
+		toolDir: StdMenuTool.Directory;	(* каталог, поставленный Install в StdMenuTool; CLOSE его снимает *)
 		executions: INTEGER;	(** menu item execution counter to do Kernel.Cleanup every cleanup executions *)
 		dropReq: RECORD	(* for handling Alt+CHAR menu activation requests *)
 			item: Item;	(* 'orphaned' item used to drop a main menu when Alt+CHAR is pressed *)
@@ -1249,7 +1250,7 @@ MODULE StdMenus;
 
 	PROCEDURE Install*;
 	BEGIN
-		NEW(dir); StdMenuTool.SetDir(dir);
+		NEW(dir); toolDir := dir; StdMenuTool.SetDir(dir);
 		targetTypeName := '';
 		NEW(actor);
 		Services.DoLater(actor, Services.Ticks() + 100);
@@ -1263,4 +1264,8 @@ MODULE StdMenus;
 BEGIN
 	NEW(param);
 	InitDefaults(param)
+CLOSE
+	(* Install ставит каталог в StdMenuTool и повторяющееся действие Services; снимаем оба *)
+	IF actor # NIL THEN Services.RemoveAction(actor) END;
+	IF toolDir # NIL THEN StdMenuTool.UnsetDir(toolDir) END
 END StdMenus.
