@@ -24,7 +24,9 @@ MODULE CryptoTLSPush;
 			recLeft: INTEGER;	(* сколько байтов текущей записи ещё не выдано читателю *)
 			plq: Chars; plBeg, plEnd: INTEGER;	(* расшифрованное, ещё не прочитанное *)
 			outq: Chars; outBeg, outEnd: INTEGER;	(* шифрованный вывод, ещё не ушедший в сокет *)
-			dead-, trimmed, keep: BOOLEAN
+			dead-, trimmed, keep: BOOLEAN;
+			earlyLeft: INTEGER;	(* сколько байтов очереди открытого текста пришло ранними данными (0-RTT): они в начале очереди *)
+			readEarly: BOOLEAN	(* последний ReadPlain вернул и ранние байты *)
 		END;
 
 		MemRecv = POINTER TO RECORD (Streams.Receiver) s: Session END;
@@ -57,7 +59,8 @@ MODULE CryptoTLSPush;
 	BEGIN
 		Need(s.plq, s.plBeg, s.plEnd, SHORT(len));
 		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(data[ofs]), SYSTEM.ADR(s.plq[s.plEnd]), len) END;
-		INC(s.plEnd, SHORT(len))
+		INC(s.plEnd, SHORT(len));
+		IF s.tls.InEarlyData() THEN INC(s.earlyLeft, SHORT(len)) END
 	END Plain;
 
 	PROCEDURE (r: MemRecv) Receive (VAR buf: ARRAY OF SHORTCHAR; ofs, size, min: AO.SIZE; VAR len: AO.SIZE; VAR res: INTEGER);
@@ -108,6 +111,43 @@ MODULE CryptoTLSPush;
 		RETURN s
 	END NewClient;
 
+	PROCEDURE NewClientEarly* (ctx: CryptoTLS.Context; IN name: ARRAY OF SHORTCHAR; IN data: ARRAY OF BYTE; beg, len: INTEGER): Session;
+		(** Клиент с ранними данными (0-RTT): если в кэше контекста есть тикет, разрешающий их, данные уходят сразу за
+			ClientHello; иначе (и при отказе сервера) — обычным путём сразу после рукопожатия. Ранние данные можно переиграть. *)
+		VAR s: Session; tmp: Chars; i: INTEGER;
+	BEGIN
+		s := NewServer(ctx);
+		NEW(tmp, len + 1);
+		FOR i := 0 TO len - 1 DO tmp[i] := SHORT(CHR(data[beg + i] MOD 256)) END;
+		s.tls.SetEarlyData(tmp^, len);
+		s.tls.StartPushClient(name);
+		RETURN s
+	END NewClientEarly;
+
+	PROCEDURE (s: Session) ReadWasEarly* (): BOOLEAN, NEW;
+	(** Последний ReadPlain вернул байты, пришедшие ранними данными (0-RTT): их можно переиграть (RFC 8446, 8.1). *)
+	BEGIN
+		RETURN s.readEarly
+	END ReadWasEarly;
+
+	PROCEDURE (s: Session) Resumed* (): BOOLEAN, NEW;
+	(** Соединение возобновлено по тикету (без сертификатов). *)
+	BEGIN
+		RETURN s.tls.Resumed()
+	END Resumed;
+
+	PROCEDURE (s: Session) EarlyAccepted* (): BOOLEAN, NEW;
+	(** Ранние данные приняты сервером. *)
+	BEGIN
+		RETURN s.tls.EarlyDataAccepted()
+	END EarlyAccepted;
+
+	PROCEDURE (s: Session) InEarly* (): BOOLEAN, NEW;
+	(** Сервер: сейчас читаются ранние данные; всё, что пришло в этом состоянии, можно переиграть. *)
+	BEGIN
+		RETURN s.tls.InEarlyData()
+	END InEarly;
+
 	PROCEDURE (s: Session) Feed* (IN b: ARRAY OF BYTE; beg, len: INTEGER), NEW;
 		(** Принятые из сокета шифрованные байты. *)
 		VAR i: INTEGER;
@@ -150,6 +190,8 @@ MODULE CryptoTLSPush;
 		n := s.plEnd - s.plBeg; IF n > len THEN n := len END;
 		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.plq[s.plBeg]), SYSTEM.ADR(b[beg]), n) END;
 		INC(s.plBeg, n);
+		s.readEarly := (n > 0) & (s.earlyLeft > 0);
+		IF n >= s.earlyLeft THEN s.earlyLeft := 0 ELSE DEC(s.earlyLeft, n) END;
 		IF s.plBeg >= s.plEnd THEN
 			IF ~s.keep THEN s.plq := NIL END;
 			s.plBeg := 0; s.plEnd := 0
@@ -161,11 +203,17 @@ MODULE CryptoTLSPush;
 		RETURN ~s.dead & (s.tls.State() = TCP.Established)
 	END Established;
 
+	PROCEDURE (s: Session) CanWrite* (): BOOLEAN, NEW;
+	(** Write принимает данные: рукопожатие завершено либо сервер принял ранние данные и ответ можно слать до клиентского Finished. *)
+	BEGIN
+		RETURN ~s.dead & s.tls.CanSend()
+	END CanWrite;
+
 	PROCEDURE (s: Session) Write* (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN, NEW;
 		(** Открытый текст на отправку: шифруется в очередь вывода. FALSE — сессия не готова или очередь переполнена. *)
 		VAR buf: ARRAY 8192 OF SHORTCHAR; k, i: INTEGER; res: INTEGER;
 	BEGIN
-		IF s.dead OR (s.tls.State() # TCP.Established) OR (s.outEnd - s.outBeg > maxQueue) THEN RETURN FALSE END;
+		IF s.dead OR ~s.tls.CanSend() OR (s.outEnd - s.outBeg > maxQueue) THEN RETURN FALSE END;
 		WHILE len > 0 DO
 			k := len; IF k > LEN(buf) THEN k := LEN(buf) END;
 			SYSTEM.MOVE(SYSTEM.ADR(b[beg]), SYSTEM.ADR(buf[0]), k);

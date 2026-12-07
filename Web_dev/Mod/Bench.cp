@@ -48,7 +48,7 @@ MODULE Web_devBench;
 	END Env;
 
 	PROCEDURE Serve*;
-		VAR p: Plain; cert, key: ARRAY 256 OF CHAR; ctx: CryptoTLS.Context; ok: BOOLEAN; j: Json; port: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER; name: ARRAY 16 OF SHORTCHAR;
+		VAR p: Plain; cert, key: ARRAY 256 OF CHAR; ctx: CryptoTLS.Context; ok: BOOLEAN; j: Json; port: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i, n: INTEGER; name: ARRAY 16 OF SHORTCHAR; early: ARRAY 16 OF CHAR;
 	BEGIN
 		Fill("Hello, World!", plain, plainLen);
 		message := "Hello, World!";
@@ -63,6 +63,11 @@ MODULE Web_devBench;
 			ctx := CryptoTLS.NewContext();
 			ok := ctx.LoadCertificateFile(cert);
 			IF ~ctx.LoadPrivateKeyFile(key) THEN ok := ctx.LoadEcPrivateKeyFile(key) END;
+			Env("WEB_TLS_TICKETS", early);	(* тикеты возобновления TLS 1.3; WEB_TLS_EARLY=N — ещё и ранние данные до N байт *)
+			ctx.SetTickets(early[0] # 0X);
+			Env("WEB_TLS_EARLY", early);
+			n := 0; i := 0; WHILE (early[i] >= "0") & (early[i] <= "9") DO n := n * 10 + ORD(early[i]) - ORD("0"); INC(i) END;
+			ctx.SetEarlyData(n);
 			srv.SetWrap(WebTls.NewWrapper(ctx))
 		END;
 		name := "WEB_PORT";

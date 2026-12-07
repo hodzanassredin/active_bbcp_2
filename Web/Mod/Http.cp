@@ -99,6 +99,43 @@ MODULE WebHttp;
 		RETURN FALSE
 	END HasToken;
 
+	PROCEDURE QValue* (IN buf: ARRAY OF BYTE; beg, len: INTEGER; IN tok: ARRAY OF SHORTCHAR): INTEGER;
+		(** Список с весами (Accept-Encoding: «gzip;q=0.5, deflate, *;q=0»): вес токена в тысячных (0..1000), без «q» —
+			1000; -1 — токена в списке нет. Ошибочный вес читается как 0 (токен не принят). *)
+		VAR i, j, e, k, nb, v, d, frac: INTEGER;
+	BEGIN
+		i := beg; e := beg + len;
+		WHILE i < e DO
+			WHILE (i < e) & ((buf[i] = 32) OR (buf[i] = 9) OR (buf[i] = 44)) DO INC(i) END;
+			j := i;
+			WHILE (j < e) & (buf[j] # 44) DO INC(j) END;
+			(* элемент [i, j): имя до «;» или пробела *)
+			nb := i; WHILE (nb < j) & (buf[nb] # 59) & (buf[nb] # 32) & (buf[nb] # 9) DO INC(nb) END;
+			IF (nb > i) & NameIs(buf, i, nb - i, tok) THEN
+				k := nb;
+				WHILE (k < j) & ((buf[k] = 32) OR (buf[k] = 9) OR (buf[k] = 59)) DO INC(k) END;
+				IF (k + 1 < j) & ((buf[k] = 113) OR (buf[k] = 81)) & (buf[k + 1] = 61) THEN
+					INC(k, 2); v := 0; d := 0; frac := 0;
+					WHILE (k < j) & (buf[k] >= 48) & (buf[k] <= 57) DO v := v * 10 + buf[k] - 48; INC(k); IF v > 1 THEN RETURN 0 END END;
+					IF (k < j) & (buf[k] = 46) THEN
+						INC(k); frac := 100;
+						WHILE (k < j) & (buf[k] >= 48) & (buf[k] <= 57) DO
+							IF frac > 0 THEN d := d + (buf[k] - 48) * frac; frac := frac DIV 10 END;
+							INC(k)
+						END
+					END;
+					IF (k < j) & (buf[k] # 32) & (buf[k] # 9) & (buf[k] # 59) THEN RETURN 0 END;
+					v := v * 1000 + d;
+					IF v > 1000 THEN RETURN 0 END;
+					RETURN v
+				END;
+				RETURN 1000
+			END;
+			i := j
+		END;
+		RETURN -1
+	END QValue;
+
 	PROCEDURE ParseUInt (IN buf: ARRAY OF BYTE; beg, len: INTEGER; OUT v: INTEGER): BOOLEAN;
 		(** Десятичное число; переполнение 31 бита — отказ. *)
 		VAR i, d: INTEGER;
@@ -443,6 +480,7 @@ MODULE WebHttp;
 		|	415: s := "Unsupported Media Type"
 		|	416: s := "Range Not Satisfiable"
 		|	422: s := "Unprocessable Content"
+		|	425: s := "Too Early"
 		|	431: s := "Request Header Fields Too Large"
 		|	500: s := "Internal Server Error"
 		|	501: s := "Not Implemented"

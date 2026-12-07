@@ -1070,7 +1070,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 3. ~~Хвосты TLS: отзыв промежуточного центра, цепочки глубже двух, срок собственного сертификата на живом соединении.~~
    Сделано в ADR 0118 (ветка tls3); осталось динамическое удаление отозванных центров из `issuers` и OCSP (0111).
 4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
-5. Веб дальше: HTTP/3/QUIC, WebTransport, deflate/gzip, PSK/0-RTT.
+5. Веб дальше: HTTP/3/QUIC, WebTransport. ~~deflate/gzip, PSK/0-RTT~~ — сделано (ветка web5, ADR 0128); остаток — permessage-deflate.
 6. Windows 3D/звук/Pace; ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: ~~Meta-привязка, несколько окон, загрузка файлов~~ — сделано 07.12 (ветка webform2, ADR 0126).
 6. ~~Windows 3D/звук/Pace~~ — сделано в ADR 0127 (ветка win3d; не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: Meta-привязка, несколько окон, загрузка файлов.
 7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
@@ -1147,3 +1147,15 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - `test-win64.sh` снимает `DISPLAY`: с `:0` wine рисовал на экране пользователя и упал X-ошибкой GLXCreateContext.
 - Тесты: `Gl3d_devWin` 9, `System_devWinPace` 6; порчи: Plan, PeekMessage, таблица scancode, учёт WHDR_DONE.
 - Не сделано: см. ADR 0127 (кадр и мышь на настоящей Windows, `Gl3dTraffic` на Windows, i386, дубль `Glx`).
+
+## 07.12.2026 — deflate/gzip, сжатие HTTP, PSK и 0-RTT TLS 1.3 (ветка web5, ADR 0128)
+
+**Решения (решил сам):**
+- `WebDeflate` (inflate/deflate, raw/zlib/gzip, CRC-32/Adler-32) без выделений в горячем пути; уровни 0..9.
+- Сервер: сжатие выключено по умолчанию (`SetCompression`); не сжимаются SSE/chunked, статика (`ReplySource`), 206/304; ETag не переписывается.
+  h2 покрыт тем же кодом (переписывание в HTTP/1.1 на виртуальных `Conn`). Клиенты просят и распаковывают gzip/deflate по умолчанию.
+- TLS: тикеты с состоянием (кольцо 256 на сервере, кэш 16 у клиента), одноразовые; `psk_dhe_ke`; выключены по умолчанию.
+- 0-RTT: только при одном использовании тикета, возрасте в окне 10 с, том же ALPN, без HRR; небезопасные методы из ранних данных — 425.
+- Тесты красные на базе до кода; порчи (сжатие, TLS-возобновление, ранние данные) ловятся.
+- Внешние проверки: gzip, python zlib, curl --compressed, nghttp2, openssl35 (`-sess_out/-sess_in/-early_data`) — все PASS.
+- Не сделано: permessage-deflate (RFC 7692), stateless-тикеты, br/zstd — см. ADR 0128.

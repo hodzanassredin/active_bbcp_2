@@ -29,7 +29,7 @@ MODULE WebServer;
 	приложения), отвечает за него методом Delegates (ADR 0117): сторож считает такой обработчик, сессию или источник
 	кодом модуля приложения. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebMultipart,
+	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebDeflate, WebMultipart,
 		Os, Strings;
 
 	CONST
@@ -58,6 +58,10 @@ MODULE WebServer;
 		mutRouteAppend* = 0;	(** Handle с тем же префиксом добавляет маршрут, а не заменяет: отвечает прежний *)
 		mutNoGuard* = 1;		(** сторож выгрузки молчит: модуль с маршрутом выгружается *)
 		mutNoDelegate* = 2;	(** сторож не спрашивает Delegates: Listener приложения на Endpoint фреймворка не держит модуль *)
+		mutNoVary* = 4;		(** сжимаемый тип отдаётся без Vary: Accept-Encoding *)
+		mutIgnoreQ* = 5;		(** вес q=0 в Accept-Encoding не учитывается: «gzip;q=0» всё равно получает gzip *)
+		mutKeepLarger* = 6;	(** сжатое берётся, даже если оно не короче исходного *)
+		mutEarlyAny* = 3;	(** политика ранних данных не действует: небезопасный метод из 0-RTT обслуживается *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -107,6 +111,7 @@ MODULE WebServer;
 			inHandler: BOOLEAN;
 			virt: BOOLEAN;			(* поток HTTP/2: сокета нет, запрос и ответ идут через CommStreams.Stream сессии *)
 			alpnDone: BOOLEAN;		(* протокол по ALPN уже проверен *)
+			early: BOOLEAN;			(* в разбираемом сейчас есть байты ранних данных TLS 1.3 (их можно переиграть) *)
 			chunked: BOOLEAN;		(* потоковый ответ с кусками *)
 			streaming: BOOLEAN;	(* тело запроса отдаётся обработчику кусками (Handler.BodyLimit > 0), не копится *)
 			src: Source;
@@ -140,6 +145,7 @@ MODULE WebServer;
 			wrap: StreamWrap;
 			h2: H2Starter;
 			h2cUp, h2cPrior: BOOLEAN;	(* h2c без TLS: по Upgrade и по приглашению клиента *)
+			earlyUnsafe: BOOLEAN;	(* запросы небезопасными методами из ранних данных обслуживаются; по умолчанию — 425 *)
 			lfd: INTEGER;
 			conns-: INTEGER;
 			maxConns, maxLine: INTEGER;
@@ -160,6 +166,7 @@ MODULE WebServer;
 			(* счётчики *)
 			accepted-, rejected-, requests-, timeouts-, errors-: INTEGER;
 			tick: TickAction;
+			cmpMin, cmpLevel: INTEGER;	(* сжатие ответов: наименьшая длина тела (0 — выключено) и уровень *)
 			held: Conn;		(* соединения, чей запрос обслуживает обработчик маршрута *)
 			nextSrv: Server	(* список серверов для сторожа выгрузки *)
 		END;
@@ -175,6 +182,7 @@ MODULE WebServer;
 		refused-: ARRAY 64 OF SHORTCHAR;	(** маршрут, из-за которого сторож отказал в выгрузке последним *)
 		servers: Server;	(* все серверы (сторож выгрузки) *)
 		mainSrv: Server;	(* сервер приложения (SetMain) *)
+		defl: WebDeflate.Deflater;	(* упаковщик ответов: один на главную нить *)
 
 	(* --- абстрактные методы ---------------------------------------------------- *)
 
@@ -215,6 +223,13 @@ MODULE WebServer;
 	BEGIN
 		RETURN FALSE
 	END IsH2;
+
+	PROCEDURE (w: StreamWrap) Early* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
+	(** Байты, возвращённые последним чтением s, пришли как ранние данные TLS 1.3 (0-RTT): их может переиграть злоумышленник
+		(RFC 8470). По умолчанию — нет. *)
+	BEGIN
+		RETURN FALSE
+	END Early;
 
 	PROCEDURE (h: H2Starter) Start* (c: Conn), NEW, ABSTRACT;
 	(** Соединение c согласовало h2: взять его под HTTP/2 (c.Upgrade(сессия)); байты клиента, уже принятые, пойдут сессии. *)
@@ -487,25 +502,100 @@ MODULE WebServer;
 		END;
 		IF w.req.closeConn OR srv.stopping THEN c.closeAfter := TRUE END;
 		c.replied := FALSE; c.state := sIdle; c.streaming := FALSE;
+		IF (w.inBeg = w.inEnd) & (c.session = NIL) THEN c.early := FALSE END;
 		IF c.src = NIL THEN srv.Release(c) END;	(* тело из источника ещё идёт — код источника держит модуль *)
 		w.extraLen := 0
 	END Finish;
 
+	PROCEDURE Contains (IN s, sub: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* sub (строчные) есть в s без учёта регистра ASCII *)
+		VAR i, j: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE s[i] # 0X DO
+			j := 0;
+			WHILE (sub[j] # 0X) & (s[i + j] # 0X) & (WebHttp.Low(ORD(s[i + j])) = ORD(sub[j])) DO INC(j) END;
+			IF sub[j] = 0X THEN RETURN TRUE END;
+			INC(i)
+		END;
+		RETURN FALSE
+	END Contains;
+
+	PROCEDURE Compressible* (IN ctype: ARRAY OF SHORTCHAR): BOOLEAN;
+		(** Тип содержимого, который имеет смысл сжимать: текст, JSON, XML, JavaScript (в том числе SVG). *)
+	BEGIN
+		RETURN (ctype[0] # 0X) & (Contains(ctype, "text/") OR Contains(ctype, "json") OR Contains(ctype, "xml")
+			OR Contains(ctype, "javascript") OR Contains(ctype, "ecmascript"))
+	END Compressible;
+
+	PROCEDURE ExtraHas (IN b: ARRAY OF BYTE; len: INTEGER; IN name: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* среди строк «Имя: значение» CRLF есть поле с этим именем *)
+		VAR i, c: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE i < len DO
+			c := i; WHILE (c < len) & (b[c] # 58) & (b[c] # 10) DO INC(c) END;
+			IF (c < len) & (b[c] = 58) & WebHttp.NameIs(b, i, c - i, name) THEN RETURN TRUE END;
+			WHILE (i < len) & (b[i] # 10) DO INC(i) END;
+			INC(i)
+		END;
+		RETURN FALSE
+	END ExtraHas;
+
+	PROCEDURE (c: Conn) PickEncoding (status, len: INTEGER; IN ctype: ARRAY OF SHORTCHAR): INTEGER, NEW;
+		(* кодирование ответа по Accept-Encoding запроса: 0 — без, 1 — gzip, 2 — deflate (zlib); gzip предпочтителен *)
+		VAR w: Work; b, n, qg, qd, qa: INTEGER;
+	BEGIN
+		w := c.w;
+		IF (status < 200) OR (status = 204) OR (status = 205) OR (status = 206) OR (status = 304) THEN RETURN 0 END;
+		IF len < c.srv.cmpMin THEN RETURN 0 END;
+		IF ExtraHas(w.extra, w.extraLen, "content-encoding") OR ExtraHas(w.extra, w.extraLen, "content-range") THEN RETURN 0 END;
+		IF ~w.req.Header(w.in^, "accept-encoding", b, n) THEN RETURN 0 END;
+		qa := WebHttp.QValue(w.in^, b, n, "*");
+		qg := WebHttp.QValue(w.in^, b, n, "gzip");
+		IF qg < 0 THEN qg := WebHttp.QValue(w.in^, b, n, "x-gzip") END;
+		IF qg < 0 THEN qg := qa END;
+		IF (qg = 0) & (mutIgnoreQ IN mutations) THEN qg := 1000 END;
+		qd := WebHttp.QValue(w.in^, b, n, "deflate");
+		IF qd < 0 THEN qd := qa END;
+		IF (qg > 0) & (qg >= qd) THEN RETURN 1 END;
+		IF qd > 0 THEN RETURN 2 END;
+		RETURN 0
+	END PickEncoding;
+
 	PROCEDURE (c: Conn) ReplyAt* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR;
 			IN body: ARRAY OF BYTE; beg, len: INTEGER), NEW;
 		(** Ответить целиком телом body[beg, beg+len). На HEAD тело не пишется, длина остаётся. Можно звать позже
-			(после Defer), не из обработчика. *)
-		VAR w: Work;
+			(после Defer), не из обработчика. Если включено сжатие (Server.SetCompression), тело сжимаемого типа
+			идёт в gzip или deflate по Accept-Encoding запроса; в ответе — Content-Encoding и Vary. *)
+		VAR w: Work; enc, clen: INTEGER;
 	BEGIN
 		IF (c.state = sClosed) OR c.replied THEN RETURN END;
-		w := c.w;
-		IF ~c.Reserve(512 + w.extraLen + len) THEN RETURN END;
-		w := c.w;
-		c.PutHead(status, ctype, len, FALSE);
-		IF (w.req.method # WebHttp.mHead) & (len > 0) THEN
-			IF WebHttp.PutBytes(w.out^, w.outLen, body, beg, len) THEN END
+		clen := len; enc := 0;
+		IF (c.srv.cmpMin > 0) & Compressible(ctype) THEN
+			IF ~(mutNoVary IN mutations) THEN c.AddHeader("Vary", "Accept-Encoding") END;
+			enc := c.PickEncoding(status, len, ctype);
+			IF enc > 0 THEN
+				IF defl = NIL THEN defl := WebDeflate.NewDeflater(c.srv.cmpLevel) END;
+				defl.SetLevel(c.srv.cmpLevel);
+				IF enc = 1 THEN defl.Compress(body, beg, len, WebDeflate.fGzip)
+				ELSE defl.Compress(body, beg, len, WebDeflate.fZlib) END;
+				IF (defl.outLen < len) OR (mutKeepLarger IN mutations) THEN
+					clen := defl.outLen;
+					IF enc = 1 THEN c.AddHeader("Content-Encoding", "gzip") ELSE c.AddHeader("Content-Encoding", "deflate") END
+				ELSE enc := 0 END
+			END
 		END;
-		c.sent := len;
+		w := c.w;
+		IF ~c.Reserve(512 + w.extraLen + clen) THEN RETURN END;
+		w := c.w;
+		c.PutHead(status, ctype, clen, FALSE);
+		IF (w.req.method # WebHttp.mHead) & (clen > 0) THEN
+			IF enc > 0 THEN
+				IF WebHttp.PutBytes(w.out^, w.outLen, defl.out^, 0, clen) THEN END
+			ELSIF WebHttp.PutBytes(w.out^, w.outLen, body, beg, len) THEN END
+		END;
+		c.sent := clen;
 		c.replied := TRUE;
 		IF ~c.inHandler THEN c.Finish; c.Pump END
 	END ReplyAt;
@@ -899,6 +989,8 @@ MODULE WebServer;
 		c.s.ReadBytes(w.in^, w.inEnd, free, n);
 		IF n > 0 THEN
 			INC(w.inEnd, n);
+			IF (c.srv.wrap # NIL) & c.srv.wrap.Early(c.s) THEN c.early := TRUE
+			ELSIF c.session # NIL THEN c.early := FALSE END;	(* HTTP/2 и туннель: ранними считаются только пришедшие в ранней фазе *)
 			RETURN TRUE
 		END;
 		IF ~c.s.IsConnected() THEN c.Close END;
@@ -1002,7 +1094,11 @@ MODULE WebServer;
 			IF res = WebHttp.more THEN RETURN (used > 0) OR (w.outLen > w.outSent) END;
 			IF res = WebHttp.error THEN c.Fail(w.body.status); RETURN TRUE END;
 			w.bodyLen := w.bodyOut - w.bodyBeg;
-			(* запрос целый: обработчик *)
+			(* запрос целый. Ранние данные TLS 1.3 переиграть можно: небезопасный метод из них — 425 Too Early (RFC 8470), клиент
+			   повторит запрос после рукопожатия; безопасные (GET, HEAD) идут к обработчику, который видит c.EarlyData *)
+			IF c.early & ~srv.earlyUnsafe & ~(mutEarlyAny IN mutations) & (w.req.method # WebHttp.mGet) & (w.req.method # WebHttp.mHead) THEN
+				c.Fail(425); RETURN TRUE
+			END;
 			c.state := sServing; c.replied := FALSE; c.inHandler := TRUE;
 			IF srv.h2cUp & (srv.h2 # NIL) & ~c.virt & c.WantsH2c() & srv.h2.Upgrade(c) THEN
 				c.inHandler := FALSE;
@@ -1310,6 +1406,17 @@ MODULE WebServer;
 		srv.maxConns := maxConns; srv.maxLine := maxLine; srv.maxHeader := maxHeader; srv.maxBody := maxBody
 	END SetLimits;
 
+	PROCEDURE (srv: Server) SetCompression* (minLen, level: INTEGER), NEW;
+		(** Сжатие ответов, отданных целиком (Reply, ReplyAt, ReplyStr), для типов Compressible: gzip или deflate, если
+			клиент принимает (Accept-Encoding с весом больше нуля), а тело не короче minLen. minLen <= 0 выключает
+			(по умолчанию выключено). level 1..9 (6 — обычный). Потоковые ответы (SSE, chunked), ответы из источника
+			(статические файлы) и 206 не сжимаются; ответ с Content-Encoding от обработчика остаётся как есть. *)
+	BEGIN
+		IF minLen < 0 THEN minLen := 0 END;
+		IF level < 1 THEN level := 1 ELSIF level > 9 THEN level := 9 END;
+		srv.cmpMin := minLen; srv.cmpLevel := level
+	END SetCompression;
+
 	PROCEDURE (srv: Server) SetTimeouts* (idleMs, ioMs: INTEGER), NEW;
 		(** Простой keep-alive и ожидание запроса/записи, мс. *)
 	BEGIN
@@ -1353,6 +1460,26 @@ MODULE WebServer;
 		Services.DoLater(ta, Services.Ticks() + Services.resolution DIV 2);
 		RETURN TRUE
 	END Listen;
+
+	PROCEDURE (srv: Server) AllowEarlyUnsafe* (on: BOOLEAN), NEW;
+		(** Запросы небезопасными методами (не GET и не HEAD), пришедшие ранними данными TLS 1.3, обслуживать как обычные. По
+			умолчанию выключено: такой запрос получает 425 Too Early (RFC 8470), потому что ранние данные можно переиграть. *)
+	BEGIN
+		srv.earlyUnsafe := on
+	END AllowEarlyUnsafe;
+
+	PROCEDURE (c: Conn) EarlyData* (): BOOLEAN, NEW;
+		(** Запрос пришёл (хотя бы частично) ранними данными TLS 1.3: обработчик, чей запрос нельзя повторять, должен ответить
+			425 Too Early. *)
+	BEGIN
+		RETURN c.early
+	END EarlyData;
+
+	PROCEDURE (c: Conn) MarkEarly* (on: BOOLEAN), NEW;
+		(** Виртуальное соединение потока HTTP/2 наследует признак «ранние данные» от соединения, по которому пришёл запрос. *)
+	BEGIN
+		c.early := on
+	END MarkEarly;
 
 	PROCEDURE (srv: Server) NewVirtual* (s: CommStreams.Stream): Conn, NEW;
 		(** Виртуальное соединение без сокета: запрос читается из s, ответ (HTTP/1.1 с Connection: close) пишется в s.

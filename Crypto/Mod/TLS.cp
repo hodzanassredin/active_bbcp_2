@@ -36,6 +36,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		AwaitClientCertificate13 = 223;
 		AwaitClientCertVerify13 = 224;
 		AwaitClientFinished13 = 225;
+		AwaitEndOfEarlyData13 = 226;
 	(* client-side handshake states *)
 		GenerateClientHello = 300;
 		AwaitServerHello = 301;
@@ -153,6 +154,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		ClientKeyExchange* = 16;
 		Finished* = 20;
 		NewSessionTicket* = 4;
+		EndOfEarlyData = 5;
 		EncryptedExtensions* = 8;
 		KeyUpdate* = 24;
 		V2ClientHello* = 30;
@@ -207,6 +209,23 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		MaxTLS13IV = 12;
 		MaxTLS13Shares = 4;
 		MaxExtensions = 4096;
+	(* TLS 1.3: возобновление по PSK и ранние данные (RFC 8446, 2.2, 2.3, 4.2.9-4.2.11, 4.6.1; ADR 0128). *)
+		TicketSlots = 256;	(* тикетов сервера на контекст: кольцо, старые вытесняются *)
+		ClientTicketSlots = 16;	(* тикетов клиента на контекст *)
+		TicketIdLen = 16;
+		MaxTicketLen = 1024;	(* тикет, который клиент согласен хранить *)
+		AgeWindowMs = 10000;	(* допуск возраста тикета для ранних данных, мс (RFC 8446, 8.3) *)
+		EarlySkipMax = 65536;	(* сколько байтов отвергнутых ранних данных сервер пропускает, не расшифровывая *)
+		MaxTicketLifetime = 604800;	(* 7 суток, RFC 8446, 4.6.1 *)
+		(** Порчи для тестов (mutations): каждая выключает одну защиту. *)
+		mutNoBinder* = 0;	(* binder не проверяется *)
+		mutReplay* = 1;	(* тикет с ранними данными не гасится после первого использования *)
+		mutNoExpiry* = 2;	(* срок тикета не проверяется *)
+		mutNoAge* = 3;	(* возраст тикета не сверяется для ранних данных *)
+		mutEarlyOff* = 4;	(* ранние данные принимаются, хотя на сервере выключены *)
+		mutClientBadBinder* = 5;	(* клиент портит binder: проверка сервера должна это поймать *)
+		mutClientNoExpiry* = 6;	(* клиент предъявляет просроченный тикет: срок должен проверить сервер *)
+		mutClientEarlyForce* = 7;	(* клиент предлагает ранние данные, хотя тикет их не разрешает: пределы проверяет сервер *)
 
 	TYPE
 		(* Эфемерная группа ECDHE: открытый ключ в формате TLS и
@@ -348,8 +367,37 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			requireClientCert : BOOLEAN;
 			verifyFlags : SET;
 			owned : BOOLEAN;
+			ticketsOn : BOOLEAN;	(* сервер выдаёт тикеты возобновления (по умолчанию нет) *)
+			ticketLifetime : LONGINT;	(* срок тикета, секунды *)
+			earlyMax : LONGINT;	(* сервер принимает ранние данные до стольких байтов; 0 — выключено (по умолчанию) *)
+			srvTickets : ServerTickets; srvNext, issued : INTEGER;
+			cliTickets : ClientTickets; cliNext : INTEGER;
 			noPqHybrid : BOOLEAN	(* политика: гибрид X25519MLKEM768 выключен (по умолчанию включён и предпочитается) *)
 		END;
+		(* Тикет сервера (запись в памяти, а не зашифрованный тикет): по идентификатору находится PSK. Хранить состояние
+		   нужно, чтобы гасить тикет после ранних данных (RFC 8446, 8.1: одноразовость). *)
+		ServerTicket = RECORD
+			used, earlyUsed, earlyOk : BOOLEAN;
+			id : ARRAY TicketIdLen OF SHORTCHAR;
+			psk : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			pskLen : AO.SIZE;
+			suite : AO.SIGNED32;
+			ageAdd, issued : LONGINT;
+			lifetime : LONGINT;
+			alpn : ARRAY 32 OF SHORTCHAR
+		END;
+		ServerTickets = POINTER TO ARRAY OF ServerTicket;
+		ClientTicket = RECORD
+			used : BOOLEAN;
+			name : ARRAY 128 OF SHORTCHAR;
+			ticket : POINTER TO ARRAY OF SHORTCHAR;
+			ticketLen : AO.SIZE;
+			psk : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			pskLen : AO.SIZE;
+			suite : AO.SIGNED32;
+			ageAdd, received, lifetime, maxEarly : LONGINT
+		END;
+		ClientTickets = POINTER TO ARRAY OF ClientTicket;
 		(** Приёмник открытого текста автомата: вместо трубы приложения. *)
 		PlainSink* = POINTER TO ABSTRACT RECORD END;
 		(* Состояние одного рукопожатия: нужно, пока оно идёт; после него отпускается (TrimHandshake). *)
@@ -374,7 +422,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			sharePub : POINTER TO ARRAY OF SHORTCHAR;	(* доли известных групп подряд; ответ сервера у клиента — с нуля *)
 			targetGroup : AO.SIGNED32;
 			appDigest : ARRAY 64 OF SHORTCHAR;
-			appDigestLen : AO.SIZE
+			appDigestLen : AO.SIZE;
+			(* PSK: клиент — предложенный, сервер — выбранный; тикет клиента; разбор pre_shared_key сервером *)
+			psk : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			pskLen : AO.SIZE;
+			pskSuite : AO.SIGNED32;
+			pskAccepted, earlyOffered, earlyAccepted : BOOLEAN;
+			ticket : POINTER TO ARRAY OF SHORTCHAR;
+			ticketLen : AO.SIZE;
+			pskAgeAdd, pskReceived, pskMaxEarly : LONGINT;
+			pskTix : INTEGER;	(* сервер: номер тикета в кольце *)
+			pskSel, pskBindersAt, pskBinderPos, pskBinderLen : AO.SIZE;
+			pskAgeObf : LONGINT;
+			earlyTraffic : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			hsReadAEAD : RecordAEAD13	(* сервер: ключи рукопожатия клиента, пока чтение идёт ранними ключами *)
 		END;
 		Connection* = POINTER TO EXTENSIBLE RECORD(TCP.Connection)
 			conn : TCP.Connection;
@@ -422,6 +483,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			readAEAD, writeAEAD, appReadAEAD, appWriteAEAD : RecordAEAD13;
 			readSeq, writeSeq : DoubleLong;
 			readAppSecret, writeAppSecret : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR;	(* resumption_master_secret: из него выводятся PSK тикетов *)
+			resumed, earlyAcc, earlyPhase : BOOLEAN;	(* возобновлено по PSK; ранние данные приняты; чтение идёт ранними ключами *)
+			earlyAEAD : RecordAEAD13; earlySeq : DoubleLong;	(* клиент: ключи ранних данных *)
+			earlyBuf : POINTER TO ARRAY OF SHORTCHAR; earlyLen : AO.SIZE;	(* клиент: ранние данные к отправке *)
+			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
+			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
 			(* key_share из ClientHello: до MaxTLS13Shares штук. *)
 		END;
 		
@@ -436,6 +503,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		systemCtx : Context;
 		defaultCipherPolicy: Policy;
 		LastCertError*: AO.SIGNED32;
+		mutations*: SET;	(* порчи для тестов: mutNoBinder.. *)
+		clockSkew*: LONGINT;	(* добавка к часам тикетов, мс — для тестов срока и возраста *)
 		(** Размер буферов расшифрованных данных на соединение: труба
 			приложения и буфер записи в неё. Большой буфер дорог сборщику
 			мусора: он консервативно просматривает каждое слово. Транспорт
@@ -1937,6 +2006,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.requireClientCert := FALSE;
 		SELF.verifyFlags := {};
 		SELF.owned := TRUE;
+		SELF.ticketsOn := FALSE; SELF.ticketLifetime := 7200; SELF.earlyMax := 0;
+		SELF.srvTickets := NIL; SELF.srvNext := 0; SELF.issued := 0;
+		SELF.cliTickets := NIL; SELF.cliNext := 0;
 				NEW(SELF.sessionCacheCleaner);SELF.sessionCacheCleaner.ctx := SELF;
 				Services.DoLater(SELF.sessionCacheCleaner,Services.now + Services.resolution * SessionCleanUpInterval)
 	END Init;
@@ -2547,8 +2619,162 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.hs.shareCount := 0;
 		SELF.hs.targetGroup := 0;
 		SELF.hs.appDigestLen := 0;
+		SELF.hs.pskLen := 0; SELF.hs.pskAccepted := FALSE; SELF.hs.earlyOffered := FALSE; SELF.hs.earlyAccepted := FALSE;
+		SELF.hs.ticket := NIL; SELF.hs.pskTix := -1; SELF.hs.hsReadAEAD := NIL;
+		SELF.resumed := FALSE; SELF.earlyAcc := FALSE; SELF.earlyPhase := FALSE;
+		SELF.earlyAEAD := NIL; SELF.earlySeq := NIL; SELF.earlyBuf := NIL; SELF.earlyLen := 0;
+		SELF.earlyBytes := 0; SELF.earlyLimit := 0; SELF.earlySkip := 0;
 		SELF.hash13[0] := 0X
 	END Init;
+
+	(* ------------------- TLS 1.3: тикеты возобновления и ранние данные (ADR 0128) ------------------- *)
+
+	PROCEDURE NowMs (): LONGINT;
+	BEGIN
+		RETURN Kernel.Time() + clockSkew
+	END NowMs;
+
+	PROCEDURE NamesEq (IN a, b : ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i : INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (i < LEN(a)) & (i < LEN(b)) & (a[i] # 0X) & (a[i] = b[i]) DO INC(i) END;
+		RETURN (i < LEN(a)) & (i < LEN(b)) & (a[i] = b[i])
+	END NamesEq;
+
+	PROCEDURE d4 (VAR b : ARRAY OF SHORTCHAR; pos : AO.SIZE; v : LONGINT);
+		VAR i : INTEGER;
+	BEGIN
+		FOR i := 3 TO 0 BY -1 DO b[pos + i] := SHORT(CHR(SHORT(v MOD 256))); v := v DIV 256 END
+	END d4;
+
+	(* early_secret = HKDF-Extract(0, PSK); без PSK — от нулей (RFC 8446, 7.1). *)
+	PROCEDURE EarlySecret (IN hashName : ARRAY OF SHORTCHAR; IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE;
+			VAR early : ARRAY OF SHORTCHAR);
+		VAR zeros : ARRAY 64 OF SHORTCHAR; hl, i : AO.SIZE;
+	BEGIN
+		hl := HashSize(hashName);
+		FOR i := 0 TO hl - 1 DO zeros[i] := 0X END;
+		IF pskLen > 0 THEN HKDF.Extract(hashName, zeros, hl, psk, pskLen, early)
+		ELSE HKDF.Extract(hashName, zeros, hl, zeros, hl, early) END
+	END EarlySecret;
+
+	(* binder = HMAC(finished_key(binder_key), Transcript-Hash(усечённый ClientHello)); binder_key = Derive-Secret(early,
+	   "res binder", ""). digest — хеш усечённого ClientHello (RFC 8446, 4.2.11.2). *)
+	PROCEDURE BinderOf (IN hashName : ARRAY OF SHORTCHAR; IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE;
+			IN digest : ARRAY OF SHORTCHAR; VAR binder : ARRAY OF SHORTCHAR; VAR len : AO.SIZE): BOOLEAN;
+		VAR early, bk : ARRAY 64 OF SHORTCHAR; empty : ARRAY 1 OF SHORTCHAR; hl, n : AO.SIZE;
+	BEGIN
+		len := 0; empty[0] := 0X;
+		hl := HashSize(hashName);
+		IF hl = 0 THEN RETURN FALSE END;
+		EarlySecret(hashName, psk, pskLen, early);
+		IF ~TLS13DeriveSecret(hashName, early, hl, "res binder", 10, empty, 0, bk, n) THEN RETURN FALSE END;
+		RETURN TLS13FinishedFromHash(hashName, bk, hl, digest, hl, binder, len)
+	END BinderOf;
+
+	PROCEDURE (SELF: Context) SetTickets* (on : BOOLEAN), NEW;
+	(** Сервер выдаёт тикеты возобновления TLS 1.3 после рукопожатия (по умолчанию нет). Клиент тикеты принимает всегда и
+		предъявляет при следующем соединении с тем же именем сервера. *)
+	BEGIN
+		SELF.ticketsOn := on
+	END SetTickets;
+
+	PROCEDURE (SELF: Context) SetTicketLifetime* (seconds : LONGINT), NEW;
+	(** Срок тикета, секунды (не больше семи суток, по умолчанию два часа). *)
+	BEGIN
+		IF seconds < 0 THEN seconds := 0 END;
+		IF seconds > MaxTicketLifetime THEN seconds := MaxTicketLifetime END;
+		SELF.ticketLifetime := seconds
+	END SetTicketLifetime;
+
+	PROCEDURE (SELF: Context) SetEarlyData* (maxBytes : LONGINT), NEW;
+	(** Ранние данные (0-RTT, RFC 8446, 2.3): сервер принимает до maxBytes байтов в первом полёте клиента. 0 — выключено, по
+		умолчанию. Ранние данные можно переиграть: приложение обязано решить, какие запросы допустимы (WebServer отвечает
+		425 на небезопасные методы). Каждый тикет годен для ранних данных один раз. *)
+	BEGIN
+		IF maxBytes < 0 THEN maxBytes := 0 END;
+		SELF.earlyMax := maxBytes
+	END SetEarlyData;
+
+	PROCEDURE (SELF: Context) TicketsIssued* (): INTEGER, NEW;
+	BEGIN
+		RETURN SELF.issued
+	END TicketsIssued;
+
+	PROCEDURE (SELF: Context) FindServerTicket (IN data : ARRAY OF SHORTCHAR; ofs : AO.SIZE): INTEGER, NEW;
+		VAR i, k : INTEGER; same : BOOLEAN;
+	BEGIN
+		IF SELF.srvTickets = NIL THEN RETURN -1 END;
+		FOR i := 0 TO TicketSlots - 1 DO
+			IF SELF.srvTickets[i].used THEN
+				same := TRUE; k := 0;
+				WHILE same & (k < TicketIdLen) DO
+					same := SELF.srvTickets[i].id[k] = data[ofs + k]; INC(k)
+				END;
+				IF same THEN RETURN i END
+			END
+		END;
+		RETURN -1
+	END FindServerTicket;
+
+	PROCEDURE (SELF: Context) AddServerTicket (IN id, psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE; suite : AO.SIGNED32;
+			ageAdd : LONGINT; earlyOk : BOOLEAN; IN alpn : ARRAY OF SHORTCHAR), NEW;
+		VAR i, n : INTEGER;
+	BEGIN
+		IF SELF.srvTickets = NIL THEN NEW(SELF.srvTickets, TicketSlots); SELF.srvNext := 0 END;
+		n := SELF.srvNext; SELF.srvNext := (SELF.srvNext + 1) MOD TicketSlots;
+		SELF.srvTickets[n].used := TRUE; SELF.srvTickets[n].earlyUsed := FALSE; SELF.srvTickets[n].earlyOk := earlyOk;
+		FOR i := 0 TO TicketIdLen - 1 DO SELF.srvTickets[n].id[i] := id[i] END;
+		FOR i := 0 TO pskLen - 1 DO SELF.srvTickets[n].psk[i] := psk[i] END;
+		SELF.srvTickets[n].pskLen := pskLen; SELF.srvTickets[n].suite := suite;
+		SELF.srvTickets[n].ageAdd := ageAdd; SELF.srvTickets[n].issued := NowMs();
+		SELF.srvTickets[n].lifetime := SELF.ticketLifetime;
+		i := 0; WHILE (i < 31) & (i < LEN(alpn)) & (alpn[i] # 0X) DO SELF.srvTickets[n].alpn[i] := alpn[i]; INC(i) END;
+		SELF.srvTickets[n].alpn[i] := 0X;
+		INC(SELF.issued)
+	END AddServerTicket;
+
+	PROCEDURE (SELF: Context) AddClientTicket (IN name : ARRAY OF SHORTCHAR; IN ticket : ARRAY OF SHORTCHAR; tofs, ticketLen : AO.SIZE;
+			IN psk : ARRAY OF SHORTCHAR; pskLen : AO.SIZE; suite : AO.SIGNED32; ageAdd, lifetime, maxEarly : LONGINT), NEW;
+		VAR i, n : INTEGER; found : BOOLEAN;
+	BEGIN
+		IF SELF.cliTickets = NIL THEN NEW(SELF.cliTickets, ClientTicketSlots); SELF.cliNext := 0 END;
+		n := -1; found := FALSE;
+		FOR i := 0 TO ClientTicketSlots - 1 DO	(* новый тикет того же имени заменяет прежний *)
+			IF ~found & SELF.cliTickets[i].used & NamesEq(SELF.cliTickets[i].name, name) THEN n := i; found := TRUE END
+		END;
+		IF n < 0 THEN n := SELF.cliNext; SELF.cliNext := (SELF.cliNext + 1) MOD ClientTicketSlots END;
+		SELF.cliTickets[n].used := TRUE;
+		i := 0; WHILE (i < 127) & (i < LEN(name)) & (name[i] # 0X) DO SELF.cliTickets[n].name[i] := name[i]; INC(i) END;
+		SELF.cliTickets[n].name[i] := 0X;
+		NEW(SELF.cliTickets[n].ticket, ticketLen);
+		FOR i := 0 TO ticketLen - 1 DO SELF.cliTickets[n].ticket[i] := ticket[tofs + i] END;
+		SELF.cliTickets[n].ticketLen := ticketLen;
+		FOR i := 0 TO pskLen - 1 DO SELF.cliTickets[n].psk[i] := psk[i] END;
+		SELF.cliTickets[n].pskLen := pskLen; SELF.cliTickets[n].suite := suite;
+		SELF.cliTickets[n].ageAdd := ageAdd; SELF.cliTickets[n].received := NowMs();
+		SELF.cliTickets[n].lifetime := lifetime; SELF.cliTickets[n].maxEarly := maxEarly
+	END AddClientTicket;
+
+	PROCEDURE (SELF: Context) HasClientTicket* (IN name : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+	(** Есть ли у клиента неиспользованный тикет для этого имени сервера. *)
+		VAR i : INTEGER;
+	BEGIN
+		IF SELF.cliTickets = NIL THEN RETURN FALSE END;
+		FOR i := 0 TO ClientTicketSlots - 1 DO
+			IF SELF.cliTickets[i].used & NamesEq(SELF.cliTickets[i].name, name) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END HasClientTicket;
+
+	PROCEDURE (SELF: Context) ForgetTickets* , NEW;
+	(** Забыть все тикеты клиента и сервера. *)
+		VAR i : INTEGER;
+	BEGIN
+		IF SELF.cliTickets # NIL THEN FOR i := 0 TO ClientTicketSlots - 1 DO SELF.cliTickets[i].used := FALSE; SELF.cliTickets[i].ticket := NIL END END;
+		IF SELF.srvTickets # NIL THEN FOR i := 0 TO TicketSlots - 1 DO SELF.srvTickets[i].used := FALSE END END
+	END ForgetTickets;
 
 	PROCEDURE (SELF: Connection) AppendTranscript (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE), NEW;
 		VAR buf : POINTER TO ARRAY OF SHORTCHAR; cap, i : AO.SIZE;
@@ -2731,8 +2957,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		keyLen := TLS13KeyLen(SELF.pendingSecurityParameters.cipherSuite);
 		FOR i := 0 TO hl - 1 DO zeros[i] := 0X END;
 		empty[0] := 0X;
-		(* early_secret = HKDF-Extract(0, 0) без PSK. *)
-		HKDF.Extract(SELF.hash13, zeros, hl, zeros, hl, early);
+		(* early_secret = HKDF-Extract(0, PSK); без PSK — от нулей. *)
+		EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
 		(* Context для "derived" — Transcript-Hash(""), а не пустая строка. *)
 		IF ~TranscriptHashWith(SELF.hash13, empty, 0, emptyHash, emptyHashLen) THEN
 			emptyHashLen := 0
@@ -2749,11 +2975,25 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.InitAEAD13(SELF.writeAEAD, SELF.hs.clientHsSecret, hl, keyLen)
 		ELSE
 			SELF.InitAEAD13(SELF.writeAEAD, SELF.hs.serverHsSecret, hl, keyLen);
-			SELF.InitAEAD13(SELF.readAEAD, SELF.hs.clientHsSecret, hl, keyLen)
+			SELF.InitAEAD13(SELF.readAEAD, SELF.hs.clientHsSecret, hl, keyLen);
+			IF SELF.hs.earlyAccepted THEN
+				(* ранние данные принятые: до EndOfEarlyData читаем ранними ключами, ключи рукопожатия ждут *)
+				SELF.hs.hsReadAEAD := SELF.readAEAD;
+				SELF.InitAEAD13(SELF.readAEAD, SELF.hs.earlyTraffic, hl, keyLen);
+				SELF.earlyPhase := TRUE
+			END
 		END;
 		SELF.readSeq.Init;
 		SELF.writeSeq.Init
 	END DeriveHandshakeSecrets13;
+
+	(* resumption_master_secret по транскрипту до клиентского Finished включительно (RFC 8446, 7.1). *)
+	PROCEDURE (SELF: Connection) DeriveResumption13 , NEW;
+		VAR digest : ARRAY 64 OF SHORTCHAR; dl : AO.SIZE;
+	BEGIN
+		SELF.TranscriptHash13(digest, dl);
+		SELF.DeriveSecret13(SELF.hs.masterSecret13, SELF.HashLen13(), "res master", 10, digest, dl, SELF.resMaster)
+	END DeriveResumption13;
 
 	(* application-секреты по ClientHello..server Finished. appDigest
 	   снимается вызывающим: у клиента после проверки Finished, у
@@ -3437,14 +3677,22 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.SetState(TCP.Closed)
 	END Close;
 
+	PROCEDURE (SELF: Connection) CanSend* (): BOOLEAN, NEW;
+	(** Можно писать открытый текст: рукопожатие завершено либо сервер принял ранние данные и уже отправил свой Finished (ответ на
+		запрос из ранних данных уходит, не дожидаясь клиентского Finished; RFC 8446, 2.3). *)
+	BEGIN
+		RETURN (SELF.state = TCP.Established)
+			OR (SELF.tls13 & ~SELF.client & SELF.earlyAcc & ((SELF.handshakeState = AwaitEndOfEarlyData13) OR (SELF.handshakeState = AwaitClientFinished13)))
+	END CanSend;
+
 	PROCEDURE (SELF: Connection) Send* (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; propagate : BOOLEAN; VAR res : INTEGER), NEW;
 		VAR
 			i, size: AO.SIZE;
 	BEGIN
 				(*StdLog.String("TLS Client Send App Data: ");AO.LogBuffer(data, ofs, len);StdLog.Ln;*)
-				ASSERT (  (SELF.state =  TCP.Established) OR   (SELF.state =  TCP.Closed ));
+				ASSERT (  SELF.CanSend() OR   (SELF.state =  TCP.Closed ));
 		res := Streams.Ok;
-		IF SELF.state = TCP.Established THEN
+		IF SELF.CanSend() THEN
 			WHILE len > 0 DO
 				IF Trace THEN
 					SELF.PrintDirection(TRUE);
@@ -3748,14 +3996,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				END;
 				SELF.hsMD5verify.Update(data, ofs, len + 4);
 				SELF.hsSHAverify.Update(data, ofs, len + 4)
-			ELSE
+			ELSIF SELF.hsHashSend # NIL THEN
 				IF (hsType # Finished) OR (hsType # ClientHello) THEN
 					SELF.hsHashSend.Update(data, ofs, len + 4)
 				END;
 				SELF.hsHashVerify.Update(data, ofs, len + 4)
 			END
 		END;
-		SELF.AppendTranscript(data, ofs, len + 4);
+		IF SELF.hs # NIL THEN SELF.AppendTranscript(data, ofs, len + 4) END;
 		SELF.SendRecord(data, Handshake, ofs, len + 4)
 	END SendHandshake;
 
@@ -4095,6 +4343,244 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	END ReceiveClientCertificateVerify13;
 
 
+	(* ------------------- TLS 1.3: PSK, тикеты, ранние данные ------------------- *)
+
+	PROCEDURE (SELF: Connection) SelectPsk (IN data : ARRAY OF SHORTCHAR; xofs, xlen, sufPos, nofSuites : AO.SIZE): INTEGER, NEW;
+	(* Сервер: разбор pre_shared_key ClientHello и выбор первого годного тикета. 1 — выбран (итог в hs), 0 — нет, -1 — битое
+	   расширение. Тикет годен, если известен, не просрочен, его набор предложен клиентом и поддержан политикой. *)
+		VAR idsLen, p, e, idl, i, k, b0, bl, bp, bi : AO.SIZE; t : INTEGER; suite : AO.SIGNED32; offered : BOOLEAN; c : Context;
+	BEGIN
+		IF xlen < 2 + 2 + 2 THEN RETURN -1 END;
+		idsLen := 256 * ORD(data[xofs]) + ORD(data[xofs + 1]);
+		b0 := xofs + 2 + idsLen;
+		IF b0 + 2 > xofs + xlen THEN RETURN -1 END;
+		bl := 256 * ORD(data[b0]) + ORD(data[b0 + 1]);
+		IF b0 + 2 + bl # xofs + xlen THEN RETURN -1 END;
+		c := SELF.context;
+		p := xofs + 2; e := b0; i := 0; bp := b0 + 2;
+		WHILE p + 2 <= e DO
+			idl := 256 * ORD(data[p]) + ORD(data[p + 1]);
+			IF p + 2 + idl + 4 > e THEN RETURN -1 END;
+			IF bp + 1 > b0 + 2 + bl THEN RETURN -1 END;
+			bi := ORD(data[bp]);
+			IF bp + 1 + bi > b0 + 2 + bl THEN RETURN -1 END;
+			IF idl = TicketIdLen THEN
+				t := c.FindServerTicket(data, p + 2);
+				IF t >= 0 THEN
+					suite := c.srvTickets[t].suite;
+					offered := FALSE;
+					FOR k := 0 TO nofSuites - 1 DO
+						IF 256 * ORD(data[sufPos + 2 * k]) + ORD(data[sufPos + 2 * k + 1]) = suite THEN offered := TRUE END
+					END;
+					IF offered & IsTLS13Suite(suite) & c.policy.IsSupported(suite)
+						& (~SELF.hrrSeen OR (suite = SELF.pendingSecurityParameters.cipherSuite))
+						& ((mutNoExpiry IN mutations) OR (NowMs() - c.srvTickets[t].issued <= c.srvTickets[t].lifetime * 1000)) THEN
+						SELF.hs.pskSel := i; SELF.hs.pskTix := t;
+						SELF.hs.pskBindersAt := b0; SELF.hs.pskBinderPos := bp + 1; SELF.hs.pskBinderLen := bi;
+						SELF.hs.pskAgeObf := ((ORD(data[p + 2 + idl]) * 256 + ORD(data[p + 3 + idl])) * 256
+							+ ORD(data[p + 4 + idl])) * 256 + ORD(data[p + 5 + idl]);
+						RETURN 1
+					END
+				END
+			END;
+			p := p + 2 + idl + 4; bp := bp + 1 + bi; INC(i)
+		END;
+		RETURN 0
+	END SelectPsk;
+
+	PROCEDURE (SELF: Connection) BinderOk (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): BOOLEAN, NEW;
+	(* Сервер: binder выбранного тикета по хешу ClientHello до списка binders (RFC 8446, 4.2.11.2). Транскрипт уже
+	   содержит ClientHello целиком. *)
+		VAR digest, calc : ARRAY 64 OF SHORTCHAR; cl, hl : AO.SIZE; t : INTEGER;
+	BEGIN
+		IF mutNoBinder IN mutations THEN RETURN TRUE END;
+		t := SELF.hs.pskTix; hl := SELF.HashLen13();
+		IF (hl = 0) OR (SELF.hs.pskBinderLen # hl) THEN RETURN FALSE END;
+		SELF.TranscriptDigestAt(SELF.transcriptLen - (ofs + len - SELF.hs.pskBindersAt), digest);
+		IF ~BinderOf(SELF.hash13, SELF.context.srvTickets[t].psk, SELF.context.srvTickets[t].pskLen, digest, calc, cl) THEN
+			RETURN FALSE
+		END;
+		RETURN U.EqualBytesCT(calc, data, 0, SELF.hs.pskBinderPos, hl)
+	END BinderOk;
+
+	PROCEDURE (SELF: Connection) AcceptPsk, NEW;
+	(* Сервер: тикет принят (binder сошёлся): PSK в расписание; решение о ранних данных (RFC 8446, 4.2.10, 8.1-8.3) —
+	   выключено по умолчанию, только первым предъявленным тикетом, без HRR, один раз на тикет, в окне возраста, при том же
+	   ALPN. *)
+		VAR t, i : INTEGER; c : Context; age, d : LONGINT; ok : BOOLEAN; digest, early : ARRAY 64 OF SHORTCHAR; dl, hl : AO.SIZE;
+	BEGIN
+		t := SELF.hs.pskTix; c := SELF.context;
+		SELF.hs.pskLen := c.srvTickets[t].pskLen;
+		FOR i := 0 TO SELF.hs.pskLen - 1 DO SELF.hs.psk[i] := c.srvTickets[t].psk[i] END;
+		SELF.hs.pskAccepted := TRUE; SELF.resumed := TRUE;
+		IF SELF.hs.earlyOffered THEN
+			ok := ((c.earlyMax > 0) OR (mutEarlyOff IN mutations)) & ~SELF.hrrSeen & (SELF.hs.pskSel = 0)
+				& (c.srvTickets[t].earlyOk OR (mutEarlyOff IN mutations))
+				& (~c.srvTickets[t].earlyUsed OR (mutReplay IN mutations))
+				& NamesEq(c.srvTickets[t].alpn, SELF.alpnChosen);
+			IF ok & ~(mutNoAge IN mutations) THEN
+				age := (SELF.hs.pskAgeObf - c.srvTickets[t].ageAdd) MOD 4294967296;
+				d := age - (NowMs() - c.srvTickets[t].issued);
+				IF d < 0 THEN d := -d END;
+				ok := d <= AgeWindowMs
+			END;
+			IF ok THEN
+				SELF.hs.earlyAccepted := TRUE; SELF.earlyAcc := TRUE; SELF.earlySkip := 0;
+				SELF.earlyLimit := c.earlyMax; IF SELF.earlyLimit = 0 THEN SELF.earlyLimit := 16384 END;
+				IF ~(mutReplay IN mutations) THEN c.srvTickets[t].earlyUsed := TRUE END;
+				hl := SELF.HashLen13();
+				SELF.TranscriptHash13(digest, dl);
+				EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
+				SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic)
+			END
+		END
+	END AcceptPsk;
+
+	PROCEDURE (SELF: Connection) SendNewSessionTicket , NEW;
+	(* Сервер, после клиентского Finished: один тикет; PSK выводится из resumption_master_secret и nonce (RFC 8446, 4.6.1). *)
+		VAR id, psk, nonce, ab : ARRAY 64 OF SHORTCHAR; ageAdd, maxE : LONGINT; pos, i, hl : AO.SIZE; data : POINTER TO ARRAY OF SHORTCHAR;
+	BEGIN
+		hl := SELF.HashLen13();
+		Rng.Generate(id, 0, TicketIdLen);
+		Rng.Generate(ab, 0, 4);
+		ageAdd := ((ORD(ab[0]) * 256 + ORD(ab[1])) * 256 + ORD(ab[2])) * 256 + ORD(ab[3]);
+		nonce[0] := 0X;
+		IF ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, 1, psk, hl) THEN RETURN END;
+		SELF.context.AddServerTicket(id, psk, hl, SELF.pendingSecurityParameters.cipherSuite, ageAdd,
+			SELF.context.earlyMax > 0, SELF.alpnChosen);
+		data := SELF.outbuf;
+		pos := 4;
+		d4(data, pos, SELF.context.ticketLifetime); INC(pos, 4);
+		d4(data, pos, ageAdd); INC(pos, 4);
+		data[pos] := 1X; data[pos + 1] := 0X; INC(pos, 2);	(* nonce: один байт 0 *)
+		data[pos] := 0X; data[pos + 1] := SHORT(CHR(TicketIdLen)); INC(pos, 2);
+		FOR i := 0 TO TicketIdLen - 1 DO data[pos + i] := id[i] END;
+		INC(pos, TicketIdLen);
+		IF SELF.context.earlyMax > 0 THEN
+			maxE := SELF.context.earlyMax; IF maxE > 4294967295 THEN maxE := 4294967295 END;
+			data[pos] := 0X; data[pos + 1] := 8X; INC(pos, 2);
+			data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 4X; INC(pos, 4);
+			d4(data, pos, maxE); INC(pos, 4)
+		ELSE
+			data[pos] := 0X; data[pos + 1] := 0X; INC(pos, 2)
+		END;
+		SELF.SendHandshake(data, NewSessionTicket, 0, pos - 4)
+	END SendNewSessionTicket;
+
+	PROCEDURE (SELF: Connection) ReceiveNewSessionTicket (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE), NEW;
+	(* Клиент: тикет — в кэш контекста под именем сервера; PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", nonce). *)
+		VAR e, p, nl, tl, xl, et, el, hl : AO.SIZE; lifetime, ageAdd, maxEarly : LONGINT; nonce, psk : ARRAY 256 OF SHORTCHAR; i : AO.SIZE; suite : AO.SIGNED32;
+	BEGIN
+		IF ~SELF.client THEN SELF.SendError(UnexpectedMessage); RETURN END;
+		e := ofs + len;
+		IF len < 4 + 4 + 1 + 2 + 2 THEN SELF.SendError(DecodeError); RETURN END;
+		lifetime := ((ORD(data[ofs]) * 256 + ORD(data[ofs + 1])) * 256 + ORD(data[ofs + 2])) * 256 + ORD(data[ofs + 3]);
+		ageAdd := ((ORD(data[ofs + 4]) * 256 + ORD(data[ofs + 5])) * 256 + ORD(data[ofs + 6])) * 256 + ORD(data[ofs + 7]);
+		nl := ORD(data[ofs + 8]); p := ofs + 9;
+		IF p + nl + 2 > e THEN SELF.SendError(DecodeError); RETURN END;
+		FOR i := 0 TO nl - 1 DO nonce[i] := data[p + i] END;
+		INC(p, nl);
+		tl := 256 * ORD(data[p]) + ORD(data[p + 1]); INC(p, 2);
+		IF (tl = 0) OR (p + tl + 2 > e) THEN SELF.SendError(DecodeError); RETURN END;
+		xl := 256 * ORD(data[p + tl]) + ORD(data[p + tl + 1]);
+		IF p + tl + 2 + xl # e THEN SELF.SendError(DecodeError); RETURN END;
+		maxEarly := 0;
+		i := p + tl + 2;
+		WHILE i + 4 <= e DO
+			et := 256 * ORD(data[i]) + ORD(data[i + 1]); el := 256 * ORD(data[i + 2]) + ORD(data[i + 3]);
+			IF i + 4 + el > e THEN SELF.SendError(DecodeError); RETURN END;
+			IF (et = 42) & (el = 4) THEN
+				maxEarly := ((ORD(data[i + 4]) * 256 + ORD(data[i + 5])) * 256 + ORD(data[i + 6])) * 256 + ORD(data[i + 7])
+			END;
+			INC(i, 4 + el)
+		END;
+		IF (lifetime = 0) OR (tl > MaxTicketLen) THEN RETURN END;
+		IF lifetime > MaxTicketLifetime THEN lifetime := MaxTicketLifetime END;
+		hl := SELF.HashLen13();
+		IF (hl = 0) OR ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, nl, psk, hl) THEN RETURN END;
+		IF SELF.pendingSecurityParameters # NIL THEN suite := SELF.pendingSecurityParameters.cipherSuite ELSE suite := SELF.doneSuite END;
+		SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly)
+	END ReceiveNewSessionTicket;
+
+	PROCEDURE (SELF: Connection) TakeTicket , NEW;
+	(* Клиент: годный тикет для имени сервера — в hs, из кэша он изымается (тикет предъявляют один раз). *)
+		VAR i : INTEGER; c : Context; k : AO.SIZE;
+	BEGIN
+		c := SELF.context;
+		IF c.cliTickets = NIL THEN RETURN END;
+		FOR i := 0 TO ClientTicketSlots - 1 DO
+			IF (SELF.hs.pskLen = 0) & c.cliTickets[i].used & NamesEq(c.cliTickets[i].name, SELF.serverName^) THEN
+				c.cliTickets[i].used := FALSE;
+				IF ((mutClientNoExpiry IN mutations) OR (NowMs() - c.cliTickets[i].received <= c.cliTickets[i].lifetime * 1000))
+					& IsTLS13Suite(c.cliTickets[i].suite) & c.policy.IsSupported(c.cliTickets[i].suite) THEN
+					SELF.hs.pskLen := c.cliTickets[i].pskLen;
+					FOR k := 0 TO SELF.hs.pskLen - 1 DO SELF.hs.psk[k] := c.cliTickets[i].psk[k] END;
+					SELF.hs.pskSuite := c.cliTickets[i].suite;
+					SELF.hs.ticket := c.cliTickets[i].ticket; SELF.hs.ticketLen := c.cliTickets[i].ticketLen;
+					SELF.hs.pskAgeAdd := c.cliTickets[i].ageAdd; SELF.hs.pskReceived := c.cliTickets[i].received;
+					SELF.hs.pskMaxEarly := c.cliTickets[i].maxEarly;
+					c.cliTickets[i].ticket := NIL
+				END
+			END
+		END
+	END TakeTicket;
+
+	PROCEDURE (SELF: Connection) SendEarlyRecords , NEW;
+	(* Клиент: ранние данные записями под ранними ключами сразу за ClientHello. *)
+		VAR n, k, i : AO.SIZE; wa : RecordAEAD13; ws : DoubleLong;
+	BEGIN
+		wa := SELF.writeAEAD; ws := SELF.writeSeq;
+		SELF.writeAEAD := SELF.earlyAEAD; SELF.writeSeq := SELF.earlySeq;
+		n := 0;
+		WHILE n < SELF.earlyLen DO
+			k := SELF.earlyLen - n; IF k > 16000 THEN k := 16000 END;
+			FOR i := 0 TO k - 1 DO SELF.outbuf[4 + i] := SELF.earlyBuf[n + i] END;
+			SELF.SendRecord13(SELF.outbuf, ApplicationData, 4, k);
+			INC(n, k)
+		END;
+		SELF.writeAEAD := wa; SELF.writeSeq := ws
+	END SendEarlyRecords;
+
+	PROCEDURE (SELF: Connection) SendEndOfEarlyData , NEW;
+	(* Клиент: EndOfEarlyData под ранними ключами, затем запись переходит на ключи рукопожатия (RFC 8446, 4.5). *)
+		VAR wa : RecordAEAD13; ws : DoubleLong;
+	BEGIN
+		wa := SELF.writeAEAD; ws := SELF.writeSeq;
+		SELF.writeAEAD := SELF.earlyAEAD; SELF.writeSeq := SELF.earlySeq;
+		SELF.SendHandshake(SELF.outbuf, EndOfEarlyData, 0, 0);
+		SELF.writeAEAD := wa; SELF.writeSeq := ws
+	END SendEndOfEarlyData;
+
+	PROCEDURE (SELF: Connection) SetEarlyData* (IN data : ARRAY OF SHORTCHAR; len : AO.SIZE), NEW;
+	(** Клиент, до рукопожатия: данные для 0-RTT. Уходят сразу за ClientHello, если есть тикет, сервер его разрешил и
+		предел достаточен; иначе (и при отказе сервера) уходят обычным путём сразу после рукопожатия. Ранние данные можно
+		переиграть: только то, что безопасно повторить. *)
+		VAR i : AO.SIZE;
+	BEGIN
+		IF len <= 0 THEN SELF.earlyBuf := NIL; SELF.earlyLen := 0; RETURN END;
+		NEW(SELF.earlyBuf, len);
+		FOR i := 0 TO len - 1 DO SELF.earlyBuf[i] := data[i] END;
+		SELF.earlyLen := len
+	END SetEarlyData;
+
+	PROCEDURE (SELF: Connection) Resumed* (): BOOLEAN, NEW;
+	(** Соединение возобновлено по PSK тикета: сертификатов не было. *)
+	BEGIN
+		RETURN SELF.resumed
+	END Resumed;
+
+	PROCEDURE (SELF: Connection) EarlyDataAccepted* (): BOOLEAN, NEW;
+	(** Сервер принял ранние данные (у клиента — принял, у сервера — принял от клиента). *)
+	BEGIN
+		RETURN SELF.earlyAcc
+	END EarlyDataAccepted;
+
+	PROCEDURE (SELF: Connection) InEarlyData* (): BOOLEAN, NEW;
+	(** Сервер: чтение идёт ранними ключами; полученное сейчас — ранние данные, их можно переиграть. *)
+	BEGIN
+		RETURN SELF.earlyPhase
+	END InEarlyData;
+
 	PROCEDURE (SELF: Connection) ReceiveClientHello (VAR data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): AO.SIGNED32, NEW;
 		VAR
 			nofSuites, i, idLen, cipherSuite, major, minor, suiteBytes, chosen: AO.SIGNED32;
@@ -4105,6 +4591,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			haveShare : BOOLEAN;
 			res: INTEGER;
 			found: BOOLEAN;
+			modeDhe, pskSeen : BOOLEAN; pskXofs, pskXlen : AO.SIZE; pr : INTEGER;
 
 
 	BEGIN
@@ -4148,6 +4635,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		SELF.clientOffered13 := FALSE;
 		SELF.hs.shareCount := 0;
+		SELF.hs.earlyOffered := FALSE; SELF.hs.pskAccepted := FALSE; SELF.hs.earlyAccepted := FALSE;
+		SELF.hs.pskLen := 0; SELF.hs.pskTix := -1;
+		modeDhe := FALSE; pskSeen := FALSE; pskXofs := 0; pskXlen := 0;
 		INC(pos, idLen + 1);
 		suiteBytes := 256 * ORD(data[pos]) + ORD(data[pos + 1]);
 		IF ODD(suiteBytes) OR (suiteBytes = 0) OR (pos + 2 + suiteBytes + 1 > endPos) THEN
@@ -4252,6 +4742,22 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 							END
 						END
 					END
+				ELSIF extType = 45 THEN
+					(* psk_key_exchange_modes: список по байту; нужен psk_dhe_ke (1). *)
+					IF elen >= 1 THEN
+						FOR k := 1 TO ORD(data[epos + 4]) DO
+							IF (k + 1 <= elen) & (data[epos + 4 + k] = 1X) THEN modeDhe := TRUE END
+						END
+					END
+				ELSIF extType = 42 THEN
+					SELF.hs.earlyOffered := TRUE; SELF.earlySkip := EarlySkipMax
+				ELSIF extType = 41 THEN
+					(* pre_shared_key — последнее расширение (RFC 8446, 4.2.11). *)
+					IF epos + 4 + elen # extEnd THEN
+						SELF.SendError(IllegalParameter);
+						RETURN (-1)
+					END;
+					pskSeen := TRUE; pskXofs := epos + 4; pskXlen := elen
 				ELSIF extType = 51 THEN
 					(* key_share: client_shares (2) || { group, len, key }. *)
 					IF elen >= 2 THEN
@@ -4329,6 +4835,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					END
 				END
 			END;
+			pr := 0;
+			IF (chosen # 0) & pskSeen & modeDhe & SELF.context.ticketsOn & ~SELF.context.requireClientCert THEN
+				(* возобновление по тикету: набор берётся из тикета, чтобы хеш PSK совпал с хешем расписания *)
+				pr := SELF.SelectPsk(data, pskXofs, pskXlen, pos, nofSuites);
+				IF pr < 0 THEN
+					SELF.SendError(DecodeError);
+					RETURN (-1)
+				ELSIF pr = 1 THEN
+					chosen := SELF.context.srvTickets[SELF.hs.pskTix].suite
+				END
+			END;
 			IF chosen # 0 THEN
 				SELF.pendingSecurityParameters.cipherSuite := chosen;
 				SELF.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(chosen);
@@ -4395,6 +4912,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				IF ~SELF.group.Shared(pub, pubLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
 					SELF.SendError(IllegalParameter);
 					RETURN (-1)
+				END;
+				IF pr = 1 THEN
+					IF ~SELF.BinderOk(data, ofs, len) THEN
+						SELF.SendError(DecryptError);
+						RETURN (-1)
+					END;
+					SELF.AcceptPsk
 				END;
 				RETURN GenerateServerHello13
 			END
@@ -4576,6 +5100,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		INC(pos);
 		pubLen := SELF.group.publicLen;
 		extLen := 6 + (4 + 4 + pubLen);
+		IF SELF.hs.pskAccepted THEN INC(extLen, 6) END;
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(extLen DIV 256));
 		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(extLen MOD 256));
 		INC(pos, 2);
@@ -4597,6 +5122,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + i] := SELF.group.publicKey[i]
 		END;
 		INC(pos, pubLen);
+		IF SELF.hs.pskAccepted THEN
+			(* pre_shared_key: выбранный идентификатор *)
+			data[pos] := 0X; data[pos + 1] := 29X; data[pos + 2] := 0X; data[pos + 3] := 2X;
+			data[pos + 4] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pskSel DIV 256));
+			data[pos + 5] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pskSel MOD 256));
+			INC(pos, 6)
+		END;
 		SELF.SendHandshake(data, ServerHello, ofs - 4, pos - ofs)
 	END SendServerHello13;
 
@@ -4654,6 +5186,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		pos := ofs + 2;
 		IF SELF.alpnChosen[0] # 0X THEN PutAlpn(data, pos, SELF.alpnChosen) END;
+		IF SELF.hs.earlyAccepted THEN
+			(* early_data: принято (RFC 8446, 4.2.10) *)
+			data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 0X;
+			INC(pos, 4)
+		END;
 		data[ofs] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) DIV 256));
 		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs - 2) MOD 256));
 		SELF.SendHandshake(data, EncryptedExtensions, ofs - 4, pos - ofs)
@@ -4937,8 +5474,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR
 			major, minor, i, idLen, cipherSuite: AO.SIGNED32;
 			idPos, pos, endPos, epos, extEnd, extType, elen: AO.SIZE;
-			svSeen, sv13, ksSeen, hrr: BOOLEAN;
-			ksGroup, ksLen, ksPos: AO.SIZE;
+			svSeen, sv13, ksSeen, hrr, pskSeen: BOOLEAN;
+			ksGroup, ksLen, ksPos, pskSel: AO.SIZE;
+			hn1, hn2: ARRAY 32 OF SHORTCHAR;
 			res: INTEGER;
 			empty: ARRAY 1 OF SHORTCHAR;
 
@@ -4983,7 +5521,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN (-1)
 		END;
 		(* Разбор расширений: supported_versions (43), key_share (51). *)
-		svSeen := FALSE; sv13 := FALSE;
+		svSeen := FALSE; sv13 := FALSE; pskSeen := FALSE; pskSel := 0;
 		ksSeen := FALSE; ksGroup := 0; ksLen := 0; ksPos := 0;
 		epos := pos + 3;
 		IF epos + 2 <= endPos THEN
@@ -5005,6 +5543,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						SELF.SendError(DecodeError);
 						RETURN (-1)
 					END
+				ELSIF (extType = 41) & (elen = 2) THEN
+					pskSeen := TRUE; pskSel := 256 * ORD(data[epos + 4]) + ORD(data[epos + 5])
 				ELSIF (extType = 43) & (elen = 2) THEN
 					svSeen := TRUE;
 					IF (ORD(data[epos + 4]) = 3) & (ORD(data[epos + 5]) = 4) THEN
@@ -5112,6 +5652,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.pendingSecurityParameters.cipherSuite := cipherSuite;
 			SELF.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(cipherSuite);
 			SELF.SetupHash13(cipherSuite);
+			IF pskSeen THEN
+				(* сервер принял тикет: выбран первый (и единственный) идентификатор, хеш набора — хеш PSK *)
+				TLS13HashName(cipherSuite, hn1); TLS13HashName(SELF.hs.pskSuite, hn2);
+				IF (SELF.hs.pskLen = 0) OR (pskSel # 0) OR (hn1 # hn2) THEN
+					SELF.SendError(IllegalParameter);
+					RETURN (-1)
+				END;
+				SELF.hs.pskAccepted := TRUE; SELF.resumed := TRUE
+			ELSE
+				SELF.hs.pskLen := 0
+			END;
 			SELF.DeriveHandshakeSecrets13();
 			IF (SELF.readAEAD = NIL) OR (SELF.writeAEAD = NIL) THEN
 				SELF.SendError(InternalError);
@@ -5160,6 +5711,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR
 			pos, i, sniLen, extLenPos, extStart, extLen: AO.SIZE;
 			n, id, pubLen, bodyLen, ng, shift, totalBody, e, nsig: AO.SIGNED32; g : Group;
+			pskOn : BOOLEAN; hn : ARRAY 32 OF SHORTCHAR; hl, bindersAt, dl : AO.SIZE;
+			digest, binder, early : ARRAY 64 OF SHORTCHAR; ob : LONGINT;
 	BEGIN
 		IF Trace THEN
 			SELF.PrintDirection(TRUE);
@@ -5370,10 +5923,79 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos] := 0X; data[pos + 1] := 1X; INC(pos, 2);
 			data[pos] := 0X; INC(pos)
 		END;
+		(* Возобновление по тикету (RFC 8446, 4.2.9, 4.2.10, 4.2.11): psk_key_exchange_modes (psk_dhe_ke) и последним — pre_shared_key.
+		   После HelloRetryRequest тикет не предъявляется. *)
+		pskOn := FALSE; hl := 0;
+		IF SELF.clientOffered13 THEN
+			IF SELF.hrrSeen THEN SELF.hs.pskLen := 0; SELF.hs.earlyOffered := FALSE
+			ELSE SELF.TakeTicket END;
+			IF SELF.hs.pskLen > 0 THEN
+				TLS13HashName(SELF.hs.pskSuite, hn); hl := HashSize(hn);
+				pskOn := hl > 0
+			END
+		END;
+		IF pskOn THEN
+			SELF.hs.earlyOffered := (SELF.earlyBuf # NIL) & (SELF.earlyLen > 0) & ((SELF.hs.pskMaxEarly >= SELF.earlyLen) OR (mutClientEarlyForce IN mutations));
+			IF SELF.hs.earlyOffered THEN
+				data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 0X; INC(pos, 4)
+			END;
+			data[pos] := 0X; data[pos + 1] := 2DX; data[pos + 2] := 0X; data[pos + 3] := 2X;
+			data[pos + 4] := 1X; data[pos + 5] := 1X; INC(pos, 6);
+			n := 2 + (2 + SELF.hs.ticketLen + 4) + 2 + (1 + hl);
+			data[pos] := 0X; data[pos + 1] := 29X;
+			data[pos + 2] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 3] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256));
+			INC(pos, 4);
+			n := 2 + SELF.hs.ticketLen + 4;
+			data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256));
+			data[pos + 2] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.ticketLen DIV 256));
+			data[pos + 3] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.ticketLen MOD 256));
+			INC(pos, 4);
+			FOR i := 0 TO SELF.hs.ticketLen - 1 DO data[pos + i] := SELF.hs.ticket[i] END;
+			INC(pos, SELF.hs.ticketLen);
+			ob := (NowMs() - SELF.hs.pskReceived + SELF.hs.pskAgeAdd) MOD 4294967296;
+			d4(data, pos, ob); INC(pos, 4);
+			n := 1 + hl;
+			data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256));
+			data[pos + 2] := (*WARN CONV CAST*)SHORT(CHR(hl));
+			INC(pos, 3);
+			FOR i := 0 TO hl - 1 DO data[pos + i] := 0X END;	(* место binder, заполняется ниже *)
+			INC(pos, hl)
+		END;
 		extLen := pos - extStart;
 		data[extLenPos] := (*WARN CONV CAST*)SHORT(CHR(extLen DIV 256));
 		data[extLenPos + 1] := (*WARN CONV CAST*)SHORT(CHR(extLen MOD 256));
-		SELF.SendHandshake(data, ClientHello, ofs - 4, pos - ofs)
+		IF pskOn THEN
+			(* binder считается по ClientHello вместе с заголовком, без списка binders; перед этим сообщением в транскрипте
+			   ничего нет (без HRR) *)
+			ASSERT(ofs = 4);
+			data[0] := 1X;
+			data[1] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs) DIV 65536));
+			data[2] := (*WARN CONV CAST*)SHORT(CHR(((pos - ofs) DIV 256) MOD 256));
+			data[3] := (*WARN CONV CAST*)SHORT(CHR((pos - ofs) MOD 256));
+			bindersAt := pos - hl - 3;
+			IF ~TranscriptHashWith(hn, data, bindersAt, digest, dl) OR ~BinderOf(hn, SELF.hs.psk, SELF.hs.pskLen, digest, binder, dl) THEN
+				SELF.SendError(InternalError);
+				RETURN
+			END;
+			FOR i := 0 TO hl - 1 DO data[pos - hl + i] := binder[i] END;
+			IF mutClientBadBinder IN mutations THEN data[pos - 1] := SHORT(CHR((ORD(data[pos - 1]) + 1) MOD 256)) END
+		END;
+		SELF.SendHandshake(data, ClientHello, ofs - 4, pos - ofs);
+		IF pskOn & SELF.hs.earlyOffered THEN
+			(* ранние данные: ключи от PSK и хеша ClientHello, записи уходят сразу *)
+			SELF.SetupHash13(SELF.hs.pskSuite);
+			SELF.pendingSecurityParameters.cipherSuite := SELF.hs.pskSuite;
+			EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
+			SELF.TranscriptHash13(digest, dl);
+			SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic);
+			SELF.InitAEAD13(SELF.earlyAEAD, SELF.hs.earlyTraffic, hl, TLS13KeyLen(SELF.hs.pskSuite));
+			IF SELF.earlyAEAD = NIL THEN
+				SELF.SendError(InternalError);
+				RETURN
+			END;
+			NEW(SELF.earlySeq); SELF.earlySeq.Init;
+			SELF.SendEarlyRecords
+		END
 	END SendClientHello;
 
 	PROCEDURE (SELF: Connection) ReceiveCertificate (VAR data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): AO.SIGNED32, NEW;
@@ -5631,9 +6253,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.SendError(DecodeError);
 					RETURN (-1)
 				END
+			ELSIF et = 42 THEN
+				(* early_data в EncryptedExtensions: сервер принял ранние данные; без PSK и без нашего предложения — нельзя *)
+				IF ~SELF.hs.earlyOffered OR ~SELF.hs.pskAccepted OR (el # 0) THEN
+					SELF.SendError(UnsupportedExtension);
+					RETURN (-1)
+				END;
+				SELF.hs.earlyAccepted := TRUE; SELF.earlyAcc := TRUE
 			END;
 			INC(epos, 4 + el)
 		END;
+		IF SELF.hs.pskAccepted THEN RETURN AwaitServerFinished13 END;
 		RETURN AwaitCertificate13
 	END ReceiveEncryptedExtensions13;
 
@@ -6111,11 +6741,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						SELF.SendServerHello13(SELF.outbuf, 4);
 						SELF.DeriveHandshakeSecrets13();
 						SELF.SendEncryptedExtensions(SELF.outbuf, 4);
-						IF SELF.context.requireClientCert THEN
-							SELF.SendCertificateRequest13(SELF.outbuf, 4)
+						IF ~SELF.hs.pskAccepted THEN	(* возобновление по PSK: сертификатов нет *)
+							IF SELF.context.requireClientCert THEN
+								SELF.SendCertificateRequest13(SELF.outbuf, 4)
+							END;
+							IF ~SELF.SendCertificate13(SELF.outbuf, 4) THEN RETURN END;
+							IF ~SELF.SendCertificateVerify13(SELF.outbuf, 4) THEN RETURN END
 						END;
-						IF ~SELF.SendCertificate13(SELF.outbuf, 4) THEN RETURN END;
-						IF ~SELF.SendCertificateVerify13(SELF.outbuf, 4) THEN RETURN END;
 						SELF.SendFinished(SELF.outbuf, 4);
 						(* application-секреты — по транскрипту вместе с
 						   отправленным server Finished. *)
@@ -6123,10 +6755,21 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						SELF.DeriveAppSecrets13();
 						SELF.writeAEAD := SELF.appWriteAEAD;
 						SELF.writeSeq.Init;
-						IF SELF.context.requireClientCert THEN
+						IF SELF.hs.earlyAccepted THEN
+							SELF.handshakeState := AwaitEndOfEarlyData13
+						ELSIF SELF.context.requireClientCert THEN
 							SELF.handshakeState := AwaitClientCertificate13
 						ELSE
 							SELF.handshakeState := AwaitClientFinished13
+						END
+				|       AwaitEndOfEarlyData13 :
+						IF (subAction = EndOfEarlyData) & (len = 0) THEN
+							SELF.readAEAD := SELF.hs.hsReadAEAD;
+							SELF.readSeq.Init;
+							SELF.earlyPhase := FALSE;
+							SELF.handshakeState := AwaitClientFinished13
+						ELSE
+							SELF.SendError(UnexpectedMessage)
 						END
 				|       AwaitClientCertificate13 :
 						IF subAction = Certificate THEN
@@ -6155,7 +6798,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 							SELF.readAEAD := SELF.appReadAEAD;
 							SELF.readSeq.Init;
 							SELF.handshakeState := HandshakeFinished;
-							SELF.SetState(TCP.Established)
+							SELF.earlySkip := 0;
+							SELF.SetState(TCP.Established);
+							SELF.DeriveResumption13;
+							IF SELF.context.ticketsOn THEN SELF.SendNewSessionTicket END
 						ELSE
 							SELF.SendError(UnexpectedMessage)
 						END
@@ -6300,11 +6946,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						   Finished; клиент — после отправки своего. *)
 						SELF.readAEAD := SELF.appReadAEAD;
 						SELF.readSeq.Init;
+						IF SELF.hs.earlyAccepted THEN SELF.SendEndOfEarlyData END;
 						SELF.SendClientFlight13;
 						SELF.writeAEAD := SELF.appWriteAEAD;
 						SELF.writeSeq.Init;
+						SELF.DeriveResumption13;
 						SELF.handshakeState := HandshakeFinished;
-						SELF.SetState(TCP.Established)
+						SELF.SetState(TCP.Established);
+						IF SELF.earlyBuf # NIL THEN
+							IF ~SELF.hs.earlyAccepted THEN
+								(* ранние данные не ушли или сервер их отверг: обычным путём сразу после рукопожатия *)
+								SELF.Send(SELF.earlyBuf^, 0, SELF.earlyLen, TRUE, res)
+							END;
+							SELF.earlyBuf := NIL
+						END
 					ELSE
 						SELF.SendError(UnexpectedMessage)
 					END
@@ -6353,8 +7008,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			ELSIF SELF.State() = TCP.Established THEN
 				IF SELF.tls13 THEN
 					IF subAction = NewSessionTicket THEN
-						(* Возобновление (PSK) не поддерживается; тикет
-						   игнорируется, соединение продолжается. *)
+						SELF.ReceiveNewSessionTicket(data, ofs, len)
 					ELSIF subAction = KeyUpdate THEN
 						SELF.ReceiveKeyUpdate(data, ofs, len)
 					ELSIF subAction = ClientHello THEN
@@ -6431,13 +7085,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.hsMD5verify.Update(data, ptr, msgLen + 4);
 					SELF.hsSHAverify.Update(data, ptr, msgLen + 4)
 				END
-			ELSE
+			ELSIF SELF.hsHashSend # NIL THEN	(* после TrimHandshake хешей нет: сообщения после рукопожатия в них не входят *)
 				SELF.hsHashSend.Update(data, ptr, msgLen + 4);
 				IF hsType # Finished THEN
 					SELF.hsHashVerify.Update(data, ptr, msgLen + 4)
 				END
 			END;
-			IF hsType # CertificateVerify THEN
+			IF (hsType # CertificateVerify) & (SELF.hs # NIL) THEN
 				SELF.AppendTranscript(data, ptr, msgLen + 4)
 			END;
 			SELF.Transition(data, Handshake, hsType, ptr + 4, msgLen);
@@ -6449,11 +7103,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.hsSHAsend.Update(data, ptr, msgLen + 4);
 					SELF.hsMD5verify.Update(data, ptr, msgLen + 4);
 					SELF.hsSHAverify.Update(data, ptr, msgLen + 4)
-				ELSE
+				ELSIF SELF.hsHashSend # NIL THEN
 					SELF.hsHashSend.Update(data, ptr, msgLen + 4);
 					SELF.hsHashVerify.Update(data, ptr, msgLen + 4)
 				END;
-				SELF.AppendTranscript(data, ptr, msgLen + 4)
+				IF SELF.hs # NIL THEN SELF.AppendTranscript(data, ptr, msgLen + 4) END
 			END;
 			ptr := ptr + 4 + msgLen
 		END
@@ -6462,7 +7116,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(* Запись TLS 1.3 после ServerHello: все сообщения идут во внешнем
 	   application_data и расшифровываются ключами текущей эпохи. *)
 	PROCEDURE (SELF: Connection) ReceiveRecord13 (type, len : AO.SIZE), NEW;
-		VAR seq, tag : ARRAY 16 OF SHORTCHAR; i, innerType, plainLen : AO.SIZE;
+		VAR seq, tag : ARRAY 16 OF SHORTCHAR; i, innerType, plainLen : AO.SIZE; sh, sl : AO.SIGNED32;
 	BEGIN
 		IF type = ChangeCipherSpec THEN
 			(* RFC 8446, 5: незашифрованный CCS принимается, только пока
@@ -6490,10 +7144,19 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			tag[i] := SELF.inbuf[len - SELF.readAEAD.tagLen + i]
 		END;
 		DEC(len, SELF.readAEAD.tagLen);
+		sh := SELF.readSeq.numH; sl := SELF.readSeq.numL;
 		SELF.readSeq.Inc();
 		SELF.readSeq.GetBytes(seq, 0);
 		IF ~SELF.readAEAD.Open(SELF.inbuf, 0, len, seq, tag,
 				SELF.inbuf, 0, innerType, plainLen) THEN
+			IF SELF.earlySkip > 0 THEN
+				(* ранние данные отвергнуты, клиент всё же прислал их под ранними ключами: пропуск без расшифровки в пределах
+				   EarlySkipMax (RFC 8446, 4.2.10), счётчик записей не двигается *)
+				DEC(SELF.earlySkip, len + SELF.readAEAD.tagLen);
+				IF SELF.earlySkip < 0 THEN SELF.earlySkip := 0 END;
+				SELF.readSeq.numH := sh; SELF.readSeq.numL := sl;
+				RETURN
+			END;
 			SELF.SendError(BadRecordMac);
 			RETURN
 		END;
@@ -6504,6 +7167,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				(* Пустая запись приложения законна (RFC 8446, 5.4):
 				   передавать в поток нечего. *)
 				IF plainLen > 0 THEN
+					IF SELF.earlyPhase THEN
+						INC(SELF.earlyBytes, plainLen);
+						IF SELF.earlyBytes > SELF.earlyLimit THEN
+							SELF.SendError(UnexpectedMessage);
+							RETURN
+						END
+					END;
 					IF SELF.push THEN
 						SELF.sink.Plain(SELF.inbuf, 0, plainLen)
 					ELSE
@@ -6754,6 +7424,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(** После рукопожатия: отпустить то, что нужно только ему (запись транскрипта — килобайты на соединение). *)
 	BEGIN
 		SELF.transcript := NIL; SELF.transcriptLen := 0; SELF.transcriptCap := 0;
+		SELF.earlyAEAD := NIL; SELF.earlySeq := NIL; SELF.earlyBuf := NIL;
 		SELF.NoteCnsa();
 		IF SELF.hs # NIL THEN SELF.doneScheme := SELF.hs.negotiatedSigScheme END;
 		SELF.hs := NIL;
