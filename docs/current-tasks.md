@@ -1162,7 +1162,8 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - 0-RTT: только при одном использовании тикета, возрасте в окне 10 с, том же ALPN, без HRR; небезопасные методы из ранних данных — 425.
 - Тесты красные на базе до кода; порчи (сжатие, TLS-возобновление, ранние данные) ловятся.
 - Внешние проверки: gzip, python zlib, curl --compressed, nghttp2, openssl35 (`-sess_out/-sess_in/-early_data`) — все PASS.
-- Не сделано: permessage-deflate (RFC 7692), stateless-тикеты, br/zstd — см. ADR 0128.
+- Не сделано: stateless-тикеты, br/zstd — см. ADR 0128 (permessage-deflate — ADR 0131).
+
 ## 07.12.2026 — macOS: разведка (ветка maccheck, ADR 0129)
 
 **Решения (решил сам):** workflow `macos-scout.yml` только по `workflow_dispatch`; мир Windows собирается на ubuntu, на Mac — `test-win64.sh --run-only`; wine — сборка Gcenx (cask `wine-stable` отключён в brew).
@@ -1179,3 +1180,15 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - `ActorVPersist.Upgrade`: перевод старых типов событий в новые, цепочкой, отказ — `whyUpgrade`.
 - Порчи `SIM_MUT=3`, `PERSIST_MUT=5`; тесты `Actor_devVSim` 27, `Actor_devVSimNet` 7, `Actor_devVPersist` 42.
 - Не сделано: см. ADR 0130 (перевод писем между узлами, рукопожатие и несколько процессов в модели, `Raft_devVPort`).
+
+## 07.12.2026 — permessage-deflate WebSocket и OCSP-степлинг TLS 1.3 (ветка wsdefl, ADR 0131)
+
+**Решения (решил сам):**
+- `WebWsDeflate` (согласование RFC 7692 и кодек на `WebDeflate`), RSV1 только на первом кадре данных; сервер и клиент; по умолчанию выключено
+  (`Endpoint.SetDeflate`, `WsClient.Options.deflate`); через h2 работает без правок `H2`.
+- `Inflater.InflateMsg` достраивает пустой хранимый блок, `Deflater.SetWindowBits` ограничивает дистанцию.
+- OCSP: `CryptoX509.ReadOcsp`/`CheckOcsp`/`IssuerOf`; TLS: `Context.SetOcsp(0|1|2)`, `SetOcspResponse`, `LoadOcspFile`; отказ — 113/44.
+- Внешние проверки: python `websockets`, nghttp2+zlib (`h2ws-check deflate`), openssl35 (`s_server -status_file`, `s_client -status`, `ocsp`).
+- Autobahn 12–13 не ставился (нет pip без системных пакетов).
+- Не сделано: удаление отозванных центров из `issuers` (`Actor/ModActive/VTls.cp`, каталог запрещён заданием), запрос OCSP по AIA, must-staple.
+

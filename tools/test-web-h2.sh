@@ -7,7 +7,7 @@ set -u
 [ -x "$INTERP" ] || { echo "test-web-h2: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v openssl >/dev/null || { echo "SKIP test-web-h2: нужны curl и openssl"; exit 0; }
 curl --version | grep -q nghttp2 || { echo "SKIP test-web-h2: curl без HTTP/2"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsServer CryptoSHA1 CryptoBase64 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer CryptoSHA1 CryptoBase64 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
@@ -59,10 +59,18 @@ if [ -x "$NG/bin/h2load" ] && [ -f "$NG/include/nghttp2/nghttp2.h" ] && command 
 	echo "$out" | grep -q "2000 succeeded, 0 failed" && check "h2load: 2000 запросов h2c без ошибок" ok || check "h2load" bad "$out"
 	sav=$(echo "$out" | sed -n 's/.*space savings \([0-9]*\)\..*/\1/p' | head -1)
 	[ "${sav:-0}" -ge 40 ] && check "h2load: HPACK с динамической таблицей, экономия заголовков $sav%" ok || check "h2load: экономия заголовков" bad "${sav:-?}%"
-	gcc -O1 -o "$TMP/h2ws-check" "$BB/tools/h2ws-check.c" -I"$NG/include" -L"$NG/lib" -lnghttp2 2>"$TMP/gcc.log" || { check "сборка h2ws-check" bad "$(head -3 "$TMP/gcc.log")"; }
+	gcc -O1 -o "$TMP/h2ws-check" "$BB/tools/h2ws-check.c" -I"$NG/include" -L"$NG/lib" -lnghttp2 -lz 2>"$TMP/gcc.log" || { check "сборка h2ws-check" bad "$(head -3 "$TMP/gcc.log")"; }
 	if [ -x "$TMP/h2ws-check" ]; then
 		out=$("$TMP/h2ws-check" "$P" 2>&1)
 		echo "$out" | grep -q "tests: failed 0" && check "libnghttp2: Extended CONNECT, WebSocket по h2 (эхо, pong, Close)" ok || check "libnghttp2 WebSocket по h2" bad "$out"
+		# permessage-deflate по h2 (ADR 0131): сервер со сжатием (WS_DEFLATE=6), клиент сжимает и распаковывает zlib
+		kill $SPID 2>/dev/null
+		P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+		( echo Web_devH2Serve.ServeWs; sleep 60 ) | WS_DEFLATE=6 WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv4.log" 2>&1 &
+		SPID=$!
+		i=0; while ! grep -q ready "$TMP/srv4.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+		out=$("$TMP/h2ws-check" "$P" deflate 2>&1)
+		echo "$out" | grep -q "tests: failed 0" && check "libnghttp2 + zlib: permessage-deflate по h2 (RFC 8441 + RFC 7692)" ok || check "permessage-deflate по h2" bad "$out"
 	fi
 else
 	echo "SKIP nghttp2: нет $NG (сборка: configure --enable-app --prefix=\$HOME/.local/nghttp2, нужны libev и c-ares)"

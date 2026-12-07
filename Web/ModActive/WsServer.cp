@@ -1,5 +1,5 @@
 MODULE WebWsServer;
-(** WebSocket-сервер поверх WebServer (RFC 6455, без расширений).
+(** WebSocket-сервер поверх WebServer (RFC 6455; permessage-deflate, RFC 7692 — по SetDeflate).
 
 	Endpoint — обработчик маршрута: проверяет рукопожатие, отвечает 101 и отдаёт соединение
 	сессии Ws. Дальше соединение — автомат, как у HTTP: задач нет, буферы Work остаются на
@@ -9,10 +9,13 @@ MODULE WebWsServer;
 
 	Слушатель (Listener) получает Open, Message и Closed. Предел сообщения — maxMsg
 	(при превышении закрытие с 1009), текст проверяется как UTF-8 (1007), нарушения
-	протокола — 1002. Эхо ping делается самим сервером; клиент, молчащий дольше pingMs, получает
+	протокола — 1002. Сжатие (SetDeflate, по умолчанию выключено): рукопожатие принимает первое допустимое предложение
+	permessage-deflate (WebWsDeflate.Accept); сообщение от клиента с RSV1 распаковывается (фрагменты сначала собираются
+	сжатыми), сообщения не короче deflateMin уходят сжатыми. Ошибка распаковки — 1007, больше maxMsg — 1009. Работает и
+	для WebSocket по HTTP/2 (RFC 8441): заголовки согласования идут сквозь виртуальное соединение. Эхо ping делается самим сервером; клиент, молчащий дольше pingMs, получает
 	ping, не ответивший за pongMs — закрывается (1001). *)
 
-	IMPORT S := SYSTEM, Kernel, Services, WebServer, WebHttp, WebWs;
+	IMPORT S := SYSTEM, Kernel, Services, WebServer, WebHttp, WebWs, WebDeflate, WebWsDeflate;
 
 	CONST
 		defMaxMsg = 1048576;
@@ -26,8 +29,9 @@ MODULE WebWsServer;
 			conn-: WebServer.Conn;
 			ep: Endpoint;
 			idx: INTEGER;
+			codec: WebWsDeflate.Codec;		(* NIL — сжатие не согласовано *)
 			buf: Bytes; bufLen: INTEGER;
-			msg: Bytes; msgLen, msgOp, msgChk: INTEGER;	(* msgChk — до какого байта текст сообщения уже проверен (граница знака) *)
+			msg: Bytes; msgLen, msgOp, msgChk: INTEGER; msgComp: BOOLEAN;	(* msgChk — до какого байта текст сообщения уже проверен (граница знака) *)
 			closing, parsing: BOOLEAN;
 			closeCode-: INTEGER;		(* код закрытия клиента; 1006 — оборвалось без Close *)
 			lastRx, pingAt: LONGINT;
@@ -41,8 +45,10 @@ MODULE WebWsServer;
 			maxMsg*: INTEGER;
 			pingMs*, pongMs*: LONGINT;
 			list: WsArr; n-: INTEGER;
+			deflate: BOOLEAN; defLevel, defBits: INTEGER; defTake: BOOLEAN; shared: WebDeflate.Deflater;
+			deflateMin*: INTEGER;		(** сообщения короче уходят без сжатия *)
 			tick: Beat;
-			messages-, opened-: INTEGER
+			messages-, opened-, compressed-: INTEGER		(** compressed — сообщений принято сжатыми *)
 		END;
 
 		Beat = POINTER TO RECORD (Services.Action)
@@ -70,6 +76,12 @@ MODULE WebWsServer;
 
 	(* --- отправка ------------------------------------------------------------------------------ *)
 
+	PROCEDURE (ws: Ws) Compressed* (): BOOLEAN, NEW;
+		(** Сжатие permessage-deflate согласовано для этого соединения. *)
+	BEGIN
+		RETURN ws.codec # NIL
+	END Compressed;
+
 	PROCEDURE (ws: Ws) Frame (op: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
 		VAR h: ARRAY 16 OF BYTE; pos, n: INTEGER;
 	BEGIN
@@ -81,10 +93,15 @@ MODULE WebWsServer;
 	END Frame;
 
 	PROCEDURE (ws: Ws) SendBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN), NEW;
-		(** Целое сообщение одним кадром. *)
+		(** Целое сообщение одним кадром (при согласованном сжатии и длине не меньше deflateMin — сжатым). *)
+		VAR op: INTEGER;
 	BEGIN
 		IF ws.closing THEN RETURN END;
-		IF binary THEN ws.Frame(WebWs.opBin, x, beg, len) ELSE ws.Frame(WebWs.opText, x, beg, len) END
+		IF binary THEN op := WebWs.opBin ELSE op := WebWs.opText END;
+		IF (ws.codec # NIL) & (len >= ws.ep.deflateMin) THEN
+			ws.codec.Pack(x, beg, len);
+			ws.Frame(op + WebWs.rsv1, ws.codec.enc.out^, 0, ws.codec.outLen)
+		ELSE ws.Frame(op, x, beg, len) END
 	END SendBytes;
 
 	PROCEDURE (ws: Ws) SendText* (IN s: ARRAY OF SHORTCHAR), NEW;
@@ -145,6 +162,20 @@ MODULE WebWsServer;
 		ws.ep.l.Message(ws, x, beg, len, op = WebWs.opBin)
 	END Complete;
 
+	PROCEDURE (ws: Ws) CompleteComp (IN x: ARRAY OF BYTE; beg, len: INTEGER; op: INTEGER), NEW;
+		(* целое сжатое сообщение: распаковка, дальше как несжатое *)
+		VAR r: INTEGER; d: WebDeflate.Inflater;
+	BEGIN
+		r := ws.codec.Unpack(x, beg, len, ws.ep.maxMsg);
+		IF r = WebDeflate.errTooBig THEN ws.Shut(WebWs.cTooBig)
+		ELSIF r # WebDeflate.ok THEN ws.Shut(WebWs.cBadData)
+		ELSE
+			INC(ws.ep.compressed);
+			d := ws.codec.dec;
+			ws.Complete(d.out^, d.outBeg, d.outEnd - d.outBeg, op)
+		END
+	END CompleteComp;
+
 	PROCEDURE (ws: Ws) Control (op: INTEGER; beg, len: INTEGER), NEW;
 		VAR code: INTEGER;
 	BEGIN
@@ -175,31 +206,31 @@ MODULE WebWsServer;
 		RETURN TRUE
 	END CheckMsg;
 
-	PROCEDURE (ws: Ws) EarlyUtf8 (op, hl, maskAt, avail: INTEGER), NEW;
+	PROCEDURE (ws: Ws) EarlyUtf8 (op, hl, maskAt, avail: INTEGER; comp: BOOLEAN), NEW;
 		(* быстрый отказ на недоставленном кадре: уже пришедшее начало короткой порции текста проверяется
 		   сразу (Autobahn 6.4.3/6.4.4); большие порции не проверяем, чтобы не гонять один и тот же участок *)
 		VAR tmp: ARRAY 4096 + 16 OF BYTE; i: INTEGER; text: BOOLEAN;
 	BEGIN
 		IF (avail <= 0) OR (avail > 4096) THEN RETURN END;
 		text := (op = WebWs.opText) OR ((op = WebWs.opCont) & (ws.msgOp = WebWs.opText) & (ws.msgChk = ws.msgLen));
-		IF ~text THEN RETURN END;
+		IF ~text OR comp OR ((op = WebWs.opCont) & ws.msgComp) THEN RETURN END;		(* сжатое до распаковки не проверить *)
 		FOR i := 0 TO hl + avail - 1 DO tmp[i] := ws.buf[i] END;
 		WebWs.Unmask(tmp, maskAt, hl, avail);
 		IF ~WebWs.ValidUtf8Prefix(tmp, hl, avail) THEN ws.Shut(WebWs.cBadData) END
 	END EarlyUtf8;
 
 	PROCEDURE (ws: Ws) Parse, NEW;
-		VAR r, op, hl, maskAt, total, i: INTEGER; fin: BOOLEAN; pl: LONGINT; maxPl: LONGINT;
+		VAR r, op, hl, maskAt, total, i: INTEGER; fin, comp: BOOLEAN; pl: LONGINT; maxPl: LONGINT;
 	BEGIN
 		WHILE (ws.bufLen > 0) & ~ws.closing & (ws.conn # NIL) DO
 			maxPl := ws.ep.maxMsg;
-			r := WebWs.ParseHeader(ws.buf^, 0, ws.bufLen, maxPl, TRUE, fin, op, hl, pl, maskAt);
+			r := WebWs.ParseHeaderX(ws.buf^, 0, ws.bufLen, maxPl, TRUE, ws.codec # NIL, fin, op, hl, pl, maskAt, comp);
 			IF r = WebWs.need THEN RETURN END;
 			IF r = WebWs.bad THEN ws.Shut(WebWs.cProtocol); RETURN END;
 			IF r = WebWs.tooBig THEN ws.Shut(WebWs.cTooBig); RETURN END;
 			total := hl + SHORT(pl);
 			IF total > ws.bufLen THEN
-				ws.EarlyUtf8(op, hl, maskAt, ws.bufLen - hl);
+				ws.EarlyUtf8(op, hl, maskAt, ws.bufLen - hl, comp);
 				IF ws.closing OR (ws.conn = NIL) THEN RETURN END;
 				Grow(ws.buf, ws.bufLen, total);
 				RETURN
@@ -213,22 +244,25 @@ MODULE WebWsServer;
 					Grow(ws.msg, ws.msgLen, ws.msgLen + SHORT(pl));
 					FOR i := 0 TO SHORT(pl) - 1 DO ws.msg[ws.msgLen + i] := ws.buf[hl + i] END;
 					INC(ws.msgLen, SHORT(pl));
-					IF (ws.msgOp = WebWs.opText) & ~fin & ~ws.CheckMsg() THEN
+					IF (ws.msgOp = WebWs.opText) & ~fin & ~ws.msgComp & ~ws.CheckMsg() THEN
 						ws.Shut(WebWs.cBadData)	(* быстрый отказ: первое же плохое место *)
 					ELSIF fin THEN
 						i := ws.msgOp; ws.msgOp := -1;
-						ws.Complete(ws.msg^, 0, ws.msgLen, i); ws.msgLen := 0
+						IF ws.msgComp THEN ws.CompleteComp(ws.msg^, 0, ws.msgLen, i)
+						ELSE ws.Complete(ws.msg^, 0, ws.msgLen, i) END;
+						ws.msgLen := 0
 					END
 				END
 			ELSE	(* Text, Bin *)
 				IF ws.msgOp >= 0 THEN ws.Shut(WebWs.cProtocol)
-				ELSIF fin THEN ws.Complete(ws.buf^, hl, SHORT(pl), op)
+				ELSIF fin THEN
+					IF comp THEN ws.CompleteComp(ws.buf^, hl, SHORT(pl), op) ELSE ws.Complete(ws.buf^, hl, SHORT(pl), op) END
 				ELSE
-					ws.msgOp := op; Grow(ws.msg, 0, SHORT(pl));
+					ws.msgOp := op; ws.msgComp := comp; Grow(ws.msg, 0, SHORT(pl));
 					FOR i := 0 TO SHORT(pl) - 1 DO ws.msg[i] := ws.buf[hl + i] END;
 					ws.msgLen := SHORT(pl);
 					ws.msgChk := 0;
-					IF (op = WebWs.opText) & ~ws.CheckMsg() THEN ws.Shut(WebWs.cBadData) END
+					IF (op = WebWs.opText) & ~comp & ~ws.CheckMsg() THEN ws.Shut(WebWs.cBadData) END
 				END
 			END;
 			(* кадр съеден: сдвиг буфера *)
@@ -288,7 +322,8 @@ MODULE WebWsServer;
 
 	PROCEDURE (ep: Endpoint) Serve* (c: WebServer.Conn);
 		VAR w: WebServer.Work; b, n: INTEGER; key: ARRAY 64 OF SHORTCHAR; acc: ARRAY 40 OF SHORTCHAR;
-			resp: ARRAY 256 OF BYTE; pos, i: INTEGER; ws: Ws; ok: BOOLEAN; nl: WsArr;
+			resp: ARRAY 512 OF BYTE; pos, i: INTEGER; ws: Ws; ok: BOOLEAN; nl: WsArr;
+			ext: ARRAY 512 OF SHORTCHAR; extResp: ARRAY 192 OF SHORTCHAR; p: WebWsDeflate.Params;
 	BEGIN
 		w := c.w;
 		IF ~(c.HeaderValue("upgrade", b, n) & WebHttp.HasToken(w.in^, b, n, "websocket"))
@@ -304,7 +339,18 @@ MODULE WebWsServer;
 		FOR i := 0 TO n - 1 DO key[i] := SHORT(CHR(w.in[b + i] MOD 256)) END;
 		key[n] := 0X;
 		WebWs.AcceptKey(key, acc);
-		NEW(ws); ws.ep := ep; ws.msgOp := -1; ws.lastRx := Kernel.Time(); ws.conn := c;
+		extResp := "";
+		IF ep.deflate & c.HeaderValue("sec-websocket-extensions", b, n) & (n < LEN(ext)) THEN
+			FOR i := 0 TO n - 1 DO ext[i] := SHORT(CHR(w.in[b + i] MOD 256)) END;
+			ext[n] := 0X;
+			IF ~WebWsDeflate.Accept(ext, ~ep.defTake, ep.defBits, p, extResp) THEN extResp := "" END
+		END;
+		NEW(ws);
+		ws.msgComp := FALSE;
+		IF extResp # "" THEN
+			IF ~ep.defTake & (ep.shared = NIL) THEN ep.shared := WebDeflate.NewDeflater(ep.defLevel) END;
+			ws.codec := WebWsDeflate.NewCodec(p, TRUE, ep.defLevel, ep.shared)
+		END; ws.ep := ep; ws.msgOp := -1; ws.lastRx := Kernel.Time(); ws.conn := c;
 		ws.idx := ep.n;
 		IF ep.n = LEN(ep.list^) THEN
 			NEW(nl, 2 * ep.n);
@@ -315,7 +361,12 @@ MODULE WebWsServer;
 		pos := 0;
 		ok := WebHttp.Put(resp, pos, "HTTP/1.1 101 Switching Protocols" + 0DX + 0AX + "Upgrade: websocket" + 0DX + 0AX
 			+ "Connection: Upgrade" + 0DX + 0AX + "Sec-WebSocket-Accept: ")
-			& WebHttp.Put(resp, pos, acc) & WebHttp.PutCrlf(resp, pos) & WebHttp.PutCrlf(resp, pos);
+			& WebHttp.Put(resp, pos, acc) & WebHttp.PutCrlf(resp, pos);
+		IF extResp # "" THEN
+			ok := ok & WebHttp.Put(resp, pos, "Sec-WebSocket-Extensions: ") & WebHttp.Put(resp, pos, extResp)
+				& WebHttp.PutCrlf(resp, pos)
+		END;
+		ok := ok & WebHttp.PutCrlf(resp, pos);
 		c.Upgrade(ws);
 		c.PutRaw(resp, 0, pos);
 		IF ep.tick = NIL THEN
@@ -325,10 +376,29 @@ MODULE WebWsServer;
 		ep.l.Open(ws)
 	END Serve;
 
+	PROCEDURE (ep: Endpoint) SetDeflate* (level, minLen: INTEGER; takeover: BOOLEAN), NEW;
+		(** Включить permessage-deflate (RFC 7692) для новых соединений: level 1..9 (6 — обычный), minLen — короче
+			не сжимается. takeover: упаковщик помнит окно между сообщениями (лучше сжатие, ~0,5 МБ на соединение);
+			FALSE — в ответе server_no_context_takeover, упаковщик один на все соединения. Выключает level = 0. *)
+	BEGIN
+		ep.deflate := level > 0;
+		IF level < 1 THEN level := 1 ELSIF level > 9 THEN level := 9 END;
+		ep.defLevel := level; ep.deflateMin := minLen; ep.defTake := takeover;
+		ep.shared := NIL
+	END SetDeflate;
+
+	PROCEDURE (ep: Endpoint) SetDeflateWindow* (bits: INTEGER), NEW;
+		(** Окно упаковщика сервера, 8..15 бит (по умолчанию 15). Согласуется с server_max_window_bits клиента. *)
+	BEGIN
+		IF bits < 8 THEN bits := 8 ELSIF bits > 15 THEN bits := 15 END;
+		ep.defBits := bits
+	END SetDeflateWindow;
+
 	PROCEDURE NewEndpoint* (l: Listener): Endpoint;
 		VAR ep: Endpoint;
 	BEGIN
 		NEW(ep); ep.l := l; ep.maxMsg := defMaxMsg; ep.pingMs := 30000; ep.pongMs := 10000;
+		ep.defLevel := WebWsDeflate.defLevel; ep.defBits := 15; ep.defTake := TRUE; ep.deflateMin := 64;
 		NEW(ep.list, 16);
 		RETURN ep
 	END NewEndpoint;

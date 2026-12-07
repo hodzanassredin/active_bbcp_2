@@ -1,11 +1,13 @@
 MODULE WebWs;
 (** WebSocket (RFC 6455): кадры, маска, ключ рукопожатия, проверка UTF-8 и кодов закрытия.
 	Чистый код над массивами байт, без соединений: им пользуются сервер (WebWsServer) и
-	клиент (WebWsClient). Расширений (permessage-deflate) нет: биты RSV обязаны быть 0. *)
+	клиент (WebWsClient). Биты RSV обязаны быть 0, кроме RSV1 первого кадра текстового или двоичного сообщения при
+	согласованном permessage-deflate (RFC 7692; кодек — WebWsDeflate): ParseHeaderX и op + rsv1 в PutHeader. *)
 
 	IMPORT S := SYSTEM, CryptoHashes, CryptoSHA1, CryptoBase64;
 
 	CONST
+		rsv1* = 64;		(* добавляется к op в PutHeader: бит RSV1 (сообщение сжато) *)
 		opCont* = 0; opText* = 1; opBin* = 2; opClose* = 8; opPing* = 9; opPong* = 10;
 
 		(* результат ParseHeader *)
@@ -53,17 +55,23 @@ MODULE WebWs;
 		CryptoBase64.Encode(raw, 16, key)
 	END NewKey;
 
-	PROCEDURE ParseHeader* (IN b: ARRAY OF BYTE; beg, end: INTEGER; maxPayload: LONGINT; wantMask: BOOLEAN;
-			OUT fin: BOOLEAN; OUT op, hdrLen: INTEGER; OUT plen: LONGINT; OUT maskAt: INTEGER): INTEGER;
+	PROCEDURE ParseHeaderX* (IN b: ARRAY OF BYTE; beg, end: INTEGER; maxPayload: LONGINT; wantMask, allowRsv1: BOOLEAN;
+			OUT fin: BOOLEAN; OUT op, hdrLen: INTEGER; OUT plen: LONGINT; OUT maskAt: INTEGER; OUT comp: BOOLEAN): INTEGER;
 		(** Разбор заголовка кадра в b[beg, end). wantMask: от клиента кадры маскированы (сервер),
-			от сервера — нет (клиент). maskAt — индекс 4 байт маски или -1. *)
-		VAR b0, b1, l7, i, have: INTEGER; masked: BOOLEAN; v: LONGINT;
+			от сервера — нет (клиент). maskAt — индекс 4 байт маски или -1. allowRsv1: расширение сжатия согласовано —
+			RSV1 допустим в кадре Text и Binary (comp = сообщение сжато); в Continuation и управляющих кадрах он, как RSV2 и
+			RSV3, нарушение. *)
+		VAR b0, b1, l7, i, have, rsv: INTEGER; masked: BOOLEAN; v: LONGINT;
 	BEGIN
-		have := end - beg; fin := FALSE; op := 0; hdrLen := 0; plen := 0; maskAt := -1;
+		have := end - beg; fin := FALSE; op := 0; hdrLen := 0; plen := 0; maskAt := -1; comp := FALSE;
 		IF have < 2 THEN RETURN need END;
 		b0 := b[beg] MOD 256; b1 := b[beg + 1] MOD 256;
 		fin := b0 >= 128; op := b0 MOD 16;
-		IF (b0 DIV 16) MOD 8 # 0 THEN RETURN bad END;
+		rsv := (b0 DIV 16) MOD 8;
+		IF rsv # 0 THEN
+			IF ~allowRsv1 OR (rsv # 4) OR (op < 1) OR (op > 2) THEN RETURN bad END;
+			comp := TRUE
+		END;
 		IF ((op > 2) & (op < 8)) OR (op > 10) THEN RETURN bad END;
 		masked := b1 >= 128; l7 := b1 MOD 128;
 		IF masked # wantMask THEN RETURN bad END;
@@ -91,6 +99,14 @@ MODULE WebWs;
 		END;
 		IF plen > maxPayload THEN RETURN tooBig END;
 		RETURN ok
+	END ParseHeaderX;
+
+	PROCEDURE ParseHeader* (IN b: ARRAY OF BYTE; beg, end: INTEGER; maxPayload: LONGINT; wantMask: BOOLEAN;
+			OUT fin: BOOLEAN; OUT op, hdrLen: INTEGER; OUT plen: LONGINT; OUT maskAt: INTEGER): INTEGER;
+		(** ParseHeaderX без расширений: биты RSV обязаны быть 0. *)
+		VAR comp: BOOLEAN;
+	BEGIN
+		RETURN ParseHeaderX(b, beg, end, maxPayload, wantMask, FALSE, fin, op, hdrLen, plen, maskAt, comp)
 	END ParseHeader;
 
 	PROCEDURE Unmask* (VAR b: ARRAY OF BYTE; maskAt, beg, len: INTEGER);
@@ -104,7 +120,8 @@ MODULE WebWs;
 
 	PROCEDURE PutHeader* (VAR b: ARRAY OF BYTE; VAR pos: INTEGER; fin: BOOLEAN; op: INTEGER; plen: LONGINT;
 			masked: BOOLEAN; key: INTEGER): INTEGER;
-		(** Заголовок кадра в b[pos...]; при masked в конце 4 байта маски key. Возвращает длину заголовка. *)
+		(** Заголовок кадра в b[pos...]; при masked в конце 4 байта маски key. Возвращает длину заголовка.
+			op + rsv1 — кадр со взведённым RSV1. *)
 		VAR p0, i, m: INTEGER;
 	BEGIN
 		p0 := pos;

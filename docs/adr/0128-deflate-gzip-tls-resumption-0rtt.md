@@ -1,7 +1,7 @@
 # 0128. deflate и gzip (RFC 1951/1952/1950), сжатие HTTP, возобновление TLS 1.3 по PSK и 0-RTT
 
 Статус: принято (решения исполнителя 07.12.2026; ветка `web5`). Пункт 5 очереди «Веб дальше»: deflate/gzip и PSK/0-RTT.
-Сжатие WebSocket (permessage-deflate, RFC 7692) не сделано (см. «Не сделано»).
+Сжатие WebSocket (permessage-deflate, RFC 7692) сделано позже — ADR 0131.
 
 ## Решения: сжатие
 
@@ -55,7 +55,7 @@
 
 ## Не сделано
 
-- **permessage-deflate (RFC 7692)** для WebSocket: `WebWs` остаётся без расширений. Ядро `Deflater`/`Inflater` готово (`Begin(fmt, keep)` умеет
+- ~~**permessage-deflate (RFC 7692)**~~ — сделано, ADR 0131. Было: для WebSocket `WebWs` остаётся без расширений. Ядро `Deflater`/`Inflater` готово (`Begin(fmt, keep)` умеет
   сохранять окно между сообщениями, нужен хвост 00 00 FF FF), не хватает согласования `Sec-WebSocket-Extensions`, бита RSV1 в `ParseHeader`,
   параметров `*_no_context_takeover`/`*_max_window_bits`, пересборки Autobahn-кейсов группы 12–13.
 - Шифрованные (stateless) тикеты, обмен тикетами между процессами и ротация ключей.

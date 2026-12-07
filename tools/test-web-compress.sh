@@ -8,7 +8,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 [ -x "$INTERP" ] || { echo "test-web-compress: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v python3 >/dev/null && command -v gzip >/dev/null || { echo "SKIP test-web-compress: нужны curl, gzip и python3"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-compress-build.log 2>&1 || { tail -20 /tmp/web-compress-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-compress-build.log 2>&1 || { tail -20 /tmp/web-compress-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID $PPID2 2>/dev/null; rm -rf "$TMP"' EXIT
 SPID=""; PPID2=""
 FAILS=0

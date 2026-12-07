@@ -1,7 +1,9 @@
 MODULE Web_devWsEcho;
 (** Эхо-сервер WebSocket для внешних проверок (Autobahn|Testsuite, websocat, замер простаивающих
 	соединений). С WEB_TLS_CERT и WEB_TLS_KEY — wss:// (WebTls). Порт — WEB_PORT (по умолчанию 19001), предел сообщения — WS_MAX (по умолчанию 64 МиБ).
-	Запуск: tools/web-bench/ws-autobahn.sh. *)
+	Сжатие permessage-deflate (ADR 0131): WS_DEFLATE — уровень 1..9 (0 — выключено), WS_DEFLATE_MIN — наименьшая длина сжимаемого
+	сообщения (по умолчанию 64), WS_TAKEOVER=0 — без переноса окна сервера, WS_DEFLATE_BITS — окно сервера (8..15).
+	Запуск: tools/web-bench/ws-autobahn.sh, tools/test-web-ws-deflate.sh. *)
 
 	IMPORT S := SYSTEM, WebServer, WebWsServer, WebTls, CryptoTLS, Libc := LinLibc, Console, Strings;
 
@@ -56,6 +58,8 @@ MODULE Web_devWsEcho;
 		NEW(e); ep := WebWsServer.NewEndpoint(e);
 		ep.maxMsg := Env("WS_MAX", 67108864);
 		ep.pingMs := Env("WS_PING", 30000);
+		ep.SetDeflate(Env("WS_DEFLATE", 0), Env("WS_DEFLATE_MIN", 64), Env("WS_TAKEOVER", 1) # 0);
+		ep.SetDeflateWindow(Env("WS_DEFLATE_BITS", 15));
 		srv.Handle("/", WebServer.allMethods, FALSE, ep);
 		srv.SetLimits(1100000, 8192, 16384, 1048576);
 		IF cert[0] # 0X THEN

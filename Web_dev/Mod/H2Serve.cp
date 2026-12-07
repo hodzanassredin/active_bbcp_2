@@ -49,6 +49,9 @@ MODULE Web_devH2Serve;
 	BEGIN
 		srv := WebServer.NewServer(); NEW(h); NEW(l);
 		ep := WebWsServer.NewEndpoint(l);
+		name := "WS_DEFLATE";		(* уровень сжатия permessage-deflate; без переменной — выключено *)
+		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
+		IF (p # NIL) & (p[0] >= "1") & (p[0] <= "9") THEN ep.SetDeflate(ORD(p[0]) - 48, 64, TRUE) END;
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.Handle("/ws", {1}, TRUE, ep);
 		srv.SetLimits(1000, 8192, 16384, 1048576);

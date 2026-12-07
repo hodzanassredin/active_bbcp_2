@@ -280,8 +280,9 @@ fallback `CryptoArch.MontCorePas`), as are modular add/subtract (`CryptoMontAsm.
 - Ed25519 signing is not implemented (verification is). RSA-PSS uses a fixed salt length equal to
   the hash length; other salt lengths are not accepted. The built-in server signs with RSA-PSS or
   ECDSA according to its certificate and does not serve an Ed25519 certificate.
-- CRL, OCSP and certificate transparency are not checked. The trust decision is the configured
-  root set.
+- Certificate transparency is not checked; CRLs are checked by `CryptoX509.CheckCrl`. OCSP is checked only for a
+  response stapled in TLS 1.3 (`Context.SetOcsp`, `SetOcspResponse`; ADR 0131): the client does not fetch responses
+  by URL. The trust decision is the configured root set.
 - The big-number arithmetic (RSA private operations) and X25519 are not constant-time at the
   machine level. The X25519 ladder uses a branch-free conditional swap, but modular
   exponentiation in `CryptoAosBigNumbers` is data-dependent. This is documented in the security

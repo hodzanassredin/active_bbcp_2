@@ -10,6 +10,9 @@ MODULE Crypto_devTLSWeb;
 	Client: наш клиент, CRYPTO_TLS_ADDR (host:port), CRYPTO_TLS_CA, CRYPTO_TLS_NAME, CRYPTO_TLS_ALPN;
 	печатает "client alpn=<протокол>". Запуск: tools/test-crypto-tls-web.sh.
 
+	OCSP-степлинг (tools/test-tls-ocsp.sh, ADR 0131): Serve с CRYPTO_TLS_OCSP=<файл DER> вкладывает ответ клиенту, просившему
+	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp.
+
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
 	CRYPTO_TLS_EARLY=<байт> принимает ранние данные; в ответе добавляются "resumed=" и "early=". Client с CRYPTO_TLS_REPEAT=<n>
 	делает n соединений на одном контексте (тикеты клиента копятся в нём), CRYPTO_TLS_REQ — запрос, который клиент отдаёт как
@@ -67,7 +70,7 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW: ARRAY 256 OF CHAR;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
 			srv, tls: CryptoTLS.Connection;
@@ -87,6 +90,11 @@ MODULE Crypto_devTLSWeb;
 		GetPar("CRYPTO_TLS_TICKETS", tkW); ctx.SetTickets(tkW[0] # 0X);
 		GetPar("CRYPTO_TLS_EARLY", earlyW); ctx.SetEarlyData(Num(earlyW, 0));
 		LoadHost(ctx, cert, key, alpn);
+		GetPar("CRYPTO_TLS_OCSP", ocspW);
+		IF ocspW[0] # 0X THEN
+			IF ctx.LoadOcspFile(ocspW) THEN StdLog.String("ocsp loaded") ELSE StdLog.String("ocsp REJECTED") END;
+			StdLog.Ln
+		END;
 		IF hs[0] # 0X THEN ctx.SetHandshakeTimeout(Num(hs, 10000)) END;
 		IF cert2[0] # 0X THEN
 			ctx2 := CryptoTLS.NewContext();
@@ -182,7 +190,7 @@ MODULE Crypto_devTLSWeb;
 	END Repeat;
 
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
+		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW, ocspW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
 			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
 	BEGIN
 		GetPar("CRYPTO_TLS_REPEAT", repW);
@@ -199,6 +207,8 @@ MODULE Crypto_devTLSWeb;
 			ok := ctx.LoadClientMlDsaPrivateKeyFile(ckey)
 		END;
 		ok := ctx.AddTrustedFile(ca);
+		GetPar("CRYPTO_TLS_OCSP", ocspW);
+		IF ocspW[0] # 0X THEN ctx.SetOcsp(SHORT(Num(ocspW, 0))) END;
 		IF alpn[0] # 0X THEN ctx.SetAlpn(alpn) END;
 		con := CryptoTLS.GetConnection();
 		con.SetContext(ctx);
@@ -213,7 +223,7 @@ MODULE Crypto_devTLSWeb;
 			IF con.NegotiatedCnsa() THEN StdLog.String(" cnsa=yes") ELSE StdLog.String(" cnsa=no") END;
 			StdLog.Ln
 		ELSE
-			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.Ln
+			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.String(" cert="); StdLog.Int(CryptoTLS.LastCertError); StdLog.Ln
 		END;
 		con.Close
 	END Client;
