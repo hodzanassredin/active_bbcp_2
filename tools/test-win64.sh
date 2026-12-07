@@ -3,7 +3,7 @@
 #
 #   tools/test-win64.sh [--rebuild] [--build-only | --run-only]
 #
-# --build-only: собрать мир (шаги 1-3), wine не нужен (CI на Linux, ADR 0128);
+# --build-only: собрать мир (шаги 1-3), wine не нужен (CI на Linux, ADR 0129);
 # --run-only: только прогнать готовый мир из build/BB64WIN[-active] (macOS, CI).
 #
 # Ядро: --kernel std|active (env.sh; build/BB64WIN или build/BB64WIN-active). Собирает @Win-подсистемы, линкует консольный PE
