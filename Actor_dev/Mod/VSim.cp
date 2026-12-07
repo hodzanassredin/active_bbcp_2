@@ -3,7 +3,8 @@ MODULE Actor_devVSim;
 	один путь — один след, другое зерно или другой порядок — другой след; генератор одинаков на i386 и amd64.
 	Модельное время и сеть (ADR 0125): задержка, потеря, дубль, перестановка, разрыв и разделение; воспроизведение
 	прогона и провала по зерну. Порча ActorVSim.mutations — из среды SIM_MUT (0 — нет разрыва, 1 — доставка по
-	постановке, 2 — потери нет). *)
+	постановке, 2 — потери нет, 3 — часы таймеров ActorV не ведутся). Таймеры ActorV (After, Request, перезапуск после
+	задержки) под Begin идут по модельному времени (ADR 0130). *)
 
 	IMPORT Os, ActorV, Sim := ActorVSim, UnitAssert;
 
@@ -13,19 +14,27 @@ MODULE Actor_devVSim;
 		Tok = RECORD (ActorV.Msg) hops: INTEGER END;
 		(* письмо по модельной сети: номер, остаток прыжков, откуда пришло *)
 		Pkt = RECORD (ActorV.Msg) seq, hops, at: INTEGER END;
-		Node = RECORD (ActorV.State) n, last, inv: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
-		Get = RECORD (ActorV.Visitor) n, inv: INTEGER END;
+		(* Ask — запросить refs[to] с тайм-аутом ms; Beat — письмо-такт: считает и заводит следующее через ms *)
+		Ask = RECORD (ActorV.Msg) to, ms: INTEGER END;
+		Beat = RECORD (ActorV.Msg) ms: INTEGER END;
+		Node = RECORD (ActorV.State) n, last, inv, timeouts, beats, lastId: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
+		Get = RECORD (ActorV.Visitor) n, inv, timeouts, beats, lastId: INTEGER END;
 
 	VAR
 		node: ActorV.Kind; sample: Node;
 		refs: ARRAY ring OF ActorV.Ref;
 
 	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
-		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt: INTEGER;
+		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt, id: INTEGER; b: Beat;
 	BEGIN
 		WITH m: Tok DO
 			INC(s.n);
 			IF m.hops > 0 THEN t.hops := m.hops - 1; ok := ActorV.Tell(refs[Sim.Rand(ring)], t) END
+		| m: Ask DO
+			t.hops := 0; ok := ActorV.Request(refs[m.to], t, m.ms, id)
+		| m: ActorV.Timeout DO INC(s.timeouts)
+		| m: Beat DO
+			INC(s.beats); b.ms := m.ms; ok := ActorV.After(self, m.ms, b, id); s.lastId := id
 		| m: Pkt DO
 			INC(s.n);
 			IF m.seq < s.last THEN INC(s.inv) END;
@@ -41,7 +50,7 @@ MODULE Actor_devVSim;
 
 	PROCEDURE (VAR v: Get) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
 	BEGIN
-		v.n := s(Node).n; v.inv := s(Node).inv
+		v.n := s(Node).n; v.inv := s(Node).inv; v.timeouts := s(Node).timeouts; v.beats := s(Node).beats; v.lastId := s(Node).lastId
 	END Do;
 
 	PROCEDURE Inv (IN r: ActorV.Ref): INTEGER;
@@ -49,6 +58,24 @@ MODULE Actor_devVSim;
 	BEGIN
 		ok := ActorV.With(r, g); RETURN g.inv
 	END Inv;
+
+	PROCEDURE Timeouts (IN r: ActorV.Ref): INTEGER;
+		VAR g: Get; ok: BOOLEAN;
+	BEGIN
+		ok := ActorV.With(r, g); RETURN g.timeouts
+	END Timeouts;
+
+	PROCEDURE Beats (IN r: ActorV.Ref): INTEGER;
+		VAR g: Get; ok: BOOLEAN;
+	BEGIN
+		ok := ActorV.With(r, g); RETURN g.beats
+	END Beats;
+
+	PROCEDURE BeatId (IN r: ActorV.Ref): INTEGER;
+		VAR g: Get; ok: BOOLEAN;
+	BEGIN
+		ok := ActorV.With(r, g); RETURN g.lastId
+	END BeatId;
 
 	PROCEDURE N (IN r: ActorV.Ref): INTEGER;
 		VAR g: Get; ok: BOOLEAN;
@@ -78,6 +105,7 @@ MODULE Actor_devVSim;
 		VAR i, n: INTEGER; ok: BOOLEAN;
 	BEGIN
 		Sim.Uninstall; Sim.mutations := {};
+		ActorV.SetRootBackoff(0, 0, 1, 0);
 		FOR i := 0 TO ring - 1 DO ok := ActorV.Stop(refs[i]) END;
 		n := ActorV.Run(-1)
 	END Teardown;
@@ -380,5 +408,97 @@ MODULE Actor_devVSim;
 		UnitAssert.True(t1[0] = "з", "отчёт начинается с зерна");
 		UnitAssert.True(~Sim.Hunt(failed + 1, 0, Scenario, failed), "пустой диапазон — не найдено")
 	END TestFailureReproducesBySeed;
+
+	(* --- таймеры ActorV по модельным часам (ADR 0130) --------------------------------------------- *)
+
+	PROCEDURE TestAfterRunsOnModelClock*;
+		VAR n0: INTEGER; t: Tok; id: INTEGER;
+	BEGIN
+		Sim.Begin(1); n0 := N(refs[0]); t.hops := 0;
+		UnitAssert.True(ActorV.SimClockOn(), "Begin включает модельные часы");
+		UnitAssert.True(ActorV.After(refs[0], 100, t, id), "ActorV.After");
+		UnitAssert.True(Sim.RunTo(99, 10), "до 99");
+		UnitAssert.EqualInt(n0, N(refs[0]), "за 99 условных мс таймер не сработал");
+		UnitAssert.True(Sim.RunTo(100, 10), "до 100");
+		UnitAssert.EqualInt(n0 + 1, N(refs[0]), "на 100-й условной мс сработал");
+		UnitAssert.True(Sim.Now() = 100, "модельное время 100")
+	END TestAfterRunsOnModelClock;
+
+	PROCEDURE TestLongTimerNeedsNoRealTime*;
+		VAR n0: INTEGER; t: Tok; id: INTEGER;
+	BEGIN
+		Sim.Begin(1); n0 := N(refs[0]); t.hops := 0;
+		UnitAssert.True(ActorV.After(refs[0], 3600000, t, id), "таймер на час");
+		UnitAssert.True(Sim.Settle(10), "Settle скачет к сроку таймера");
+		UnitAssert.EqualInt(n0 + 1, N(refs[0]), "час прошёл без ожидания");
+		UnitAssert.True(Sim.Now() = 3600000, "время скакнуло к сроку")
+	END TestLongTimerNeedsNoRealTime;
+
+	PROCEDURE TestRealClockAfterUninstall*;
+		VAR t: Tok; id: INTEGER;
+	BEGIN
+		Sim.Begin(1); t.hops := 0;
+		UnitAssert.True(ActorV.After(refs[0], 3600000, t, id), "таймер");
+		Sim.Uninstall;
+		UnitAssert.True(~ActorV.SimClockOn(), "Uninstall возвращает реальные часы");
+		UnitAssert.True(ActorV.Cancel(id), "таймер снят")
+	END TestRealClockAfterUninstall;
+
+	PROCEDURE TestRequestTimeoutOnModelClock*;
+		VAR a: Ask; ok: BOOLEAN; n0: INTEGER;
+	BEGIN
+		Sim.Begin(1); n0 := Timeouts(refs[0]);
+		a.to := 1; a.ms := 250; ok := ActorV.Tell(refs[0], a);
+		UnitAssert.True(Sim.RunTo(249, 10), "до 249");
+		UnitAssert.EqualInt(n0, Timeouts(refs[0]), "ответ ещё можно ждать");
+		UnitAssert.True(Sim.RunTo(250, 10), "до 250");
+		UnitAssert.EqualInt(n0 + 1, Timeouts(refs[0]), "на 250-й условной мс — Timeout")
+	END TestRequestTimeoutOnModelClock;
+
+	PROCEDURE TestRestartBackoffOnModelClock*;
+		VAR t: Tok; ok: BOOLEAN; n0: INTEGER;
+	BEGIN
+		ActorV.SetRootBackoff(500, 500, 1, 0);
+		Sim.Begin(1);
+		UnitAssert.True(ActorV.Failed(refs[0]), "отказ актора");
+		t.hops := 0; ok := ActorV.Tell(refs[0], t);
+		UnitAssert.True(Sim.RunTo(499, 10), "до 499");
+		UnitAssert.EqualInt(0, N(refs[0]), "пока задержка перед перезапуском идёт, письма не разбираются");
+		UnitAssert.True(Sim.RunTo(500, 10), "до 500");
+		UnitAssert.EqualInt(1, N(refs[0]), "после перезапуска на 500-й мс письмо разобрано");
+		UnitAssert.True(Sim.Now() = 500, "модельное время 500")
+	END TestRestartBackoffOnModelClock;
+
+	PROCEDURE TestPeriodicTimerBoundsSettle*;
+		VAR b: Beat; ok: BOOLEAN;
+	BEGIN
+		Sim.Begin(1);
+		b.ms := 10; ok := ActorV.Tell(refs[0], b);
+		UnitAssert.True(Sim.RunTo(1000, 10), "до 1000");
+		UnitAssert.EqualInt(101, Beats(refs[0]), "такт каждые 10 условных мс: письмо в 0 и ещё 100");
+		UnitAssert.True(~Sim.Settle(10), "периодический таймер не даёт покоя: Settle останавливается по пределу");
+		UnitAssert.True(ActorV.Cancel(BeatId(refs[0])), "очередной такт снят")
+	END TestPeriodicTimerBoundsSettle;
+
+	PROCEDURE TimerRun (seed: LONGINT; OUT fp: LONGINT; OUT total: INTEGER);
+		VAR p: Pkt; a: Ask; none: ActorV.Ref; ok: BOOLEAN; i, id, base: INTEGER; t: Tok;
+	BEGIN
+		base := Total() * 100 + Timeouts(refs[1]);	(* акторы переживают прогоны: считаем приращение *)
+		Sim.Begin(seed); Sim.SetNet(1, 20, 20, 10); ActorV.Clear(none);
+		FOR i := 0 TO 7 DO p.seq := i; p.hops := 6; p.at := i MOD ring; ok := Sim.Send(i MOD ring, (i + 1) MOD ring, refs[(i + 1) MOD ring], p, none) END;
+		a.to := 2; a.ms := 37; ok := ActorV.Tell(refs[1], a);
+		t.hops := 0; ok := ActorV.After(refs[3], 55, t, id);
+		ok := Sim.Settle(100);
+		fp := Sim.Fingerprint(); total := Total() * 100 + Timeouts(refs[1]) - base
+	END TimerRun;
+
+	PROCEDURE TestTimersAndNetAreDeterministicBySeed*;
+		VAR f1, f2, f3: LONGINT; t1, t2, t3: INTEGER;
+	BEGIN
+		TimerRun(7, f1, t1); TimerRun(7, f2, t2); TimerRun(8, f3, t3);
+		UnitAssert.True(f1 # 0, "отпечаток не пуст");
+		UnitAssert.True((f1 = f2) & (t1 = t2), "то же зерно — тот же прогон с таймерами");
+		UnitAssert.True(f1 # f3, "другое зерно — другой прогон")
+	END TestTimersAndNetAreDeterministicBySeed;
 
 END Actor_devVSim.
