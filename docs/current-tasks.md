@@ -1072,6 +1072,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
 5. Веб дальше: HTTP/3/QUIC, WebTransport, deflate/gzip, PSK/0-RTT.
 6. Windows 3D/звук/Pace; ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: ~~Meta-привязка, несколько окон, загрузка файлов~~ — сделано 07.12 (ветка webform2, ADR 0126).
+6. ~~Windows 3D/звук/Pace~~ — сделано в ADR 0127 (ветка win3d; не проверено на настоящей Windows); ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: Meta-привязка, несколько окон, загрузка файлов.
 7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
 Флейки под наблюдением: Crypto_devPKCS8.TestRoundTrip (test32 std), Comm_devFixesLin.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
@@ -1136,3 +1137,13 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Общее `Web/ModActive/Server.cp` правлено минимально (Handler.BodyLimit/Chunk, Conn.streaming/Abort/Streamed, ReadMore, ProcessOne), `Http.cp`: статусы 415, 422.
 - Тесты: `Web_devMultipart` 12, `Web_devUpload` 8, `Web_devForm` 28, `Obx_devWebMulti` 1, `Obx_devWebFormWin` 5; порчи `WebMultipart.mutations`, `WebUpload.mutNoStream`, `WebForm` 7–11.
 - Не сделано: см. ADR 0126 (HTTP/2 без потокового тела, окно без хука закрытия, SHORTCHAR/LONGINT в записи, страница не шлёт файл сама).
+
+## 07.12.2026 — Windows: 3D, звук, Pace (ветка win3d, ADR 0127)
+
+**Решения (решил сам):**
+- Windows-варианты Gl3d — каталог `Gl3d/ModWin` (первым в цепочке только у `test-win64.sh`), те же имена модулей и интерфейс: Win32 + WGL вместо SDL2,
+  waveOut вместо `SDL_QueueAudio` (WASAPI требует COM), `Opengl32.dll` с `[ms64]` (обхода float не нужно).
+- `WinPace` (`Win/Mod64/Pace.cp`) в `WinInit.WinStep`: `MsgWaitForMultipleObjects` до срока `Services.NextDeadline` вместо таймера, чистая `Plan`.
+- `test-win64.sh` снимает `DISPLAY`: с `:0` wine рисовал на экране пользователя и упал X-ошибкой GLXCreateContext.
+- Тесты: `Gl3d_devWin` 9, `System_devWinPace` 6; порчи: Plan, PeekMessage, таблица scancode, учёт WHDR_DONE.
+- Не сделано: см. ADR 0127 (кадр и мышь на настоящей Windows, `Gl3dTraffic` на Windows, i386, дубль `Glx`).

@@ -1,7 +1,7 @@
 # Gl3d: OpenGL и SDL2 из BlackBox amd64
 
 Подсистема `Gl3d` рисует трёхмерную сцену из Component Pascal: окно и контекст SDL2, функции OpenGL 1.1, буферы и шейдеры
-OpenGL 3.3 core, пример «город» (`Gl3dCity0`) и замеры. Только Linux amd64. Все привязки написаны здесь заново; сторонних
+OpenGL 3.3 core, пример «город» (`Gl3dCity0`) и замеры. Linux amd64; на Windows x64 — варианты модулей `ModWin` (раздел 9). Все привязки написаны здесь заново; сторонних
 модулей (пакеты Paket `Ogl`, `Sdl2`) подсистема не использует. Решение и отвергнутое — [ADR 0068](adr/0068-gl3d-own-bindings.md);
 проба, с которой всё началось, — [sdl-probe.md](sdl-probe.md).
 
@@ -178,3 +178,10 @@ Linux 7.0, `nice`. Три прогона каждой команды.
   (без аварии, выход чистый), движение глазами не оценивалось.
 - Окно SDL и окна GTK независимы: фокус и закрытие GUI-процесса окно просмотра не закрывает само.
 - Подсистема не входит в `DEFAULT_SUBSYSTEMS` и в `tools/test.sh`: `tools/test-gl3d.sh` нужно запускать отдельно (нужны экран и GPU).
+
+## 9. Windows x64 (ADR 0127)
+
+Каталог `Gl3d/ModWin` — те же модули с теми же именами: `Gl3dGl`, `Gl3dGlRaw`, `Gl3dGlf`, `Gl3dGlx` (`Opengl32.dll`, `[ms64]`, `wglGetProcAddress`), `Gl3dWin`
+(Win32 + WGL, ввод из очереди окна), `Gl3dAudio` (waveOut), `Gl3dMem` (`VirtualAlloc`), `Gl3dSdl` (только константы scancode и время). SDL2.dll не нужна.
+`tools/test-win64.sh --kernel active` ставит `ModWin` первым в цепочку; отказ окна или устройства — `Gl3dWin.Open`/`Gl3dAudio.Init` вернули FALSE, причина в
+`Gl3dWin.error` и `Gl3dAudio.error`. Проверено под wine: сборка, раскладки структур, клавиши, отказ с причиной; рисование кадра на настоящей Windows — нет.

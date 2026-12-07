@@ -12,6 +12,9 @@
 set -u
 . "$(dirname "$0")/env.sh"
 
+# Каталог ModWin — варианты модулей только для Windows (Gl3d: окно WGL, OpenGL, звук waveOut; ADR 0127): первым в цепочке
+# active, у std его нет. В цепочках Linux ModWin не бывает, поэтому одноимённые модули Linux (SDL2, libGL) не заслоняются.
+[ "$BB_KERNEL" = active ] && MOD64_FILTER="ModWin:$MOD64_FILTER"
 OUT="$BB/build/BB64WIN"
 [ "$BB_KERNEL" = active ] && OUT="$OUT-active"
 PREFIX="$BB/.work/wine64"
@@ -37,6 +40,9 @@ clean_host_temp
 [ -x "$INSTALL/blackbox-console" ] || { echo "test-win64: соберите сначала tools/build64.sh" >&2; exit 2; }
 mkdir -p "$OUT" "$PREFIX" || exit 1
 export WINEPREFIX="$PREFIX" WINEARCH=win64
+# Экран пользователя не используется (шапка): без DISPLAY wine не создаёт окон, и Gl3d_devWin проверяет отказ с причиной, а не
+# рисует на чужом экране (первый прогон с DISPLAY=:0 уронил процесс X-ошибкой GLXCreateContext).
+unset DISPLAY WAYLAND_DISPLAY
 
 # 1. Каркас @Win. Первый прогон долгий; повторно — только с --rebuild.
 #    std: Win/Mod64 + общие Mod; active: цепочка Mod64Active:ModActive:Mod64:Mod (ADR 0070, раздел «Windows»).
