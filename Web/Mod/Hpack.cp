@@ -1,8 +1,11 @@
 MODULE WebHpack;
 (** HPACK (RFC 7541): сжатие заголовков HTTP/2. Декодер — полный (статическая и динамическая таблицы,
-	Huffman, обновление размера таблицы); кодировщик — без динамической таблицы (индекс статической
-	таблицы, литерал без индексации, Huffman, если короче): так разрешено RFC 7541, а состояние
-	кодировщика не нужно.
+	Huffman, обновление размера таблицы). Кодировщиков два: процедуры Encode/EncodeStr — без состояния (индекс
+	статической таблицы, литерал без индексации, Huffman, если короче), и Encoder — с динамической таблицей
+	(ADR 0118): повторяющиеся поля идут индексом, размер таблицы не больше SETTINGS_HEADER_TABLE_SIZE собеседника,
+	при его изменении первый блок начинается с обновления размера (RFC 7541, 4.2). Секретные поля (cookie,
+	authorization и т. п.) идут литералом «никогда не индексировать» (7.1.3), изменчивые (date, content-length,
+	etag...) — литералом без индексации: таблицу они только засоряют.
 
 	Заголовки декодируются в Fields: имена и значения лежат подряд в одном буфере, поля — смещения и
 	длины. Выделений при декодировании нет (буфер Fields создаёт Init, таблица — запись Decoder).
@@ -25,6 +28,19 @@ MODULE WebHpack;
 			len-: INTEGER;		(* занято в buf *)
 			buf-: POINTER TO ARRAY OF BYTE;
 			nb-, nl-, vb-, vl-: ARRAY maxFields OF INTEGER
+		END;
+
+		(** Кодировщик с динамической таблицей одного направления соединения. Блоки кодируются и отправляются строго по
+			порядку; блок, не дошедший до собеседника, обязан закончиться вызовом Poison (иначе таблицы разойдутся). *)
+		Encoder* = RECORD
+			peer: INTEGER;		(* SETTINGS_HEADER_TABLE_SIZE собеседника *)
+			cap: INTEGER;		(* размер таблицы, объявленный собеседнику: не больше peer и tableMax *)
+			pend: BOOLEAN;		(* размер менялся: следующий блок начнётся с обновления *)
+			pendMin: INTEGER;	(* наименьший размер за время ожидания (-1 — размер только рос) *)
+			dead: BOOLEAN;		(* состояние потеряно (Poison): динамическая таблица больше не используется *)
+			size, count, head, wpos: INTEGER;
+			data: ARRAY ringCap OF BYTE;
+			eoff, enl, evl: ARRAY maxEnt OF INTEGER
 		END;
 
 		Decoder* = RECORD
@@ -541,6 +557,179 @@ MODULE WebHpack;
 		FOR i := 0 TO nl - 1 DO nb[i] := S.VAL(BYTE, ORD(name[i])) END;
 		FOR i := 0 TO vl - 1 DO vb[i] := S.VAL(BYTE, ORD(val[i])) END;
 		RETURN Encode(out, pos, nb, 0, nl, vb, 0, vl)
+	END EncodeStr;
+
+	(* --- кодировщик с динамической таблицей (ADR 0118) ------------------------------------------ *)
+
+	PROCEDURE NameLike (IN a: ARRAY OF BYTE; ab, al: INTEGER; IN s: ARRAY OF SHORTCHAR): BOOLEAN;
+	BEGIN
+		RETURN Same(a, ab, al, s, LEN(s$))
+	END NameLike;
+
+	PROCEDURE IsNever (IN n: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
+		(* поле с секретом: литерал «никогда не индексировать» (RFC 7541, 7.1.3) *)
+	BEGIN
+		RETURN NameLike(n, nb, nl, "cookie") OR NameLike(n, nb, nl, "set-cookie") OR NameLike(n, nb, nl, "authorization")
+			OR NameLike(n, nb, nl, "proxy-authorization")
+	END IsNever;
+
+	PROCEDURE IsVolatile (IN n: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
+		(* значение почти каждый раз новое: в таблицу не кладём, литерал без индексации *)
+	BEGIN
+		RETURN NameLike(n, nb, nl, "content-length") OR NameLike(n, nb, nl, "date") OR NameLike(n, nb, nl, "etag")
+			OR NameLike(n, nb, nl, "last-modified") OR NameLike(n, nb, nl, "expires") OR NameLike(n, nb, nl, "age")
+			OR NameLike(n, nb, nl, "location") OR NameLike(n, nb, nl, "content-range") OR NameLike(n, nb, nl, "retry-after")
+			OR NameLike(n, nb, nl, "if-modified-since") OR NameLike(n, nb, nl, "if-none-match") OR NameLike(n, nb, nl, "range")
+	END IsVolatile;
+
+	PROCEDURE (VAR e: Encoder) Init*, NEW;
+		(** Таблица пуста, размер — tableMax (значение SETTINGS_HEADER_TABLE_SIZE по умолчанию). *)
+	BEGIN
+		e.peer := tableMax; e.cap := tableMax; e.pend := FALSE; e.pendMin := -1; e.dead := FALSE;
+		e.size := 0; e.count := 0; e.head := 0; e.wpos := 0
+	END Init;
+
+	PROCEDURE (VAR e: Encoder) Size* (): INTEGER, NEW;
+	BEGIN RETURN e.size
+	END Size;
+
+	PROCEDURE (VAR e: Encoder) Count* (): INTEGER, NEW;
+	BEGIN RETURN e.count
+	END Count;
+
+	PROCEDURE (VAR e: Encoder) Cap* (): INTEGER, NEW;
+		(** Размер таблицы, объявленный собеседнику. *)
+	BEGIN RETURN e.cap
+	END Cap;
+
+	PROCEDURE (VAR e: Encoder) Evict, NEW;
+		VAR old: INTEGER;
+	BEGIN
+		old := (e.head - e.count + 1 + maxEnt) MOD maxEnt;
+		DEC(e.size, 32 + e.enl[old] + e.evl[old]); DEC(e.count)
+	END Evict;
+
+	PROCEDURE (VAR e: Encoder) SetPeerLimit* (n: INTEGER), NEW;
+		(** SETTINGS_HEADER_TABLE_SIZE собеседника. Таблица не больше n и tableMax; при смене размера следующий блок
+			(BeginBlock) начнётся с обновления размера, при уменьшении таблица усекается сразу. *)
+		VAR c: INTEGER;
+	BEGIN
+		IF (n < 0) OR (n > tableMax) THEN c := tableMax ELSE c := n END;
+		e.peer := n;
+		IF c = e.cap THEN RETURN END;
+		IF c < e.cap THEN
+			IF (e.pendMin < 0) OR (c < e.pendMin) THEN e.pendMin := c END
+		END;
+		e.pend := TRUE; e.cap := c;
+		WHILE (e.count > 0) & (e.size > e.cap) DO e.Evict END
+	END SetPeerLimit;
+
+	PROCEDURE (VAR e: Encoder) BeginBlock* (VAR out: ARRAY OF BYTE; VAR pos: INTEGER): BOOLEAN, NEW;
+		(** Начало блока заголовков: если размер таблицы менялся — обновление размера (RFC 7541, 4.2): сначала наименьшее
+			значение за время ожидания, потом итоговое. Звать перед первым полем каждого блока. *)
+	BEGIN
+		IF e.pend THEN
+			IF (e.pendMin >= 0) & (e.pendMin < e.cap) THEN
+				IF ~PutInt(out, pos, 5, 32, e.pendMin) THEN RETURN FALSE END
+			END;
+			IF ~PutInt(out, pos, 5, 32, e.cap) THEN RETURN FALSE END;
+			e.pend := FALSE; e.pendMin := -1
+		END;
+		RETURN TRUE
+	END BeginBlock;
+
+	PROCEDURE (VAR e: Encoder) Poison*, NEW;
+		(** Блок, в который уже попали поля, не будет отправлен: таблица собеседника отстала от нашей. Динамическая таблица
+			больше не используется (поля идут литералами), остаток соединения живёт. *)
+	BEGIN
+		e.dead := TRUE
+	END Poison;
+
+	PROCEDURE (VAR e: Encoder) Match (ent, from: INTEGER; IN x: ARRAY OF BYTE; xb, xl: INTEGER): BOOLEAN, NEW;
+		VAR k, p: INTEGER;
+	BEGIN
+		p := e.eoff[ent] + from;
+		FOR k := 0 TO xl - 1 DO
+			IF e.data[(p + k) MOD ringCap] # x[xb + k] THEN RETURN FALSE END
+		END;
+		RETURN TRUE
+	END Match;
+
+	PROCEDURE (VAR e: Encoder) Find (IN name: ARRAY OF BYTE; nb, nl: INTEGER; IN val: ARRAY OF BYTE; vb, vl: INTEGER;
+			OUT nameIdx: INTEGER): INTEGER, NEW;
+		(* индекс HPACK (от 62) записи с тем же именем и значением, иначе 0; nameIdx — запись с тем же именем или 0 *)
+		VAR i, ent: INTEGER;
+	BEGIN
+		nameIdx := 0;
+		FOR i := 1 TO e.count DO
+			ent := (e.head - (i - 1) + maxEnt) MOD maxEnt;
+			IF (e.enl[ent] = nl) & e.Match(ent, 0, name, nb, nl) THEN
+				IF nameIdx = 0 THEN nameIdx := 61 + i END;
+				IF (e.evl[ent] = vl) & e.Match(ent, nl, val, vb, vl) THEN RETURN 61 + i END
+			END
+		END;
+		RETURN 0
+	END Find;
+
+	PROCEDURE (VAR e: Encoder) Add (IN name: ARRAY OF BYTE; nb, nl: INTEGER; IN val: ARRAY OF BYTE; vb, vl: INTEGER), NEW;
+		(* та же вытесняющая вставка, что у Decoder.Add: таблицы двух сторон обязаны совпасть *)
+		VAR sz, i, ent: INTEGER;
+	BEGIN
+		sz := 32 + nl + vl;
+		WHILE (e.count > 0) & (e.size + sz > e.cap) DO e.Evict END;
+		IF sz > e.cap THEN RETURN END;
+		e.head := (e.head + 1) MOD maxEnt; ent := e.head;
+		e.eoff[ent] := e.wpos; e.enl[ent] := nl; e.evl[ent] := vl;
+		FOR i := 0 TO nl - 1 DO e.data[(e.wpos + i) MOD ringCap] := name[nb + i] END;
+		FOR i := 0 TO vl - 1 DO e.data[(e.wpos + nl + i) MOD ringCap] := val[vb + i] END;
+		e.wpos := (e.wpos + nl + vl) MOD ringCap;
+		INC(e.size, sz); INC(e.count)
+	END Add;
+
+	PROCEDURE (VAR e: Encoder) Encode* (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; IN name: ARRAY OF BYTE; nb, nl: INTEGER;
+			IN val: ARRAY OF BYTE; vb, vl: INTEGER): BOOLEAN, NEW;
+		(** Одно поле: индекс статической или динамической таблицы при полном совпадении; иначе литерал — с индексацией
+			(поле попадает в таблицу, если не секретное и не изменчивое и невелико), без индексации или «никогда не
+			индексировать». Таблица меняется только после того, как поле целиком записано. FALSE — нет места в out. *)
+		VAR i, nameIdx, found, dyn, dynName, first: INTEGER; use, never: BOOLEAN;
+	BEGIN
+		nameIdx := 0; found := 0;
+		FOR i := 1 TO 61 DO
+			IF Same(name, nb, nl, sName[i], sNL[i]) THEN
+				IF nameIdx = 0 THEN nameIdx := i END;
+				IF Same(val, vb, vl, sVal[i], sVL[i]) THEN found := i; i := 61 END
+			END
+		END;
+		IF found > 0 THEN RETURN PutInt(out, pos, 7, 128, found) END;
+		never := IsNever(name, nb, nl);
+		use := ~never & ~e.dead & (e.cap > 0) & ~IsVolatile(name, nb, nl);
+		IF use THEN
+			dyn := e.Find(name, nb, nl, val, vb, vl, dynName);
+			IF dyn > 0 THEN RETURN PutInt(out, pos, 7, 128, dyn) END;
+			IF nameIdx = 0 THEN nameIdx := dynName END;
+			IF 32 + nl + vl <= e.cap DIV 4 THEN
+				IF ~PutInt(out, pos, 6, 64, nameIdx) THEN RETURN FALSE END;
+				IF nameIdx = 0 THEN IF ~PutString(out, pos, name, nb, nl) THEN RETURN FALSE END END;
+				IF ~PutString(out, pos, val, vb, vl) THEN RETURN FALSE END;
+				e.Add(name, nb, nl, val, vb, vl);
+				RETURN TRUE
+			END
+		END;
+		IF never THEN first := 16 ELSE first := 0 END;
+		IF ~PutInt(out, pos, 4, first, nameIdx) THEN RETURN FALSE END;
+		IF nameIdx = 0 THEN IF ~PutString(out, pos, name, nb, nl) THEN RETURN FALSE END END;
+		RETURN PutString(out, pos, val, vb, vl)
+	END Encode;
+
+	PROCEDURE (VAR e: Encoder) EncodeStr* (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; IN name, val: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		(** То же для строк (имя — строчными буквами). *)
+		VAR nb, vb: ARRAY 256 OF BYTE; i, nl, vl: INTEGER;
+	BEGIN
+		nl := LEN(name$); vl := LEN(val$);
+		IF (nl > 256) OR (vl > 256) THEN RETURN FALSE END;
+		FOR i := 0 TO nl - 1 DO nb[i] := S.VAL(BYTE, ORD(name[i])) END;
+		FOR i := 0 TO vl - 1 DO vb[i] := S.VAL(BYTE, ORD(val[i])) END;
+		RETURN e.Encode(out, pos, nb, 0, nl, vb, 0, vl)
 	END EncodeStr;
 
 	(* --- поля ------------------------------------------------------------------------------ *)

@@ -1,6 +1,7 @@
 MODULE Web_devH2Tail;
-(** Хвосты HTTP/2 (ADR 0114) по сырому TCP: h2c по приглашению клиента и по Upgrade, WebSocket поверх HTTP/2 (RFC 8441, расширенный
-	CONNECT), промежуточные ответы 1xx, заключительные поля ответа, мягкий GOAWAY при Stop. Клиент кадров — Web_devH2Client. *)
+(** Хвосты HTTP/2 (ADR 0114, 0118) по сырому TCP: h2c по приглашению клиента и по Upgrade, WebSocket поверх HTTP/2 (RFC 8441,
+	расширенный CONNECT), промежуточные ответы 1xx, заключительные поля ответа и запроса, приоритеты (RFC 9218), динамическая
+	таблица HPACK в кодировщике, обратное давление туннеля, двухфазный GOAWAY при Stop. Клиент кадров — Web_devH2Client. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebServer, WebH2, WebWs, WebWsServer,
 		H := Web_devH2Client, UnitAssert;
@@ -46,7 +47,7 @@ MODULE Web_devH2Tail;
 	END Fill;
 
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
-		VAR w: WebServer.Work; b: ARRAY 8 OF BYTE; g: Gen;
+		VAR w: WebServer.Work; b: ARRAY 8 OF BYTE; g: Gen; v, v0: ARRAY 64 OF SHORTCHAR; n: INTEGER;
 	BEGIN
 		w := c.w;
 		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h2")
@@ -63,6 +64,20 @@ MODULE Web_devH2Tail;
 			b[0] := 97; b[1] := 98; b[2] := 99; c.StreamWrite(b, 0, 3);
 			c.AddTrailer("X-Sum", "3"); c.AddTrailer("X-Done", "yes");
 			c.StreamEnd
+		ELSIF c.PathIs("/rt") THEN
+			(* заключительные поля запроса: значение X-Checksum и длина тела (цифрой) *)
+			IF c.RequestTrailer("X-Checksum", v) THEN
+				n := LEN(v$); v[n] := ":"; v[n + 1] := SHORT(CHR(48 + w.bodyLen MOD 10)); v[n + 2] := 0X;
+				c.ReplyStr(200, "text/plain", v)
+			ELSE c.ReplyStr(200, "text/plain", "none") END
+		ELSIF c.PathIs("/rt2") THEN
+			(* какие из запрещённых и обычных заключительных полей видны обработчику *)
+			v := "cl=0 host=0 auth=0 sum=0";
+			IF c.RequestTrailer("content-length", v0) THEN v[3] := "1" END;
+			IF c.RequestTrailer("host", v0) THEN v[10] := "1" END;
+			IF c.RequestTrailer("authorization", v0) THEN v[17] := "1" END;
+			IF c.RequestTrailer("x-checksum", v0) THEN v[23] := "1" END;
+			c.ReplyStr(200, "text/plain", v)
 		ELSIF c.PathIs("/early") THEN
 			c.AddHeader("Link", "</style.css>; rel=preload");
 			c.Interim(103);
@@ -559,22 +574,62 @@ MODULE Web_devH2Tail;
 		UnitAssert.True(HasRaw("HTTP/1.1 200 OK"), "200")
 	END TestInterimHttp10;
 
-	(* --- GOAWAY при остановке --------------------------------------------------------------------------- *)
+	(* --- GOAWAY при остановке: две фазы (ADR 0118) -------------------------------------------------------- *)
 
 	PROCEDURE TestGoAwayIdle*;
+		(* первый GOAWAY — предупреждение (последний номер 2^31-1) и PING; после PING-ACK — второй с настоящим номером *)
 	BEGIN
 		UnitAssert.True(Start(), "старт");
 		H.Request(1, "GET", "/hello", "", TRUE);
 		UnitAssert.True(H.Until(1, 3000), "ответ");
 		srv.Stop;
-		UnitAssert.True(H.UntilCond(0, 3000), "GOAWAY");
+		UnitAssert.True(H.UntilGoaways(2, 3000), "два GOAWAY");
+		UnitAssert.EqualInt(7FFFFFFFH, H.goLast[0], "первый: предупреждение");
+		UnitAssert.EqualInt(1, H.goLast[1], "второй: последний обслуженный поток");
 		UnitAssert.EqualInt(WebH2.eNone, H.goaway, "NO_ERROR");
-		UnitAssert.EqualInt(1, H.goawayLast, "последний обслуженный поток");
-		UnitAssert.True(H.Closed(3000), "соединение закрыто после GOAWAY")
+		UnitAssert.EqualInt(1, H.serverPings, "PING между ними");
+		UnitAssert.True(H.Closed(3000), "соединение закрыто после второго GOAWAY")
 	END TestGoAwayIdle;
 
+	PROCEDURE TestGoAwayLateStream*;
+		(* пока PING-ACK не пришёл, новый поток принимается и входит в итоговый номер *)
+		VAR b: ARRAY 20 OF CHAR;
+	BEGIN
+		H.autoPing := FALSE;
+		IF ~Must(Start(), "старт") THEN RETURN END;
+		H.autoPing := FALSE;
+		srv.Stop;
+		IF ~Must(H.UntilGoaways(1, 3000), "первый GOAWAY") THEN RETURN END;
+		UnitAssert.EqualInt(7FFFFFFFH, H.goLast[0], "предупреждение");
+		IF ~Must(H.UntilCond(0, 100), "") THEN RETURN END;
+		H.Wait(100);
+		UnitAssert.EqualInt(1, H.nGoaway, "второго GOAWAY нет, пока нет PING-ACK");
+		UnitAssert.EqualInt(1, H.serverPings, "PING послан");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		H.Wait(200);
+		UnitAssert.True(H.ended[0], "поток, открытый после предупреждения, обслужен");
+		UnitAssert.EqualInt(200, H.status[0], "200");
+		H.Body(1, b); UnitAssert.EqualStr("Hello h2", b, "тело");
+		H.PingAckLast;
+		IF ~Must(H.UntilGoaways(2, 3000), "второй GOAWAY") THEN RETURN END;
+		UnitAssert.EqualInt(1, H.goLast[1], "в итоговом номере поток 1");
+		UnitAssert.True(H.Closed(3000), "закрыто")
+	END TestGoAwayLateStream;
+
+	PROCEDURE TestGoAwayNoAck*;
+		(* собеседник не отвечает на PING: соединение закрывается по сроку ожидания, а не висит *)
+	BEGIN
+		H.autoPing := FALSE;
+		srv.SetTimeouts(30000, 400);
+		IF ~Must(Start(), "старт") THEN RETURN END;
+		H.autoPing := FALSE;
+		srv.Stop;
+		IF ~Must(H.UntilGoaways(1, 3000), "первый GOAWAY") THEN RETURN END;
+		UnitAssert.True(H.Closed(3000), "закрыто по сроку")
+	END TestGoAwayNoAck;
+
 	PROCEDURE TestGoAwayBusy*;
-		(* поток в работе доделывается, новые отвергаются, потом соединение закрывается *)
+		(* поток в работе доделывается, новые после итогового GOAWAY отвергаются, потом соединение закрывается *)
 		VAR b: ARRAY 20 OF CHAR;
 	BEGIN
 		IF ~Must(Start(), "старт") THEN RETURN END;
@@ -582,9 +637,9 @@ MODULE Web_devH2Tail;
 		H.Wait(100);
 		IF ~Must(ndeferred = 1, "запрос отложен") THEN RETURN END;
 		srv.Stop;
-		IF ~Must(H.UntilCond(0, 3000), "GOAWAY") THEN RETURN END;
+		IF ~Must(H.UntilGoaways(2, 3000), "два GOAWAY") THEN RETURN END;
 		IF ~Must(H.goaway = WebH2.eNone, "GOAWAY: NO_ERROR") THEN RETURN END;
-		IF ~Must(H.goawayLast = 1, "поток 1 будет обслужен") THEN RETURN END;
+		IF ~Must(H.goLast[1] = 1, "поток 1 будет обслужен") THEN RETURN END;
 		H.Request(3, "GET", "/hello", "", TRUE);
 		H.Wait(200);	(* UntilRst после GOAWAY не ждёт *)
 		IF ~Must(H.rst[1] >= 0, "новый поток отвергнут") THEN RETURN END;
@@ -596,5 +651,326 @@ MODULE Web_devH2Tail;
 		H.Body(1, b); UnitAssert.EqualStr("late", b, "тело");
 		UnitAssert.True(H.Closed(3000), "после него соединение закрыто")
 	END TestGoAwayBusy;
+
+	(* --- приоритеты (RFC 9218) ------------------------------------------------------------------------------ *)
+
+	PROCEDURE Bytes (IN s: ARRAY OF CHAR; VAR b: ARRAY OF BYTE): INTEGER;
+		VAR n: INTEGER;
+	BEGIN
+		n := 0; WHILE s[n] # 0X DO b[n] := S.VAL(BYTE, ORD(s[n])); INC(n) END;
+		RETURN n
+	END Bytes;
+
+	PROCEDURE Pri (IN v: ARRAY OF CHAR; urg: INTEGER; incr, ok: BOOLEAN);
+		VAR b: ARRAY 64 OF BYTE; n, u: INTEGER; i, res: BOOLEAN;
+	BEGIN
+		n := Bytes(v, b);
+		res := WebH2.ParsePriority(b, 0, n, u, i);
+		UnitAssert.True(res = ok, v);
+		UnitAssert.EqualInt(urg, u, v);
+		UnitAssert.True(i = incr, v)
+	END Pri;
+
+	PROCEDURE TestPriorityParse*;
+	BEGIN
+		Pri("", 3, FALSE, TRUE);
+		Pri("u=5", 5, FALSE, TRUE);
+		Pri("u=0, i", 0, TRUE, TRUE);
+		Pri("i", 3, TRUE, TRUE);
+		Pri("i=?0, u=2", 2, FALSE, TRUE);
+		Pri("i=?1", 3, TRUE, TRUE);
+		Pri("  u=4  ", 4, FALSE, TRUE);
+		Pri("u=1;foo=bar", 1, FALSE, TRUE);
+		Pri("u=1, u=6", 6, FALSE, TRUE);
+		Pri("u=9", 3, FALSE, TRUE);			(* вне 0..7: член игнорируется *)
+		Pri("foo=bar, u=7", 7, FALSE, TRUE);	(* чужие ключи пропускаются *)
+		Pri("u=x", 3, FALSE, FALSE);
+		Pri("i=2", 3, FALSE, FALSE);
+		Pri("u=1,", 3, FALSE, FALSE);
+		Pri("U=1", 3, FALSE, FALSE)
+	END TestPriorityParse;
+
+	PROCEDURE Stall;
+		(* соединение готово, потоки при открытии не получают окна: ответы ждут *)
+	BEGIN
+		H.auto := FALSE;
+		H.SetWindow(0);
+		H.Wait(60)
+	END Stall;
+
+	PROCEDURE Release (): BOOLEAN;
+		(* окно потоков 1000: ждавшие потоки продолжают в порядке приоритета; true — пришло три кадра DATA *)
+		VAR t0: LONGINT;
+	BEGIN
+		H.SetWindow(1000);
+		t0 := Kernel.Time();
+		WHILE (H.nOrder < 3) & (Kernel.Time() - t0 < 3000) DO H.Wait(5) END;
+		RETURN H.nOrder >= 3
+	END Release;
+
+	PROCEDURE Order (a, b, c: INTEGER; IN m: ARRAY OF CHAR);
+	BEGIN
+		UnitAssert.EqualInt(a, H.dataOrder[0], m);
+		UnitAssert.EqualInt(b, H.dataOrder[1], m);
+		UnitAssert.EqualInt(c, H.dataOrder[2], m)
+	END Order;
+
+	PROCEDURE TestPriorityAdvertised*;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		UnitAssert.EqualInt(1, H.noPrio, "SETTINGS_NO_RFC7540_PRIORITIES = 1");
+		H.Settings(9, 2);
+		UnitAssert.True(H.UntilCond(0, 2000), "GOAWAY");
+		UnitAssert.EqualInt(WebH2.eProto, H.goaway, "значение 2 — PROTOCOL_ERROR")
+	END TestPriorityAdvertised;
+
+	PROCEDURE TestPriorityHeader*;
+		(* срочность из поля priority: ждавшие потоки идут по возрастанию u, не по порядку открытия *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=5", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=1", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=3", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(3, 5, 1, "порядок u=1, u=3, u=5")
+	END TestPriorityHeader;
+
+	PROCEDURE TestPriorityDefault*;
+		(* без поля срочность 3; в одной срочности — по номеру потока *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=7", TRUE);
+		H.Request(3, "GET", "/big", "", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=3", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(3, 5, 1, "3 и 5 (u=3 по умолчанию), потом 1 (u=7)")
+	END TestPriorityDefault;
+
+	PROCEDURE TestPriorityUpdate*;
+		(* PRIORITY_UPDATE меняет срочность открытого потока, в том числе заданную полем *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=7", TRUE);
+		H.Request(3, "GET", "/big", "", TRUE);
+		H.Request(5, "GET", "/big", "", TRUE);
+		H.Wait(100);
+		H.PriorityUpdate(1, "u=4");
+		H.PriorityUpdate(5, "u=0");
+		H.PriorityUpdate(99, "u=0");		(* неизвестный поток: игнорируется *)
+		H.Wait(60);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(5, 3, 1, "5 (u=0), 3 (u=3), 1 (u=4 вместо u=7)")
+	END TestPriorityUpdate;
+
+	PROCEDURE TestPriorityIncremental*;
+		(* в одной срочности сначала неинкрементальные по номеру, потом инкрементальные *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=3", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=3, i=?0", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(3, 5, 1, "3 и 5 целиком, инкрементальный 1 после")
+	END TestPriorityIncremental;
+
+	PROCEDURE TestPriorityUpdateErrors*;
+		VAR p: ARRAY 16 OF BYTE; i: INTEGER;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		(* поток с известным номером живёт после игнорируемого обновления *)
+		H.PriorityUpdate(3, "u=x");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ после кадра с неверным значением");
+		(* кадр не на потоке 0 *)
+		FOR i := 0 TO 15 DO p[i] := 0 END; p[3] := 1; p[4] := 117; p[5] := 61; p[6] := 49;
+		H.Frame(16, 0, 1, p, 7);
+		UnitAssert.True(H.UntilCond(0, 2000), "GOAWAY");
+		UnitAssert.EqualInt(WebH2.eProto, H.goaway, "PRIORITY_UPDATE не на потоке 0")
+	END TestPriorityUpdateErrors;
+
+	PROCEDURE TestPriorityUpdateZero*;
+		VAR p: ARRAY 16 OF BYTE; i: INTEGER;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		FOR i := 0 TO 15 DO p[i] := 0 END; p[4] := 117; p[5] := 61; p[6] := 49;
+		H.Frame(16, 0, 0, p, 7);
+		UnitAssert.True(H.UntilCond(0, 2000), "GOAWAY");
+		UnitAssert.EqualInt(WebH2.eProto, H.goaway, "поток 0 в нагрузке")
+	END TestPriorityUpdateZero;
+
+	PROCEDURE TestPriorityUpdateShort*;
+		VAR p: ARRAY 16 OF BYTE;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		p[0] := 0; p[1] := 0; p[2] := 0;
+		H.Frame(16, 0, 0, p, 3);
+		UnitAssert.True(H.UntilCond(0, 2000), "GOAWAY");
+		UnitAssert.EqualInt(WebH2.eFrameSize, H.goaway, "короче 4 байт")
+	END TestPriorityUpdateShort;
+
+	(* --- динамическая таблица HPACK в кодировщике ответов ------------------------------------------------------- *)
+
+	PROCEDURE TestDynTable*;
+		(* повторный ответ сжимается индексами: блок короче, таблица у клиента не пуста *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ 1");
+		UnitAssert.True(H.DynCount() > 0, "кодировщик вставил поля в динамическую таблицу");
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "ответ 2");
+		UnitAssert.EqualInt(200, H.status[1], "200");
+		UnitAssert.True(H.blockLen[1] < H.blockLen[0], "второй блок короче первого")
+	END TestDynTable;
+
+	PROCEDURE TestDynTableLimit*;
+		(* SETTINGS_HEADER_TABLE_SIZE = 0: таблица сброшена обновлением размера, вставок нет, ответы по-прежнему верны *)
+		VAR b: ARRAY 20 OF CHAR;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ 1");
+		UnitAssert.True(H.DynCount() > 0, "таблица заполнена");
+		H.Settings(1, 0);
+		H.Wait(60);
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "ответ 2 после смены размера");
+		UnitAssert.EqualInt(200, H.status[1], "200");
+		H.Body(3, b); UnitAssert.EqualStr("Hello h2", b, "тело");
+		UnitAssert.EqualInt(0, H.DynCount(), "обновление размера 0 опустошило таблицу, вставок нет");
+		H.Request(5, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(5, 3000), "ответ 3");
+		UnitAssert.True(H.blockLen[2] >= H.blockLen[0], "без таблицы блок не короче первого");
+		UnitAssert.EqualInt(H.blockLen[2] + 1, H.blockLen[1], "первый после смены начинается с обновления размера (один байт)");
+		UnitAssert.EqualInt(0, H.DynCount(), "таблица пуста");
+		H.Settings(1, 4096);
+		H.Wait(60);
+		H.Request(7, "GET", "/hello", "", TRUE);
+		H.Request(9, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(9, 3000), "ответ 5");
+		UnitAssert.True(H.DynCount() > 0, "после роста лимита таблица снова работает");
+		UnitAssert.True(H.blockLen[4] < H.blockLen[3], "и сжимает")
+	END TestDynTableLimit;
+
+	(* --- заключительные поля запроса ---------------------------------------------------------------------------- *)
+
+	PROCEDURE Post (sid: INTEGER; IN path: ARRAY OF SHORTCHAR);
+		(* HEADERS POST и DATA «abc», запрос не закончен *)
+		VAR d: ARRAY 4 OF BYTE;
+	BEGIN
+		H.Request(sid, "POST", path, "te=trailers", FALSE);
+		d[0] := 97; d[1] := 98; d[2] := 99;
+		H.Frame(0, 0, sid, d, 3)
+	END Post;
+
+	PROCEDURE TestRequestTrailers*;
+		VAR b: ARRAY 40 OF CHAR;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Post(1, "/rt");
+		H.Custom(1, "x-checksum=abc123|x-other=1", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		UnitAssert.EqualInt(200, H.status[0], "200");
+		H.Body(1, b); UnitAssert.EqualStr("abc123:3", b, "обработчик видит заключительное поле и тело");
+		(* без заключительных полей *)
+		H.Request(3, "POST", "/rt", "", FALSE);
+		H.Custom(3, "x-none=1", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "ответ без поля");
+		H.Body(3, b); UnitAssert.EqualStr("none", b, "чужое поле не подменяет")
+	END TestRequestTrailers;
+
+	PROCEDURE TestRequestTrailersFiltered*;
+		(* поля, которым нельзя быть заключительными (длина, адрес, учётные данные), обработчику не видны; обычное — видно *)
+		VAR b: ARRAY 40 OF CHAR;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Post(1, "/rt2");
+		H.Custom(1, "content-length=99|host=evil.test|authorization=Bearer z|x-checksum=ok", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		UnitAssert.EqualInt(200, H.status[0], "200 (длина из DATA, а не из поля)");
+		H.Body(1, b); UnitAssert.EqualStr("cl=0 host=0 auth=0 sum=1", b, "видно только x-checksum")
+	END TestRequestTrailersFiltered;
+
+	PROCEDURE TestRequestTrailersBad*;
+		(* псевдозаголовок, имя с заглавной, поле соединения — ошибка потока; поток без END_STREAM на заключительных HEADERS — тоже *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Post(1, "/rt");
+		H.Custom(1, ":status=200", TRUE);
+		UnitAssert.True(H.UntilRst(1, 2000), "сброс");
+		UnitAssert.EqualInt(WebH2.eProto, H.rst[0], "псевдозаголовок в заключительных полях");
+		Post(3, "/rt");
+		H.Custom(3, "X-Checksum=1", TRUE);
+		UnitAssert.True(H.UntilRst(3, 2000), "сброс");
+		UnitAssert.EqualInt(WebH2.eProto, H.rst[1], "имя с заглавной");
+		Post(5, "/rt");
+		H.Custom(5, "connection=close", TRUE);
+		UnitAssert.True(H.UntilRst(5, 2000), "сброс");
+		UnitAssert.EqualInt(WebH2.eProto, H.rst[2], "поле соединения");
+		Post(7, "/rt");
+		H.Custom(7, "x-checksum=1", FALSE);
+		UnitAssert.True(H.UntilRst(7, 2000), "сброс");
+		UnitAssert.EqualInt(WebH2.eProto, H.rst[3], "заключительные HEADERS без END_STREAM");
+		(* соединение живо *)
+		H.Request(9, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(9, 3000), "живо");
+		UnitAssert.EqualInt(200, H.status[4], "200")
+	END TestRequestTrailersBad;
+
+	PROCEDURE TestRequestTrailersBig*;
+		(* заключительные поля сверх предела списка заголовков — 431, поток закрыт *)
+		VAR spec: ARRAY 20000 OF SHORTCHAR; i, k, n: INTEGER;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Post(1, "/rt");
+		n := 0;
+		FOR i := 0 TO 69 DO
+			IF i > 0 THEN spec[n] := "|"; INC(n) END;
+			spec[n] := "x"; spec[n + 1] := SHORT(CHR(97 + i MOD 26)); spec[n + 2] := SHORT(CHR(97 + i DIV 26)); spec[n + 3] := "=";
+			INC(n, 4);
+			FOR k := 1 TO 250 DO spec[n] := "a"; INC(n) END
+		END;
+		spec[n] := 0X;
+		H.Custom(1, spec, TRUE);
+		IF ~Must(UntilStatus(0, 3000), "ответ") THEN RETURN END;
+		UnitAssert.EqualInt(431, H.status[0], "431")
+	END TestRequestTrailersBig;
+
+	(* --- обратное давление туннеля WebSocket по h2 ---------------------------------------------------------------- *)
+
+	PROCEDURE SendWsBig (n: INTEGER);
+		(* сообщение text длиной n (до 16000), маска 1,2,3,4: один кадр HTTP/2 *)
+		VAR f: ARRAY 16400 OF BYTE; p: ARRAY 16384 OF BYTE; i, m: INTEGER;
+	BEGIN
+		FOR i := 0 TO n - 1 DO p[i] := S.VAL(BYTE, 97 + i MOD 20) END;
+		m := Masked(f, TRUE, WebWs.opText, p, n);
+		H.Frame(0, 0, 1, f, m)
+	END SendWsBig;
+
+	PROCEDURE TestTunnelBackpressure*;
+		(* клиент не принимает эхо (окно 0): сервер не читает вход туннеля и не возвращает окно потока, пока не прочитал *)
+		VAR i: INTEGER; t0: LONGINT;
+	BEGIN
+		IF ~Must(OpenWs(), "туннель") THEN RETURN END;
+		H.auto := FALSE;
+		H.SetWindow(0);
+		H.Wait(60);
+		FOR i := 1 TO 5 DO SendWsBig(4000); H.Wait(10) END;
+		H.Wait(150);
+		UnitAssert.EqualInt(0, H.winUpd[0], "окно потока не возвращено: вход туннеля не прочитан");
+		UnitAssert.True(H.bodyLen[0] = 0, "эхо не ушло: окно клиента 0");
+		H.SetWindow(65535);
+		t0 := Kernel.Time();
+		WHILE (H.winUpd[0] = 0) & (Kernel.Time() - t0 < 3000) DO H.Wait(5) END;
+		UnitAssert.True(H.winUpd[0] > 0, "после чтения окно возвращено");
+		UnitAssert.True(H.UntilData(1, 5 * 4004, 3000), "всё эхо пришло")
+	END TestTunnelBackpressure;
 
 END Web_devH2Tail.
