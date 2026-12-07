@@ -818,6 +818,131 @@ MODULE Web_devH2Tail;
 		Order(3, 5, 1, "3 и 5 целиком, инкрементальный 1 после")
 	END TestPriorityIncremental;
 
+	PROCEDURE Order4 (a, b, c, d: INTEGER; IN m: ARRAY OF CHAR);
+	BEGIN
+		UnitAssert.EqualInt(a, H.dataOrder[0], m);
+		UnitAssert.EqualInt(b, H.dataOrder[1], m);
+		UnitAssert.EqualInt(c, H.dataOrder[2], m);
+		UnitAssert.EqualInt(d, H.dataOrder[3], m)
+	END Order4;
+
+	PROCEDURE ReleaseN (n: INTEGER): BOOLEAN;
+		(* окно потоков 65535: ждавшие потоки делят окно соединения (65535); true — пришло n кадров DATA *)
+		VAR t0: LONGINT;
+	BEGIN
+		H.SetWindow(65535);
+		t0 := Kernel.Time();
+		WHILE (H.nOrder < n) & (Kernel.Time() - t0 < 3000) DO H.Wait(5) END;
+		RETURN H.nOrder >= n
+	END ReleaseN;
+
+	PROCEDURE TestIncrementalRoundRobin*;
+		(* два ждущих инкрементальных потока одной срочности делят окно соединения кусками по кругу (RFC 9218, 4.2):
+		   1, 3, 1, 3, а не весь вывод первого, потом второго *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Wait(100);
+		IF ~Must(ReleaseN(4), "данные пошли") THEN RETURN END;
+		Order4(1, 3, 1, 3, "кадры чередуются по потокам")
+	END TestIncrementalRoundRobin;
+
+	PROCEDURE TestIncrementalAfterNon*;
+		(* неинкрементальный поток той же срочности идёт до упора, инкрементальные — по кругу после него *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=3", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Wait(100);
+		IF ~Must(ReleaseN(4), "данные пошли") THEN RETURN END;
+		Order4(3, 3, 3, 3, "окно целиком — неинкрементальному 3")
+	END TestIncrementalAfterNon;
+
+	PROCEDURE TestIncrementalUrgency*;
+		(* срочность строже круга: чередуются только потоки одной срочности, более срочный идёт раньше *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=4, i", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=2, i", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=2, i", TRUE);
+		H.Wait(100);
+		IF ~Must(ReleaseN(4), "данные пошли") THEN RETURN END;
+		Order4(3, 5, 3, 5, "u=2 по кругу, u=4 ждёт")
+	END TestIncrementalUrgency;
+
+	PROCEDURE TestIncrementalDone*;
+		(* круг доходит до конца: короткий инкрементальный поток не задерживает длинный, а длинный получает остаток окна *)
+		VAR t0: LONGINT;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.Request(1, "GET", "/big", "priority=u=3, i", TRUE);
+		H.Request(3, "GET", "/hello", "priority=u=3, i", TRUE);
+		H.Wait(100);
+		IF ~Must(ReleaseN(2), "данные пошли") THEN RETURN END;
+		t0 := Kernel.Time();
+		WHILE ~H.ended[1] & (Kernel.Time() - t0 < 3000) DO H.Wait(5) END;
+		UnitAssert.True(H.ended[1], "короткий ответ закончен");
+		UnitAssert.True(H.bodyLen[0] > 16384, "длинный продолжает, окно не потеряно")
+	END TestIncrementalDone;
+
+	(* --- PRIORITY_UPDATE для потока, которого ещё нет (RFC 9218, 7.1) ----------------------------------------------- *)
+
+	PROCEDURE TestPriorityUpdateEarly*;
+		(* обновление до открытия потока запоминается и вступает в силу при открытии, в том числе поверх поля priority *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		H.PriorityUpdate(5, "u=0");
+		H.PriorityUpdate(3, "u=1");
+		H.PriorityUpdate(2, "u=0");		(* серверный номер: игнорируется *)
+		H.Wait(60);
+		H.Request(1, "GET", "/big", "", TRUE);
+		H.Request(3, "GET", "/big", "priority=u=7", TRUE);
+		H.Request(5, "GET", "/big", "", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(5, 3, 1, "5 (u=0), 3 (u=1 вместо u=7 из поля), 1 (u=3 по умолчанию)")
+	END TestPriorityUpdateEarly;
+
+	PROCEDURE TestPriorityUpdateEarlyOpen*;
+		(* поток уже закрыт (его номер меньше открытых): обновление ничего не запоминает и не мешает *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		H.PriorityUpdate(1, "u=0");		(* закончен *)
+		Stall;
+		H.Request(3, "GET", "/big", "", TRUE);
+		H.Request(5, "GET", "/big", "priority=u=1", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		UnitAssert.EqualInt(1, H.dataOrder[0], "первый кадр — ответ на поток 1");
+		UnitAssert.EqualInt(5, H.dataOrder[1], "срочность 1 раньше срочности 3");
+		UnitAssert.EqualInt(3, H.dataOrder[2], "потом поток 3")
+	END TestPriorityUpdateEarlyOpen;
+
+	PROCEDURE TestPriorityUpdateEarlyLimit*;
+		(* запоминается не больше 32 записей: самые давние вытесняются, память не растёт с кадрами клиента *)
+		VAR i: INTEGER;
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		Stall;
+		FOR i := 0 TO 39 DO H.PriorityUpdate(1 + 2 * i, "u=0") END;
+		H.Wait(100);
+		H.Request(1, "GET", "/big", "", TRUE);
+		H.Request(3, "GET", "/big", "", TRUE);
+		H.Request(79, "GET", "/big", "", TRUE);
+		H.Wait(100);
+		IF ~Must(Release(), "данные пошли") THEN RETURN END;
+		Order(79, 1, 3, "79 (запись не вытеснена, u=0); 1 и 3 вытеснены — u=3 по умолчанию")
+	END TestPriorityUpdateEarlyLimit;
+
 	PROCEDURE TestPriorityUpdateErrors*;
 		VAR p: ARRAY 16 OF BYTE; i: INTEGER;
 	BEGIN

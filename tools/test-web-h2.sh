@@ -7,7 +7,7 @@ set -u
 [ -x "$INTERP" ] || { echo "test-web-h2: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v openssl >/dev/null || { echo "SKIP test-web-h2: нужны curl и openssl"; exit 0; }
 curl --version | grep -q nghttp2 || { echo "SKIP test-web-h2: curl без HTTP/2"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer CryptoSHA1 CryptoBase64 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebMultipart WebUpload WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer CryptoSHA1 CryptoBase64 UnitAssert Web_devH2Client Web_devH2Tls Web_devH2Serve >/tmp/web-h2-build.log 2>&1 || { tail -20 /tmp/web-h2-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
@@ -74,5 +74,25 @@ if [ -x "$NG/bin/h2load" ] && [ -f "$NG/include/nghttp2/nghttp2.h" ] && command 
 	fi
 else
 	echo "SKIP nghttp2: нет $NG (сборка: configure --enable-app --prefix=\$HOME/.local/nghttp2, нужны libev и c-ares)"
+fi
+# потоковая загрузка по h2c (ADR 0133): тело идёт в обработчик по мере прихода DATA, предел тела сервера 64 КиБ, а файл — 8 МиБ
+kill $SPID 2>/dev/null
+P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+( echo Web_devH2Serve.ServeUp; sleep 120 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv4.log" 2>&1 &
+SPID=$!
+i=0; while ! grep -q ready "$TMP/srv4.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+C="http://127.0.0.1:$P"
+head -c 8388608 /dev/urandom > "$TMP/big.bin"
+want=$(python3 -c "print(sum(open('$TMP/big.bin','rb').read()) % 1000000007)")
+out=$(curl -s --http2-prior-knowledge -F "note=hi" -F "file=@$TMP/big.bin" -w ' %{http_version}' "$C/up")
+[ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2-prior-knowledge -F: 8 МиБ multipart потоком (WebUpload)" ok || check "curl multipart по h2c" bad "$out"
+out=$(curl -s --http2-prior-knowledge --data-binary @"$TMP/big.bin" -H 'Content-Type: application/octet-stream' "$C/raw")
+[ "$out" = "bytes=8388608 sum=$want" ] && check "curl --http2-prior-knowledge: POST 8 МиБ с длиной, потоком" ok || check "curl POST потоком" bad "$out"
+out=$(cat "$TMP/big.bin" | curl -s --http2-prior-knowledge -T - "$C/raw")
+[ "$out" = "bytes=8388608 sum=$want" ] && check "curl --http2-prior-knowledge: PUT 8 МиБ без длины (chunked)" ok || check "curl PUT без длины" bad "$out"
+head -c 1048576 /dev/urandom > "$TMP/up1m.bin"
+if [ -x "$NG/bin/h2load" ]; then
+	out=$("$NG/bin/h2load" -n 20 -c 2 -m 4 -d "$TMP/up1m.bin" "$C/raw" 2>&1)
+	echo "$out" | grep -q "20 succeeded, 0 failed" && check "h2load: 20 запросов по 1 МиБ потоком" ok || check "h2load потоковая загрузка" bad "$out"
 fi
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

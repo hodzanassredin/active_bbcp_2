@@ -183,6 +183,124 @@ MODULE Web_devHttp;
 		UnitAssert.True(body = "abc", "тело")
 	END TestChunkedNoTrailer;
 
+	PROCEDURE FeedAll (n, step: INTEGER; VAR b: WebHttp.Body; OUT res: INTEGER);
+		(* buf[0, n) — тело chunked, подаём по step байт; остаётся состояние b (в нём заключительные поля) *)
+		VAR r: WebHttp.Request; beg, end, out, used: INTEGER;
+	BEGIN
+		r.Reset; r.chunked := TRUE;
+		b.Init(r, 100000);
+		beg := 0; out := 0; res := WebHttp.more;
+		WHILE (res = WebHttp.more) & (beg < n) DO
+			end := beg + step; IF end > n THEN end := n END;
+			b.Feed(buf, beg, end, out, used, res);
+			INC(beg, used)
+		END
+	END FeedAll;
+
+	PROCEDURE TrailerIs (IN b: WebHttp.Body; IN s: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (s[i] # 0X) & (i < b.trLen) & (b.tr[i] MOD 256 = ORD(s[i])) DO INC(i) END;
+		RETURN (s[i] = 0X) & (i = b.trLen)
+	END TrailerIs;
+
+	PROCEDURE TestChunkedTrailers*;
+		(* заключительные поля сохраняются при любом разрезе; запрещённые (длина, адрес, учётные данные...) отбрасываются *)
+		VAR b: WebHttp.Body; res, n, step: INTEGER; src: ARRAY 256 OF SHORTCHAR;
+	BEGIN
+		src := "3" + 0DX + 0AX + "abc" + 0DX + 0AX + "0" + 0DX + 0AX
+			+ "X-Sum: 3 " + 0DX + 0AX + "Content-Length: 9" + 0DX + 0AX + "Host: evil" + 0DX + 0AX
+			+ "x-b:" + 9X + "v w" + 0DX + 0AX + "AUTHORIZATION: Bearer z" + 0DX + 0AX + "Transfer-Encoding: chunked" + 0DX + 0AX
+			+ 0DX + 0AX;
+		FOR step := 1 TO 60 DO
+			Load(src, n);
+			FeedAll(n, step, b, res);
+			UnitAssert.EqualInt(WebHttp.done, res, "хвост разобран при любом шаге");
+			UnitAssert.True(TrailerIs(b, "X-Sum: 3" + 0DX + 0AX + "x-b:" + 9X + "v w" + 0DX + 0AX), "остались только допустимые поля")
+		END
+	END TestChunkedTrailers;
+
+	PROCEDURE TestChunkedTrailersNone*;
+		VAR b: WebHttp.Body; res, n: INTEGER;
+	BEGIN
+		Load("1" + 0DX + 0AX + "a" + 0DX + 0AX + "0" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(WebHttp.done, res, "готов");
+		UnitAssert.EqualInt(0, b.trLen, "полей нет");
+		Load("1" + 0DX + 0AX + "a" + 0DX + 0AX + "0" + 0DX + 0AX + "Host: x" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(WebHttp.done, res, "только запрещённое поле — готов");
+		UnitAssert.EqualInt(0, b.trLen, "и оно отброшено")
+	END TestChunkedTrailersNone;
+
+	PROCEDURE TestChunkedTrailersBad*;
+		VAR b: WebHttp.Body; res, n, i: INTEGER; big: ARRAY 600 OF SHORTCHAR;
+	BEGIN
+		Load("0" + 0DX + 0AX + "no colon" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(400, b.status, "строка без двоеточия");
+		Load("0" + 0DX + 0AX + "X A: 1" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(400, b.status, "пробел в имени");
+		Load("0" + 0DX + 0AX + "X-A: 1" + 0DX + 0AX + " fold" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(400, b.status, "продолжение строки (obs-fold) запрещено");
+		Load("0" + 0DX + 0AX + "X-A: a" + 1X + "b" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(400, b.status, "управляющий байт в значении");
+		Load("0" + 0DX + 0AX + "X-A: a" + 0DX + "b" + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(400, b.status, "CR внутри строки");
+		(* принятые поля больше предела *)
+		FOR i := 0 TO 590 DO big[i] := "v" END; big[591] := 0X;
+		Load("0" + 0DX + 0AX + "X-A: " + big + 0DX + 0AX + "X-B: " + big + 0DX + 0AX + "X-C: " + big + 0DX + 0AX
+			+ "X-D: " + big + 0DX + 0AX + 0DX + 0AX, n);
+		FeedAll(n, 100, b, res);
+		UnitAssert.EqualInt(431, b.status, "принятые поля не помещаются в Body.tr")
+	END TestChunkedTrailersBad;
+
+	PROCEDURE FeedLines (n: INTEGER; VAR b: WebHttp.Body; OUT res: INTEGER);
+		(* «0» CRLF и n раз строка «Host: abc» CRLF (11 байт; поле отбрасывается), без пустой строки в конце *)
+		VAR r: WebHttp.Request; out, used, i, k: INTEGER; line: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		r.Reset; r.chunked := TRUE; b.Init(r, 100000);
+		Load("0" + 0DX + 0AX, k); out := 0; b.Feed(buf, 0, k, out, used, res);
+		line := "Host: abc" + 0DX + 0AX;
+		i := 0;
+		WHILE (res = WebHttp.more) & (i < n) DO
+			Load(line, k); out := 0; b.Feed(buf, 0, k, out, used, res); INC(i)
+		END
+	END FeedLines;
+
+	PROCEDURE TestChunkedTrailersRaw*;
+		(* отброшенные поля в Body.tr не копятся, но хвост без предела нельзя: больше 8192 байт — 431 *)
+		VAR b: WebHttp.Body; res: INTEGER;
+	BEGIN
+		FeedLines(700, b, res);
+		UnitAssert.EqualInt(WebHttp.more, res, "7700 байт отброшенных полей — в пределе");
+		UnitAssert.EqualInt(0, b.trLen, "в Body.tr ничего");
+		FeedLines(800, b, res);
+		UnitAssert.EqualInt(WebHttp.error, res, "8800 байт — предел");
+		UnitAssert.EqualInt(431, b.status, "431")
+	END TestChunkedTrailersRaw;
+
+	PROCEDURE TestChunkExtLimit*;
+		(* расширение в строке размера куска ограничено: бесконечная строка без LF — 400, а не ожидание *)
+		VAR b: WebHttp.Body; res, i, k: INTEGER; r: WebHttp.Request; out, used: INTEGER; x: ARRAY 64 OF BYTE;
+	BEGIN
+		r.Reset; r.chunked := TRUE; b.Init(r, 100000);
+		x[0] := 49; x[1] := 59; FOR i := 2 TO 63 DO x[i] := 97 END;
+		out := 0; res := WebHttp.more; k := 0;
+		b.Feed(x, 0, 64, out, used, res);
+		WHILE (res = WebHttp.more) & (k < 100) DO
+			FOR i := 0 TO 63 DO x[i] := 97 END;
+			out := 0; b.Feed(x, 0, 64, out, used, res); INC(k)
+		END;
+		UnitAssert.EqualInt(WebHttp.error, res, "расширение без конца отвергнуто");
+		UnitAssert.EqualInt(400, b.status, "400")
+	END TestChunkExtLimit;
+
 	PROCEDURE TestLengthBody*;
 		VAR r: WebHttp.Request; b: WebHttp.Body; out, used, res: INTEGER;
 	BEGIN

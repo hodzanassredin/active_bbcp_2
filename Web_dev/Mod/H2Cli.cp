@@ -8,7 +8,7 @@ MODULE Web_devH2Cli;
 	CONST
 		bigLen = 1000000;
 		opGet = 1; opPost = 2; opBig = 3; opUpgrade = 4; opTrail = 5; opWs = 6; opNoUpgrade = 7; opTooBig = 8;
-		opRefused = 9;
+		opRefused = 9; opDyn = 10;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
@@ -31,6 +31,7 @@ MODULE Web_devH2Cli;
 		wsStatus: INTEGER;
 		wsClosed: INTEGER;
 		dbuf: ARRAY 100000 OF BYTE;
+		hb1, hb2, hb3, encN: INTEGER;		(* длины блоков заголовков трёх запросов и записей в таблице кодировщика клиента *)
 
 	PROCEDURE (l: Echo) Message (ws: WebWsServer.Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN);
 	BEGIN ws.SendBytes(data, beg, len, binary)
@@ -154,6 +155,14 @@ MODULE Web_devH2Cli;
 				IF err = WebH2Client.ok THEN DoWs END
 		| opRefused:
 				err := WebH2Client.Open("http://127.0.0.1:1", 3000, NIL, c)
+		| opDyn:
+				err := WebH2Client.Open(base, 3000, NIL, c);
+				IF err = WebH2Client.ok THEN
+					r1 := c.Get("/hello"); hb1 := c.headBlock;
+					r2 := c.Get("/hello"); hb2 := c.headBlock;
+					r3 := c.Get("/echo?x=1"); hb3 := c.headBlock;
+					encN := c.EncodedFields()
+				END
 		END;
 		IF (c # NIL) & (t.op # opNoUpgrade) THEN c.Close END;
 		done := TRUE
@@ -293,6 +302,22 @@ MODULE Web_devH2Cli;
 		Pump(50);
 		UnitAssert.EqualInt(1, wsClosed, "слушатель закрыт")
 	END TestWebSocketTunnel;
+
+	PROCEDURE TestDynamicTable*;
+		(* динамическая таблица кодировщика клиента (ADR 0133): повторный запрос идёт индексами, а не литералами; сервер
+		   (его декодер) читает оба вида — ответы на все запросы верны *)
+	BEGIN
+		hb1 := 0; hb2 := 0; hb3 := 0; encN := 0;
+		IF ~RunOp(opDyn, 5000) THEN UnitAssert.Fail("не завершён"); RETURN END;
+		UnitAssert.EqualInt(WebH2Client.ok, r1.err, "первый запрос");
+		UnitAssert.EqualInt(200, r1.status, "первый — 200");
+		UnitAssert.EqualInt(200, r2.status, "второй — 200: сервер разобрал ссылки на таблицу");
+		UnitAssert.EqualInt(200, r3.status, "третий — 200 (путь новый, остальное из таблицы)");
+		UnitAssert.True(hb1 > 20, "первый блок — литералы");
+		UnitAssert.True(hb2 < hb1 DIV 2, "тот же запрос во второй раз вдвое короче");
+		UnitAssert.True(hb3 < hb1, "новый путь, остальные поля из таблицы — короче первого");
+		UnitAssert.True(encN >= 3, "в таблице authority, user-agent и пути")
+	END TestDynamicTable;
 
 	PROCEDURE TestRefused*;
 	BEGIN

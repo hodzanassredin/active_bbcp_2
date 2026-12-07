@@ -13,6 +13,7 @@ MODULE Web_devServer;
 		Hello = POINTER TO RECORD (WebServer.Handler) END;
 		Echo = POINTER TO RECORD (WebServer.Handler) END;
 		Later = POINTER TO RECORD (WebServer.Handler) END;
+		Trl = POINTER TO RECORD (WebServer.Handler) END;
 		Stream = POINTER TO RECORD (WebServer.Handler) END;
 		Sess = POINTER TO RECORD (WebServer.Session) END;
 
@@ -39,6 +40,20 @@ MODULE Web_devServer;
 		w := c.w;
 		IF w.bodyLen = 0 THEN c.ReplyStr(200, "text/plain", "empty")
 		ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
+	END Serve;
+
+	PROCEDURE (h: Trl) Serve (c: WebServer.Conn);
+		(* ответ: длина тела, заключительное поле X-Sum («-» — нет), есть ли Authorization и Content-Length среди полей *)
+		VAR v, t: ARRAY 64 OF SHORTCHAR; n: INTEGER;
+	BEGIN
+		IF ~c.RequestTrailer("x-sum", t) THEN t := "-" END;
+		n := c.w.bodyLen;
+		v := "len=00 sum=";
+		v[4] := SHORT(CHR(48 + n DIV 10 MOD 10)); v[5] := SHORT(CHR(48 + n MOD 10));
+		v := v + t;
+		IF c.RequestTrailer("authorization", t) THEN v := v + " auth=1" ELSE v := v + " auth=0" END;
+		IF c.RequestTrailer("content-length", t) THEN v := v + " cl=1" ELSE v := v + " cl=0" END;
+		c.ReplyStr(200, "text/plain", v)
 	END Serve;
 
 	PROCEDURE (h: Later) Serve (c: WebServer.Conn);
@@ -100,10 +115,11 @@ MODULE Web_devServer;
 	END MakeFiles;
 
 	PROCEDURE Setup*;
-		VAR h: Hello; e: Echo; l: Later; st: Stream;
+		VAR h: Hello; e: Echo; l: Later; st: Stream; tr: Trl;
 	BEGIN
 		srv := WebServer.NewServer();
-		NEW(h); NEW(e); NEW(l); NEW(st);
+		NEW(h); NEW(e); NEW(l); NEW(st); NEW(tr);
+		srv.Handle("/rt", {WebHttp.mPost}, TRUE, tr);
 		srv.Handle("/hello", WebServer.allMethods, TRUE, h);
 		srv.Handle("/p/", WebServer.allMethods, FALSE, h);
 		srv.Handle("/p/long/", WebServer.allMethods, FALSE, e);
@@ -285,6 +301,55 @@ MODULE Web_devServer;
 		Send(0, "xyz");
 		UnitAssert.True(WaitFor(0, "xyz", 1, 2000), "ответ после тела")
 	END TestBodies;
+
+	PROCEDURE TestRequestTrailers*;
+		(* chunked-тело и заключительные поля запроса HTTP/1.1 (ADR 0133): обработчик видит допустимые, запрещённые отброшены, их
+		   значения не переходят в следующий запрос соединения; то же при любом разрезе потока *)
+		VAR req: ARRAY 400 OF SHORTCHAR; i, n: INTEGER; one: ARRAY 2 OF SHORTCHAR;
+	BEGIN
+		req := "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "3" + crlf + "abc" + crlf + "0" + crlf + "X-Sum: 7" + crlf + "Authorization: Bearer z" + crlf
+			+ "Content-Length: 99" + crlf + crlf;
+		UnitAssert.True(Connect(0), "клиент");
+		Send(0, req);
+		UnitAssert.True(WaitFor(0, "len=03 sum=7 auth=0 cl=0", 1, 2000), "поля видны, запрещённые отброшены");
+		(* следующий запрос без полей: прежние не видны *)
+		Send(0, "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "0" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "len=00 sum=- auth=0 cl=0", 1, 2000), "поля прошлого запроса не видны");
+		(* побайтно *)
+		rxLen := 0;
+		n := LEN(req$); one[1] := 0X;
+		FOR i := 0 TO n - 1 DO one[0] := req[i]; Send(0, one); Pump(1) END;
+		UnitAssert.True(WaitFor(0, "len=03 sum=7 auth=0 cl=0", 1, 2000), "поля при разрезе по байту");
+		(* тело без заключительных полей, без chunked *)
+		rxLen := 0;
+		Send(0, "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Content-Length: 2" + crlf + crlf + "hi");
+		UnitAssert.True(WaitFor(0, "len=02 sum=- auth=0 cl=0", 1, 2000), "у тела с длиной полей нет")
+	END TestRequestTrailers;
+
+	PROCEDURE TestRequestTrailersBad*;
+		(* неверное поле — 400 и закрытие; слишком большой хвост — 431; расширение куска без предела — 400 *)
+		VAR i: INTEGER;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Send(0, "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "0" + crlf + "no colon" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 400", 1, 2000), "поле без двоеточия");
+		UnitAssert.True(Closed(0, 2000), "закрыто");
+		rxLen := 0;
+		UnitAssert.True(Connect(1), "клиент 2");
+		Send(1, "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "0" + crlf);
+		FOR i := 1 TO 15 DO
+			Send(1, "X-Big: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + crlf)
+		END;
+		UnitAssert.True(WaitFor(1, "HTTP/1.1 431", 1, 2000), "принятые поля больше предела");
+		rxLen := 0;
+		UnitAssert.True(Connect(2), "клиент 3");
+		Send(2, "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "1;");
+		FOR i := 1 TO 40 DO SendRep(2, "e", 30) END;
+		UnitAssert.True(WaitFor(2, "HTTP/1.1 400", 1, 2000), "расширение куска без конца")
+	END TestRequestTrailersBad;
 
 	PROCEDURE TestLimits*;
 	BEGIN

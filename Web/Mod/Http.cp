@@ -29,6 +29,11 @@ MODULE WebHttp;
 		(* режимы тела *)
 		bodyNone* = 0; bodyLength* = 1; bodyChunked* = 2;
 
+		(* заключительные поля chunked-тела запроса (ADR 0133) *)
+		maxTrailer* = 2048;			(* принятые поля «имя: значение» CRLF: больше — 431 *)
+		maxTrailerRaw = 8192;		(* весь хвост после нулевого куска, с отброшенными полями: больше — 431 *)
+		maxChunkExt = 1024;			(* расширение в строке размера куска: больше — 400 *)
+
 		CR = 13; LF = 10;
 
 	TYPE
@@ -59,7 +64,14 @@ MODULE WebHttp;
 			digits: INTEGER;
 			total*: INTEGER;		(* принято байт тела *)
 			limit*: INTEGER;		(* предел тела; 413 при превышении *)
-			status*: INTEGER
+			status*: INTEGER;
+			ext: INTEGER;			(* байт расширения в строке размера куска *)
+			(* заключительные поля chunked-тела: строки «имя: значение» CRLF в tr[0, trLen); поля, которым нельзя быть
+			   заключительными, отброшены (RFC 9110, 6.5.1) *)
+			tr*: ARRAY maxTrailer OF BYTE;
+			trLen*: INTEGER;
+			trRaw, lineBeg, lineLen: INTEGER;	(* принято в хвосте; начало и длина строки в разборе *)
+			sawCr: BOOLEAN
 		END;
 
 	(* --- мелкие операции над байтами ------------------------------------- *)
@@ -324,11 +336,55 @@ MODULE WebHttp;
 	PROCEDURE (VAR b: Body) Init* (IN r: Request; limit: INTEGER), NEW;
 		(** Тело запроса r; limit — предел байт (больше — 413). *)
 	BEGIN
-		b.total := 0; b.limit := limit; b.status := 0; b.cstate := 0; b.size := 0; b.digits := 0;
+		b.total := 0; b.limit := limit; b.status := 0; b.cstate := 0; b.size := 0; b.digits := 0; b.ext := 0;
+		b.trLen := 0; b.trRaw := 0; b.lineBeg := 0; b.lineLen := 0; b.sawCr := FALSE;
 		IF r.chunked THEN b.mode := bodyChunked; b.remaining := 0
 		ELSIF r.contentLength > 0 THEN b.mode := bodyLength; b.remaining := r.contentLength
 		ELSE b.mode := bodyNone; b.remaining := 0 END
 	END Init;
+
+	PROCEDURE IsTchar (c: INTEGER): BOOLEAN;
+	BEGIN
+		c := c MOD 256;
+		IF ((c >= 48) & (c <= 57)) OR ((c >= 97) & (c <= 122)) OR ((c >= 65) & (c <= 90)) THEN RETURN TRUE END;
+		CASE c OF
+			33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126: RETURN TRUE
+		ELSE RETURN FALSE END
+	END IsTchar;
+
+	PROCEDURE NoTrailer (IN b: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
+		(* поле, которому нельзя быть заключительным (RFC 9110, 6.5.1: длина и кодирование тела, адрес, учётные данные,
+		   условия, управление кэшем и запросом, поля соединения): отбрасывается — как и в HTTP/2 (WebH2) *)
+	BEGIN
+		RETURN NameIs(b, nb, nl, "content-length") OR NameIs(b, nb, nl, "transfer-encoding") OR NameIs(b, nb, nl, "connection")
+			OR NameIs(b, nb, nl, "keep-alive") OR NameIs(b, nb, nl, "upgrade") OR NameIs(b, nb, nl, "proxy-connection")
+			OR NameIs(b, nb, nl, "content-type") OR NameIs(b, nb, nl, "content-encoding") OR NameIs(b, nb, nl, "content-range")
+			OR NameIs(b, nb, nl, "host") OR NameIs(b, nb, nl, "authorization") OR NameIs(b, nb, nl, "proxy-authorization")
+			OR NameIs(b, nb, nl, "cookie") OR NameIs(b, nb, nl, "set-cookie") OR NameIs(b, nb, nl, "cache-control")
+			OR NameIs(b, nb, nl, "expect") OR NameIs(b, nb, nl, "range") OR NameIs(b, nb, nl, "max-forwards")
+			OR NameIs(b, nb, nl, "te") OR NameIs(b, nb, nl, "trailer") OR NameIs(b, nb, nl, "if-match")
+			OR NameIs(b, nb, nl, "if-none-match") OR NameIs(b, nb, nl, "if-modified-since")
+			OR NameIs(b, nb, nl, "if-unmodified-since") OR NameIs(b, nb, nl, "if-range") OR NameIs(b, nb, nl, "priority")
+	END NoTrailer;
+
+	PROCEDURE (VAR b: Body) EndTrailerLine (): BOOLEAN, NEW;
+		(* строка поля tr[lineBeg, lineBeg + lineLen) прочитана: имя — токен, затем «:»; FALSE — строка неверна (400).
+		   Годное поле остаётся в tr как «имя:значение» CRLF (пробелы по краям значения сняты), запрещённое — убирается. *)
+		VAR s, e, colon, ve, i: INTEGER;
+	BEGIN
+		s := b.lineBeg; e := s + b.lineLen;
+		colon := s;
+		WHILE (colon < e) & (b.tr[colon] # 58) DO INC(colon) END;
+		IF (colon = s) OR (colon = e) THEN RETURN FALSE END;
+		FOR i := s TO colon - 1 DO
+			IF ~IsTchar(b.tr[i]) THEN RETURN FALSE END
+		END;
+		IF NoTrailer(b.tr, s, colon - s) THEN b.trLen := s; RETURN TRUE END;
+		ve := e;
+		WHILE (ve > colon + 1) & ((b.tr[ve - 1] = 32) OR (b.tr[ve - 1] = 9)) DO DEC(ve) END;
+		b.tr[ve] := CR; b.tr[ve + 1] := LF; b.trLen := ve + 2;
+		RETURN TRUE
+	END EndTrailerLine;
 
 	PROCEDURE (VAR b: Body) Feed* (VAR buf: ARRAY OF BYTE; beg, end: INTEGER; VAR out: INTEGER;
 			OUT used, res: INTEGER), NEW;
@@ -336,7 +392,9 @@ MODULE WebHttp;
 			(левее нерасобранных байт), растёт на число принятых байт тела. used — сколько
 			байт входа израсходовано; после done остаток — следующий запрос.
 			Состояния chunked: 0 длина куска, 1 расширение до LF, 2 данные, 3 CR после данных,
-			4 LF после данных, 5 хвост (трейлеры, строки до пустой), 6 конец. *)
+			4 LF после данных, 5 хвост (трейлеры, строки до пустой), 6 конец. Заключительные поля копятся в Body.tr
+			(не в buf: тело может уходить обработчику кусками), хвост больше maxTrailerRaw — 431, расширение куска
+			больше maxChunkExt — 400. *)
 		VAR i, c, n: INTEGER;
 	BEGIN
 		res := more; i := beg;
@@ -372,6 +430,9 @@ MODULE WebHttp;
 							IF b.total + b.size > b.limit THEN b.status := 413; res := error
 							ELSE b.remaining := b.size; b.cstate := 2 END
 						END
+					ELSE
+						INC(b.ext);
+						IF b.ext > maxChunkExt THEN b.status := 400; res := error END
 					END;
 					INC(i)
 			|	2:	(* данные куска *)
@@ -381,13 +442,21 @@ MODULE WebHttp;
 					INC(out, n); INC(b.total, n); DEC(b.remaining, n); INC(i, n);
 					IF b.remaining = 0 THEN b.cstate := 3 END
 			|	3:	IF c = CR THEN b.cstate := 4; INC(i) ELSE b.status := 400; res := error END
-			|	4:	IF c = LF THEN b.cstate := 0; b.size := 0; b.digits := 0; INC(i)
+			|	4:	IF c = LF THEN b.cstate := 0; b.size := 0; b.digits := 0; b.ext := 0; INC(i)
 					ELSE b.status := 400; res := error END
-			|	5:	(* трейлеры: строки до пустой; байт c=LF и пустая строка = конец *)
-					IF c = LF THEN
-						IF b.digits = 0 THEN b.cstate := 6; res := done
-						ELSE b.digits := 0 END
-					ELSIF c # CR THEN b.digits := 1 END;
+			|	5:	(* хвост: строки заключительных полей до пустой строки; пустая строка (CRLF, допустим и голый LF) — конец *)
+					INC(b.trRaw);
+					IF b.trRaw > maxTrailerRaw THEN b.status := 431; res := error
+					ELSIF b.sawCr & (c # LF) THEN b.status := 400; res := error
+					ELSIF c = CR THEN b.sawCr := TRUE
+					ELSIF c = LF THEN
+						b.sawCr := FALSE;
+						IF b.lineLen = 0 THEN b.cstate := 6; res := done
+						ELSIF b.EndTrailerLine() THEN b.lineLen := 0; b.lineBeg := b.trLen
+						ELSE b.status := 400; res := error END
+					ELSIF ((c < 32) & (c # 9)) OR (c = 127) THEN b.status := 400; res := error
+					ELSIF b.lineBeg + b.lineLen + 2 > LEN(b.tr) THEN b.status := 431; res := error
+					ELSE b.tr[b.lineBeg + b.lineLen] := S.VAL(BYTE, c); INC(b.lineLen) END;
 					INC(i)
 			ELSE b.status := 400; res := error END
 		END;
