@@ -18,7 +18,7 @@ MODULE WinInit;
 	
 	(* platform specific modules *)
 		WinApi,
-		WinConsole, WinGui,
+		WinConsole, WinGui, WinPace,
 	
 	(* Loading order *)
 		
@@ -58,12 +58,14 @@ MODULE WinInit;
 	PROCEDURE WinStep;		(* adapted from MdiMenus.Loop *)
 		VAR res_: INTEGER; msg: WinApi.MSG; ignored: SYSTEM.ADDRESS;
 	BEGIN
-		res_ := WinApi.GetMessageW(msg, 0, 0, 0);
-		IF res_ > 0 THEN
+		res_ := WinPace.Next(msg);	(* GetMessageW, но не дольше срока действия Services (ADR 0127) *)
+		IF res_ = WinPace.message THEN
 			CheckFpu; WinGui.CheckInterrupt(msg);
 			res_ := WinApi.TranslateMessage(msg);
 			ignored := WinApi.DispatchMessageW(msg)
-		ELSIF res_ = 0 THEN
+		ELSIF res_ = WinPace.nothing THEN
+			(* срок действия наступил, сообщений нет: цикл выполнит действие *)
+		ELSIF res_ = WinPace.quit THEN
 			(* GetMessageW = 0 => WM_QUIT received *)
 			Kernel.Quit(SHORT(msg.wParam))	 (* never returns *)
 		ELSE
