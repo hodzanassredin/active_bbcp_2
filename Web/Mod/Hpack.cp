@@ -441,7 +441,7 @@ MODULE WebHpack;
 		END
 	END HuffPut;
 
-	PROCEDURE HuffGet (IN b: ARRAY OF BYTE; beg, end: INTEGER; VAR f: Fields): BOOLEAN;
+	PROCEDURE HuffGet* (IN b: ARRAY OF BYTE; beg, end: INTEGER; VAR f: Fields): BOOLEAN;
 		(* Huffman-декодирование b[beg, end) в конец f.buf; FALSE — ошибка (EOS, лишние биты, не из единиц) *)
 		VAR i, bit, node, c, k, pad: INTEGER; ones: BOOLEAN;
 	BEGIN
@@ -740,6 +740,26 @@ MODULE WebHpack;
 		NEW(f.buf, cap); f.n := 0; f.len := 0
 	END Init;
 
+	PROCEDURE (VAR f: Fields) Mark* (nstart, vstart: INTEGER): BOOLEAN, NEW;
+		(** Дописать поле: имя — buf[nstart, vstart), значение — buf[vstart, len) (для QPACK: байты положены через HuffGet,
+			GetString или PutBytes). FALSE — больше maxFields. *)
+	BEGIN
+		IF f.n >= maxFields THEN RETURN FALSE END;
+		f.nb[f.n] := nstart; f.nl[f.n] := vstart - nstart; f.vb[f.n] := vstart; f.vl[f.n] := f.len - vstart;
+		INC(f.n);
+		RETURN TRUE
+	END Mark;
+
+	PROCEDURE (VAR f: Fields) PutBytes* (IN b: ARRAY OF BYTE; beg, n: INTEGER): BOOLEAN, NEW;
+		(** Дописать n байт в конец buf; FALSE — не помещаются. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF f.len + n > LEN(f.buf^) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO f.buf[f.len + i] := b[beg + i] END;
+		INC(f.len, n);
+		RETURN TRUE
+	END PutBytes;
+
 	PROCEDURE (VAR f: Fields) Clear*, NEW;
 	BEGIN
 		f.n := 0; f.len := 0
@@ -861,7 +881,7 @@ MODULE WebHpack;
 		RETURN TRUE
 	END CopyValue;
 
-	PROCEDURE GetString (IN b: ARRAY OF BYTE; VAR pos: INTEGER; end: INTEGER; VAR f: Fields; OUT res: INTEGER);
+	PROCEDURE GetString* (IN b: ARRAY OF BYTE; VAR pos: INTEGER; end: INTEGER; VAR f: Fields; OUT res: INTEGER);
 		(* строка (флаг Huffman, длина, байты) в конец f.buf *)
 		VAR huff: BOOLEAN; n, i: INTEGER;
 	BEGIN
