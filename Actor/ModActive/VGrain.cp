@@ -102,6 +102,7 @@ MODULE ActorVGrain;
 		mutSplitBit* = 23;	(** деление куска таблицы ключей идёт не по тому биту хеша: ключи уходят не в свой кусок *)
 		mutSegEdge* = 24;	(** адресация таблицы ключей: последнее место куска — это его первое место *)
 		mutClaimLeak* = 25;	(** письмо с подъёмом (LocTell): поднятая ячейка не отпускается после письма — Started и письмо не разбираются *)
+		mutNoSeq* = 26;	(** запись таблицы ключей не меняет версию шарда: читатель без замка видит смесь двух записей (ADR 0124) *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
 		chunkCells = 4096;
@@ -281,7 +282,8 @@ MODULE ActorVGrain;
 		sidel, scl: INTEGER;	(* короткие спин-замки: рост боковых массивов; scratch *)
 		bufNeed: INTEGER;	(* наибольший снимок видов: буфер нити не меньше *)
 		bufs: ARRAY ActorV.maxW + 1 OF POINTER TO ARRAY OF BYTE;	(* снимок: заголовок и байты; на нить своя (BI) *)
-		tlock: ARRAY nShards * 16 OF INTEGER;	(* замки шардов таблиц: читатель (Tell) берёт один; меняют таблицу под общим замком и этим *)
+		tlock: ARRAY nShards * 16 OF INTEGER;	(* замки шардов таблиц: пишут под ним и общим замком; читатель (Tell) его не берёт (ADR 0124) *)
+		tver: ARRAY nShards * 16 OF INTEGER;	(* версия таблицы шарда: нечётная — идёт запись; читатель без замка сверяет её до и после поиска (ADR 0124) *)
 		saveBusyT: ARRAY ActorV.maxW + 1 OF BOOLEAN;	(* последний отказ снимка или выгрузки на нити — актор занят письмом (Claim): позже *)
 
 		(** журнал пачек *)
@@ -1005,6 +1007,15 @@ MODULE ActorVGrain;
 		e := TAt(k, p); RefOf(k, e.i, e.gen, r)
 	END EntryRef;
 
+	PROCEDURE TableVersion* (IN id: Id): INTEGER;
+	(** Версия таблицы ключей того шарда, в котором лежит ключ id (ADR 0124): растёт на чётное число за запись в таблицу
+		шарда (подъём, выгрузка, деление куска), нечётная — запись идёт. Читатель Tell без замка сверяет версию до поиска и
+		после. Для тестов и диагностики. *)
+		VAR v: INTEGER;
+	BEGIN
+		S.GET(S.ADR(tver[ShardOf(id.key) * 16]), v); RETURN v
+	END TableVersion;
+
 	PROCEDURE TFindH (k: Kind; key: LONGINT; h: INTEGER; OUT p: INTEGER): BOOLEAN;
 	(* h = Hash(key, 0): считается один раз на операцию (ADR 0097). *)
 		VAR sh, q: INTEGER; found: BOOLEAN;
@@ -1020,11 +1031,68 @@ MODULE ActorVGrain;
 		RETURN TFindH(k, key, Hash(key, 0), p)
 	END TFind;
 
-	PROCEDURE TLookup (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
-	(* Без общего замка: Tell зерну, которое уже поднято; h = Hash(key, 0). Пост: TRUE — запись есть и актор жив. *)
-		VAR sh, q: INTEGER; e: TE; found: BOOLEAN;
+	PROCEDURE TBegin (sh: INTEGER);
+	(* Запись в таблицу шарда sh под tlock: версия нечётная до конца записи. Порядок записей x86 (TSO) держит запись версии
+	   раньше записей в таблицу, второй TEnd — после них; на других процессорах нужны барьеры. *)
+		VAR v: INTEGER;
 	BEGIN
-		sh := ShardOf(key);
+		IF ~(mutNoSeq IN mutations) THEN S.GET(S.ADR(tver[sh * 16]), v); S.PUT(S.ADR(tver[sh * 16]), v + 1) END
+	END TBegin;
+
+	PROCEDURE TEnd (sh: INTEGER);
+		VAR v: INTEGER;
+	BEGIN
+		IF ~(mutNoSeq IN mutations) THEN S.GET(S.ADR(tver[sh * 16]), v); S.PUT(S.ADR(tver[sh * 16]), v + 1) END
+	END TEnd;
+
+	PROCEDURE FindSeq (VAR t: Chunks; key: LONGINT; h: INTEGER; OUT i, gen: INTEGER; OUT found: BOOLEAN): BOOLEAN;
+	(* Поиск без замка: читает таблицу, которую может менять писатель (TBegin..TEnd). Все указатели и границы берутся из
+	   снимков полей и проверяются: смесь старого каталога с новым числом бит даёт FALSE (читатель повторяет), а не трап.
+	   Куски не отдаются системе, пока вид жив, так что чтение по адресу куска безопасно. TRUE — поиск дошёл до конца;
+	   годность результата решает сверка версии. *)
+		VAR dir: Ints; segs: Addrs; sa, a: S.ADDRESS; db, nseg, idx, seg, p, n, u, esz, uo: INTEGER; ek: LONGINT; e: TE;
+	BEGIN
+		found := FALSE; i := 0; gen := 0;
+		dir := t.dir; segs := t.segs; db := t.dbits; nseg := t.nseg;
+		IF nseg = 0 THEN RETURN TRUE END;
+		IF (dir = NIL) OR (segs = NIL) OR (db < 0) OR (db > maxDirBits) THEN RETURN FALSE END;
+		IF db = 0 THEN idx := 0 ELSE idx := ASH(h, db - 32) MOD ASH(1, db) END;
+		IF idx >= LEN(dir) THEN RETURN FALSE END;
+		seg := dir[idx];
+		IF (seg < 0) OR (seg >= LEN(segs)) THEN RETURN FALSE END;
+		sa := segs[seg]; IF sa = 0 THEN RETURN FALSE END;
+		esz := t.esz; uo := t.usedOff; p := h MOD segCap; a := sa + Off(p, esz); n := 0;
+		LOOP
+			S.GET(a + uo, u);
+			IF u = 0 THEN RETURN TRUE END;
+			S.GET(a, ek);
+			IF ek = key THEN e := S.VAL(TE, a); i := e.i; gen := e.gen; found := TRUE; RETURN TRUE END;
+			INC(n); IF n >= segCap THEN RETURN FALSE END;	(* кольцо без свободного места — только у порванного чтения *)
+			INC(p); INC(a, esz);
+			IF p = segCap THEN p := 0; a := sa END
+		END
+	END FindSeq;
+
+	PROCEDURE TLookup (k: Kind; key: LONGINT; h: INTEGER; OUT r: ActorV.Ref): BOOLEAN;
+	(* Без замка: Tell зерну, которое уже поднято; h = Hash(key, 0). Пост: TRUE — запись есть и актор жив. Читатель берёт
+	   версию шарда, ищет и сверяет версию: совпала и чётная — писателя не было (ADR 0124). Десять неудач подряд (писатели
+	   идут без перерыва) — старый путь под spin-замком шарда. *)
+		VAR sh, q, v1, v2, tries, i, gen: INTEGER; e: TE; found, got: BOOLEAN;
+	BEGIN
+		sh := ShardOf(key); tries := 0;
+		IF ~(mutSegEdge IN mutations) THEN
+			LOOP
+				S.GET(S.ADR(tver[sh * 16]), v1);
+				IF ~ODD(v1) & FindSeq(k.tab[sh], key, h, i, gen, found) THEN
+					S.GET(S.ADR(tver[sh * 16]), v2);
+					IF v1 = v2 THEN
+						IF found THEN RefOf(k, i, gen, r) END;
+						RETURN found & ActorV.Alive(r)
+					END
+				END;
+				INC(tries); IF tries >= 10 THEN EXIT END
+			END
+		END;
 		ActorV.SpinLock(tlock[sh * 16]);
 		found := FindH(k.tab[sh], 0, key, h, q);
 		IF found THEN e := S.VAL(TE, k.tab[sh].At(q)); RefOf(k, e.i, e.gen, r) END;
@@ -1033,32 +1101,32 @@ MODULE ActorVGrain;
 	END TLookup;
 
 	PROCEDURE TReserve (k: Kind; key: LONGINT; h: INTEGER): BOOLEAN;
-	(* h = Hash(key, 0). Пост: TRUE — в куске ключа есть свободное место для записи. *)
+	(* h = Hash(key, 0). Пост: TRUE — в куске ключа есть свободное место для записи. Деление куска меняет каталог и куски. *)
 		VAR sh: INTEGER; res0: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
-		ActorV.SpinLock(tlock[sh * 16]); res0 := ReserveH(k.tab[sh], h); ActorV.SpinUnlock(tlock[sh * 16]);
+		ActorV.SpinLock(tlock[sh * 16]); TBegin(sh); res0 := ReserveH(k.tab[sh], h); TEnd(sh); ActorV.SpinUnlock(tlock[sh * 16]);
 		RETURN res0
 	END TReserve;
 
 	PROCEDURE TPublishH (k: Kind; key: LONGINT; h, i, gen: INTEGER);
 	(* Запись ключа получает ячейку (после TReserve): поиск места и запись — под одним спин-замком шарда, читатель видит
-	   запись целиком (ADR 0107). *)
+	   запись целиком (ADR 0107; без замка — по версии шарда, ADR 0124). *)
 		VAR e: TE; sh, q: INTEGER; found: BOOLEAN;
 	BEGIN
 		sh := ShardOf(key);
-		ActorV.SpinLock(tlock[sh * 16]);
+		ActorV.SpinLock(tlock[sh * 16]); TBegin(sh);
 		found := FindH(k.tab[sh], 0, key, h, q);
 		e := S.VAL(TE, k.tab[sh].At(q)); e.key := key; e.i := i; e.gen := gen;
 		IF ~found THEN k.tab[sh].Added(q) END;
-		ActorV.SpinUnlock(tlock[sh * 16])
+		TEnd(sh); ActorV.SpinUnlock(tlock[sh * 16])
 	END TPublishH;
 
 	PROCEDURE TRemove (k: Kind; p: INTEGER);
 		VAR sh: INTEGER;
 	BEGIN
 		CntI(k.active, -1); sh := p DIV shardSpan;
-		ActorV.SpinLock(tlock[sh * 16]); k.tab[sh].Remove(p MOD shardSpan); ActorV.SpinUnlock(tlock[sh * 16])
+		ActorV.SpinLock(tlock[sh * 16]); TBegin(sh); k.tab[sh].Remove(p MOD shardSpan); TEnd(sh); ActorV.SpinUnlock(tlock[sh * 16])
 	END TRemove;
 
 	PROCEDURE TWalk (k: Kind; VAR p: INTEGER): BOOLEAN;

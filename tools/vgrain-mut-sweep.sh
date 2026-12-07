@@ -1,7 +1,7 @@
 #!/bin/bash
 # Перепрогон порч ActorVGrain (VGRAIN_MUT=n, ActorVGrain.mutations) по тестовым модулям, что их читают (ADR 0121).
 #
-#   tools/vgrain-mut-sweep.sh [от [до]]      # по умолчанию 0..25; номер -1 — без порчи (контроль: все зелёные)
+#   tools/vgrain-mut-sweep.sh [от [до]]      # по умолчанию 0..26; номер -1 — без порчи (контроль: все зелёные)
 #
 # Порча поймана, если красен хотя бы один модуль списка (параметры — из tools/tests.txt); модули идут по очереди,
 # на первом красном порча считается пойманной. Итог — «номер: кто поймал», код 1, если какая-то порча выжила.
@@ -9,7 +9,7 @@
 set -u
 cd "$(dirname "$0")/.."
 mods="Actor_devVGrain Actor_devVJournal Actor_devVGrainPar Actor_devVRemind Actor_devVNet Actor_devVAntsTest"
-from="${1:--1}"; to="${2:-25}"; bad=0
+from="${1:--1}"; to="${2:-26}"; bad=0
 for n in $(seq "$from" "$to"); do
 	caught=""
 	for m in $mods; do
