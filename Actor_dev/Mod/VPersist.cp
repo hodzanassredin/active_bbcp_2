@@ -500,6 +500,85 @@ MODULE Actor_devVPersist;
 		UnitAssert.EqualInt(VP.decodeTrap, reason, "recovery fails with decodeTrap")
 	END TestUnknownEventType;
 
+	(* --- версии кадра (ADR 0125) -------------------------------------------- *)
+
+	PROCEDURE Legacy (IN f: VP.Frame; VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	(* Пост: b — кадр f в прежней раскладке (версия 0): заголовок версии вырезан, len — его длина. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO f.len - 5 DO b[i] := f.b[i + 4] END;
+		len := f.len - 4
+	END Legacy;
+
+	PROCEDURE SetVersion (VAR b: ARRAY OF BYTE; v: INTEGER);
+	(* Пост: в заголовке кадра номер версии v (1..127): целое -v, младший байт первым, дополнение до двух. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT((v > 0) & (v < 128), 20);
+		b[0] := SHORT(SHORT(-v));
+		FOR i := 1 TO 3 DO b[i] := -1 END
+	END SetVersion;
+
+	PROCEDURE TestFrameCarriesVersion*;
+		VAR f: VP.Frame; d: Deposited; ok: BOOLEAN; old: ARRAY VP.frameMax OF BYTE; n: INTEGER;
+	BEGIN
+		d.sum := 3; ok := VP.Put(f, d);
+		UnitAssert.True(ok, "кадр");
+		UnitAssert.EqualInt(VP.frameVersion, VP.FrameVersion(f.b, f.len), "версия в кадре — текущая");
+		Legacy(f, old, n);
+		UnitAssert.EqualInt(0, VP.FrameVersion(old, n), "кадр без заголовка — версия 0");
+		UnitAssert.EqualInt(-1, VP.FrameVersion(f.b, 2), "короче заголовка")
+	END TestFrameCarriesVersion;
+
+	PROCEDURE TestLegacyFrameStillReads*;
+	(* Кадр версии 0 (журнал, записанный до версий) читается читателем и восстанавливает актор. *)
+		VAR f: VP.Frame; d: Deposited; ok: BOOLEAN; m: ActorJournal.Meta; res, n: INTEGER; sm: Sum; last: LONGINT;
+			old: ARRAY VP.frameMax OF BYTE;
+	BEGIN
+		d.sum := 7; ok := VP.Put(f, d); Legacy(f, old, n);
+		m.seq := 1; m.author := "test";
+		jr.Append(stream, 0, m, old, n, res);
+		UnitAssert.EqualInt(ActorJournal.ok, res, "append");
+		d.sum := 5; ok := VP.Put(f, d);
+		m.seq := 2; jr.Append(stream, 1, m, f.b, f.len, res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.ok, res, "читатель: старый и новый кадры вперемешку");
+		UnitAssert.EqualInt(12, sm.deposits, "сумма обоих");
+		StartBank;
+		UnitAssert.EqualInt(12, Balance(), "актор восстановился из смешанного журнала")
+	END TestLegacyFrameStillReads;
+
+	PROCEDURE TestUnknownFrameVersion*;
+	(* Кадр версии новее известной отвергается с причиной «версия»; номер версии доступен. *)
+		VAR f: VP.Frame; d: Deposited; ok: BOOLEAN; m: ActorJournal.Meta; res: INTEGER; sm: Sum; last: LONGINT;
+			text: ARRAY 100 OF CHAR;
+	BEGIN
+		d.sum := 7; ok := VP.Put(f, d); SetVersion(f.b, VP.frameVersion + 98);
+		m.seq := 1; m.author := "test";
+		jr.Append(stream, 0, m, f.b, f.len, res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(ActorJournal.corrupt, res, "читатель отказал");
+		UnitAssert.EqualInt(VP.whyVersion, VP.lastWhy, "причина — версия кадра");
+		UnitAssert.EqualInt(VP.frameVersion + 98, VP.lastBadVersion, "названа версия кадра");
+		VP.Why(VP.lastWhy, text);
+		UnitAssert.True(text # "", "причина словами");
+		UnitAssert.EqualInt(0, SHORT(last), "ничего не прочитано");
+		ActorV.SetRootStrategy(ActorV.stop, 0);
+		StartBank;
+		UnitAssert.True(~ActorV.Alive(acct), "актор не поднялся");
+		UnitAssert.EqualInt(VP.decodeTrap, reason, "восстановление — decodeTrap")
+	END TestUnknownFrameVersion;
+
+	PROCEDURE TestUnknownTypeHasOwnReason*;
+		VAR f: VP.Frame; d: Deposited; ok: BOOLEAN; m: ActorJournal.Meta; res: INTEGER; sm: Sum; last: LONGINT;
+	BEGIN
+		d.sum := 7; ok := VP.Put(f, d);
+		UnitAssert.True(Rename(f.b, f.len), "имя");
+		m.seq := 1; m.author := "test"; jr.Append(stream, 0, m, f.b, f.len, res);
+		ReadSum(jr, stream, 1, sm, last, res);
+		UnitAssert.EqualInt(VP.whyType, VP.lastWhy, "причина — тип, а не версия")
+	END TestUnknownTypeHasOwnReason;
+
 	(* --- восстановление ---------------------------------------------------- *)
 
 	PROCEDURE TestRecoverSameState*;
