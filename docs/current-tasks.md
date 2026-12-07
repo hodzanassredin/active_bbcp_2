@@ -1106,7 +1106,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 
 ## Пополнение ветки fixes для автора снимка (07.12.2026)
 
-- Ветка `fixes` пополнена: А13, Б11, А6 для Windows; патчи 0024–0039, сводка и письмо — `docs/upstream/`, запись ADR 0124. Ветка отправлена в github/fixes (поверх, без force).
+- Ветка `fixes` пополнена: А13, Б11, А6 для Windows; патчи 0024–0039, сводка и письмо — `docs/upstream/`, запись ADR 0123. Ветка отправлена в github/fixes (поверх, без force).
 - Не сделано: самосборка новой ветки, `Win/Mod` (i386), запуск `CommTCP__Win` и `WinConsole` на Windows.
 
 ## 07.12.2026 — скорость акторов, остаток (ветка speed3, ADR 0124)
