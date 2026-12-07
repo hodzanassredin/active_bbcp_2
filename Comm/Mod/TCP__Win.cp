@@ -296,7 +296,11 @@ MODULE CommTCP__Win;
 		written := WinNet.send(s.sock, SYSTEM.VAL(WinApi.PtrSTR, SYSTEM.ADR(x) + beg), len, {});
 		IF written = SOCKET_ERROR THEN
 			res := WinNet.WSAGetLastError();
-			IF (res # WinNet.WSAEWOULDBLOCK) & (res # WinNet.WSAENOTCONN) THEN Error("send()", res) END;
+			IF (res # WinNet.WSAEWOULDBLOCK) & (res # WinNet.WSAENOTCONN) THEN
+				(* WSAECONNRESET, WSAECONNABORTED и прочие: соединение мертво — закрыть, как ReadBytes;
+				   иначе IsConnected верит непрочитанным байтам и цикл записи не кончается *)
+				Error("send()", res); s.Close
+			END;
 			written := 0
 		END
 	END WriteBytes;
