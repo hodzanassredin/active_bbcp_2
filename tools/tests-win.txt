@@ -38,7 +38,7 @@ Comm_devFixes|proc|passed 1||
 Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebClient|active
 Web_devWs||passed 9|WebWs|active
 Web_devWsServer|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
-Web_devWsDeflate|proc|passed 29|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
+Web_devWsDeflate|proc|passed 32|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
 Web_devWsClient|proc|passed 12|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
 Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
 Web_devHpack||passed 15|WebHpack|active

@@ -54,7 +54,15 @@ MODULE ActorVTls;
 	(thisUpdate, nextUpdate) — и его номера входят в список отозванных вместе с именем издателя: номер из списка
 	издателя X отзывает только сертификат, выданный X. Один текст или файл может нести списки нескольких издателей
 	подряд; он заменяет прежние CRL целиком (RevokeFile и Revoke не меняются, Rescan перечитывает оба файла).
-	Непроверенный CRL (любой из блоков) не принимается, прежние остаются. *)
+	Непроверенный CRL (любой из блоков) не принимается, прежние остаются.
+
+	Отозванный центр снят из набора (ADR 0134): центр, чей номер (или номер центра над ним на пути до корня) в списке
+	отозванных или в CRL своего издателя, не издатель CRL; его список из текста отбрасывается (crlDropped), единственный
+	в тексте — crlUntrusted. Прежние CRL издателей, которых в новом тексте нет, при этой проверке учитываются: иначе
+	держатель ключа отозванного центра заменил бы список корня своим и вернул бы себе доверие. Набор не изменяется —
+	issuerCount и issuerRevoked пересчитываются после каждой смены списков (Refresh, в потоке администратора), а
+	каналы читают только списки: рукопожатие, начатое во время смены, сверяется по списку, чьё поколение прочитано до
+	сверки (Check). Порчи mutNoIssuerDrop (12), mutNoCarry (13). *)
 
 	IMPORT S := SYSTEM, Os, Dates := CryptoAosDates, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoEC, ActorVSec;
 
@@ -90,12 +98,14 @@ MODULE ActorVTls;
 		mutNoCaRevoke* = 9;	(** отзыв проверяется только у листа: отозванный промежуточный центр цепочки не мешает *)
 		mutNoDepthLimit* = 10;	(** SetMaxDepth не действует: глубина цепочки второй стороны ограничена только CryptoX509 *)
 		mutNoOwnExpiry* = 11;	(** срок собственного сертификата узла не сверяется (ни при открытии, ни на живом соединении) *)
+		mutNoIssuerDrop* = 12;	(** отозванный центр остаётся в наборе: его CRL принимается (ADR 0134) *)
+		mutNoCarry* = 13;	(** при проверке центров прежние CRL других издателей не учитываются (ADR 0134) *)
 
 	TYPE
 		Serial = RECORD n: INTEGER; b: ARRAY maxSerial OF SHORTCHAR END;
 		List = POINTER TO ARRAY OF Serial;
 		Name = POINTER TO ARRAY OF SHORTCHAR;
-		CrlSet = RECORD issuer: Name; iLen, n: INTEGER; s: List END;	(* принятый CRL одного издателя *)
+		CrlSet = RECORD issuer: Name; iLen, n: INTEGER; s: List; by: CryptoX509.Certificate END;	(* принятый CRL одного издателя; by — центр, подписавший его (NIL — корень) *)
 		CrlSets = POINTER TO ARRAY OF CrlSet;
 
 		Config* = POINTER TO LIMITED RECORD (ActorVSec.Config)
@@ -111,7 +121,10 @@ MODULE ActorVTls;
 			why-: ARRAY 64 OF CHAR;	(** причина последнего отказа из ownExpired, expired, revoked, tooDeep *)
 			skewDays*: INTEGER;	(** только для тестов: сдвиг часов этого узла в днях *)
 			maxDepth: INTEGER;
-			issuerCount-: INTEGER;	(** промежуточных центров, которым верит Config (AddIssuers) *)
+			issuerCount-: INTEGER;	(** промежуточных центров, которым верит Config (AddIssuers), без отозванных *)
+			issuerRevoked-: INTEGER;	(** известных центров, снятых из набора: сам центр или центр над ним в списке отозванных (ADR 0134) *)
+			crlDropped-: LONGINT;	(** CRL, не принятых из присланного текста: его издатель отозван (ADR 0134) *)
+			issuerTotal: INTEGER;
 			crlUpdates-, crlFailed-: LONGINT;	(** CRL принято; отвергнуто *)
 			ctx: CryptoTLS.Context;
 			roots, issuers: CryptoX509.Certificate;	(* корни Config и промежуточные центры: ими проверяется CRL *)
@@ -212,6 +225,8 @@ MODULE ActorVTls;
 		RETURN TRUE
 	END SameRaw;
 
+	PROCEDURE ^ Refresh (c: Config);
+
 	PROCEDURE AddIssuers* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
 	(** Верить промежуточным центрам из текста PEM как издателям CRL: каждый сертификат центра (basicConstraints CA) должен
 		вести к корню Config по цепочке из того же текста (подписи, сроки, pathLen — CryptoX509.VerifyChain); прочие
@@ -233,10 +248,11 @@ MODULE ActorVTls;
 			x := x.next
 		END;
 		FOR i := 0 TO n - 1 DO
-			IF c.issuerCount < maxIssuers THEN
-				add[i].next := c.issuers; c.issuers := add[i]; INC(c.issuerCount); took := TRUE
+			IF c.issuerTotal < maxIssuers THEN
+				add[i].next := c.issuers; c.issuers := add[i]; INC(c.issuerTotal); took := TRUE
 			END
 		END;
+		Refresh(c);
 		IF took THEN res := ok END
 	END AddIssuers;
 
@@ -314,7 +330,7 @@ MODULE ActorVTls;
 	BEGIN
 		IF res # ok THEN INC(c.rotateFailed)
 		ELSE
-			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx; c.roots := roots; Learn(c, cert); c.own := RootsOf(cert) END;
+			IF ~(mutNoSwap IN mutations) THEN c.ctx := ctx; c.roots := roots; Learn(c, cert); c.own := RootsOf(cert); Refresh(c) END;
 			INC(c.rotations)
 		END
 	END Install;
@@ -452,20 +468,54 @@ MODULE ActorVTls;
 		RETURN TRUE
 	END SameName;
 
-	PROCEDURE Listed (c: Config; IN s: Serial; iss: Name; issLen: INTEGER): BOOLEAN;
-	(* номер в списке отозванных (любой издатель) или в CRL издателя iss (с mutCrlAnyIssuer — в любом CRL) *)
-		VAR i, k: INTEGER;
+	PROCEDURE ListedIn (c: Config; sets: CrlSets; IN s: Serial; iss: Name; issLen: INTEGER): BOOLEAN;
+	(* номер в списке отозванных (любой издатель) или в CRL издателя iss из sets (с mutCrlAnyIssuer — в любом CRL).
+	   Список и счётчик читаются снимком: Rescan и Revoke подменяют их из другого потока; хвост снимка пуст (n = 0) *)
+		VAR i, k, cnt: INTEGER; rv: List;
 	BEGIN
-		FOR i := 0 TO c.listed - 1 DO IF Same(c.rev[i], s) THEN RETURN TRUE END END;
-		IF c.crls # NIL THEN
-			FOR k := 0 TO LEN(c.crls^) - 1 DO
-				IF (mutCrlAnyIssuer IN mutations) OR SameName(c.crls[k].issuer, c.crls[k].iLen, iss, issLen) THEN
-					FOR i := 0 TO c.crls[k].n - 1 DO IF Same(c.crls[k].s[i], s) THEN RETURN TRUE END END
+		rv := c.rev; cnt := c.listed;
+		IF rv = NIL THEN cnt := 0 ELSIF cnt > LEN(rv^) THEN cnt := LEN(rv^) END;
+		FOR i := 0 TO cnt - 1 DO IF Same(rv[i], s) THEN RETURN TRUE END END;
+		IF sets # NIL THEN
+			FOR k := 0 TO LEN(sets^) - 1 DO
+				IF (mutCrlAnyIssuer IN mutations) OR SameName(sets[k].issuer, sets[k].iLen, iss, issLen) THEN
+					FOR i := 0 TO sets[k].n - 1 DO IF Same(sets[k].s[i], s) THEN RETURN TRUE END END
 				END
 			END
 		END;
 		RETURN FALSE
+	END ListedIn;
+
+	PROCEDURE Listed (c: Config; IN s: Serial; iss: Name; issLen: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN ListedIn(c, c.crls, s, iss, issLen)
 	END Listed;
+
+	PROCEDURE IsDead (c: Config; view: CrlSets; x: CryptoX509.Certificate): BOOLEAN;
+	(* центр x снят из набора: он сам или любой центр его пути до корня (по центрам Config) в списке отозванных или в
+	   CRL своего издателя из view; путь не собирается — не отозван (как раньше). Без этого CRL, подписанный отозванным
+	   центром, принимался бы: тот, кто держит его ключ, вернул бы себе доверие, заменив список корня своим *)
+		VAR p: ARRAY maxPath OF CryptoX509.Certificate; n, i: INTEGER; s: Serial;
+	BEGIN
+		IF mutNoIssuerDrop IN mutations THEN RETURN FALSE END;
+		IF ~CryptoX509.ChainPath(x, c.issuers, c.roots, p, n) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO
+			IF SerialOf(p[i], s) & ListedIn(c, view, s, p[i].issuerRaw, p[i].issuerLen) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END IsDead;
+
+	PROCEDURE Refresh (c: Config);
+	(* issuerCount и issuerRevoked по нынешним спискам (c.rev, c.crls) *)
+		VAR y: CryptoX509.Certificate; live, dead: INTEGER;
+	BEGIN
+		live := 0; dead := 0; y := c.issuers;
+		WHILE y # NIL DO
+			IF IsDead(c, c.crls, y) THEN INC(dead) ELSE INC(live) END;
+			y := y.next
+		END;
+		c.issuerCount := live; c.issuerRevoked := dead
+	END Refresh;
 
 	PROCEDURE Nibble (ch: SHORTCHAR): INTEGER;
 	BEGIN
@@ -524,7 +574,7 @@ MODULE ActorVTls;
 		t := SHORT(serial$);
 		IF ~ParseLine(t, 0, LEN(t$), s, got) OR ~got THEN RETURN FALSE END;
 		n := c.listed; l := c.rev; Append(l, n, s);
-		c.rev := l; c.listed := n; INC(c.gen);
+		c.rev := l; c.listed := n; INC(c.gen); Refresh(c);
 		RETURN TRUE
 	END Revoke;
 
@@ -553,16 +603,18 @@ MODULE ActorVTls;
 		RETURN TRUE
 	END ReadList;
 
-	PROCEDURE CheckIssuers (c: Config; k: CryptoX509.Crl): INTEGER;
-	(* CRL выдан одним из корней или промежуточных центров Config: Ok или код CryptoX509 самой близкой неудачи *)
+	PROCEDURE CheckIssuers (c: Config; k: CryptoX509.Crl; OUT by: CryptoX509.Certificate): INTEGER;
+	(* CRL выдан одним из корней или промежуточных центров Config: Ok (by — центр; NIL — корень) или код CryptoX509
+	   самой близкой неудачи *)
 		VAR r: CryptoX509.Certificate; e, best, pass: INTEGER;
 	BEGIN
-		best := CryptoX509.ErrUntrusted; e := CryptoX509.ErrUntrusted;
+		best := CryptoX509.ErrUntrusted; e := CryptoX509.ErrUntrusted; by := NIL;
 		FOR pass := 0 TO 1 DO
 			IF pass = 0 THEN r := c.roots ELSE r := c.issuers END;
 			WHILE (r # NIL) & (e # CryptoX509.Ok) DO
 				e := CryptoX509.CheckCrl(k, r, {});
 				IF (e # CryptoX509.Ok) & (e # CryptoX509.ErrUntrusted) THEN best := e END;
+				IF (e = CryptoX509.Ok) & (pass = 1) THEN by := r END;
 				r := r.next
 			END
 		END;
@@ -570,18 +622,64 @@ MODULE ActorVTls;
 		RETURN e
 	END CheckIssuers;
 
+	PROCEDURE View (old, new: CrlSets): CrlSets;
+	(* новые CRL и прежние CRL тех издателей, чьих списков в новом тексте нет: так видно, кто отозван на самом деле,
+	   если новый текст заменит прежние списки целиком *)
+		VAR v, w: CrlSets; i, k, n: INTEGER; found: BOOLEAN;
+	BEGIN
+		n := LEN(new^);
+		IF (old # NIL) & ~(mutNoCarry IN mutations) THEN INC(n, LEN(old^)) END;
+		NEW(v, n); n := 0;
+		FOR i := 0 TO LEN(new^) - 1 DO v[n] := new[i]; INC(n) END;
+		IF (old # NIL) & ~(mutNoCarry IN mutations) THEN
+			FOR i := 0 TO LEN(old^) - 1 DO
+				found := FALSE;
+				FOR k := 0 TO LEN(new^) - 1 DO
+					IF SameName(old[i].issuer, old[i].iLen, new[k].issuer, new[k].iLen) THEN found := TRUE END
+				END;
+				IF ~found THEN v[n] := old[i]; INC(n) END
+			END
+		END;
+		IF n < LEN(v^) THEN
+			NEW(w, n); FOR i := 0 TO n - 1 DO w[i] := v[i] END; v := w
+		END;
+		RETURN v
+	END View;
+
+	PROCEDURE Judge (c: Config; VAR sets: CrlSets; VAR total: INTEGER): BOOLEAN;
+	(* из разобранных CRL убрать подписанные отозванным центром (ADR 0134): центр отозван в списке отозванных или в CRL
+	   своего издателя — из нового текста либо из прежних списков издателей, которых в тексте нет. FALSE — ничего не
+	   осталось *)
+		VAR view, kept: CrlSets; i, j, n: INTEGER;
+	BEGIN
+		view := View(c.crls, sets); n := 0;
+		FOR i := 0 TO LEN(sets^) - 1 DO
+			IF (sets[i].by = NIL) OR ~IsDead(c, view, sets[i].by) THEN INC(n) ELSE INC(c.crlDropped) END
+		END;
+		IF n = 0 THEN RETURN FALSE END;
+		IF n < LEN(sets^) THEN
+			NEW(kept, n); j := 0; total := 0;
+			FOR i := 0 TO LEN(sets^) - 1 DO
+				IF (sets[i].by = NIL) OR ~IsDead(c, view, sets[i].by) THEN kept[j] := sets[i]; INC(j); INC(total, sets[i].n) END
+			END;
+			sets := kept
+		END;
+		RETURN TRUE
+	END Judge;
+
 	PROCEDURE ParseCrl (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT sets: CrlSets; OUT total: INTEGER): INTEGER;
 	(* все CRL текста PEM: разобраны, выданы корнем или центром Config и в силе — по записи на CRL; иначе код ошибки *)
 		VAR k: CryptoX509.Crl; res, e, n, from, i, j: INTEGER; s: Serial; one: CrlSet; zero: CrlSet;
-			acc, g: CrlSets; cnt: INTEGER;
+			acc, g: CrlSets; cnt: INTEGER; by: CryptoX509.Certificate;
 	BEGIN
 		sets := NIL; total := 0; cnt := 0; from := 0; acc := NIL;
 		LOOP
 			k := CryptoX509.ReadPemCrlFrom(pem, from, res);
 			IF k = NIL THEN IF cnt = 0 THEN RETURN badCrl ELSE EXIT END END;
-			IF mutNoCrlCheck IN mutations THEN e := CryptoX509.Ok ELSE e := CheckIssuers(c, k) END;
+			by := NIL;
+			IF mutNoCrlCheck IN mutations THEN e := CryptoX509.Ok ELSE e := CheckIssuers(c, k, by) END;
 			IF e = CryptoX509.Ok THEN
-				one := zero; one.iLen := k.issuerLen; n := 0;
+				one := zero; one.iLen := k.issuerLen; one.by := by; n := 0;
 				NEW(one.issuer, k.issuerLen + 1);
 				FOR j := 0 TO k.issuerLen - 1 DO one.issuer[j] := k.issuerRaw[j] END;
 				FOR i := 0 TO k.count - 1 DO
@@ -604,6 +702,7 @@ MODULE ActorVTls;
 		END;
 		NEW(sets, cnt);
 		FOR i := 0 TO cnt - 1 DO sets[i] := acc[i] END;
+		IF ~Judge(c, sets, total) THEN sets := NIL; total := 0; RETURN crlUntrusted END;
 		RETURN ok
 	END ParseCrl;
 
@@ -616,7 +715,7 @@ MODULE ActorVTls;
 		VAR sets: CrlSets; n: INTEGER;
 	BEGIN
 		res := ParseCrl(c, pem, sets, n);
-		IF res = ok THEN c.crls := sets; c.crlListed := n; INC(c.gen); INC(c.crlUpdates) ELSE INC(c.crlFailed) END
+		IF res = ok THEN c.crls := sets; c.crlListed := n; INC(c.gen); INC(c.crlUpdates); Refresh(c) ELSE INC(c.crlFailed) END
 	END RevokeCrl;
 
 	PROCEDURE RevokeCrlFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
@@ -649,7 +748,7 @@ MODULE ActorVTls;
 		IF (c.revFile = "") & (c.crlFile = "") THEN res := noFiles; RETURN END;
 		res := ok;
 		IF c.revFile # "" THEN
-			IF ReadList(c.revFile, l, n) THEN c.rev := l; c.listed := n; INC(c.gen) ELSE res := badList END
+			IF ReadList(c.revFile, l, n) THEN c.rev := l; c.listed := n; INC(c.gen); Refresh(c) ELSE res := badList END
 		END;
 		IF (c.crlFile # "") & (res = ok) THEN RevokeCrlFile(c, c.crlFile, res) END
 	END Rescan;
@@ -752,7 +851,7 @@ MODULE ActorVTls;
 	PROCEDURE Check (l: Link);
 	(* рукопожатие завершено — проверить вторую сторону один раз; у проверенного — заново, когда сменился список, и по
 	   сроку цепочки раз в expiryMs *)
-		VAR cert: CryptoX509.Certificate;
+		VAR cert: CryptoX509.Certificate; g: INTEGER;
 	BEGIN
 		IF l.failed THEN RETURN END;
 		IF l.verified THEN
@@ -779,9 +878,10 @@ MODULE ActorVTls;
 		END;
 		IF l.c.cnsa & ~l.s.Cnsa() THEN Fail(l); RETURN END;
 		IF ~Trace(l, cert) THEN RETURN END;
+		g := l.c.gen;	(* поколение до сверки: список, сменившийся во время сверки, будет сверен на следующем обращении *)
 		IF ~(mutNoRevoke IN mutations) & PathListed(l) THEN Reject(l); RETURN END;
 		l.peerCert := cert; l.lookAt := Os.hook.NowMs();
-		l.seen := l.c.gen; l.verified := TRUE; INC(l.c.ready)
+		l.seen := g; l.verified := TRUE; INC(l.c.ready)
 	END Check;
 
 	PROCEDURE (l: Link) Ready* (): BOOLEAN;

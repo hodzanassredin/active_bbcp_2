@@ -291,6 +291,22 @@ MODULE Web_devQuic;
 		Bulk(3, 1, 1200000)
 	END TestLossEvery3;
 
+	PROCEDURE TestLossByPacketThreshold*;
+		(* RFC 9002, 6.1.1: пакет потерян, когда подтверждён пакет на 3 номера дальше. Часы стоят: порог времени (9/8 RTT)
+		   не наступает, так что потерю находит только порог пакетов. Первая датаграмма клиента после рукопожатия
+		   (поток, начало данных) пропала; остальные дошли и подтверждены; сервер без таймеров получает начало потока *)
+		VAR c: Q.Config; t0: LONGINT; moves: INTEGER;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(20000);
+		UnitAssert.True(Run(0, 5000), "рукопожатие завершено");
+		cstream := cl.OpenStream(TRUE); CFeed;
+		t0 := now; cnt := 0; dropFirst := 1; moves := 0;
+		WHILE Exchange() & (moves < 2000) DO INC(moves); CFeed END;	(* без INC(now) и без таймеров *)
+		UnitAssert.EqualInt(SHORT(t0), SHORT(now), "часы не двигались");
+		UnitAssert.True(moves < 2000, "обмен закончился сам");
+		UnitAssert.True(sn > 2000, "начало потока дошло по порогу пакетов, не по таймеру")
+	END TestLossByPacketThreshold;
+
 	PROCEDURE OneWay (loss, at: INTEGER);
 		VAR c: Q.Config;
 	BEGIN
