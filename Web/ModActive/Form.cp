@@ -68,6 +68,9 @@ MODULE WebForm;
 		mutStoreAlways* = 9;	(** Store пишет запись и непринятой формы *)
 		mutFileNoSize* = 10;	(** SetFile не запоминает размер: предел размера файла не действует *)
 		mutNoPrefix* = 11;		(** приставка id разметки не применяется: у двух форм на странице одинаковые id *)
+		mutNestOffset* = 12;	(** смещение поля вложенной записи берётся без смещения самой записи *)
+
+		nameLen = 32;			(* байт имени поля вместе с 0X *)
 
 	TYPE
 		Bits = ARRAY words OF SET;	(* множество полей формы *)
@@ -77,7 +80,7 @@ MODULE WebForm;
 		Term = RECORD ref, op, val: INTEGER END;
 
 		Field = RECORD
-			name: ARRAY 24 OF SHORTCHAR;
+			name: ARRAY nameLen OF SHORTCHAR;
 			label: ARRAY 48 OF SHORTCHAR;
 			kind: INTEGER;
 			nr: INTEGER;
@@ -98,6 +101,13 @@ MODULE WebForm;
 			pfx: ARRAY 16 OF SHORTCHAR;		(* приставка id разметки: несколько форм на одной странице *)
 			tag: S.ADDRESS;				(* тип записи, к которой форма привязана (0 — не привязана) *)
 			field: ARRAY maxField OF Field
+		END;
+
+		Found = RECORD		(* поля записи, собранные FromRecord, до сортировки по смещению *)
+			n: INTEGER;
+			off: ARRAY maxField OF S.ADDRESS;
+			cap, st: ARRAY maxField OF INTEGER;
+			name: ARRAY maxField OF ARRAY nameLen OF SHORTCHAR
 		END;
 
 		State* = RECORD
@@ -452,65 +462,108 @@ MODULE WebForm;
 		s[k] := 0X
 	END IntToText;
 
+	PROCEDURE AppendName (IN prefix: ARRAY OF SHORTCHAR; IN nm: Meta.Name; sep: SHORTCHAR; OUT s: ARRAY OF SHORTCHAR);
+		(* prefix + nm (+ sep, если не 0X); не помещается — трап 27 (обрезанные имена совпали бы) *)
+		VAR i, k: INTEGER;
+	BEGIN
+		i := 0; WHILE prefix[i] # 0X DO s[i] := prefix[i]; INC(i) END;
+		k := 0;
+		WHILE nm[k] # 0X DO ASSERT(i < LEN(s) - 1, 27); s[i] := SHORT(nm[k]); INC(i); INC(k) END;
+		IF sep # 0X THEN ASSERT(i < LEN(s) - 1, 27); s[i] := sep; INC(i) END;
+		s[i] := 0X
+	END AppendName;
+
+	PROCEDURE AppendIndex (IN prefix: ARRAY OF SHORTCHAR; x: INTEGER; OUT s: ARRAY OF SHORTCHAR);
+		(* prefix + десятичное x + "." *)
+		VAR t: ARRAY 12 OF SHORTCHAR; i, k: INTEGER;
+	BEGIN
+		IntToText(x, t);
+		i := 0; WHILE prefix[i] # 0X DO s[i] := prefix[i]; INC(i) END;
+		k := 0; WHILE t[k] # 0X DO ASSERT(i < LEN(s) - 2, 27); s[i] := t[k]; INC(i); INC(k) END;
+		s[i] := "."; s[i + 1] := 0X
+	END AppendIndex;
+
+	PROCEDURE Collect (IN rec: Meta.Item; base: S.ADDRESS; IN prefix: ARRAY OF SHORTCHAR; VAR fd: Found);
+		(* экспортированные поля записи rec (тип) со смещением base; вложенные записи и массивы записей — рекурсией,
+			имена «внешнее.внутреннее» и «массив.номер.поле» *)
+		VAR sc: Meta.Scanner; el, it: Meta.Item; nm: Meta.Name; sn, pn: ARRAY nameLen OF SHORTCHAR;
+			st, cap, k, len, size: INTEGER; off: S.ADDRESS;
+	BEGIN
+		sc.ConnectTo(rec);
+		LOOP
+			sc.Scan;
+			IF sc.eos THEN EXIT END;
+			IF (sc.this.obj = Meta.fieldObj) & ((sc.this.vis = Meta.readOnly) OR (sc.this.vis = Meta.exported)) THEN
+				st := stNone; cap := 0; it := sc.this;
+				IF mutNestOffset IN mutations THEN off := it.adr ELSE off := base + it.adr END;
+				sc.GetObjName(nm);
+				CASE it.typ OF
+				| Meta.intTyp: st := stInt
+				| Meta.sIntTyp: st := stShort
+				| Meta.byteTyp: st := stByte
+				| Meta.boolTyp: st := stBool
+				| Meta.recTyp:
+					AppendName(prefix, nm, ".", pn);
+					Collect(it, off, pn, fd)
+				| Meta.arrTyp:
+					it.GetBaseType(el);
+					IF el.typ = Meta.charTyp THEN st := stChar; cap := it.Len()
+					ELSIF el.typ = Meta.recTyp THEN
+						len := it.Len(); size := el.Size();
+						AppendName(prefix, nm, ".", sn);
+						FOR k := 0 TO len - 1 DO
+							AppendIndex(sn, k, pn);
+							Collect(el, off + k * size, pn, fd)
+						END
+					END
+				ELSE
+				END;
+				IF (st # stNone) & (cap # 1) THEN
+					ASSERT(fd.n < maxField, 20);
+					AppendName(prefix, nm, 0X, fd.name[fd.n]);
+					fd.off[fd.n] := off; fd.st[fd.n] := st; fd.cap[fd.n] := cap; INC(fd.n)
+				END
+			END
+		END
+	END Collect;
+
 	PROCEDURE (VAR f: Form) FromRecord* (IN sample: ANYREC): INTEGER, NEW;
-		(** Поля формы — из полей записи, без ручного описания (ADR 0126): тип записи sample (экспортированный, именованный)
-			читается через Meta один раз; по полю на каждое экспортированное поле вида INTEGER, SHORTINT, BYTE (int),
-			BOOLEAN (check), ARRAY OF CHAR (text); остальные (указатели, вложенные записи, массивы другого
-			вида, LONGINT, REAL) пропускаются. Порядок — по смещению в записи; имя и подпись — имя поля. Правила, пароль,
-			список — обычными методами и AsKind. Дальше State.Load/Store переносят значения между записью и состоянием
-			по смещениям, без Meta и без выделений. Возвращает число полей, добавленных из записи. Пред: тип записи
-			именованный и экспортированный — 26; полей не больше, чем места в форме — 20. *)
-		VAR t: Kernel.Type; mn, tn: Kernel.Name; mod, ti, el: Meta.Item; sc: Meta.Scanner; nm: Meta.Name;
-			offs: ARRAY maxField OF S.ADDRESS; caps, sts: ARRAY maxField OF INTEGER;
-			names: ARRAY maxField OF ARRAY 24 OF SHORTCHAR;
-			n, k, j, i, best, kind, st, cap: INTEGER; last: S.ADDRESS; sn: ARRAY 24 OF SHORTCHAR;
+		(** Поля формы — из полей записи, без ручного описания (ADR 0126, 0143): тип записи sample (экспортированный,
+			именованный) читается через Meta один раз; по полю на каждое экспортированное поле вида INTEGER, SHORTINT, BYTE
+			(int), BOOLEAN (check), ARRAY OF CHAR (text). Вложенная запись и массив записей разворачиваются: поле «home.city»,
+			элемент «lines.1.qty» (имя — до 31 байта, иначе трап 27). Остальные (указатели, массивы другого вида, LONGINT,
+			REAL, неэкспортированное) пропускаются. Порядок — по смещению в записи; имя и подпись — имя поля. Правила,
+			пароль, список — обычными методами и AsKind. Дальше State.Load/Store переносят значения между записью и
+			состоянием по смещениям, без Meta и без выделений. Возвращает число полей, добавленных из записи. Пред: тип
+			записи именованный и экспортированный — 26; полей не больше, чем места в форме — 20. *)
+		VAR t: Kernel.Type; mn, tn: Kernel.Name; mod, ti: Meta.Item; fd: Found;
+			k, j, i, best, lastj, kind: INTEGER; last: S.ADDRESS;
 	BEGIN
 		t := Kernel.TypeOf(sample);
 		Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
 		Meta.Lookup(mn, mod); ASSERT(mod.obj = Meta.modObj, 26);
 		mod.Lookup(tn, ti); ASSERT((ti.obj = Meta.typObj) & (ti.typ = Meta.recTyp), 26);
-		sc.ConnectTo(ti); n := 0;
-		LOOP
-			sc.Scan;
-			IF sc.eos THEN EXIT END;
-			IF (sc.this.obj = Meta.fieldObj) & ((sc.this.vis = Meta.readOnly) OR (sc.this.vis = Meta.exported)) THEN
-				st := stNone; cap := 0;
-				CASE sc.this.typ OF
-				| Meta.intTyp: st := stInt
-				| Meta.sIntTyp: st := stShort
-				| Meta.byteTyp: st := stByte
-				| Meta.boolTyp: st := stBool
-				| Meta.arrTyp:
-					sc.this.GetBaseType(el);
-					IF el.typ = Meta.charTyp THEN st := stChar; cap := sc.this.Len() END
-				ELSE
-				END;
-				IF (st # stNone) & (cap # 1) THEN
-					ASSERT(n < maxField, 20);
-					sc.GetObjName(nm);
-					k := 0; WHILE (nm[k] # 0X) & (k < LEN(sn) - 1) DO sn[k] := SHORT(nm[k]); INC(k) END; sn[k] := 0X;
-					Put(sn, names[n]); offs[n] := sc.this.adr; sts[n] := st; caps[n] := cap; INC(n)
-				END
-			END
-		END;
-		(* по возрастанию смещения *)
-		last := -1;
-		FOR k := 0 TO n - 1 DO
+		fd.n := 0;
+		Collect(ti, 0, "", fd);
+		(* по возрастанию смещения; равные смещения (порча mutNestOffset) — по порядку сбора *)
+		last := -1; lastj := -1;
+		FOR k := 0 TO fd.n - 1 DO
 			best := -1;
-			FOR j := 0 TO n - 1 DO
-				IF (offs[j] > last) & ((best < 0) OR (offs[j] < offs[best])) THEN best := j END
+			FOR j := 0 TO fd.n - 1 DO
+				IF ((fd.off[j] > last) OR (fd.off[j] = last) & (j > lastj))
+				& ((best < 0) OR (fd.off[j] < fd.off[best])) THEN best := j END
 			END;
-			last := offs[best];
-			CASE sts[best] OF
+			last := fd.off[best]; lastj := best;
+			CASE fd.st[best] OF
 			| stInt, stShort, stByte: kind := int
 			| stBool: kind := check
 			ELSE kind := text
 			END;
-			f.Add(names[best], names[best], kind, i);
-			f.field[i].st := sts[best]; f.field[i].off := offs[best]; f.field[i].cap := caps[best]
+			f.Add(fd.name[best], fd.name[best], kind, i);
+			f.field[i].st := fd.st[best]; f.field[i].off := fd.off[best]; f.field[i].cap := fd.cap[best]
 		END;
 		f.tag := S.VAL(S.ADDRESS, t);
-		RETURN n
+		RETURN fd.n
 	END FromRecord;
 
 	PROCEDURE (IN f: Form) Bound* (): BOOLEAN, NEW;
