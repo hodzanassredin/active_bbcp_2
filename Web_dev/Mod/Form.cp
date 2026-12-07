@@ -11,9 +11,27 @@ MODULE Web_devForm;
 		base = 10;
 		fName = 0; fEmail = 1; fAge = 2; fPass = 3; fPass2 = 4; fType = 5; fCompany = 6; fTerms = 7;
 
+	TYPE
+		(** запись для привязки через Meta: экспортированные поля видов INTEGER, SHORTINT, BOOLEAN, ARRAY OF CHAR; остальное пропускается *)
+		Person* = RECORD
+			name*: ARRAY 24 OF CHAR;
+			age*: INTEGER;
+			member*: BOOLEAN;
+			level*: INTEGER;
+			about*: ARRAY 40 OF CHAR;
+			tiny*: SHORTINT;
+			secret: INTEGER;			(* не экспортировано *)
+			total*: LONGINT;			(* вид не поддержан *)
+			ptr*: POINTER TO RECORD x: INTEGER END
+		END;
+
+		Other = RECORD a: INTEGER END;
+
 	VAR
 		form, big: WebForm.Form;
 		body: WebReply.Body;
+		pform: WebForm.Form;
+		sink: Person;
 
 	PROCEDURE Build;
 		VAR i: INTEGER;
@@ -340,6 +358,149 @@ MODULE Web_devForm;
 		UnitAssert.EqualInt(0, a1 - a0, "ноль выделений на событие формы")
 	END TestNoAllocationsPerEvent;
 
+	(* --- привязка к записи, файлы, несколько форм (ADR 0126) --------------------------------------------- *)
+
+	PROCEDURE PBuild (OUT n: INTEGER);
+		(* форма из записи Person: поля по смещениям; правила — обычными методами *)
+		VAR p: Person; i: INTEGER;
+	BEGIN
+		pform.Init(50, "Save");
+		n := pform.FromRecord(p);
+		pform.Required(pform.Index("name")); pform.MinLen(pform.Index("name"), 2);
+		pform.Range(pform.Index("age"), 18, 120);
+		i := pform.Index("level"); pform.AsKind(i, WebForm.select);
+		pform.Option(i, "low"); pform.Option(i, "mid"); pform.Option(i, "high");
+		pform.ShowWhen(pform.Index("about"), pform.Index("member"), WebForm.eq, 1)
+	END PBuild;
+
+	PROCEDURE MetaFieldsScenario;
+		VAR n, i: INTEGER; k: ARRAY 12 OF SHORTCHAR;
+	BEGIN
+		PBuild(n);
+		UnitAssert.EqualInt(6, n, "шесть полей записи: имя, возраст, членство, уровень, о себе, tiny");
+		UnitAssert.EqualInt(6, pform.n, "в форме те же поля");
+		UnitAssert.True(pform.Bound(), "форма привязана");
+		pform.Name(0, k); UnitAssert.True(k = "name", "порядок — по смещению: первое name");
+		pform.Name(4, k); UnitAssert.True(k = "about", "пятое about");
+		UnitAssert.EqualInt(WebForm.text, pform.Kind(0), "ARRAY OF CHAR — text");
+		UnitAssert.EqualInt(WebForm.int, pform.Kind(1), "INTEGER — int");
+		UnitAssert.EqualInt(WebForm.check, pform.Kind(2), "BOOLEAN — check");
+		UnitAssert.EqualInt(WebForm.select, pform.Kind(3), "AsKind: список");
+		UnitAssert.EqualInt(WebForm.int, pform.Kind(5), "SHORTINT — int");
+		UnitAssert.EqualInt(-1, pform.Index("secret"), "неэкспортированное поле пропущено");
+		UnitAssert.EqualInt(-1, pform.Index("total"), "LONGINT пропущен");
+		UnitAssert.EqualInt(-1, pform.Index("ptr"), "указатель пропущен");
+		FOR i := 0 TO 5 DO IF pform.Kind(i) = WebForm.check THEN END END
+	END MetaFieldsScenario;
+
+	PROCEDURE MetaRoundScenario;
+		VAR s: WebForm.State; p, q: Person; n: INTEGER; v: ARRAY 64 OF SHORTCHAR; ok: BOOLEAN;
+	BEGIN
+		PBuild(n);
+		p.name := "Анна"; p.age := 5; p.member := FALSE; p.level := 2; p.about := "скрыто"; p.tiny := -7;
+		s.Init(pform); s.Load(pform, p);
+		s.Str(0, v); UnitAssert.EqualInt(8, LEN(v$), "имя прочитано из записи (UTF-8, два байта на знак)");
+		UnitAssert.EqualInt(4, s.Int(0), "длина имени в знаках");
+		UnitAssert.EqualInt(5, s.Int(1), "число из записи");
+		UnitAssert.EqualInt(2, s.Int(3), "вариант списка из записи");
+		UnitAssert.EqualInt(-7, s.Int(5), "SHORTINT со знаком");
+		UnitAssert.True(~s.Checked(2) & ~s.Visible(4), "члена нет — поле «о себе» скрыто");
+		UnitAssert.EqualInt(WebForm.errRange, s.err[1], "возраст 5 вне диапазона");
+		UnitAssert.True(~s.Shown(1), "ошибка загруженного значения не показана, пока поле не тронуто");
+		(* принимаем только после исправления *)
+		q.name := "keep"; q.age := 99; q.about := "keep"; q.level := 9;
+		UnitAssert.True(~s.Store(pform, q), "непринятая форма запись не меняет");
+		UnitAssert.True((q.age = 99) & (q.name = "keep"), "запись не тронута");
+		s.Set(pform, 1, "30"); s.Set(pform, 3, "1");
+		UnitAssert.True(s.Submit(pform), "принято");
+		UnitAssert.True(s.Store(pform, q), "Store после приёма");
+		UnitAssert.True(q.name = "Анна", "текст вернулся в запись (UTF-16)");
+		UnitAssert.EqualInt(30, q.age, "число в запись");
+		UnitAssert.True(~q.member & (q.level = 1) & (q.tiny = -7), "булево, список, SHORTINT");
+		UnitAssert.True(q.about = "keep", "скрытое поле записи не тронуто");
+		s.Set(pform, 2, "1"); s.Set(pform, 4, "about me"); ok := s.Submit(pform);
+		UnitAssert.True(ok & s.Store(pform, q), "приём с открытой группой");
+		UnitAssert.True(q.member, "член записан"); UnitAssert.EqualStr("about me", q.about$, "о себе записано (после текста — ровно 0X)");
+		s.Set(pform, 1, "31");
+		q.age := 99;
+		UnitAssert.True(~s.Store(pform, q) & (q.age = 99), "после правки форма снова не принята")
+	END MetaRoundScenario;
+
+	PROCEDURE WrongTypeBody;
+		VAR s: WebForm.State; o: Other;
+	BEGIN
+		s.Init(pform); s.Load(pform, o)
+	END WrongTypeBody;
+
+	PROCEDURE FileScenario;
+		VAR f: WebForm.Form; s: WebForm.State; i: INTEGER; h: WebReply.Html; j: WebReply.Json; v: ARRAY 40 OF SHORTCHAR;
+	BEGIN
+		f.Init(70, "Send");
+		f.Add("doc", "Document", WebForm.file, i); f.Required(i); f.MaxSize(i, 1000);
+		s.Init(f);
+		UnitAssert.EqualInt(WebForm.errRequired, s.err[0], "файл обязателен");
+		s.SetFile(f, 0, "a.pdf", 500);
+		UnitAssert.EqualInt(WebForm.ok, s.err[0], "файл в пределе");
+		s.SetFile(f, 0, "b.pdf", 5000);
+		UnitAssert.EqualInt(WebForm.errTooBig, s.err[0], "файл больше предела");
+		UnitAssert.True(s.Shown(0), "ошибка видна");
+		s.SetFile(f, 0, "c.pdf", 1000);
+		UnitAssert.EqualInt(WebForm.ok, s.err[0], "ровно в пределе");
+		UnitAssert.EqualInt(1000, s.Int(0), "размер запомнен");
+		body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll;
+		UnitAssert.True(body.Find('<input id="f-doc" type="file" name="doc">') > 0, "поле выбора файла");
+		UnitAssert.True(body.Find('<span class="file" id="n-doc">c.pdf</span>') > 0, "имя полученного файла");
+		body.Reset(); j.Init(body); s.WriteJson(f, j);
+		UnitAssert.True(body.Is('{"doc":"c.pdf"}'), "JSON: имя файла");
+		(* значение input type=file из браузера — путь; имя без пути, размер неизвестен (0) *)
+		s.Set(f, 0, "C:\fakepath\My Doc.pdf");
+		s.Str(0, v); UnitAssert.True(v = "My Doc.pdf", "имя без пути");
+		UnitAssert.EqualInt(0, s.Int(0), "размер от браузера неизвестен");
+		s.SetFile(f, 0, "", 0);
+		UnitAssert.EqualInt(WebForm.errRequired, s.err[0], "файл снят — снова обязателен");
+		body.Reset(); j.Init(body); s.WriteJson(f, j);
+		UnitAssert.True(body.Is('{"doc":null}'), "JSON: файла нет — null")
+	END FileScenario;
+
+	PROCEDURE MultiScenario;
+		(* две формы одной страницы: свои коды событий, свои id, независимое состояние *)
+		VAR a, b, c: WebForm.Form; sa, sb: WebForm.State; i: INTEGER; h: WebReply.Html; e: WebElm.Event;
+	BEGIN
+		a.Init(10, "Save"); a.SetId("a"); a.Add("name", "Name", WebForm.text, i); a.Required(i);
+		b.Init(200, "Send"); b.SetId("b"); b.Add("name", "Name", WebForm.text, i); b.MinLen(i, 3);
+		c.Init(100, "X");
+		UnitAssert.True(WebForm.Disjoint(a, b), "коды 10.. и 200.. не пересекаются");
+		UnitAssert.True(~WebForm.Disjoint(a, c), "10..138 и 100..228 пересекаются");
+		sa.Init(a); sb.Init(b);
+		Ev(10, "x", e);
+		UnitAssert.True(a.Owns(e) & ~b.Owns(e), "событие — первой форме");
+		UnitAssert.EqualInt(WebForm.hEdit, sa.Handle(a, e), "первая форма приняла ввод");
+		UnitAssert.EqualInt(WebForm.hNone, sb.Handle(b, e), "вторая форма — чужое событие");
+		Ev(200, "yy", e);
+		UnitAssert.EqualInt(WebForm.hEdit, sb.Handle(b, e), "вторая форма приняла ввод");
+		UnitAssert.EqualInt(WebForm.hNone, sa.Handle(a, e), "первая — чужое событие");
+		UnitAssert.True((sa.err[0] = WebForm.ok) & (sb.err[0] = WebForm.errShort), "состояния независимы");
+		body.Reset(); h.Init(body);
+		sa.Render(a, h); sb.Render(b, h); h.CloseAll;
+		UnitAssert.True((body.Find('id="a-f-name"') > 0) & (body.Find('id="b-f-name"') > 0), "id полей с приставками");
+		UnitAssert.True(body.Find('id="f-name"') < 0, "общих id нет");
+		UnitAssert.True((body.Find('id="a-form"') > 0) & (body.Find('id="b-e-name">at least 3 characters') > 0), "id формы и ошибки с приставкой");
+		UnitAssert.True((body.Find('data-submit="138"') > 0) & (body.Find('data-submit="328"') > 0), "у каждой формы своя отправка")
+	END MultiScenario;
+
+	PROCEDURE AllocScenario;
+		VAR s: WebForm.State; p, q: Person; i, n: INTEGER; a0, a1: LONGINT; ok: BOOLEAN;
+	BEGIN
+		PBuild(n);
+		p.name := "Анна"; p.age := 30; p.member := TRUE; p.level := 1; p.about := "x";
+		s.Init(pform);
+		FOR i := 1 TO 20 DO s.Load(pform, p); ok := s.Submit(pform); ok := s.Store(pform, q) END;
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 500 DO s.Load(pform, p); ok := s.Submit(pform); ok := s.Store(pform, q) END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(0, a1 - a0, "Load, Submit и Store — без выделений")
+	END AllocScenario;
+
 	(* --- порчи ------------------------------------------------------------------------------------------- *)
 
 	PROCEDURE TestMutNoCheck*;
@@ -369,6 +530,50 @@ MODULE Web_devForm;
 	PROCEDURE TestMutHighFields*;
 	BEGIN UnitAssert.True(Red(WebForm.mutHighFields, BigScenario), "непроверка полей от 32 ловится")
 	END TestMutHighFields;
+
+	PROCEDURE TestMetaFields*;
+	BEGIN MetaFieldsScenario
+	END TestMetaFields;
+
+	PROCEDURE TestMetaLoadStore*;
+	BEGIN MetaRoundScenario
+	END TestMetaLoadStore;
+
+	PROCEDURE TestMetaWrongType*;
+	BEGIN UnitAssert.Traps(WrongTypeBody, "запись другого типа — трап 25")
+	END TestMetaWrongType;
+
+	PROCEDURE TestMetaNoAllocations*;
+	BEGIN AllocScenario
+	END TestMetaNoAllocations;
+
+	PROCEDURE TestFileField*;
+	BEGIN FileScenario
+	END TestFileField;
+
+	PROCEDURE TestTwoFormsOnePage*;
+	BEGIN MultiScenario
+	END TestTwoFormsOnePage;
+
+	PROCEDURE TestMutLoadTouched*;
+	BEGIN UnitAssert.True(Red(WebForm.mutLoadTouched, MetaRoundScenario), "ошибки загруженных полей показаны сразу — ловится")
+	END TestMutLoadTouched;
+
+	PROCEDURE TestMutStoreHidden*;
+	BEGIN UnitAssert.True(Red(WebForm.mutStoreHidden, MetaRoundScenario), "запись скрытых полей ловится")
+	END TestMutStoreHidden;
+
+	PROCEDURE TestMutStoreAlways*;
+	BEGIN UnitAssert.True(Red(WebForm.mutStoreAlways, MetaRoundScenario), "запись непринятой формы ловится")
+	END TestMutStoreAlways;
+
+	PROCEDURE TestMutFileNoSize*;
+	BEGIN UnitAssert.True(Red(WebForm.mutFileNoSize, FileScenario), "забытый размер файла ловится")
+	END TestMutFileNoSize;
+
+	PROCEDURE TestMutNoPrefix*;
+	BEGIN UnitAssert.True(Red(WebForm.mutNoPrefix, MultiScenario), "одинаковые id двух форм ловятся")
+	END TestMutNoPrefix;
 
 BEGIN
 	body := WebReply.NewBody(4096)

@@ -6,7 +6,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 [ -x "$INTERP" ] || { echo "test-web-https: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v openssl >/dev/null || { echo "SKIP test-web-https: нужны curl и openssl"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebServer WebTls JsonBase JsonWrite Web_devBench >/tmp/web-https-build.log 2>&1 || { tail -20 /tmp/web-https-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebTls JsonBase JsonWrite Web_devBench >/tmp/web-https-build.log 2>&1 || { tail -20 /tmp/web-https-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }

@@ -29,28 +29,31 @@ Actor_devVPersist|proc|passed 37|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJou
 Actor_devVSim|proc|passed 20|ActorV ActorVSim|active
 Actor_devSwap|proc|passed 15|ActorV ActorRx Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3 Actor_devSwapArr1 Actor_devSwapArr2 Actor_devSwapArr3 ActorVGrain ActorSeq Actor_devSwapSeq1 Actor_devSwapSeq2 Actor_devSwapSame Actor_devSwapSameUse Actor_devSwapSameB=Actor_devSwapSame|active
 Web_devHttp||passed 11|WebHttp|active
-Web_devServer|proc|passed 17|WebHttp Os WinOs WebServer WebStatic|active
-Web_devSse|proc|passed 4|WebHttp Os WinOs WebServer WebSse|active
-Web_devReply|proc|passed 17|WebHttp Os WinOs WebServer WebReply|active
-Web_devChain|proc|passed 23|WebHttp Os WinOs WebServer WebReply WebChain|active
-Obx_devWebApp|proc|passed 1|WebHttp Os WinOs WebServer WebReply WebChain ObxWebApp|active
+Web_devServer|proc|passed 17|WebHttp Os WinOs WebMultipart WebServer WebStatic|active
+Web_devSse|proc|passed 4|WebHttp Os WinOs WebMultipart WebServer WebSse|active
+Web_devReply|proc|passed 17|WebHttp Os WinOs WebMultipart WebServer WebReply|active
+Web_devChain|proc|passed 23|WebHttp Os WinOs WebMultipart WebServer WebReply WebChain|active
+Obx_devWebApp|proc|passed 1|WebHttp Os WinOs WebMultipart WebServer WebReply WebChain ObxWebApp|active
 Comm_devFixes|proc|passed 1||
-Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebClient|active
+Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebClient|active
 Web_devWs||passed 9|WebWs|active
-Web_devWsServer|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer|active
-Web_devWsClient|proc|passed 6|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
-Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebWs WebWsServer WebTls WebWsClient|active
+Web_devWsServer|proc|passed 11|WebHttp Os WinOs WebMultipart WebServer WebWs WebWsServer|active
+Web_devWsClient|proc|passed 6|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebWs WebWsServer WebTls WebWsClient|active
+Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebWs WebWsServer WebTls WebWsClient|active
 Web_devHpack||passed 15|WebHpack|active
-Web_devH2|proc|passed 21|WebHttp Os WinOs WebServer WebHpack WebH2 Web_devH2Client|active
-Web_devH2Tls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebTls WebHpack WebH2 Web_devH2Client WebH2Client|active
-Web_devH2Tail|proc|passed 40|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebHpack WebH2 WebWs WebWsServer Web_devH2Client|active
-Web_devH2Cli|proc|passed 9|Taskarch Tasks AsyncIO WebHttp Os WinOs WebServer WebTls WebHpack WebH2 WebWs WebWsServer WebH2Client|active
-Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
-Web_devElm|proc|passed 22|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm|active
-Web_devReload|proc|passed 12|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadRb Web_devReloadMulti Web_devReloadWsl Web_devReloadAppB=Web_devReloadApp Web_devReloadRbB=Web_devReloadRb Web_devReloadMultiB=Web_devReloadMulti|active
-Obx_devWebElm|proc|passed 1|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm|active
-Web_devForm|proc|passed 17|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm|active
-Obx_devWebForm|proc|passed 2|WebHttp Os WinOs WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm|active
+Web_devH2|proc|passed 21|WebHttp Os WinOs WebMultipart WebServer WebHpack WebH2 Web_devH2Client|active
+Web_devH2Tls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 Web_devH2Client WebH2Client|active
+Web_devH2Tail|proc|passed 40|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsServer Web_devH2Client|active
+Web_devH2Cli|proc|passed 9|Taskarch Tasks AsyncIO WebHttp Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsServer WebH2Client|active
+Web_devWsActor|proc|passed 11|WebHttp Os WinOs WebMultipart WebServer WebWs WebWsServer ActorV ActorVTask WebWsActor|active
+Web_devElm|proc|passed 22|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm|active
+Web_devReload|proc|passed 12|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadRb Web_devReloadMulti Web_devReloadWsl Web_devReloadAppB=Web_devReloadApp Web_devReloadRbB=Web_devReloadRb Web_devReloadMultiB=Web_devReloadMulti|active
+Obx_devWebElm|proc|passed 1|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm ObxWebElm|active
+Web_devMultipart||passed 12|WebMultipart|active
+Web_devUpload|proc|passed 8|WebHttp Os WinOs WebMultipart WebServer WebUpload|active
+Web_devForm|proc|passed 28|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm|active
+Obx_devWebForm|proc|passed 2|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm ObxWebForm|active
+Obx_devWebMulti|proc|passed 1|WebHttp Os WinOs WebMultipart WebServer WebReply WebWs WebWsServer ActorV WebElm WebForm WebUpload ObxWebMulti|active
 Kv_devBasic|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devTree|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devCrash|proc|passed 2|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active

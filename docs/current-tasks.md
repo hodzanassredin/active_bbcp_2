@@ -1071,7 +1071,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    Сделано в ADR 0118 (ветка tls3); осталось динамическое удаление отозванных центров из `issuers` и OCSP (0111).
 4. ~~Хвосты HTTP/2~~ — сделано (ветка h2b, ADR 0122); остаток — «Не сделано» ADR 0122.
 5. Веб дальше: HTTP/3/QUIC, WebTransport, deflate/gzip, PSK/0-RTT.
-6. Windows 3D/звук/Pace; ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: Meta-привязка, несколько окон, загрузка файлов.
+6. Windows 3D/звук/Pace; ~~ActorVSim время/сеть, версии кадров журнала~~ (сделано, ветка vsim2, ADR 0125); WebForm: ~~Meta-привязка, несколько окон, загрузка файлов~~ — сделано 07.12 (ветка webform2, ADR 0126).
 7. Скорость: очередь рабочей нити, пробуждение, таблица ключей, перепрогон порч VGrain 0–24 — сделано в ADR 0121, остаток — ADR 0124.
 Флейки под наблюдением: Crypto_devPKCS8.TestRoundTrip (test32 std), Comm_devFixesLin.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
@@ -1123,3 +1123,16 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Кадр журнала: заголовок `-v` (версия раскладки, сейчас 1); кадр версии 0 читается как прежде; неизвестная версия — отказ с причиной (`lastWhy`, `Why`), восстановление — `decodeTrap`.
 - Порчи: `SIM_MUT=0..2`, `PERSIST_MUT=4`; все пойманы.
 - Не сделано: см. ADR 0125 (таймеры `ActorV` на реальных часах, адаптер `ActorVNet` на модельной сети, версии типов событий).
+## 07.12.2026 — WebForm: Meta-привязка, несколько окон, загрузка файлов (ветка webform2, ADR 0126)
+
+**Решения (решил сам):**
+- Привязка — по типу записи: `Form.FromRecord(sample)` читает экспортированные поля `INTEGER/SHORTINT/BYTE/BOOLEAN/ARRAY OF CHAR` через `Meta` один раз (имя, смещение);
+  `State.Load/Store` — по смещениям (`SYSTEM.GET/PUT`), без `Meta` и без выделений; `Store` — только видимые поля принятой формы.
+- «Несколько окон» — две вещи: несколько форм на странице одной сессии (`SetId`, `Disjoint`, `Owns`; вкладка = сессия WebElm, не менялось) и до 8 окон BlackBox
+  одной формы (`ObxWebFormWin`: место `w`, `win[w]`, `Changed(w * 256 + i)`, `SendWin(w)`; когда мест нет — самое старое, окно закрытия не сообщает).
+- Загрузка: `WebMultipart` (разбор по кускам, граница между кусками, пределы файла/поля/частей) + потоковое тело в `WebServer` (`Handler.BodyLimit`/`Chunk`,
+  `Conn.Abort/Streamed`, парсер в `Work`: нет утечки при обрыве) + `WebUpload` (обработчик, `Receiver`). Тело не копится в буфере соединения; `maxBody` на него не действует.
+- Поле формы `file` + `MaxSize` + `State.SetFile`; связь загрузки с сессией — письмо через `App.Broadcast` (`ObxWebMulti`).
+- Общее `Web/ModActive/Server.cp` правлено минимально (Handler.BodyLimit/Chunk, Conn.streaming/Abort/Streamed, ReadMore, ProcessOne), `Http.cp`: статусы 415, 422.
+- Тесты: `Web_devMultipart` 12, `Web_devUpload` 8, `Web_devForm` 28, `Obx_devWebMulti` 1, `Obx_devWebFormWin` 5; порчи `WebMultipart.mutations`, `WebUpload.mutNoStream`, `WebForm` 7–11.
+- Не сделано: см. ADR 0126 (HTTP/2 без потокового тела, окно без хука закрытия, SHORTCHAR/LONGINT в записи, страница не шлёт файл сама).

@@ -26,7 +26,7 @@ MODULE WebForm;
 	Ноль выделений на событие: Set, Handle, Submit, Render и WriteJson работают на стеке и в буфере вызывающего.
 	Выделения — только при построении описания (Form — запись без указателей, NEW не нужен). *)
 
-	IMPORT WebReply, WebElm;
+	IMPORT S := SYSTEM, Kernel, Meta, Utf, WebReply, WebElm;
 
 	CONST
 		maxField* = 128;		(** полей в форме (множества — Bits, по 32 поля в слове) *)
@@ -37,17 +37,20 @@ MODULE WebForm;
 		maxRule* = 4;			(** правил на поле *)
 
 		(** вид поля *)
-		text* = 0; int* = 1; check* = 2; select* = 3; password* = 4;
+		text* = 0; int* = 1; check* = 2; select* = 3; password* = 4; file* = 5;
 
 		(** правила *)
-		rRequired* = 1; rMinLen* = 2; rMaxLen* = 3; rRange* = 4; rEmail* = 5; rSame* = 6; rMustCheck* = 7; rLess* = 8;
+		rRequired* = 1; rMinLen* = 2; rMaxLen* = 3; rRange* = 4; rEmail* = 5; rSame* = 6; rMustCheck* = 7; rLess* = 8; rMaxSize* = 9;
 
 		(** коды ошибок поля; 0 — нет *)
 		ok* = 0; errRequired* = 1; errShort* = 2; errLong* = 3; errRange* = 4; errEmail* = 5; errSame* = 6;
-		errNotInt* = 7; errMust* = 8; errExternal* = 9; errLess* = 10;
+		errNotInt* = 7; errMust* = 8; errExternal* = 9; errLess* = 10; errTooBig* = 11;
 
 		(** условия видимости *)
 		eq* = 1; ne* = 2;
+
+		(** хранение поля в записи, к которой форма привязана через Meta (FromRecord) *)
+		stNone = 0; stInt = 1; stShort = 2; stBool = 3; stChar = 4; stByte = 5;
 
 		(** результат Handle *)
 		hNone* = 0; hEdit* = 1; hSubmit* = 2;
@@ -60,6 +63,11 @@ MODULE WebForm;
 		mutHiddenChecked* = 4;	(** скрытые поля проверяются как видимые *)
 		mutOrAsAnd* = 5;		(** условие ИЛИ считается как И *)
 		mutHighFields* = 6;		(** поля с номером от 32 не проверяются (прежний предел формы) *)
+		mutLoadTouched* = 7;	(** Load помечает поля тронутыми: ошибки пока не введённых значений видны сразу *)
+		mutStoreHidden* = 8;	(** Store пишет и скрытые поля *)
+		mutStoreAlways* = 9;	(** Store пишет запись и непринятой формы *)
+		mutFileNoSize* = 10;	(** SetFile не запоминает размер: предел размера файла не действует *)
+		mutNoPrefix* = 11;		(** приставка id разметки не применяется: у двух форм на странице одинаковые id *)
 
 	TYPE
 		Bits = ARRAY words OF SET;	(* множество полей формы *)
@@ -79,13 +87,16 @@ MODULE WebForm;
 			condAny: BOOLEAN;			(* члены связаны ИЛИ; иначе И *)
 			cond: ARRAY maxTerm OF Term;
 			nopt: INTEGER;
-			opt: ARRAY maxOpt OF ARRAY 32 OF SHORTCHAR
+			opt: ARRAY maxOpt OF ARRAY 32 OF SHORTCHAR;
+			st, cap: INTEGER; off: S.ADDRESS		(* привязка к записи: вид хранения, смещение, длина массива знаков *)
 		END;
 
 		Form* = RECORD
 			n-: INTEGER;
 			base-: INTEGER;
 			submit: ARRAY 24 OF SHORTCHAR;
+			pfx: ARRAY 16 OF SHORTCHAR;		(* приставка id разметки: несколько форм на одной странице *)
+			tag: S.ADDRESS;				(* тип записи, к которой форма привязана (0 — не привязана) *)
 			field: ARRAY maxField OF Field
 		END;
 
@@ -160,6 +171,18 @@ MODULE WebForm;
 		dst[n] := 0X
 	END Put;
 
+	PROCEDURE PutName (IN src: ARRAY OF SHORTCHAR; VAR dst: ARRAY OF SHORTCHAR);
+		(* имя файла без пути (после последнего «/» или «\»), с обрезкой по границе знака UTF-8 *)
+		VAR a, k, n: INTEGER;
+	BEGIN
+		a := 0; k := 0;
+		WHILE src[k] # 0X DO IF (src[k] = "/") OR (src[k] = "\") THEN a := k + 1 END; INC(k) END;
+		n := 0;
+		WHILE (src[a + n] # 0X) & (n < LEN(dst) - 1) DO dst[n] := src[a + n]; INC(n) END;
+		IF src[a + n] # 0X THEN WHILE (n > 0) & (ORD(src[a + n]) DIV 64 = 2) DO DEC(n) END END;
+		dst[n] := 0X
+	END PutName;
+
 	PROCEDURE Chars (IN s: ARRAY OF SHORTCHAR): INTEGER;
 		(* знаков UTF-8 *)
 		VAR i, n: INTEGER;
@@ -205,17 +228,18 @@ MODULE WebForm;
 		(** Пустая форма; события — коды base .. base + maxField. *)
 	BEGIN
 		ASSERT(base >= 0, 20);
-		f.n := 0; f.base := base; Put(submitLabel, f.submit)
+		f.n := 0; f.base := base; Put(submitLabel, f.submit); f.pfx[0] := 0X; f.tag := 0
 	END Init;
 
 	PROCEDURE (VAR f: Form) Add* (IN name, label: ARRAY OF SHORTCHAR; kind: INTEGER; OUT i: INTEGER), NEW;
 		(** Поле: name — id и ключ JSON, label — подпись. Пред: места нет — 20; вид — 21. *)
 	BEGIN
-		ASSERT(f.n < maxField, 20); ASSERT((kind >= text) & (kind <= password), 21);
+		ASSERT(f.n < maxField, 20); ASSERT((kind >= text) & (kind <= file), 21);
 		i := f.n; INC(f.n);
 		Put(name, f.field[i].name); Put(label, f.field[i].label);
 		f.field[i].kind := kind; f.field[i].nr := 0; BClear(f.field[i].dep); BClear(f.field[i].rdep);
-		f.field[i].nc := 0; f.field[i].condAny := FALSE; f.field[i].nopt := 0
+		f.field[i].nc := 0; f.field[i].condAny := FALSE; f.field[i].nopt := 0;
+		f.field[i].st := stNone; f.field[i].off := 0; f.field[i].cap := 0
 	END Add;
 
 	PROCEDURE (VAR f: Form) Rule (i, kind, a, b, ref: INTEGER), NEW;
@@ -270,6 +294,11 @@ MODULE WebForm;
 		(** Флажок должен быть отмечен (согласие). *)
 	BEGIN f.Rule(i, rMustCheck, 0, 0, -1)
 	END MustCheck;
+
+	PROCEDURE (VAR f: Form) MaxSize* (i, bytes: INTEGER), NEW;
+		(** Файл поля i (вид file) не больше bytes байт; размер сообщает приложение: State.SetFile. *)
+	BEGIN f.Rule(i, rMaxSize, bytes, 0, -1)
+	END MaxSize;
 
 	PROCEDURE (VAR f: Form) Option* (i: INTEGER; IN label: ARRAY OF SHORTCHAR), NEW;
 		(** Вариант списка; номера — по порядку добавления с 0. *)
@@ -334,6 +363,161 @@ MODULE WebForm;
 	BEGIN
 		FOR i := from TO to DO f.OrWhen(i, ref, op, val) END
 	END OrGroup;
+
+	PROCEDURE (VAR f: Form) SetLabel* (i: INTEGER; IN label: ARRAY OF SHORTCHAR), NEW;
+		(** Подпись поля (у поля из записи по умолчанию — его имя). *)
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20);
+		Put(label, f.field[i].label)
+	END SetLabel;
+
+	PROCEDURE (VAR f: Form) AsKind* (i, kind: INTEGER), NEW;
+		(** Другой вид поля: поле записи берётся по типу (целое — int, булево — check, текст — text); так оно становится
+			паролем (text -> password), списком (целое int -> select, затем Option) или файлом. Пред: kind — вид поля; вид
+			хранения и новый вид совместимы (текст — text, password, file; целое — int, select; булево — check) — 23. *)
+		VAR old: INTEGER;
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n), 20); ASSERT((kind >= text) & (kind <= file), 21);
+		old := f.field[i].kind;
+		ASSERT((old = kind) OR ((old = text) & ((kind = password) OR (kind = file))) OR ((old = int) & (kind = select))
+			OR ((old = password) & (kind = text)), 23);
+		f.field[i].kind := kind
+	END AsKind;
+
+	PROCEDURE (IN f: Form) Index* (IN name: ARRAY OF SHORTCHAR): INTEGER, NEW;
+		(** Номер поля по имени; -1 — такого нет. *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO f.n - 1 DO IF f.field[i].name = name THEN RETURN i END END;
+		RETURN -1
+	END Index;
+
+	PROCEDURE (VAR f: Form) SetId* (IN prefix: ARRAY OF SHORTCHAR), NEW;
+		(** Приставка id разметки: форма «prefix-f-имя», ошибка «prefix-e-имя», итог «prefix-form-ok». Нужна, когда на
+			странице несколько форм (id в документе уникальны). Без приставки — «f-имя», «e-имя», «form-ok». *)
+	BEGIN
+		Put(prefix, f.pfx)
+	END SetId;
+
+	PROCEDURE (IN f: Form) Owns* (IN e: WebElm.Event): BOOLEAN, NEW;
+		(** Код события — из диапазона кодов этой формы (base .. base + maxField). *)
+	BEGIN
+		RETURN (e.code >= f.base) & (e.code <= f.base + maxField)
+	END Owns;
+
+	PROCEDURE Disjoint* (IN a, b: Form): BOOLEAN;
+		(** Диапазоны кодов событий двух форм не пересекаются: обе можно держать в одной сессии. *)
+	BEGIN
+		RETURN (a.base + maxField < b.base) OR (b.base + maxField < a.base)
+	END Disjoint;
+
+	(* --- привязка к записи через Meta ---------------------------------------------------------------------- *)
+
+	PROCEDURE CharsToUtf8 (adr: S.ADDRESS; cap: INTEGER; OUT v: ARRAY OF SHORTCHAR);
+		(* массив знаков записи (UTF-16, до 0X) — в UTF-8; длиннее valLen — обрезано *)
+		VAR u: ARRAY valLen OF CHAR; k, res: INTEGER; c: CHAR;
+	BEGIN
+		k := 0;
+		LOOP
+			IF (k >= cap) OR (k >= LEN(u) - 1) THEN EXIT END;
+			S.GET(adr + 2 * k, c);
+			IF c = 0X THEN EXIT END;
+			u[k] := c; INC(k)
+		END;
+		u[k] := 0X;
+		Utf.StringToUtf8(u, v, res);
+		IF res # 0 THEN v[0] := 0X END
+	END CharsToUtf8;
+
+	PROCEDURE Utf8ToChars (IN v: ARRAY OF SHORTCHAR; adr: S.ADDRESS; cap: INTEGER);
+		(* UTF-8 — в массив знаков записи; не поместившееся обрезано, в конце 0X *)
+		VAR u: ARRAY valLen OF CHAR; k, res: INTEGER; z: CHAR;
+	BEGIN
+		Utf.Utf8ToString(v, u, res);
+		IF res # 0 THEN u[0] := 0X END;
+		k := 0;
+		WHILE (u[k] # 0X) & (k < cap - 1) DO S.PUT(adr + 2 * k, u[k]); INC(k) END;
+		z := 0X; S.PUT(adr + 2 * k, z)	(* переменная: константа 0X — один байт *)
+	END Utf8ToChars;
+
+	PROCEDURE IntToText (v: INTEGER; OUT s: ARRAY OF SHORTCHAR);
+		VAR t: ARRAY 12 OF SHORTCHAR; n, k: INTEGER; neg: BOOLEAN;
+	BEGIN
+		neg := v < 0; n := 0;
+		IF neg THEN v := -v END;
+		REPEAT t[n] := SHORT(CHR(48 + v MOD 10)); INC(n); v := v DIV 10 UNTIL v = 0;
+		k := 0;
+		IF neg THEN s[0] := "-"; k := 1 END;
+		WHILE n > 0 DO DEC(n); s[k] := t[n]; INC(k) END;
+		s[k] := 0X
+	END IntToText;
+
+	PROCEDURE (VAR f: Form) FromRecord* (IN sample: ANYREC): INTEGER, NEW;
+		(** Поля формы — из полей записи, без ручного описания (ADR 0126): тип записи sample (экспортированный, именованный)
+			читается через Meta один раз; по полю на каждое экспортированное поле вида INTEGER, SHORTINT, BYTE (int),
+			BOOLEAN (check), ARRAY OF CHAR (text); остальные (указатели, вложенные записи, массивы другого
+			вида, LONGINT, REAL) пропускаются. Порядок — по смещению в записи; имя и подпись — имя поля. Правила, пароль,
+			список — обычными методами и AsKind. Дальше State.Load/Store переносят значения между записью и состоянием
+			по смещениям, без Meta и без выделений. Возвращает число полей, добавленных из записи. Пред: тип записи
+			именованный и экспортированный — 26; полей не больше, чем места в форме — 20. *)
+		VAR t: Kernel.Type; mn, tn: Kernel.Name; mod, ti, el: Meta.Item; sc: Meta.Scanner; nm: Meta.Name;
+			offs: ARRAY maxField OF S.ADDRESS; caps, sts: ARRAY maxField OF INTEGER;
+			names: ARRAY maxField OF ARRAY 24 OF SHORTCHAR;
+			n, k, j, i, best, kind, st, cap: INTEGER; last: S.ADDRESS; sn: ARRAY 24 OF SHORTCHAR;
+	BEGIN
+		t := Kernel.TypeOf(sample);
+		Kernel.GetModName(t.mod, mn); Kernel.GetTypeName(t, tn);
+		Meta.Lookup(mn, mod); ASSERT(mod.obj = Meta.modObj, 26);
+		mod.Lookup(tn, ti); ASSERT((ti.obj = Meta.typObj) & (ti.typ = Meta.recTyp), 26);
+		sc.ConnectTo(ti); n := 0;
+		LOOP
+			sc.Scan;
+			IF sc.eos THEN EXIT END;
+			IF (sc.this.obj = Meta.fieldObj) & ((sc.this.vis = Meta.readOnly) OR (sc.this.vis = Meta.exported)) THEN
+				st := stNone; cap := 0;
+				CASE sc.this.typ OF
+				| Meta.intTyp: st := stInt
+				| Meta.sIntTyp: st := stShort
+				| Meta.byteTyp: st := stByte
+				| Meta.boolTyp: st := stBool
+				| Meta.arrTyp:
+					sc.this.GetBaseType(el);
+					IF el.typ = Meta.charTyp THEN st := stChar; cap := sc.this.Len() END
+				ELSE
+				END;
+				IF (st # stNone) & (cap # 1) THEN
+					ASSERT(n < maxField, 20);
+					sc.GetObjName(nm);
+					k := 0; WHILE (nm[k] # 0X) & (k < LEN(sn) - 1) DO sn[k] := SHORT(nm[k]); INC(k) END; sn[k] := 0X;
+					Put(sn, names[n]); offs[n] := sc.this.adr; sts[n] := st; caps[n] := cap; INC(n)
+				END
+			END
+		END;
+		(* по возрастанию смещения *)
+		last := -1;
+		FOR k := 0 TO n - 1 DO
+			best := -1;
+			FOR j := 0 TO n - 1 DO
+				IF (offs[j] > last) & ((best < 0) OR (offs[j] < offs[best])) THEN best := j END
+			END;
+			last := offs[best];
+			CASE sts[best] OF
+			| stInt, stShort, stByte: kind := int
+			| stBool: kind := check
+			ELSE kind := text
+			END;
+			f.Add(names[best], names[best], kind, i);
+			f.field[i].st := sts[best]; f.field[i].off := offs[best]; f.field[i].cap := caps[best]
+		END;
+		f.tag := S.VAL(S.ADDRESS, t);
+		RETURN n
+	END FromRecord;
+
+	PROCEDURE (IN f: Form) Bound* (): BOOLEAN, NEW;
+		(** Форма привязана к записи (FromRecord). *)
+	BEGIN
+		RETURN f.tag # 0
+	END Bound;
 
 	(* --- чтение описания (для других видов: окно BlackBox) ----------------------------------------------- *)
 
@@ -407,6 +591,7 @@ MODULE WebForm;
 			| rEmail: IF ~empty & ~IsEmail(s.txt[i]) THEN RETURN errEmail END
 			| rSame: IF s.txt[i] # s.txt[f.field[i].rule[r].ref] THEN RETURN errSame END
 			| rMustCheck: IF s.num[i] # 1 THEN RETURN errMust END
+			| rMaxSize: IF ~empty & (s.num[i] > f.field[i].rule[r].a) THEN RETURN errTooBig END
 			| rLess:
 				IF ~empty & ~s.Empty(f, f.field[i].rule[r].ref) & (s.num[i] >= s.num[f.field[i].rule[r].ref]) THEN
 					RETURN errLess
@@ -527,6 +712,7 @@ MODULE WebForm;
 			IF s.txt[i, 0] = 0X THEN s.num[i] := 0
 			ELSIF ParseInt(s.txt[i], v) THEN s.num[i] := v
 			ELSE s.num[i] := 0; BIncl(s.badNum, i) END
+		| file: PutName(val, s.txt[i]); s.num[i] := 0	(* значение input type=file — «C:\fakepath\имя»; размер — SetFile *)
 		ELSE
 			Put(val, s.txt[i]); s.num[i] := Chars(s.txt[i])
 		END;
@@ -546,6 +732,75 @@ MODULE WebForm;
 		BClear(one); BIncl(one, i);
 		s.CheckSet(f, one)
 	END SetError;
+
+	PROCEDURE (VAR s: State) SetFile* (IN f: Form; i: INTEGER; IN name: ARRAY OF SHORTCHAR; size: INTEGER), NEW;
+		(** Файл поля i (вид file) получен: имя и размер в байтах (сообщает приложение по итогу WebUpload). Пустое имя —
+			файл снят. Пред: i — поле вида file — 20. *)
+		VAR todo, ch: Bits;
+	BEGIN
+		ASSERT((i >= 0) & (i < f.n) & (f.field[i].kind = file), 20);
+		PutName(name, s.txt[i]);
+		IF (s.txt[i, 0] = 0X) OR (mutFileNoSize IN mutations) THEN s.num[i] := 0 ELSE s.num[i] := size END;
+		s.ext[i] := ok; BIncl(s.touched, i); INC(s.changes); s.accepted := FALSE;
+		s.Recalc(f, todo); BIncl(todo, i); BAdd(todo, f.field[i].rdep);
+		IF ~(mutNoCheck IN mutations) THEN s.CheckSet(f, todo) END
+	END SetFile;
+
+	PROCEDURE (VAR s: State) Load* (IN f: Form; IN rec: ANYREC), NEW;
+		(** Значения полей, привязанных к записи (FromRecord), — из записи rec в состояние; ошибки проверены, но не
+			показаны (поля не «тронуты»). Нулевые выделения. Пред: форма привязана; rec — запись того же типа — 25. *)
+		VAR i, v: INTEGER; adr: S.ADDRESS; sh: SHORTINT; by: BYTE; b: BOOLEAN; t: ARRAY valLen OF SHORTCHAR;
+			todo, ch: Bits;
+	BEGIN
+		ASSERT((f.tag # 0) & (S.VAL(S.ADDRESS, Kernel.TypeOf(rec)) = f.tag), 25);
+		adr := S.ADR(rec);
+		FOR i := 0 TO f.n - 1 DO
+			IF f.field[i].st # stNone THEN
+				BExcl(s.badNum, i);
+				CASE f.field[i].st OF
+				| stInt, stShort, stByte:
+					IF f.field[i].st = stInt THEN S.GET(adr + f.field[i].off, v)
+					ELSIF f.field[i].st = stShort THEN S.GET(adr + f.field[i].off, sh); v := sh
+					ELSE S.GET(adr + f.field[i].off, by); v := by END;
+					IntToText(v, t); Put(t, s.txt[i]); s.num[i] := v;
+					IF f.field[i].kind = select THEN s.txt[i, 0] := 0X; IF (v < 0) OR (v >= f.field[i].nopt) THEN s.num[i] := -1 END END
+				| stBool:
+					S.GET(adr + f.field[i].off, b);
+					IF b THEN s.num[i] := 1 ELSE s.num[i] := 0 END; s.txt[i, 0] := 0X
+				| stChar:
+					CharsToUtf8(adr + f.field[i].off, f.field[i].cap, t); Put(t, s.txt[i]); s.num[i] := Chars(s.txt[i])
+				END;
+				s.ext[i] := ok;
+				IF mutLoadTouched IN mutations THEN BIncl(s.touched, i) ELSE BExcl(s.touched, i) END
+			END
+		END;
+		s.submitted := FALSE; s.accepted := FALSE;
+		s.Recalc(f, ch); BFirst(todo, f.n);
+		s.CheckSet(f, todo)
+	END Load;
+
+	PROCEDURE (VAR s: State) Store* (IN f: Form; VAR rec: ANYREC): BOOLEAN, NEW;
+		(** Значения видимых привязанных полей — из состояния в запись rec (скрытые поля записи не трогаются). Зовётся,
+			когда форма принята (accepted): TRUE — форма принята, запись заполнена; FALSE — запись не тронута.
+			Нулевые выделения. Пред: как у Load — 25. *)
+		VAR i: INTEGER; adr: S.ADDRESS; sh: SHORTINT; by: BYTE; b: BOOLEAN;
+	BEGIN
+		ASSERT((f.tag # 0) & (S.VAL(S.ADDRESS, Kernel.TypeOf(rec)) = f.tag), 25);
+		IF ~s.accepted & ~(mutStoreAlways IN mutations) THEN RETURN FALSE END;
+		adr := S.ADR(rec);
+		FOR i := 0 TO f.n - 1 DO
+			IF (f.field[i].st # stNone) & (BIn(s.vis, i) OR (mutStoreHidden IN mutations)) THEN
+				CASE f.field[i].st OF
+				| stInt: S.PUT(adr + f.field[i].off, s.num[i])
+				| stShort: sh := SHORT(MAX(MIN(s.num[i], MAX(SHORTINT)), MIN(SHORTINT))); S.PUT(adr + f.field[i].off, sh)
+				| stByte: by := S.VAL(BYTE, MAX(MIN(s.num[i], 127), -128)); S.PUT(adr + f.field[i].off, by)
+				| stBool: b := s.num[i] = 1; S.PUT(adr + f.field[i].off, b)
+				| stChar: Utf8ToChars(s.txt[i], adr + f.field[i].off, f.field[i].cap)
+				END
+			END
+		END;
+		RETURN TRUE
+	END Store;
 
 	PROCEDURE (VAR s: State) Submit* (IN f: Form): BOOLEAN, NEW;
 		(** Отправка: проверка всех полей, ошибки становятся видимы. TRUE — форма принята (нет ошибок). *)
@@ -600,6 +855,7 @@ MODULE WebForm;
 		| errEmail: s := "not an email address"
 		| errSame: s := "does not match"
 		| errLess: s := "must be less"
+		| errTooBig: s := "file too big"
 		| errNotInt: s := "not a number"
 		| errMust: s := "must be accepted"
 		| errExternal: s := "already taken"
@@ -613,10 +869,28 @@ MODULE WebForm;
 		ErrorText(f, i, code, t); h.Text(t)
 	END PutError;
 
-	PROCEDURE (VAR s: State) DrawField (IN f: Form; i: INTEGER; VAR h: WebReply.Html), NEW;
-		VAR id: ARRAY 40 OF SHORTCHAR; k, r, code: INTEGER;
+	PROCEDURE Id (IN f: Form; IN what: ARRAY OF SHORTCHAR; IN name: ARRAY OF SHORTCHAR; OUT id: ARRAY OF SHORTCHAR);
+		(* id разметки: [приставка-] what [-name] *)
+		VAR n: INTEGER;
+
+		PROCEDURE Add (IN x: ARRAY OF SHORTCHAR);
+			VAR j: INTEGER;
+		BEGIN
+			j := 0; WHILE (x[j] # 0X) & (n < LEN(id) - 1) DO id[n] := x[j]; INC(n); INC(j) END
+		END Add;
+
 	BEGIN
-		id := "f-" + f.field[i].name;
+		n := 0;
+		IF (f.pfx[0] # 0X) & ~(mutNoPrefix IN mutations) THEN Add(f.pfx); Add("-") END;
+		Add(what);
+		IF name[0] # 0X THEN Add("-"); Add(name) END;
+		id[n] := 0X
+	END Id;
+
+	PROCEDURE (VAR s: State) DrawField (IN f: Form; i: INTEGER; VAR h: WebReply.Html), NEW;
+		VAR id, eid, nid: ARRAY 64 OF SHORTCHAR; k, r, code: INTEGER;
+	BEGIN
+		Id(f, "f", f.field[i].name, id); Id(f, "e", f.field[i].name, eid);
 		h.Open("p"); h.Attr("class", "field");
 		IF f.field[i].kind # check THEN
 			h.Open("label"); h.Attr("for", id); h.Text(f.field[i].label); h.Close; h.Raw(" ")
@@ -628,6 +902,12 @@ MODULE WebForm;
 			h.AttrInt("data-arg", 1 - s.num[i]);
 			IF s.num[i] = 1 THEN h.Attr("checked", "") END;
 			h.Raw(" "); h.Open("label"); h.Attr("for", id); h.Text(f.field[i].label); h.Close
+		| file:
+			h.Leaf("input"); h.Attr("id", id); h.Attr("type", "file"); h.Attr("name", f.field[i].name);
+			IF s.txt[i, 0] # 0X THEN
+				Id(f, "n", f.field[i].name, nid);
+				h.Raw(" "); h.Open("span"); h.Attr("class", "file"); h.Attr("id", nid); h.Text(s.txt[i]); h.Close
+			END
 		| select:
 			h.Open("select"); h.Attr("id", id); h.AttrInt("data-change", code);
 			h.Open("option"); h.AttrInt("value", -1); h.Text("-"); h.Close;
@@ -644,7 +924,7 @@ MODULE WebForm;
 			IF s.Shown(i) THEN h.Attr("aria-invalid", "true") END
 		END;
 		IF s.Shown(i) THEN
-			h.Raw(" "); h.Open("span"); h.Attr("class", "err"); h.Attr("id", "e-" + f.field[i].name);
+			h.Raw(" "); h.Open("span"); h.Attr("class", "err"); h.Attr("id", eid);
 			PutError(h, f, i, s.err[i]); h.Close
 		END;
 		h.Close
@@ -652,13 +932,15 @@ MODULE WebForm;
 
 	PROCEDURE (VAR s: State) Render* (IN f: Form; VAR h: WebReply.Html), NEW;
 		(** Форма разметкой в h: видимые поля, ошибки показанных полей, кнопка отправки и итог отправки. *)
-		VAR i: INTEGER;
+		VAR i: INTEGER; okId, badId, formId: ARRAY 40 OF SHORTCHAR;
 	BEGIN
+		Id(f, "form-ok", "", okId); Id(f, "form-bad", "", badId); Id(f, "form", "", formId);
 		h.Open("form"); h.AttrInt("data-submit", f.base + maxField); h.Attr("data-arg", "");
+		IF f.pfx[0] # 0X THEN h.Attr("id", formId) END;
 		FOR i := 0 TO f.n - 1 DO IF BIn(s.vis, i) THEN s.DrawField(f, i, h) END END;
 		h.Open("p"); h.Open("button"); h.Attr("type", "submit"); h.Text(f.submit); h.Close; h.Close;
-		IF s.accepted THEN h.Open("p"); h.Attr("id", "form-ok"); h.Text("accepted"); h.Close
-		ELSIF s.submitted & ~s.valid THEN h.Open("p"); h.Attr("id", "form-bad"); h.Text("fix the errors"); h.Close END;
+		IF s.accepted THEN h.Open("p"); h.Attr("id", okId); h.Text("accepted"); h.Close
+		ELSIF s.submitted & ~s.valid THEN h.Open("p"); h.Attr("id", badId); h.Text("fix the errors"); h.Close END;
 		h.Close
 	END Render;
 
@@ -674,6 +956,7 @@ MODULE WebForm;
 				| int: IF s.txt[i, 0] = 0X THEN j.Null ELSE j.Int(s.num[i]) END
 				| check: j.Bool(s.num[i] = 1)
 				| select: IF s.num[i] < 0 THEN j.Null ELSE j.Str(f.field[i].opt[s.num[i]]) END
+				| file: IF s.txt[i, 0] = 0X THEN j.Null ELSE j.Str(s.txt[i]) END
 				ELSE j.Str(s.txt[i])
 				END
 			END
