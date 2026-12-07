@@ -17,8 +17,13 @@ MODULE WebQuic;
 	Закрытие: CONNECTION_CLOSE, состояния closing/draining, тихое закрытие по простою.
 
 	Чего нет (ADR 0132): миграции и проверки пути (пакеты с чужого адреса отбрасываются), 0-RTT (пакеты отбрасываются),
-	обновления ключей (key phase), ECN, DATAGRAM, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
-	до 1200 байт). Одна нить. *)
+	обновления ключей (key phase), ECN, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
+	до 1200 байт). Одна нить.
+
+	DATAGRAM (RFC 9221, ADR 0137): параметр max_datagram_frame_size (Config.dgram, 0 — выключено), кадры 0x30 и 0x31. Отправка —
+	SendDatagram (копия в кольце на 32 места, без выделений; не повторяется при потере, идёт раньше потоков, учитывается в окне
+	перегрузки); приём — кольцо на 32 места, App.Datagram зовётся после обработки пакета; кольцо полное — датаграмма
+	отбрасывается (счётчик dgramDropped). *)
 
 	IMPORT S := SYSTEM, W := WebQuicWire, C := WebQuicCrypto, CryptoTLS, CryptoFortunaRng, CryptoHMAC;
 
@@ -37,6 +42,7 @@ MODULE WebQuic;
 		fDataBlocked = 14H; fStreamDataBlocked = 15H; fStreamsBlockedBidi = 16H; fStreamsBlockedUni = 17H;
 		fNewCid = 18H; fRetireCid = 19H; fPathChallenge = 1AH; fPathResponse = 1BH; fCloseT = 1CH; fCloseA = 1DH;
 		fHsDone = 1EH;
+		fDgram = 30H; fDgramLen = 31H;			(* DATAGRAM (RFC 9221) *)
 
 		(* коды ошибок транспорта *)
 		eNone* = 0; eInternal* = 1; eRefused* = 2; eFlow* = 3; eStreamLimit* = 4; eStreamState* = 5; eFinalSize* = 6;
@@ -53,6 +59,8 @@ MODULE WebQuic;
 
 		initialRtt = 333;
 		granularity = 1;
+		dqSlots = 32; dqSlot = 1200;			(* кольца датаграмм: мест и байт на место *)
+		maxDgramPayload = 1100;				(* наибольшее тело своей датаграммы: влезает в пакет с заголовком, ACK и тегом *)
 		initCwnd = 12000;
 		minCwnd = 2400;
 
@@ -67,7 +75,8 @@ MODULE WebQuic;
 			bidi*, uni*: LONGINT;			(* initial_max_streams_* *)
 			idleMs*: LONGINT;				(* max_idle_timeout *)
 			maxAckDelay*: LONGINT;			(* мс *)
-			sendBuf*: INTEGER				(* предел буфера отправки на поток, байт *)
+			sendBuf*: INTEGER;				(* предел буфера отправки на поток, байт *)
+			dgram*: INTEGER					(* max_datagram_frame_size: наибольший кадр DATAGRAM, который принимаем; 0 — не принимаем *)
 		END;
 
 		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
@@ -158,6 +167,11 @@ MODULE WebQuic;
 			writable: BOOLEAN;
 			nready: INTEGER; ready: POINTER TO ARRAY OF LONGINT;
 			opened: BOOLEAN;
+			pDgram: LONGINT;					(* max_datagram_frame_size второй стороны; 0 — она датаграмм не принимает *)
+			dsq, drq: Buf;						(* кольца отправки и приёма датаграмм: dqSlots мест по dqSlot байт, создаются при первом использовании *)
+			dsLen, drLen: ARRAY dqSlots OF INTEGER;
+			dsHead, dsCount, drHead, drCount: INTEGER;
+			dgramDropped-: LONGINT;			(* принятых датаграмм отброшено: кольцо приёма полно *)
 			errText-: ARRAY 96 OF SHORTCHAR
 		END;
 
@@ -191,6 +205,9 @@ MODULE WebQuic;
 
 	PROCEDURE (a: App) Writable* (c: Conn), NEW, ABSTRACT;
 		(** В буферах отправки освободилось место (после подтверждений). *)
+
+	PROCEDURE (a: App) Datagram* (c: Conn; IN b: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
+		(** Принята датаграмма (RFC 9221). b живёт до возврата: копировать надо самому. *)
 
 	PROCEDURE (a: App) Closed* (c: Conn; code: LONGINT; remote, byApp: BOOLEAN), NEW, ABSTRACT;
 		(** Соединение закрыто: code — код ошибки; remote — закрыла вторая сторона (иначе мы или простой, code = -1). *)
@@ -264,6 +281,12 @@ MODULE WebQuic;
 	BEGIN
 		RETURN f.stopped
 	END Stopped;
+
+	PROCEDURE (f: Stream) StopCode* (): LONGINT, NEW;
+		(** Код STOP_SENDING второй стороны (после Stopped). *)
+	BEGIN
+		RETURN f.stopCode
+	END StopCode;
 
 	PROCEDURE (f: Stream) GrowRecv (need: LONGINT), NEW;
 		VAR nb: Buf; n: INTEGER;
@@ -430,6 +453,7 @@ MODULE WebQuic;
 		PutParam(b, pos, 8, c.cfg.bidi); PutParam(b, pos, 9, c.cfg.uni);
 		PutParam(b, pos, 11, c.cfg.maxAckDelay);
 		PutParam(b, pos, 14, 2);
+		IF c.cfg.dgram > 0 THEN PutParam(b, pos, 32, c.cfg.dgram) END;
 		PutParamBytes(b, pos, 15, c.scid, cidLen);
 		FOR i := 0 TO pos - 1 DO out[i] := SHORT(CHR(b[i] MOD 256)) END;
 		RETURN pos
@@ -444,7 +468,7 @@ MODULE WebQuic;
 		IF n < 0 THEN RETURN 0 END;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
-		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0;
+		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0;
 		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
 		pos := 0;
 		WHILE pos < n DO
@@ -486,6 +510,7 @@ MODULE WebQuic;
 					| 14: IF v < 2 THEN RETURN 2 END
 					ELSE
 					END
+			| 32: IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END; c.pDgram := v
 			| 12: IF len # 0 THEN RETURN 2 END
 			| 13: IF ~c.client THEN RETURN 2 END
 			ELSE	(* неизвестные параметры игнорируются *)
@@ -999,12 +1024,24 @@ MODULE WebQuic;
 
 	(* --- разбор кадров --- *)
 
+	PROCEDURE (c: Conn) PutDatagram (IN b: ARRAY OF BYTE; pos, n: INTEGER), NEW;
+		(* принятая датаграмма в кольцо приёма; кольцо полно или она не помещается — отброшена *)
+		VAR i, at: INTEGER;
+	BEGIN
+		IF (c.drCount = dqSlots) OR (n > dqSlot) THEN INC(c.dgramDropped); RETURN END;
+		IF c.drq = NIL THEN NEW(c.drq, dqSlots * dqSlot) END;
+		at := (c.drHead + c.drCount) MOD dqSlots;
+		S.MOVE(S.ADR(b[pos]), S.ADR(c.drq[at * dqSlot]), n);
+		c.drLen[at] := n; INC(c.drCount)
+	END PutDatagram;
+
 	PROCEDURE (c: Conn) Frames (lv: INTEGER; IN b: ARRAY OF BYTE; p, end: INTEGER; OUT elicit: BOOLEAN): BOOLEAN, NEW;
 		VAR t, v, id, off, len, code, fsz, lim: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin: BOOLEAN;
-			sp: Space; delta, e: LONGINT; k: INTEGER;
+			sp: Space; delta, e: LONGINT; k, fp: INTEGER;
 	BEGIN
 		elicit := FALSE; sp := c.sp[lv];
 		WHILE p < end DO
+			fp := p;
 			IF ~W.GetVar(b, p, end, t) OR (t > 255) THEN c.Fail(eFrame, "bad frame type"); RETURN FALSE END;
 			ft := SHORT(t);
 			IF (lv < lvApp) & ~((ft = fPadding) OR (ft = fPing) OR (ft = fAck) OR (ft = fAckEcn) OR (ft = fCrypto) OR (ft = fCloseT)) THEN
@@ -1130,6 +1167,14 @@ MODULE WebQuic;
 					INC(p, SHORT(len));
 					c.RemoteClose(code, ft = fCloseA);
 					RETURN FALSE
+			| fDgram, fDgramLen:
+					IF c.cfg.dgram <= 0 THEN c.Fail(eProto, "DATAGRAM not negotiated"); RETURN FALSE END;
+					IF ft = fDgramLen THEN
+						IF ~W.GetVar(b, p, end, len) OR (p + len > end) THEN c.Fail(eFrame, "bad DATAGRAM"); RETURN FALSE END
+					ELSE len := end - p END;
+					IF p + len - fp > c.cfg.dgram THEN c.Fail(eProto, "DATAGRAM too big"); RETURN FALSE END;
+					c.PutDatagram(b, p, SHORT(len));
+					INC(p, SHORT(len))
 			| fHsDone:
 					IF ~c.client THEN c.Fail(eProto, "HANDSHAKE_DONE from client"); RETURN FALSE END;
 					c.confirmed := TRUE;
@@ -1381,6 +1426,14 @@ MODULE WebQuic;
 				s.ik[s.ni] := kMaxStreams; s.ia[s.ni] := k; INC(s.ni); elicit := TRUE
 			END
 		END;
+		WHILE room & (c.dsCount > 0) & (pend - p >= c.dsLen[c.dsHead] + 4) DO
+			(* DATAGRAM с длиной (0x31); не повторяется при потере, но занимает окно перегрузки *)
+			k := c.dsLen[c.dsHead];
+			b[p] := fDgramLen; INC(p); W.PutVar(b, p, k);
+			S.MOVE(S.ADR(c.dsq[c.dsHead * dqSlot]), S.ADR(b[p]), k); INC(p, k);
+			c.dsHead := (c.dsHead + 1) MOD dqSlots; DEC(c.dsCount);
+			elicit := TRUE
+		END;
 		REPEAT
 			progress := FALSE;
 			FOR t := 0 TO 3 DO
@@ -1552,6 +1605,13 @@ MODULE WebQuic;
 			IF f # NIL THEN f.notified := FALSE; IF c.state = stOpen THEN a.Readable(c, id) END END;
 			a := c.app
 		END;
+		WHILE (a # NIL) & (c.drCount > 0) & (c.state = stOpen) DO
+			(* кольцо приёма: место освобождается после вызова; вызов может звать SendDatagram, но не Recv *)
+			i := c.drHead;
+			a.Datagram(c, c.drq^, i * dqSlot, c.drLen[i]);
+			c.drHead := (c.drHead + 1) MOD dqSlots; DEC(c.drCount);
+			a := c.app
+		END;
 		IF (a # NIL) & c.writable & (c.state = stOpen) THEN c.writable := FALSE; a.Writable(c) END;
 		IF (c.app # NIL) & (c.state >= stClosing) & ~c.closeRemote THEN
 			a := c.app; c.app := NIL; a.Closed(c, c.closeCode, FALSE, c.closeApp)
@@ -1696,7 +1756,7 @@ MODULE WebQuic;
 		fin := f.AtEnd();
 		c.Window(f);
 		c.CheckDone(f);
-		IF (f.Avail() > 0) OR f.rreset THEN c.Notify(f) END
+		IF f.Avail() > 0 THEN c.Notify(f) END		(* сброшенный поток заново не объявляется: CheckDone выше уже отметил его прочитанным, иначе Epilogue ходил бы по кругу *)
 	END Read;
 
 	PROCEDURE (c: Conn) Write* (id: LONGINT; IN b: ARRAY OF BYTE; pos, len: INTEGER; fin: BOOLEAN): INTEGER, NEW;
@@ -1729,6 +1789,29 @@ MODULE WebQuic;
 		IF (f # NIL) & ~f.stopQ & ~f.rdone THEN f.stopQ := TRUE; f.stopOut := code END
 	END StopSending;
 
+	PROCEDURE (c: Conn) MaxDatagram* (): INTEGER, NEW;
+		(** Наибольшее тело датаграммы, которое примет вторая сторона и поместит наш пакет; 0 — датаграммы не согласованы. *)
+		VAR m: LONGINT;
+	BEGIN
+		IF (c.pDgram <= 3) OR ~c.hsDone THEN RETURN 0 END;
+		m := c.pDgram - 3;
+		IF m > maxDgramPayload THEN m := maxDgramPayload END;
+		RETURN SHORT(m)
+	END MaxDatagram;
+
+	PROCEDURE (c: Conn) SendDatagram* (IN b: ARRAY OF BYTE; pos, len: INTEGER): BOOLEAN, NEW;
+		(** Поставить датаграмму (RFC 9221) в очередь отправки: копия, без выделений. FALSE — не согласованы, слишком велика,
+			очередь (32) полна или соединение закрывается. *)
+		VAR at: INTEGER;
+	BEGIN
+		IF (c.state # stOpen) OR (len < 0) OR (len > c.MaxDatagram()) OR (c.dsCount = dqSlots) THEN RETURN FALSE END;
+		IF c.dsq = NIL THEN NEW(c.dsq, dqSlots * dqSlot) END;
+		at := (c.dsHead + c.dsCount) MOD dqSlots;
+		IF len > 0 THEN S.MOVE(S.ADR(b[pos]), S.ADR(c.dsq[at * dqSlot]), len) END;
+		c.dsLen[at] := len; INC(c.dsCount);
+		RETURN TRUE
+	END SendDatagram;
+
 	PROCEDURE (c: Conn) Close* (code: LONGINT; IN reason: ARRAY OF SHORTCHAR), NEW;
 		(** Закрыть соединение кодом приложения. *)
 		VAR i: INTEGER;
@@ -1747,7 +1830,7 @@ MODULE WebQuic;
 	PROCEDURE DefaultConfig* (OUT cfg: Config);
 	BEGIN
 		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
-		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144
+		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0
 	END DefaultConfig;
 
 	PROCEDURE NewConn (IN cfg: Config; client: BOOLEAN; peer, now: LONGINT): Conn;

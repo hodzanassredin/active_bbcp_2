@@ -82,6 +82,7 @@ MODULE WebH2;
 			lastId: INTEGER;						(* наибольший номер потока клиента *)
 			peerInit: LONGINT;					(* SETTINGS_INITIAL_WINDOW_SIZE клиента *)
 			peerMax: INTEGER;					(* SETTINGS_MAX_FRAME_SIZE клиента *)
+			pwt: ARRAY 8 OF LONGINT;			(* параметры WebTransport клиента (draft-ietf-webtrans-http2, 11.2): pwt[код - 2B60H] *)
 			sendWin, recvWin: LONGINT;
 			recvPend: INTEGER;
 			gone: BOOLEAN;						(* новые потоки не принимаем (GOAWAY) *)
@@ -137,6 +138,7 @@ MODULE WebH2;
 		hout: ARRAY 32768 OF BYTE;			(* блок заголовков ответа на кодирование *)
 		fieldsReady: BOOLEAN;
 		pref: ARRAY 32 OF CHAR;			(* приглашение клиента, 24 байта *)
+		wt: ARRAY 8 OF LONGINT;			(* наши параметры WebTransport (SetWebTransport), wt[код - 2B60H]; 0 — не посылаются *)
 
 	PROCEDURE^ (p: Pipe) Unread (): INTEGER, NEW;
 	PROCEDURE^ (s: Session) GoAway (code: INTEGER), NEW;
@@ -275,6 +277,7 @@ MODULE WebH2;
 	END SendWindow;
 
 	PROCEDURE (s: Session) SendSettings, NEW;
+		VAR n, i: INTEGER;
 		(* наши параметры: число потоков, предел списка заголовков, расширенный CONNECT, приоритеты RFC 7540 не нужны; остальное —
 			   по умолчанию *)
 	BEGIN
@@ -282,7 +285,13 @@ MODULE WebH2;
 		s.ob[15] := 0; s.ob[16] := 6; Put32(s.ob, 17, hdrList);
 		s.ob[21] := 0; s.ob[22] := 8; Put32(s.ob, 23, 1);		(* SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441) *)
 		s.ob[27] := 0; s.ob[28] := 9; Put32(s.ob, 29, 1);		(* SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218, 2.1) *)
-		s.Send(tSettings, 0, 0, 24)
+		n := 24;
+		FOR i := 1 TO 6 DO
+			IF wt[i] > 0 THEN		(* WebTransport (draft-ietf-webtrans-http2, 11.2): начальные пределы потока данных *)
+				s.ob[9 + n] := 2BH; s.ob[10 + n] := S.VAL(BYTE, 60H + i); Put32(s.ob, 11 + n, SHORT(wt[i])); INC(n, 6)
+			END
+		END;
+		s.Send(tSettings, 0, 0, n)
 	END SendSettings;
 
 	PROCEDURE (s: Session) QuickReply (sid, status: INTEGER), NEW;
@@ -722,8 +731,8 @@ MODULE WebH2;
 	PROCEDURE Synth (p: Pipe; VAR f: WebHpack.Fields; OUT status: INTEGER): BOOLEAN;
 		(* Проверка заголовков запроса (RFC 9113, 8.2–8.3) и запись запроса HTTP/1.1 в p.hd.
 			FALSE: status = 0 — ошибка протокола (сбросить поток), 431 — список слишком велик. *)
-		VAR i, im, isch, ip, ia, ih, ipr, nb, nl, vb, vl, k, total, pos, ncookie: INTEGER; seenRegular, ok, tun: BOOLEAN;
-			b: Buf; cl: LONGINT;
+		VAR i, im, isch, ip, ia, ih, ipr, nb, nl, vb, vl, k, total, pos, ncookie: INTEGER; seenRegular, ok, tun, wtp: BOOLEAN;
+			b: Buf; cl, lv: LONGINT;
 	BEGIN
 		status := 0;
 		im := -1; isch := -1; ip := -1; ia := -1; ih := -1; ipr := -1; seenRegular := FALSE; total := 0; ncookie := 0; p.clWant := -1;
@@ -779,7 +788,10 @@ MODULE WebH2;
 			END
 		END;
 		IF total > hdrList THEN status := 431; RETURN FALSE END;
-		IF tun & ~Is(f.buf^, f.vb[ipr], f.vl[ipr], "websocket") THEN status := 501; RETURN FALSE END;
+		IF tun & ~Is(f.buf^, f.vb[ipr], f.vl[ipr], "websocket") & ~Is(f.buf^, f.vb[ipr], f.vl[ipr], "webtransport") THEN
+			status := 501; RETURN FALSE
+		END;
+		wtp := tun & Is(f.buf^, f.vb[ipr], f.vl[ipr], "webtransport");
 		p.tunnel := tun;
 		p.isHead := Is(f.buf^, f.vb[im], f.vl[im], "HEAD");
 		p.needCl := Is(f.buf^, f.vb[im], f.vl[im], "POST") OR Is(f.buf^, f.vb[im], f.vl[im], "PUT")
@@ -799,7 +811,7 @@ MODULE WebH2;
 			nb := f.nb[i]; nl := f.nl[i];
 			IF (f.buf[nb] # 58) & ~Is(f.buf^, nb, nl, "host") & ~Is(f.buf^, nb, nl, "cookie")
 					& ~Is(f.buf^, nb, nl, "content-length") & ~Is(f.buf^, nb, nl, "expect")
-					& ~(tun & Is(f.buf^, nb, nl, "sec-websocket-key")) THEN
+					& ~(tun & Is(f.buf^, nb, nl, "sec-websocket-key")) & ~Is(f.buf^, nb, nl, "h2-wt-settings") THEN
 				ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, nb, nl) & WebHttp.Put(b^, pos, ": ")
 					& WebHttp.PutBytes(b^, pos, f.buf^, f.vb[i], f.vl[i]) & WebHttp.PutCrlf(b^, pos)
 			END
@@ -817,7 +829,19 @@ MODULE WebH2;
 			END;
 			ok := ok & WebHttp.PutCrlf(b^, pos)
 		END;
-		IF tun THEN
+		IF wtp THEN
+			(* WebTransport (draft-ietf-webtrans-http2): токен Upgrade и параметры SETTINGS клиента для сессии — служебное поле
+				h2-wt-settings (одноимённое поле клиента выше отброшено) *)
+			ok := ok & WebHttp.Put(b^, pos, "upgrade: webtransport") & WebHttp.PutCrlf(b^, pos)
+				& WebHttp.Put(b^, pos, "connection: Upgrade") & WebHttp.PutCrlf(b^, pos)
+				& WebHttp.Put(b^, pos, "h2-wt-settings: ");
+			FOR i := 1 TO 6 DO
+				IF i > 1 THEN ok := ok & WebHttp.Put(b^, pos, ",") END;
+				lv := p.sess.pwt[i]; IF lv > 2147483647 THEN lv := 2147483647 END;
+				ok := ok & WebHttp.PutInt(b^, pos, SHORT(lv))
+			END;
+			ok := ok & WebHttp.PutCrlf(b^, pos)
+		ELSIF tun THEN
 			(* рукопожатие HTTP/1.1 для WebWsServer; ключ постоянный: по h2 он ничего не защищает, принятие в ответ не идёт *)
 			ok := ok & WebHttp.Put(b^, pos, "upgrade: websocket") & WebHttp.PutCrlf(b^, pos)
 				& WebHttp.Put(b^, pos, "connection: Upgrade") & WebHttp.PutCrlf(b^, pos)
@@ -1253,6 +1277,8 @@ MODULE WebH2;
 				IF (v < 16384) OR (v > 16777215) THEN RETURN eProto END;
 				IF v > frameMax THEN v := frameMax END;
 				s.peerMax := v
+			ELSIF (id >= 2B61H) & (id <= 2B66H) THEN
+				IF v < 0 THEN s.pwt[id - 2B60H] := v + 4294967296 ELSE s.pwt[id - 2B60H] := v END
 			END
 		END;
 		RETURN eNone
@@ -1570,6 +1596,20 @@ MODULE WebH2;
 		s.Complete(p);
 		RETURN TRUE
 	END Upgrade;
+
+	PROCEDURE SetWebTransport* (maxData, maxStreamData, maxStreams: LONGINT);
+		(** WebTransport поверх HTTP/2 (draft-ietf-webtrans-http2, 4.3.1): начальные пределы, которые сервер объявляет в SETTINGS
+			новых соединений — потока данных на сессию, данных на поток (три параметра с одним значением) и числа потоков (оба
+			вида). Ноль — параметр не посылается: клиент тогда ждёт WT_MAX_* капсул. Предел значения — 2^31 - 1. *)
+		VAR i: INTEGER;
+	BEGIN
+		IF maxData > 2147483647 THEN maxData := 2147483647 END;
+		IF maxStreamData > 2147483647 THEN maxStreamData := 2147483647 END;
+		IF maxStreams > 2147483647 THEN maxStreams := 2147483647 END;
+		FOR i := 0 TO 7 DO wt[i] := 0 END;
+		wt[1] := maxData; wt[2] := maxStreamData; wt[3] := maxStreamData; wt[6] := maxStreamData;
+		wt[4] := maxStreams; wt[5] := maxStreams
+	END SetWebTransport;
 
 	PROCEDURE Install* (srv: WebServer.Server);
 		(** HTTP/2 на сервере srv: соединения с ALPN h2 (WebTls) идут сюда. Контекст TLS предлагает протоколы

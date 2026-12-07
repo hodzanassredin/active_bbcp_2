@@ -27,6 +27,8 @@ MODULE Web_devQuic;
 		sid, cstream, sCode, cCode: LONGINT;
 		sRemote, oneWay, filled: BOOLEAN;
 		cfgS: Q.Config;
+		sDg, cDg, sDgBytes, cDgBytes, sDgBad: INTEGER;		(* принято датаграмм сервером и клиентом: число, сумма длин, неверных по содержимому *)
+		echoDg: BOOLEAN;										(* сервер возвращает каждую принятую датаграмму *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -91,6 +93,22 @@ MODULE Web_devQuic;
 		SFlush
 	END Readable;
 
+	PROCEDURE DgOk (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+		(* содержимое датаграммы: байт i = (len + i) MOD 251 *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < len) & (b[beg + i] MOD 256 = (len + i) MOD 251) DO INC(i) END;
+		RETURN i = len
+	END DgOk;
+
+	PROCEDURE (a: SApp) Datagram (c: Q.Conn; IN b: ARRAY OF BYTE; beg, len: INTEGER);
+		VAR ok: BOOLEAN;
+	BEGIN
+		INC(sDg); INC(sDgBytes, len);
+		IF ~DgOk(b, beg, len) THEN INC(sDgBad) END;
+		IF echoDg THEN ok := c.SendDatagram(b, beg, len) END
+	END Datagram;
+
 	PROCEDURE (a: SApp) Writable (c: Q.Conn);
 	BEGIN
 		SFlush
@@ -130,6 +148,11 @@ MODULE Web_devQuic;
 			IF fin THEN cfin := TRUE END
 		UNTIL n = 0
 	END Readable;
+
+	PROCEDURE (a: CApp) Datagram (c: Q.Conn; IN b: ARRAY OF BYTE; beg, len: INTEGER);
+	BEGIN
+		INC(cDg); INC(cDgBytes, len)
+	END Datagram;
 
 	PROCEDURE (a: CApp) Writable (c: Q.Conn);
 	BEGIN
@@ -219,6 +242,7 @@ MODULE Web_devQuic;
 		sn := 0; sw := 0; cn := 0; cw := 0; sfin := FALSE; cfin := FALSE; sfinQ := FALSE;
 		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
+		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
 		Q.DefaultConfig(cfgS);
 		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
 		NEW(ca)
@@ -448,6 +472,126 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(big, cn, "длина");
 		UnitAssert.True(SameData(big), "содержимое")
 	END TestSmallWindow;
+
+	(* --- DATAGRAM (RFC 9221, ADR 0137) --- *)
+
+	PROCEDURE DgSend (len: INTEGER; from: Q.Conn): BOOLEAN;
+		VAR b: ARRAY 1300 OF BYTE; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO len - 1 DO b[i] := S.VAL(BYTE, SHORT((len + i) MOD 251)) END;
+		RETURN from.SendDatagram(b, 0, len)
+	END DgSend;
+
+	PROCEDURE DgConnect (srvDg, cliDg: INTEGER);
+		VAR c: Q.Config;
+	BEGIN
+		Setup; cfgS.dgram := srvDg; ep.cfg.dgram := srvDg;
+		Q.DefaultConfig(c); c.dgram := cliDg; Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие завершено")
+	END DgConnect;
+
+	PROCEDURE Pump (ms: LONGINT);
+		VAR t0: LONGINT; g: INTEGER;
+	BEGIN
+		t0 := now; g := 0;
+		WHILE (now - t0 < ms) & (g < 100000) DO
+			INC(g);
+			IF Exchange() THEN INC(now) ELSE INC(now, 5); cl.OnTimer(now); ep.OnTimer(now) END
+		END
+	END Pump;
+
+	PROCEDURE TestDatagramEcho*;
+		(* обмен датагримами в обе стороны: размеры 0, 1, 500, предельный; содержимое проверено *)
+		VAR m: INTEGER;
+	BEGIN
+		DgConnect(1200, 1200);
+		echoDg := TRUE;
+		m := cl.MaxDatagram();
+		UnitAssert.EqualInt(1100, m, "предел тела: меньше пакета");
+		UnitAssert.EqualInt(1100, srv.MaxDatagram(), "предел тела на сервере");
+		UnitAssert.True(DgSend(0, cl), "пустая");
+		UnitAssert.True(DgSend(1, cl), "один байт");
+		UnitAssert.True(DgSend(500, cl), "500");
+		UnitAssert.True(DgSend(m, cl), "предельная");
+		UnitAssert.True(~DgSend(m + 1, cl), "больше предела отвергнута");
+		Pump(500);
+		UnitAssert.EqualInt(4, sDg, "сервер принял четыре");
+		UnitAssert.EqualInt(0, sDgBad, "содержимое верно");
+		UnitAssert.EqualInt(1 + 500 + m, sDgBytes, "сумма длин на сервере");
+		UnitAssert.EqualInt(4, cDg, "эхо дошло до клиента");
+		UnitAssert.EqualInt(1 + 500 + m, cDgBytes, "сумма длин эха")
+	END TestDatagramEcho;
+
+	PROCEDURE TestDatagramNotNegotiated*;
+		(* параметр не объявлен хотя бы с одной стороны: отправлять нельзя, предел 0 *)
+		VAR b: ARRAY 4 OF BYTE;
+	BEGIN
+		DgConnect(0, 1200);
+		UnitAssert.EqualInt(0, cl.MaxDatagram(), "сервер не принимает");
+		UnitAssert.True(~cl.SendDatagram(b, 0, 1), "клиент отвергнут");
+		UnitAssert.EqualInt(1100, srv.MaxDatagram(), "сервер может слать клиенту")
+	END TestDatagramNotNegotiated;
+
+	PROCEDURE TestDatagramPeerLimit*;
+		(* предел второй стороны: max_datagram_frame_size = 100 — тело не больше 97 *)
+		VAR m: INTEGER;
+	BEGIN
+		DgConnect(100, 1200);
+		m := cl.MaxDatagram();
+		UnitAssert.EqualInt(97, m, "предел 100 - 3");
+		UnitAssert.True(DgSend(m, cl), "97 принята");
+		UnitAssert.True(~DgSend(m + 1, cl), "98 отвергнута");
+		Pump(200);
+		UnitAssert.EqualInt(1, sDg, "дошла одна");
+		UnitAssert.EqualInt(97, sDgBytes, "длина")
+	END TestDatagramPeerLimit;
+
+	PROCEDURE TestDatagramQueueFull*;
+		(* очередь отправки — 32 места: тридцать третья отвергнута; после отправки места снова есть *)
+		VAR i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		DgConnect(1200, 1200);
+		ok := TRUE;
+		FOR i := 1 TO 32 DO ok := ok & DgSend(10 + i, cl) END;
+		UnitAssert.True(ok, "32 приняты");
+		UnitAssert.True(~DgSend(5, cl), "33-я отвергнута");
+		Pump(300);
+		UnitAssert.EqualInt(32, sDg, "все 32 дошли");
+		UnitAssert.EqualInt(0, sDgBad, "содержимое верно");
+		UnitAssert.True(DgSend(5, cl), "место освободилось")
+	END TestDatagramQueueFull;
+
+	PROCEDURE TestDatagramLossNoRetransmit*;
+		(* потерянная датаграмма не повторяется: из 20 по одной в пакете при потере каждого второго пакета дошло меньше 20 и не больше 20 *)
+		VAR i: INTEGER;
+	BEGIN
+		DgConnect(1200, 1200);
+		dropMod := 2; dropAt := 0;
+		FOR i := 1 TO 20 DO
+			UnitAssert.True(DgSend(100 + i, cl), "поставлена");
+			Pump(60)
+		END;
+		Pump(3000);
+		UnitAssert.True(sDg < 20, "часть потеряна");
+		UnitAssert.True(sDg >= 5, "часть дошла");
+		UnitAssert.EqualInt(0, sDgBad, "содержимое верно")
+	END TestDatagramLossNoRetransmit;
+
+	PROCEDURE TestDatagramWithStream*;
+		(* датаграммы идут рядом с потоком в 400 КБ: поток цел, датаграммы доходят *)
+		VAR i: INTEGER;
+	BEGIN
+		DgConnect(1200, 1200);
+		Reload(big);
+		cstream := cl.OpenStream(TRUE); CFeed;
+		FOR i := 1 TO 20 DO UnitAssert.True(DgSend(300 + i, srv), "от сервера") END;
+		FOR i := 1 TO 20 DO UnitAssert.True(DgSend(300 + i, cl), "от клиента") END;
+		UnitAssert.True(Run(1, 600000), "поток передан");
+		UnitAssert.True(SameData(big), "содержимое потока");
+		Pump(200);
+		UnitAssert.EqualInt(20, sDg, "сервер получил 20");
+		UnitAssert.EqualInt(20, cDg, "клиент получил 20")
+	END TestDatagramWithStream;
 
 BEGIN
 END Web_devQuic.
