@@ -1069,7 +1069,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    ~~deflate/gzip, PSK/0-RTT~~ (0128), ~~permessage-deflate~~ (0131), ~~Windows 3D/звук/Pace~~ (0127),
    ~~ActorVSim~~ (0125, 0130), ~~WebForm Meta/окна/загрузка~~ (0126), ~~скорость VGrain~~ (0121, 0124) — сделано.
 2. ~~Перемер скорости акторов в тишине~~ (07.12, load 0,4–4): выигрыш 0124 подтверждён частично (+4–8 % кольцо и пачка, не 4–16 %); «звезда» 0130 — регресс −18 % на N=8, −11 % на N=4 (контроль c0/c0b: шум ≤6 %) — реален, причину искать.
-3. WebTransport поверх HTTP/3 (0132) и HTTP/2 (RFC 9220/9297, draft-ietf-webtrans-http2).
+3. ~~WebTransport поверх HTTP/3 и HTTP/2~~ — сделано (0137).
 3а. 3D-трафик на нитях и больше машин/жителей — сделано в ADR 0138 (ветка traffic3d): `Gl3dTrafficGui --THREADS n`, кадр не
    ждёт шага, хеш при 1/2/8 нитях один (`Gl3d_devTraffic`); `MaxCars` 200 000; жители `--POP` (200 — ~650 тыс.). Осталось: нити с
    жителями; регресс «звезды» −18 % на N=8 (ADR 0130) — гипотеза ложного разделения `steals` (ADR 0138), проверить в тишине.
@@ -1254,7 +1254,7 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Не сделано: HiDPI в своём EGL; проверка на машине без NVIDIA (Mesa идёт первым способом, как раньше).
 
 
-## 07.12.2026 — WebTransport (ветка webtransport, ADR 0138)
+## 07.12.2026 — WebTransport (ветка webtransport, ADR 0137)
 
 **Решения (решил сам):**
 - Общий слой `WebTransport` и две привязки: `WebH3Transport` (QUIC DATAGRAM, потоки 0x54/0x41) и `WebTransportH2` (капсулы, кредит).
