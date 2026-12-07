@@ -797,6 +797,7 @@ MODULE WebH2;
 		VAR vc: WebServer.Conn; before, k: INTEGER;
 	BEGIN
 		vc := s.srv.NewVirtual(p);
+		vc.MarkEarly(s.conn.EarlyData());	(* запрос по ранним данным TLS 1.3 остаётся «ранним» и на потоке h2 *)
 		p.vc := vc;
 		IF p.rtr # NIL THEN vc.SetRequestTrailers(p.rtr^, p.rtrLen) END;
 		k := 0;

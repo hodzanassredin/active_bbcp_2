@@ -97,7 +97,7 @@ MODULE WebTls;
 			RETURN
 		END;
 		IF ~s.Flush() THEN RETURN END;
-		IF ~s.ses.Established() THEN RETURN END;
+		IF ~s.ses.CanWrite() THEN RETURN END;
 		k := len; IF k > scratch THEN k := scratch END;
 		IF ~s.ses.Write(x, beg, k) THEN RETURN END;
 		IF s.Flush() THEN written := k ELSE s.accepted := k END
@@ -109,6 +109,16 @@ MODULE WebTls;
 		NEW(s); s.raw := raw; s.ses := CryptoTLSPush.NewServer(w.ctx);
 		RETURN s
 	END Wrap;
+
+	PROCEDURE (w: Wrapper) Early* (s: CommStreams.Stream): BOOLEAN;
+		(* последнее чтение вернуло байты ранних данных TLS 1.3 (ADR 0128) *)
+	BEGIN
+		WITH s: Stream DO
+			RETURN s.ses.ReadWasEarly()
+		ELSE
+			RETURN FALSE
+		END
+	END Early;
 
 	PROCEDURE (w: Wrapper) IsH2* (s: CommStreams.Stream): BOOLEAN;
 		(* ALPN этого соединения — h2 (контекст предложил «h2» через CryptoTLS.Context.SetAlpn) *)

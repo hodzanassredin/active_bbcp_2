@@ -12,12 +12,13 @@ MODULE WebH2Client;
 
 	Вызывать только из задачи (Tasks). Один поток запроса за раз; туннели можно держать открытыми рядом с запросами. *)
 
-	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, CryptoTLS, WebHttp, WebHpack, WebTls;
+	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, CryptoTLS, WebHttp, WebHpack, WebTls, WebDeflate;
 
 	CONST
 		(* Response.err, результаты операций *)
 		ok* = 0; errUrl* = 1; errConnect* = 2; errTimeout* = 3; errProto* = 4; errTooBig* = 5; errClosed* = 6;
 		errReset* = 7; errGoaway* = 8; errUnsupported* = 9; errNotH2* = 10;
+		errEncoding* = 11;							(* Content-Encoding заявлен (gzip, deflate), но тело не распаковывается *)
 
 		tData = 0; tHeaders = 1; tPriority = 2; tRst = 3; tSettings = 4; tPush = 5; tPing = 6; tGoaway = 7;
 		tWindow = 8; tCont = 9;
@@ -42,7 +43,8 @@ MODULE WebH2Client;
 			head-: Bytes; headLen-: INTEGER;			(* поля ответа строками «имя: значение» CRLF, имена строчные *)
 			body-: Bytes; bodyLen-: INTEGER;
 			trailers-: Bytes; trailLen-: INTEGER;		(* заключительные поля так же *)
-			interim-: INTEGER							(* промежуточных ответов 1xx *)
+			interim-: INTEGER;							(* промежуточных ответов 1xx *)
+			decoded-: BOOLEAN							(* тело распаковано по Content-Encoding (поля Content-Encoding и Content-Length сняты) *)
 		END;
 
 		(** Поток HTTP/2: запрос с ответом или туннель расширенного CONNECT. *)
@@ -66,6 +68,8 @@ MODULE WebH2Client;
 			scheme: ARRAY 8 OF SHORTCHAR;
 			readMs*, totalMs*: LONGINT;
 			maxBody*: INTEGER;
+			compress*: BOOLEAN;							(* просить gzip и deflate и распаковывать ответ; по умолчанию да (ADR 0128) *)
+			inf: WebDeflate.Inflater;
 			connectProto-: BOOLEAN;			(* сервер объявил SETTINGS_ENABLE_CONNECT_PROTOCOL *)
 			gotSettings: BOOLEAN;
 			goaway-: INTEGER;				(* код GOAWAY сервера; -1 — не было *)
@@ -458,6 +462,25 @@ MODULE WebH2Client;
 		RETURN ok
 	END SendBlock;
 
+	PROCEDURE HasField (IN lines, name: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* среди строк «Имя: значение» CRLF есть поле name (строчные буквы), регистр не важен *)
+		VAR i, j, c: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE lines[i] # 0X DO
+			j := 0;
+			LOOP
+				IF name[j] = 0X THEN IF lines[i + j] = ":" THEN RETURN TRUE END; EXIT END;
+				c := ORD(lines[i + j]); IF (c >= 65) & (c <= 90) THEN INC(c, 32) END;
+				IF c # ORD(name[j]) THEN EXIT END;
+				INC(j)
+			END;
+			WHILE (lines[i] # 0X) & (lines[i] # 0AX) DO INC(i) END;
+			IF lines[i] = 0AX THEN INC(i) END
+		END;
+		RETURN FALSE
+	END HasField;
+
 	PROCEDURE (c: Conn) EncodeHead (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
 			OUT hl: INTEGER): BOOLEAN, NEW;
 		(* :method :scheme :path :authority [:protocol], user-agent и строки extra «Имя: значение» CRLF в c.enc *)
@@ -469,6 +492,9 @@ MODULE WebH2Client;
 			& WebHpack.EncodeStr(c.enc^, hl, ":path", path) & WebHpack.EncodeStr(c.enc^, hl, ":authority", c.authority);
 		IF protocol # "" THEN ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, ":protocol", protocol) END;
 		ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, "user-agent", "abb-h2client");
+		IF c.compress & ~HasField(extra, "accept-encoding") THEN
+			ok1 := ok1 & WebHpack.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate")
+		END;
 		IF (bodyLen > 0) OR (method = "POST") OR (method = "PUT") THEN
 			k := 0; i := bodyLen;
 			REPEAT num[k] := SHORT(CHR(48 + i MOD 10)); i := i DIV 10; INC(k) UNTIL i = 0;
@@ -536,6 +562,53 @@ MODULE WebH2Client;
 		RETURN ok
 	END Fin;
 
+	PROCEDURE (r: Response) Header* (IN name: ARRAY OF SHORTCHAR; OUT beg, len: INTEGER): BOOLEAN, NEW;
+		(** Значение поля ответа в r.head[beg, beg+len). *)
+		VAR i, e, c: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE i < r.headLen DO
+			e := i; WHILE (e < r.headLen) & (r.head[e] # 13) DO INC(e) END;
+			c := i; WHILE (c < e) & (r.head[c] # 58) DO INC(c) END;
+			IF (c < e) & WebHttp.NameIs(r.head^, i, c - i, name) THEN
+				beg := c + 2; len := e - beg;
+				RETURN TRUE
+			END;
+			i := e + 2
+		END;
+		RETURN FALSE
+	END Header;
+
+	PROCEDURE (c: Conn) Decode (r: Response; IN headers: ARRAY OF SHORTCHAR; isHead: BOOLEAN): INTEGER, NEW;
+		(* тело по Content-Encoding (gzip, deflate); поля Content-Encoding и Content-Length снимаются *)
+		VAR b, n, fmt, res, i, k, e, hl, c1: INTEGER; nb, nh: Bytes;
+	BEGIN
+		IF ~c.compress OR HasField(headers, "accept-encoding") OR isHead OR (r.bodyLen = 0) THEN RETURN ok END;
+		IF ~r.Header("content-encoding", b, n) THEN RETURN ok END;
+		fmt := WebDeflate.ContentFormat(r.head^, b, n);
+		IF fmt < 0 THEN RETURN ok END;
+		IF c.inf = NIL THEN c.inf := WebDeflate.NewInflater() END;
+		c.inf.Reset;
+		res := c.inf.Inflate(r.body^, 0, r.bodyLen, fmt, c.maxBody);
+		IF res = WebDeflate.errTooBig THEN RETURN errTooBig END;
+		IF res # WebDeflate.ok THEN RETURN errEncoding END;
+		n := c.inf.outEnd - c.inf.outBeg;
+		NEW(nb, n + 1);
+		IF n > 0 THEN FOR i := 0 TO n - 1 DO nb[i] := c.inf.out[c.inf.outBeg + i] END END;
+		r.body := nb; r.bodyLen := n; r.decoded := TRUE;
+		NEW(nh, r.headLen + 1); hl := 0; i := 0;
+		WHILE i < r.headLen DO
+			e := i; WHILE (e < r.headLen) & (r.head[e] # 13) DO INC(e) END;
+			k := i; WHILE (k < e) & (r.head[k] # 58) DO INC(k) END;
+			IF ~((k < e) & (WebHttp.NameIs(r.head^, i, k - i, "content-encoding") OR WebHttp.NameIs(r.head^, i, k - i, "content-length"))) THEN
+				FOR c1 := i TO e + 1 DO IF c1 < r.headLen THEN nh[hl] := r.head[c1]; INC(hl) END END
+			END;
+			i := e + 2
+		END;
+		r.head := nh; r.headLen := hl;
+		RETURN ok
+	END Decode;
+
 	PROCEDURE (c: Conn) Do* (IN method, path, headers: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE;
 			bodyLen: INTEGER): Response, NEW;
 		(** Запрос по пути path («/…», с запросом) на этом соединении; headers — строки «Имя: значение» CRLF (можно "").
@@ -561,6 +634,7 @@ MODULE WebH2Client;
 		END;
 		r.err := res;
 		IF (res = ok) & ~st.gotFinal THEN r.err := errProto END;
+		IF r.err = ok THEN r.err := c.Decode(r, headers, method$ = "HEAD") END;
 		RETURN r
 	END Do;
 
@@ -576,23 +650,6 @@ MODULE WebH2Client;
 		h := "Content-Type: "; h := h + ctype; h := h + (0DX + 0AX);
 		RETURN c.Do("POST", path, h, body, len)
 	END Post;
-
-	PROCEDURE (r: Response) Header* (IN name: ARRAY OF SHORTCHAR; OUT beg, len: INTEGER): BOOLEAN, NEW;
-		(** Значение поля ответа в r.head[beg, beg+len). *)
-		VAR i, e, c: INTEGER;
-	BEGIN
-		i := 0;
-		WHILE i < r.headLen DO
-			e := i; WHILE (e < r.headLen) & (r.head[e] # 13) DO INC(e) END;
-			c := i; WHILE (c < e) & (r.head[c] # 58) DO INC(c) END;
-			IF (c < e) & WebHttp.NameIs(r.head^, i, c - i, name) THEN
-				beg := c + 2; len := e - beg;
-				RETURN TRUE
-			END;
-			i := e + 2
-		END;
-		RETURN FALSE
-	END Header;
 
 	(* --- туннель (расширенный CONNECT) --------------------------------------------------------- *)
 
@@ -740,7 +797,7 @@ MODULE WebH2Client;
 			c.authority := c.authority + ":" + t
 		END;
 		IF tls THEN c.scheme := "https" ELSE c.scheme := "http" END;
-		c.readMs := 15000; c.totalMs := 60000; c.maxBody := defBody;
+		c.readMs := 15000; c.totalMs := 60000; c.maxBody := defBody; c.compress := TRUE;
 		c.goaway := -1; c.goawayLast := -1;
 		NEW(c.rx, 32768);
 		NEW(c.hb, 4096);

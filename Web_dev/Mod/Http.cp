@@ -205,6 +205,32 @@ MODULE Web_devHttp;
 		UnitAssert.EqualInt(413, b.status, "лимит тела")
 	END TestLengthBody;
 
+	PROCEDURE Q (IN list, tok: ARRAY OF SHORTCHAR): INTEGER;
+		VAR n: INTEGER;
+	BEGIN
+		Load(list, n);
+		RETURN WebHttp.QValue(buf, 0, n, tok)
+	END Q;
+
+	PROCEDURE TestQValue*;
+		(* веса списка Accept-Encoding (RFC 9110, 12.4.2) *)
+	BEGIN
+		UnitAssert.EqualInt(1000, Q("gzip", "gzip"), "без q — 1000");
+		UnitAssert.EqualInt(500, Q("gzip;q=0.5, deflate", "gzip"), "q=0.5");
+		UnitAssert.EqualInt(1000, Q("gzip;q=0.5, deflate", "deflate"), "соседний без q");
+		UnitAssert.EqualInt(0, Q("gzip;q=0", "gzip"), "q=0");
+		UnitAssert.EqualInt(0, Q("gzip; q=0.000", "gzip"), "q=0.000 с пробелом");
+		UnitAssert.EqualInt(123, Q("gzip;q=0.123", "gzip"), "тысячные");
+		UnitAssert.EqualInt(1000, Q("gzip;q=1.000", "gzip"), "q=1.000");
+		UnitAssert.EqualInt(0, Q("gzip;q=2", "gzip"), "больше 1 — отказ");
+		UnitAssert.EqualInt(0, Q("gzip;q=x", "gzip"), "ошибочный вес читается как 0");
+		UnitAssert.EqualInt(-1, Q("deflate, br", "gzip"), "токена нет");
+		UnitAssert.EqualInt(1000, Q("GZIP", "gzip"), "регистр");
+		UnitAssert.EqualInt(0, Q("*;q=0, deflate", "*"), "звёздочка с q=0");
+		UnitAssert.EqualInt(-1, Q("", "gzip"), "пустой список");
+		UnitAssert.EqualInt(-1, Q("gzipx", "gzip"), "имя целиком")
+	END TestQValue;
+
 	PROCEDURE TestDate*;
 		VAR s: ARRAY 32 OF SHORTCHAR;
 	BEGIN

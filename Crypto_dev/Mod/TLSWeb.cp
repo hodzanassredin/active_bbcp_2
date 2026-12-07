@@ -8,7 +8,12 @@ MODULE Crypto_devTLSWeb;
 	запрос отвечает HTTP/1.1 200 с телом "alpn=<протокол> sni=<имя из SNI>"; по завершении печатает
 	"served ok=<n> failed=<m>".
 	Client: наш клиент, CRYPTO_TLS_ADDR (host:port), CRYPTO_TLS_CA, CRYPTO_TLS_NAME, CRYPTO_TLS_ALPN;
-	печатает "client alpn=<протокол>". Запуск: tools/test-crypto-tls-web.sh. *)
+	печатает "client alpn=<протокол>". Запуск: tools/test-crypto-tls-web.sh.
+
+	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
+	CRYPTO_TLS_EARLY=<байт> принимает ранние данные; в ответе добавляются "resumed=" и "early=". Client с CRYPTO_TLS_REPEAT=<n>
+	делает n соединений на одном контексте (тикеты клиента копятся в нём), CRYPTO_TLS_REQ — запрос, который клиент отдаёт как
+	ранние данные; на каждое соединение печатает "client n=<i> resumed=yes|no early=yes|no resp=<первая строка ответа>". *)
 
 	IMPORT Dialog, CryptoTLS, TCP := CryptoAosTCP, Services, StdLog;
 
@@ -62,7 +67,7 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW: ARRAY 256 OF CHAR;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
 			srv, tls: CryptoTLS.Connection;
@@ -79,6 +84,8 @@ MODULE Crypto_devTLSWeb;
 		ctx := CryptoTLS.NewContext();
 		GetPar("CRYPTO_TLS_CNSA", cnsaW);
 		IF cnsaW[0] # 0X THEN ctx.SetCnsa(TRUE) END;
+		GetPar("CRYPTO_TLS_TICKETS", tkW); ctx.SetTickets(tkW[0] # 0X);
+		GetPar("CRYPTO_TLS_EARLY", earlyW); ctx.SetEarlyData(Num(earlyW, 0));
 		LoadHost(ctx, cert, key, alpn);
 		IF hs[0] # 0X THEN ctx.SetHandshakeTimeout(Num(hs, 10000)) END;
 		IF cert2[0] # 0X THEN
@@ -112,11 +119,14 @@ MODULE Crypto_devTLSWeb;
 						END
 					END
 				END;
-				bl := 0; Put(body, bl, "alpn="); Put(body, bl, a); Put(body, bl, " sni="); Put(body, bl, sni); body[bl] := 0X;
+				bl := 0; Put(body, bl, "alpn="); Put(body, bl, a); Put(body, bl, " sni="); Put(body, bl, sni);
+				IF tls.Resumed() THEN Put(body, bl, " resumed=yes") ELSE Put(body, bl, " resumed=no") END;
+				IF tls.EarlyDataAccepted() THEN Put(body, bl, " early=yes") ELSE Put(body, bl, " early=no") END;
+				body[bl] := 0X;
 				i := 0; Put(resp, i, "HTTP/1.1 200 OK"); resp[i] := 0DX; resp[i + 1] := 0AX; INC(i, 2);
 				Put(resp, i, "Content-Type: text/plain"); resp[i] := 0DX; resp[i + 1] := 0AX; INC(i, 2);
 				Put(resp, i, "Connection: close"); resp[i] := 0DX; resp[i + 1] := 0AX; INC(i, 2);
-				Put(resp, i, "Content-Length: "); resp[i] := SHORT(CHR(48 + bl DIV 10)); resp[i + 1] := SHORT(CHR(48 + bl MOD 10)); INC(i, 2);
+				Put(resp, i, "Content-Length: "); resp[i] := SHORT(CHR(48 + bl DIV 100)); resp[i + 1] := SHORT(CHR(48 + (bl DIV 10) MOD 10)); resp[i + 2] := SHORT(CHR(48 + bl MOD 10)); INC(i, 3);
 				resp[i] := 0DX; resp[i + 1] := 0AX; resp[i + 2] := 0DX; resp[i + 3] := 0AX; INC(i, 4);
 				Put(resp, i, body);
 				tls.Send(resp, 0, i, TRUE, written);
@@ -131,10 +141,52 @@ MODULE Crypto_devTLSWeb;
 		StdLog.String("served ok="); StdLog.Int(ok); StdLog.String(" failed="); StdLog.Int(failed); StdLog.Ln
 	END Serve;
 
+	PROCEDURE Repeat;
+		(* n соединений на одном контексте: второе и далее возобновляются по тикету первого *)
+		VAR addr, ca, name, nW, reqW: ARRAY 256 OF CHAR; nm, req, plain: ARRAY 512 OF SHORTCHAR; buf: ARRAY 1024 OF SHORTCHAR;
+			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res, i, n, got, k, rl: INTEGER; ok: BOOLEAN;
+	BEGIN
+		GetPar("CRYPTO_TLS_ADDR", addr); GetPar("CRYPTO_TLS_CA", ca); GetPar("CRYPTO_TLS_NAME", name);
+		GetPar("CRYPTO_TLS_REPEAT", nW); GetPar("CRYPTO_TLS_REQ", reqW);
+		ToS(name, nm); ToS(reqW, req);
+		rl := 0; WHILE req[rl] # 0X DO INC(rl) END;
+		FOR k := 0 TO rl - 2 DO	(* «||» в параметре — CRLF запроса *)
+			IF (req[k] = "|") & (req[k + 1] = "|") THEN req[k] := 0DX; req[k + 1] := 0AX END
+		END;
+		plain := "GET / HTTP/1.0"; plain[14] := 0DX; plain[15] := 0AX; plain[16] := 0DX; plain[17] := 0AX; plain[18] := 0X;
+		n := SHORT(Num(nW, 1));
+		ctx := CryptoTLS.NewContext();
+		ok := ctx.AddTrustedFile(ca);
+		FOR i := 1 TO n DO
+			con := CryptoTLS.GetConnection();
+			con.SetContext(ctx);
+			IF nm[0] # 0X THEN con.SetServerName(nm) END;
+			IF rl > 0 THEN con.SetEarlyData(req, rl) END;
+			con.Open("0.0.0.0:0", addr, res);
+			IF (res = TCP.Ok) & (con.State() = TCP.Established) THEN
+				StdLog.String("client n="); StdLog.Int(i);
+				IF con.Resumed() THEN StdLog.String(" resumed=yes") ELSE StdLog.String(" resumed=no") END;
+				IF con.EarlyDataAccepted() THEN StdLog.String(" early=yes") ELSE StdLog.String(" early=no") END;
+				IF rl = 0 THEN con.Send(plain, 0, 18, TRUE, res) END;	(* без ранних данных: запрос обычным путём *)
+				got := 0;	(* ответ читается — вместе с ним до клиента доходят тикеты сервера *)
+				con.Receive(buf, 0, LEN(buf) - 1, 1, got, res);
+				k := 0; WHILE (k < got) & (buf[k] # 0DX) DO INC(k) END;
+				buf[k] := 0X;
+				StdLog.String(" resp="); StdLog.String(LONG(buf));
+				StdLog.Ln
+			ELSE
+				StdLog.String("client FAILED n="); StdLog.Int(i); StdLog.String(" res="); StdLog.Int(res); StdLog.Ln
+			END;
+			con.Close
+		END
+	END Repeat;
+
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
+		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
 			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
 	BEGIN
+		GetPar("CRYPTO_TLS_REPEAT", repW);
+		IF repW[0] # 0X THEN Repeat; RETURN END;
 		GetPar("CRYPTO_TLS_ADDR", addr); GetPar("CRYPTO_TLS_CA", ca); GetPar("CRYPTO_TLS_NAME", name);
 		GetPar("CRYPTO_TLS_ALPN", alpnW);
 		ToS(alpnW, alpn); ToS(name, nm);

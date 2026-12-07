@@ -5,18 +5,22 @@ MODULE WebClient;
 	- перенаправления 301/302/303/307/308 с пределом (по умолчанию 10);
 	- тела с Content-Length, chunked и «до закрытия»; предел размера тела;
 	- три срока: соединение (connectMs), ожидание данных (readMs), весь запрос (totalMs);
-	- повтор на свежем соединении, если пойманное из пула умерло, не дав ни байта ответа.
+	- повтор на свежем соединении, если пойманное из пула умерло, не дав ни байта ответа;
+	- сжатие (ADR 0128): запрос несёт «Accept-Encoding: gzip, deflate», ответ с Content-Encoding gzip или deflate
+	  распаковывается (Response.decoded; размер результата ограничен maxBody — защита от «бомбы»); свой Accept-Encoding
+	  в headers отключает распаковку (тело остаётся как пришло); compress := FALSE выключает совсем.
 
 	Вызывать только из задачи (Tasks). Схема https пока не поддержана: err = errUrl.
 	Ответ — запись Response: строка состояния, сырые заголовки и тело; значение
 	заголовка — Response.Header. *)
 
-	IMPORT Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, WebHttp;
+	IMPORT Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, WebHttp, WebDeflate;
 
 	CONST
 		(* Response.err *)
 		ok* = 0; errUrl* = 1; errConnect* = 2; errTimeout* = 3; errProto* = 4;
 		errTooBig* = 5; errRedirects* = 6; errClosed* = 7;
+		errEncoding* = 8;	(* Content-Encoding заявлен (gzip, deflate), но тело не распаковывается *)
 
 		maxIdle = 16;
 		maxHead = 65536;
@@ -33,7 +37,8 @@ MODULE WebClient;
 			body-: Bytes;
 			bodyLen-: INTEGER;
 			redirects-: INTEGER;
-			reused-: BOOLEAN		(* ответ пришёл по соединению из пула *)
+			reused-: BOOLEAN;		(* ответ пришёл по соединению из пула *)
+			decoded-: BOOLEAN		(* тело распаковано по Content-Encoding (поля Content-Encoding и Content-Length сняты) *)
 		END;
 
 		Link = POINTER TO RECORD
@@ -48,6 +53,8 @@ MODULE WebClient;
 			connectMs*, readMs*, totalMs*: LONGINT;
 			maxRedirects*: INTEGER;
 			maxBody*: INTEGER;
+			compress*: BOOLEAN;		(* просить gzip и deflate и распаковывать ответ; по умолчанию да *)
+			inf: WebDeflate.Inflater;
 			idle: ARRAY maxIdle OF Link;
 			nIdle-: INTEGER;
 			connects-, reuses-: INTEGER
@@ -64,7 +71,7 @@ MODULE WebClient;
 	BEGIN
 		NEW(c);
 		c.connectMs := 5000; c.readMs := 15000; c.totalMs := 60000;
-		c.maxRedirects := 10; c.maxBody := defBody;
+		c.maxRedirects := 10; c.maxBody := defBody; c.compress := TRUE;
 		RETURN c
 	END New;
 
@@ -385,6 +392,55 @@ MODULE WebClient;
 		RETURN ok
 	END ReadBody;
 
+	PROCEDURE HasField (IN lines, name: ARRAY OF SHORTCHAR): BOOLEAN;
+		(* среди строк «Имя: значение» CRLF есть поле name (строчные буквы), регистр не важен *)
+		VAR i, j, c: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE lines[i] # 0X DO
+			j := 0;
+			LOOP
+				IF name[j] = 0X THEN IF lines[i + j] = ":" THEN RETURN TRUE END; EXIT END;
+				c := ORD(lines[i + j]); IF (c >= 65) & (c <= 90) THEN INC(c, 32) END;
+				IF c # ORD(name[j]) THEN EXIT END;
+				INC(j)
+			END;
+			WHILE (lines[i] # 0X) & (lines[i] # 0AX) DO INC(i) END;
+			IF lines[i] = 0AX THEN INC(i) END
+		END;
+		RETURN FALSE
+	END HasField;
+
+	PROCEDURE (c: Client) Decode (r: Response; head: BOOLEAN): INTEGER, NEW;
+		(* тело по Content-Encoding (gzip, deflate); поля Content-Encoding и Content-Length снимаются *)
+		VAR b, n, fmt, res, i, k, e, hl, c1: INTEGER; nb: Bytes; nh: Bytes; name: BOOLEAN;
+	BEGIN
+		IF head OR (r.bodyLen = 0) OR ~r.Header("content-encoding", b, n) THEN RETURN ok END;
+		fmt := WebDeflate.ContentFormat(r.head^, b, n);
+		IF fmt < 0 THEN RETURN ok END;
+		IF c.inf = NIL THEN c.inf := WebDeflate.NewInflater() END;
+		c.inf.Reset;
+		res := c.inf.Inflate(r.body^, 0, r.bodyLen, fmt, c.maxBody);
+		IF res = WebDeflate.errTooBig THEN RETURN errTooBig END;
+		IF res # WebDeflate.ok THEN RETURN errEncoding END;
+		n := c.inf.outEnd - c.inf.outBeg;
+		NEW(nb, n + 1);
+		IF n > 0 THEN FOR i := 0 TO n - 1 DO nb[i] := c.inf.out[c.inf.outBeg + i] END END;
+		r.body := nb; r.bodyLen := n; r.decoded := TRUE;
+		(* поля без Content-Encoding и Content-Length *)
+		NEW(nh, r.headLen + 1); hl := 0; i := 0;
+		WHILE i < r.headLen DO
+			e := LineEnd(r.head^, i, r.headLen);
+			k := i; WHILE (k < e) & (r.head[k] # 58) DO INC(k) END;
+			IF ~((k < e) & (WebHttp.NameIs(r.head^, i, k - i, "content-encoding") OR WebHttp.NameIs(r.head^, i, k - i, "content-length"))) THEN
+				FOR c1 := i TO e + 1 DO IF c1 < r.headLen THEN nh[hl] := r.head[c1]; INC(hl) END END
+			END;
+			i := e + 2
+		END;
+		r.head := nh; r.headLen := hl;
+		RETURN ok
+	END Decode;
+
 	(* --- один обмен без перенаправлений ---------------------------------------------- *)
 
 	PROCEDURE (c: Client) Exchange (IN method: ARRAY OF SHORTCHAR; IN u: Url; IN extra: ARRAY OF SHORTCHAR;
@@ -408,7 +464,11 @@ MODULE WebClient;
 				& WebHttp.Put(req^, pos, " HTTP/1.1" + 0DX + 0AX + "Host: ") & WebHttp.Put(req^, pos, u.host);
 			IF u.port # 80 THEN ok1 := ok1 & WebHttp.Put(req^, pos, ":") & WebHttp.PutInt(req^, pos, u.port) END;
 			ok1 := ok1 & WebHttp.Put(req^, pos, 0DX + 0AX + "User-Agent: abb-webclient" + 0DX + 0AX
-				+ "Accept: */*" + 0DX + 0AX) & WebHttp.Put(req^, pos, extra);
+				+ "Accept: */*" + 0DX + 0AX);
+			IF c.compress & ~HasField(extra, "accept-encoding") THEN
+				ok1 := ok1 & WebHttp.Put(req^, pos, "Accept-Encoding: gzip, deflate" + 0DX + 0AX)
+			END;
+			ok1 := ok1 & WebHttp.Put(req^, pos, extra);
 			IF (bodyLen > 0) OR (method$ = "POST") OR (method$ = "PUT") THEN
 				ok1 := ok1 & WebHttp.Put(req^, pos, "Content-Length: ") & WebHttp.PutInt(req^, pos, bodyLen)
 					& WebHttp.PutCrlf(req^, pos)
@@ -451,6 +511,7 @@ MODULE WebClient;
 		res := c.ReadBody(l, r, head, deadline, ok1);
 		IF res # ok THEN l.s.Close; RETURN res END;
 		IF keep & ok1 THEN c.Put(l) ELSE l.s.Close END;
+		IF c.compress & ~HasField(extra, "accept-encoding") THEN RETURN c.Decode(r, head) END;
 		RETURN ok
 	END Exchange;
 

@@ -1,0 +1,384 @@
+MODULE Crypto_devTlsResume;
+(** TLS 1.3: возобновление по PSK (NewSessionTicket, psk_dhe_ke) и ранние данные (0-RTT) в памяти, ADR 0128.
+	Клиент и сервер — CryptoTLSPush на общей памяти. Порча каждой защиты (binder, срок тикета, одноразовость ранних данных,
+	окно возраста, выключенные по умолчанию ранние данные) выключается через CryptoTLS.mutations и должна быть поймана. *)
+
+	IMPORT CryptoTLS, CryptoTLSPush, UnitAssert;
+
+	CONST big = 3000;
+
+	VAR cert, key: ARRAY 2048 OF SHORTCHAR;
+
+	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
+		VAR n, i: INTEGER;
+	BEGIN
+		n := 0; WHILE d[n] # 0X DO INC(n) END;
+		i := 0; WHILE line[i] # 0X DO d[n + i] := line[i]; INC(i) END;
+		d[n + i] := 0AX; d[n + i + 1] := 0X
+	END Add;
+
+	PROCEDURE Pems;
+	BEGIN
+		cert[0] := 0X; key[0] := 0X;
+		Add(cert, "-----BEGIN CERTIFICATE-----");
+		Add(cert, "MIIBlDCCATugAwIBAgIUT6WGCV1t/NfvmcnMP+mnIe8bNBwwCgYIKoZIzj0EAwIw");
+		Add(cert, "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzAwMjU0N1oYDzIxMjYxMTA5");
+		Add(cert, "MDAyNTQ3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO");
+		Add(cert, "PQMBBwNCAATFUGflYSUek2R3aKM7lmkqQqsJhXh+9zjK+Ox5X0Xp1cPQ9UVexyT0");
+		Add(cert, "2YNNtuJK0MSzqTJFKkgB1iHN0Q0mC78Xo2kwZzAdBgNVHQ4EFgQUMApNgJdfhhER");
+		Add(cert, "H7Hgb0arGhqaJuQwHwYDVR0jBBgwFoAUMApNgJdfhhERH7Hgb0arGhqaJuQwDwYD");
+		Add(cert, "VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID");
+		Add(cert, "RwAwRAIgKqwVG2XW7l7xU8mK1m7HkrrfmUcpxysmUysfqOO/pW0CIAPa+MwGYm4f");
+		Add(cert, "K/tai9+UIqSJ4Ejx/g3adRTUNqwnK45N");
+		Add(cert, "-----END CERTIFICATE-----");
+		Add(key, "-----BEGIN PRIVATE KEY-----");
+		Add(key, "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+Lntls2sQ973CvS1");
+		Add(key, "i0lkX8btLG8KTA6HpK5wS/X7GoqhRANCAATFUGflYSUek2R3aKM7lmkqQqsJhXh+");
+		Add(key, "9zjK+Ox5X0Xp1cPQ9UVexyT02YNNtuJK0MSzqTJFKkgB1iHN0Q0mC78X");
+		Add(key, "-----END PRIVATE KEY-----");
+	END Pems;
+
+	PROCEDURE Pump (a, b: CryptoTLSPush.Session): BOOLEAN;
+		(* вывод a — ввод b; TRUE, если что-то перетекло *)
+		VAR buf: ARRAY 4096 OF BYTE; n: INTEGER; moved: BOOLEAN;
+	BEGIN
+		moved := FALSE;
+		LOOP
+			a.Output(buf, 0, LEN(buf), n);
+			IF n <= 0 THEN EXIT END;
+			a.Consumed(n); b.Feed(buf, 0, n); b.Step; moved := TRUE
+		END;
+		RETURN moved
+	END Pump;
+
+	PROCEDURE Settle (s, c: CryptoTLSPush.Session);
+		VAR k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		k := 0;
+		WHILE (k < 60) & ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		k := 0;
+		WHILE (k < 5) & (Pump(c, s) OR Pump(s, c)) DO INC(k) END
+	END Settle;
+
+	PROCEDURE Fresh (tickets: BOOLEAN; early: INTEGER; OUT sctx, cctx: CryptoTLS.Context);
+		VAR ok: BOOLEAN;
+	BEGIN
+		Pems;
+		CryptoTLS.mutations := {}; CryptoTLS.clockSkew := 0;
+		sctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(cert), "сертификат сервера");
+		IF ~sctx.LoadPrivateKeyPem(key) THEN ok := sctx.LoadEcPrivateKeyPem(key) END;
+		sctx.SetTickets(tickets); sctx.SetEarlyData(early);
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(cert), "корень клиента")
+	END Fresh;
+
+	PROCEDURE Full (sctx, cctx: CryptoTLS.Context; OUT s, c: CryptoTLSPush.Session);
+		(* рукопожатие без тикета или с ним: на тех же контекстах *)
+	BEGIN
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		Settle(s, c)
+	END Full;
+
+	PROCEDURE Msg (VAR b: ARRAY OF BYTE; n, seed: INTEGER);
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO n - 1 DO b[i] := SHORT(SHORT((i * 7 + seed) MOD 100)) END
+	END Msg;
+
+	PROCEDURE Same (VAR a, b: ARRAY OF BYTE; n: INTEGER): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < n) & (a[i] = b[i]) DO INC(i) END;
+		RETURN i = n
+	END Same;
+
+	PROCEDURE Talk (from, to: CryptoTLSPush.Session; seed: INTEGER): BOOLEAN;
+		(* big байт от from к to; TRUE, если дошли без искажений *)
+		VAR src, dst: ARRAY big OF BYTE; n, got, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Msg(src, big, seed);
+		IF ~from.Write(src, 0, big) THEN RETURN FALSE END;
+		got := 0; k := 0;
+		WHILE (got < big) & (k < 100) DO
+			ok := Pump(from, to); ok := Pump(to, from); to.Step;
+			to.ReadPlain(dst, got, big - got, n); INC(got, n); INC(k)
+		END;
+		RETURN (got = big) & Same(src, dst, big)
+	END Talk;
+
+	PROCEDURE TestNoTicketsByDefault*;
+		(* сервер по умолчанию тикетов не выдаёт: у клиента нечего предъявить, следующее соединение — полное *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session;
+	BEGIN
+		Fresh(FALSE, 0, sctx, cctx);
+		Full(sctx, cctx, s, c);
+		UnitAssert.True(s.Established() & c.Established(), "первое рукопожатие");
+		UnitAssert.EqualInt(0, sctx.TicketsIssued(), "тикетов не выдано");
+		UnitAssert.True(~cctx.HasClientTicket("localhost"), "у клиента тикета нет");
+		Full(sctx, cctx, s, c);
+		UnitAssert.True(s.Established() & c.Established() & ~s.Resumed() & ~c.Resumed(), "второе — полное")
+	END TestNoTicketsByDefault;
+
+	PROCEDURE TestResumption*;
+		(* тикет после рукопожатия; три соединения подряд, каждое после первого возобновлено без сертификатов *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; i, ss, sg, cs, cg, s0, g0: INTEGER;
+	BEGIN
+		Fresh(TRUE, 0, sctx, cctx);
+		Full(sctx, cctx, s, c);
+		UnitAssert.True(s.Established() & c.Established(), "полное рукопожатие");
+		UnitAssert.True(~s.Resumed() & ~c.Resumed(), "первое не возобновлено");
+		UnitAssert.EqualInt(1, sctx.TicketsIssued(), "сервер выдал тикет");
+		UnitAssert.True(cctx.HasClientTicket("localhost"), "клиент сохранил тикет");
+		c.Negotiated(s0, g0);
+		FOR i := 1 TO 3 DO
+			Full(sctx, cctx, s, c);
+			UnitAssert.True(s.Established() & c.Established(), "возобновлённое рукопожатие");
+			UnitAssert.True(s.Resumed() & c.Resumed(), "возобновлено по тикету");
+			UnitAssert.True(c.PeerCertificate() = NIL, "сертификат не передавался");
+			s.Negotiated(ss, sg); c.Negotiated(cs, cg);
+			UnitAssert.True((ss = cs) & (ss = s0), "набор шифров тот же");
+			UnitAssert.True((sg = cg) & (sg # 0), "обмен ключами psk_dhe_ke: группа согласована");
+			UnitAssert.True(Talk(c, s, i), "клиент -> сервер после возобновления");
+			UnitAssert.True(Talk(s, c, i + 5), "сервер -> клиент после возобновления");
+			UnitAssert.True(cctx.HasClientTicket("localhost"), "новый тикет получен")
+		END;
+		UnitAssert.EqualInt(4, sctx.TicketsIssued(), "по тикету на соединение")
+	END TestResumption;
+
+	PROCEDURE TestOtherServerFallsBack*;
+		(* тикет чужого сервера не опознан: полное рукопожатие, без отказа *)
+		VAR sctx, cctx, s2, c2: CryptoTLS.Context; s, c: CryptoTLSPush.Session;
+	BEGIN
+		Fresh(TRUE, 0, sctx, cctx);
+		Full(sctx, cctx, s, c);
+		Fresh(TRUE, 0, s2, c2);
+		s := CryptoTLSPush.NewServer(s2); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		Settle(s, c);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		UnitAssert.True(~s.Resumed() & ~c.Resumed(), "полное рукопожатие");
+		UnitAssert.True(c.PeerCertificate() # NIL, "сертификат передан")
+	END TestOtherServerFallsBack;
+
+	PROCEDURE BadBinder (mut: SET; VAR resumed, up: BOOLEAN);
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session;
+	BEGIN
+		Fresh(TRUE, 0, sctx, cctx);
+		Full(sctx, cctx, s, c);
+		CryptoTLS.mutations := mut;
+		Full(sctx, cctx, s, c);
+		CryptoTLS.mutations := {};
+		up := s.Established() & c.Established(); resumed := s.Resumed()
+	END BadBinder;
+
+	PROCEDURE TestBadBinderRejected*;
+		(* клиент шлёт неверный binder: сервер обрывает рукопожатие (RFC 8446, 4.2.11.2), а не принимает тикет *)
+		VAR resumed, up: BOOLEAN;
+	BEGIN
+		BadBinder({CryptoTLS.mutClientBadBinder}, resumed, up);
+		UnitAssert.True(~up & ~resumed, "неверный binder отвергнут")
+	END TestBadBinderRejected;
+
+	PROCEDURE TestMutNoBinder*;
+		VAR resumed, up: BOOLEAN; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		BadBinder({CryptoTLS.mutClientBadBinder, CryptoTLS.mutNoBinder}, resumed, up);
+		UnitAssert.True(~up & ~resumed, "неверный binder отвергнут");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «binder не проверяется» ловится")
+	END TestMutNoBinder;
+
+	PROCEDURE Expired (mut: SET; VAR resumed, up: BOOLEAN);
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session;
+	BEGIN
+		Fresh(TRUE, 0, sctx, cctx);
+		Full(sctx, cctx, s, c);
+		CryptoTLS.clockSkew := 3 * 7200 * 1000;	(* срок тикета (два часа) прошёл *)
+		CryptoTLS.mutations := mut;
+		Full(sctx, cctx, s, c);
+		CryptoTLS.mutations := {}; CryptoTLS.clockSkew := 0;
+		up := s.Established() & c.Established(); resumed := s.Resumed() OR c.Resumed()
+	END Expired;
+
+	PROCEDURE TestExpiredTicket*;
+		(* просроченный тикет: клиент его не предъявляет; предъявленный сервер отвергает — полное рукопожатие *)
+		VAR resumed, up: BOOLEAN;
+	BEGIN
+		Expired({}, resumed, up);
+		UnitAssert.True(up & ~resumed, "клиент не предъявляет просроченный тикет");
+		Expired({CryptoTLS.mutClientNoExpiry}, resumed, up);
+		UnitAssert.True(up & ~resumed, "сервер отвергает просроченный тикет")
+	END TestExpiredTicket;
+
+	PROCEDURE TestMutNoExpiry*;
+		VAR resumed, up: BOOLEAN; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Expired({CryptoTLS.mutClientNoExpiry, CryptoTLS.mutNoExpiry}, resumed, up);
+		UnitAssert.True(up & ~resumed, "сервер отвергает просроченный тикет");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «срок тикета не проверяется» ловится")
+	END TestMutNoExpiry;
+
+	(* --- ранние данные -------------------------------------------------------------------------------- *)
+
+	PROCEDURE Early (mut: SET; max: INTEGER; n: INTEGER; OUT s, c: CryptoTLSPush.Session; OUT got, dups: INTEGER;
+			OUT inEarly, flight: BOOLEAN);
+		(* ранние данные n байт: сервер с пределом max; got — сколько байт сервер вынул, inEarly — в ранней фазе ли они пришли *)
+		VAR sctx, cctx: CryptoTLS.Context; s1, c1: CryptoTLSPush.Session; msg, dst: ARRAY big OF BYTE; k, m: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Fresh(TRUE, max, sctx, cctx);
+		Full(sctx, cctx, s1, c1);
+		CryptoTLS.mutations := mut;
+		Msg(msg, n, 11);
+		c := CryptoTLSPush.NewClientEarly(cctx, "localhost", msg, 0, n);
+		s := CryptoTLSPush.NewServer(sctx);
+		ok := Pump(c, s);
+		inEarly := s.InEarly();
+		s.ReadPlain(dst, 0, big, got);
+		flight := Same(msg, dst, got);
+		Settle(s, c);
+		CryptoTLS.mutations := {};
+		s.ReadPlain(dst, 0, big, m); dups := m	(* после рукопожатия: сколько байт пришло сверх ранних *)
+	END Early;
+
+	PROCEDURE TestEarlyData*;
+		(* сервер разрешил ранние данные: они приходят в первом полёте и помечены ранними; повторно после рукопожатия не приходят *)
+		VAR s, c: CryptoTLSPush.Session; got, dups: INTEGER; inEarly, same: BOOLEAN;
+	BEGIN
+		Early({}, 16384, 100, s, c, got, dups, inEarly, same);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		UnitAssert.True(s.Resumed() & c.Resumed(), "возобновлено");
+		UnitAssert.True(s.EarlyAccepted() & c.EarlyAccepted(), "ранние данные приняты обеими сторонами");
+		UnitAssert.EqualInt(100, got, "сервер получил ранние данные в первом полёте");
+		UnitAssert.True(inEarly & same, "они помечены ранними и целы");
+		UnitAssert.EqualInt(0, dups, "повторно не пришли");
+		UnitAssert.True(~s.InEarly(), "после EndOfEarlyData чтение обычное");
+		UnitAssert.True(Talk(c, s, 3) & Talk(s, c, 4), "обмен после ранних данных")
+	END TestEarlyData;
+
+	PROCEDURE TestEarlyOffByDefault*;
+		(* по умолчанию ранние данные выключены: клиент, предложивший их (порча), получает отказ; данные доходят один раз
+		   обычным путём после рукопожатия *)
+		VAR s, c: CryptoTLSPush.Session; got, dups: INTEGER; inEarly, same: BOOLEAN;
+	BEGIN
+		Early({CryptoTLS.mutClientEarlyForce}, 0, 100, s, c, got, dups, inEarly, same);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		UnitAssert.True(~s.EarlyAccepted() & ~c.EarlyAccepted(), "ранние данные не приняты");
+		UnitAssert.EqualInt(0, got, "в первом полёте ничего не доставлено");
+		UnitAssert.EqualInt(100, dups, "данные дошли после рукопожатия, один раз")
+	END TestEarlyOffByDefault;
+
+	PROCEDURE TestMutEarlyOff*;
+		VAR s, c: CryptoTLSPush.Session; got, dups: INTEGER; inEarly, same: BOOLEAN; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Early({CryptoTLS.mutClientEarlyForce, CryptoTLS.mutEarlyOff}, 0, 100, s, c, got, dups, inEarly, same);
+		UnitAssert.EqualInt(0, got, "в первом полёте ничего не доставлено");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «ранние данные принимаются, когда выключены» ловится")
+	END TestMutEarlyOff;
+
+	PROCEDURE TestEarlyTooLarge*;
+		(* ранних данных больше, чем разрешил сервер в тикете: клиент их не предлагает, доставка — после рукопожатия *)
+		VAR s, c: CryptoTLSPush.Session; got, dups: INTEGER; inEarly, same: BOOLEAN;
+	BEGIN
+		Early({}, 10, 100, s, c, got, dups, inEarly, same);
+		UnitAssert.True(s.Established() & c.Established(), "рукопожатие завершено");
+		UnitAssert.True(~s.EarlyAccepted(), "ранние данные не предлагались");
+		UnitAssert.EqualInt(100, dups, "данные дошли обычным путём")
+	END TestEarlyTooLarge;
+
+	PROCEDURE TestEarlyOverLimit*;
+		(* клиент шлёт больше предела сервера в ранней фазе: сервер обрывает рукопожатие *)
+		VAR s, c: CryptoTLSPush.Session; got, dups: INTEGER; inEarly, same: BOOLEAN;
+	BEGIN
+		Early({CryptoTLS.mutClientEarlyForce}, 10, 100, s, c, got, dups, inEarly, same);
+		UnitAssert.True(~(s.Established() & c.Established()), "превышение предела ранних данных — разрыв")
+	END TestEarlyOverLimit;
+
+	PROCEDURE Replay (mut: SET; VAR second, deliver: BOOLEAN);
+		(* первый полёт клиента с ранними данными дважды, на двух серверных сессиях одного контекста *)
+		VAR sctx, cctx: CryptoTLS.Context; s1, c1, s2, c2, s3: CryptoTLSPush.Session; msg, fl, dst: ARRAY big OF BYTE;
+			n, got: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Fresh(TRUE, 16384, sctx, cctx);
+		Full(sctx, cctx, s1, c1);
+		CryptoTLS.mutations := mut;
+		Msg(msg, 80, 5);
+		c2 := CryptoTLSPush.NewClientEarly(cctx, "localhost", msg, 0, 80);
+		c2.Output(fl, 0, big, n);	(* копия первого полёта, провод его не видел *)
+		s2 := CryptoTLSPush.NewServer(sctx);
+		ok := Pump(c2, s2);
+		Settle(s2, c2);
+		UnitAssert.True(s2.EarlyAccepted(), "первый раз ранние данные приняты");
+		s3 := CryptoTLSPush.NewServer(sctx);
+		s3.Feed(fl, 0, n); s3.Step;
+		second := s3.EarlyAccepted();
+		s3.ReadPlain(dst, 0, big, got); deliver := got > 0;
+		CryptoTLS.mutations := {}
+	END Replay;
+
+	PROCEDURE TestReplayRejected*;
+		(* переигранный первый полёт: тикет уже использован для ранних данных — данные не доставляются (RFC 8446, 8.1) *)
+		VAR second, deliver: BOOLEAN;
+	BEGIN
+		Replay({}, second, deliver);
+		UnitAssert.True(~second & ~deliver, "повтор не принят и не доставлен")
+	END TestReplayRejected;
+
+	PROCEDURE TestMutReplay*;
+		VAR second, deliver: BOOLEAN; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Replay({CryptoTLS.mutReplay}, second, deliver);
+		UnitAssert.True(~second & ~deliver, "повтор не принят и не доставлен");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «тикет не гасится» ловится")
+	END TestMutReplay;
+
+	PROCEDURE Aged (mut: SET; VAR early: BOOLEAN; VAR late: INTEGER);
+		(* первый полёт перехвачен и доставлен серверу через минуту: возраст тикета не сходится *)
+		VAR sctx, cctx: CryptoTLS.Context; s1, c1, s2, c2: CryptoTLSPush.Session; msg, dst: ARRAY big OF BYTE; ok: BOOLEAN; got: INTEGER;
+	BEGIN
+		Fresh(TRUE, 16384, sctx, cctx);
+		Full(sctx, cctx, s1, c1);
+		CryptoTLS.mutations := mut;
+		Msg(msg, 80, 9);
+		c2 := CryptoTLSPush.NewClientEarly(cctx, "localhost", msg, 0, 80);
+		CryptoTLS.clockSkew := 60000;
+		s2 := CryptoTLSPush.NewServer(sctx);
+		ok := Pump(c2, s2);
+		early := s2.EarlyAccepted();
+		s2.ReadPlain(dst, 0, big, got); late := got;
+		CryptoTLS.mutations := {}; CryptoTLS.clockSkew := 0
+	END Aged;
+
+	PROCEDURE TestStaleAgeRejected*;
+		VAR early: BOOLEAN; got: INTEGER;
+	BEGIN
+		Aged({}, early, got);
+		UnitAssert.True(~early & (got = 0), "устаревший первый полёт: ранние данные отвергнуты")
+	END TestStaleAgeRejected;
+
+	PROCEDURE TestMutNoAge*;
+		VAR early: BOOLEAN; got: INTEGER; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Aged({CryptoTLS.mutNoAge}, early, got);
+		UnitAssert.True(~early & (got = 0), "устаревший первый полёт: ранние данные отвергнуты");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «возраст не сверяется» ловится")
+	END TestMutNoAge;
+
+BEGIN
+	cert[0] := 0X; key[0] := 0X
+END Crypto_devTlsResume.
