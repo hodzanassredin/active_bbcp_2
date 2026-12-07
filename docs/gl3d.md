@@ -8,10 +8,12 @@ OpenGL 3.3 core, пример «город» (`Gl3dCity0`) и замеры. Linu
 ## 1. Запуск
 
 Нужны `libSDL2-2.0.so.0` и `libGL.so.1` (apt: `libsdl2-2.0-0`, `libgl1`), экран (`DISPLAY`) и собранный мир (`tools/build64.sh`).
-Подсистема в список сборки по умолчанию не входит; модули компилируются так:
+Подсистема в список сборки по умолчанию не входит; модули компилируются так (`Gl3dCity0Gui` лежит в `Gl3d/ModActive`, как и весь
+GUI-вариант на акторах, — он виден только ядру `active`, ADR 0070; без `--kernel active` компилятор отвечает «file City0Gui.odc not found»;
+запуск ниже — тоже `tools/run64.sh --kernel active`, если модули собраны в установку `active`):
 
 ```sh
-tools/go64.sh Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dTest Gl3dCity0 Gl3dBench Gl3dCity0Gui
+tools/go64.sh --kernel active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dTest Gl3dCity0 Gl3dBench Gl3dCity0Gui
 echo 'Gl3dCity0.Run'   | DISPLAY=:0 tools/run64.sh   # просмотр: WASD, мышь, Space/LShift, Q — быстрее, M — «по пути», Esc
 echo 'Gl3dCity0.Snap'  | DISPLAY=:0 tools/run64.sh   # кадры .work/BB64LIN/Gl3d/city-{path,free}.ppm
 echo 'Gl3dCity0.Bench' | DISPLAY=:0 tools/run64.sh   # мс на кадр города, выделения на кадре
@@ -178,6 +180,13 @@ Linux 7.0, `nice`. Три прогона каждой команды.
   (без аварии, выход чистый), движение глазами не оценивалось.
 - Окно SDL и окна GTK независимы: фокус и закрытие GUI-процесса окно просмотра не закрывает само.
 - Подсистема не входит в `DEFAULT_SUBSYSTEMS` и в `tools/test.sh`: `tools/test-gl3d.sh` нужно запускать отдельно (нужны экран и GPU).
+
+### Окно и контекст на X11 (ADR 0136)
+
+`Gl3dWin.Open` пробует три способа по порядку, причина каждого отказа — в журнале, отказ всех — в `Gl3dWin.error`: SDL с контекстом
+через EGL (рядом с GTK4 в GUI-процессе GLX-контекст SDL не становится текущим); затем свой EGL на окне SDL без флага OPENGL; затем SDL с
+GLX. На NVIDIA 580 первый способ отказывает: SDL 2.30 просит у поверхности EGL атрибут `EGL_PRESENT_OPAQUE_EXT`, драйвер заявляет
+расширение на платформе X11, но отвечает `EGL_BAD_ATTRIBUTE` («Could not create GLES window surface»). Свой EGL этот атрибут не передаёт.
 
 ## 9. Windows x64 (ADR 0127)
 

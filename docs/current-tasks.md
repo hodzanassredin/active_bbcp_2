@@ -1247,3 +1247,10 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Проверено нагруженным циклом wine (см. ADR); гипотеза «wine теряет событие WSAPoll» опровергнута отдельным тестом.
 - Не сделано: тот же предел при TLS с остатком в сеансе (описано в ADR).
 
+## 07.12.2026 — Gl3d: окно на NVIDIA с X11 (ветка gl3dfix, ADR 0136)
+
+- Причина отказа «Could not create GLES window surface»: атрибут `EGL_PRESENT_OPAQUE_EXT` от SDL 2.30, драйвер NVIDIA 580 отвечает `EGL_BAD_ATTRIBUTE`; выбор устройства ни при чём.
+- `Gl3dWin.Open`: SDL+EGL, затем свой EGL (`OpenEgl`), затем GLX; `Gl3dWin.error`. Консоль и GUI на X11 (GTK4) работают.
+- `docs/gl3d.md`: `Gl3dCity0Gui` с коммита 8b5280ef в `Gl3d/ModActive` — сборка с `--kernel active`.
+- Не сделано: HiDPI в своём EGL; проверка на машине без NVIDIA (Mesa идёт первым способом, как раньше).
+
