@@ -10,7 +10,9 @@ MODULE CryptoPKCS8;
 
 	Модуль работает с DER; PEM («ENCRYPTED PRIVATE KEY») — CryptoX509.DerToPem и PemBlockToDer. Результат
 	расшифровки — обычный PKCS#8 (его читают CryptoX509.ReadDer…PrivateKey). Неверный пароль у GCM узнаётся по тегу,
-	у CBC — по дополнению (один шанс из 256 пройти его случайно; дальше ключ не разберётся как PKCS#8). *)
+	у CBC — по дополнению и по строению PrivateKeyInfo: дополнение случайный мусор проходит в одном случае из 255
+	(последний байт 01), поэтому результат обязан быть PrivateKeyInfo (RFC 5958, п. 2): SEQUENCE ровно во всю длину,
+	version 0 или 1, SEQUENCE с OID алгоритма, OCTET STRING, затем необязательные [0] и [1] (ADR 0120). *)
 
 	IMPORT AO := CryptoAosCompat, Hashes := CryptoHashes, HMAC := CryptoHMAC, Ciphers := CryptoCiphers,
 		Gcm := CryptoGcm, Rng := CryptoFortunaRng, U := CryptoUtils, BIT := CryptoAosBIT;
@@ -272,6 +274,36 @@ MODULE CryptoPKCS8;
 		RETURN TRUE
 	END ReadInt;
 
+	(* Результат расшифровки — PrivateKeyInfo (RFC 5958): SEQUENCE { version INTEGER 0|1, privateKeyAlgorithm SEQUENCE
+	   { OID, .. }, privateKey OCTET STRING, [0] attributes?, [1] publicKey? } ровно на n байт. Без этой проверки
+	   расшифровка чужим паролем с случайно верным дополнением CBC (1 из 255) выдавала мусор как успех. *)
+	PROCEDURE ValidPki (IN b : ARRAY OF SHORTCHAR; n : AO.SIZE): BOOLEAN;
+		VAR o, e0, e1, vs, vl, p : AO.SIZE; tag : INTEGER;
+	BEGIN
+		IF (n < 2) OR (n > LEN(b)) THEN RETURN FALSE END;
+		o := 0;
+		IF ~Tlv(b, o, n, tag, vs, vl) OR (tag # 30H) OR (o # n) THEN RETURN FALSE END;
+		e0 := vs + vl; o := vs;
+		IF ~Tlv(b, o, e0, tag, vs, vl) OR (tag # 2) OR (vl # 1) OR (ORD(b[vs]) > 1) THEN RETURN FALSE END;
+		IF ~Tlv(b, o, e0, tag, vs, vl) OR (tag # 30H) THEN RETURN FALSE END;
+		p := vs; e1 := vs + vl;
+		IF ~Tlv(b, p, e1, tag, vs, vl) OR (tag # 6) OR (vl < 1) THEN RETURN FALSE END;
+		IF ~Tlv(b, o, e0, tag, vs, vl) OR (tag # 4) THEN RETURN FALSE END;
+		IF o < e0 THEN
+			IF ~Tlv(b, o, e0, tag, vs, vl) THEN RETURN FALSE END;
+			IF tag = 0A0H THEN
+				IF o < e0 THEN
+					IF ~Tlv(b, o, e0, tag, vs, vl) THEN RETURN FALSE END
+				ELSE tag := -1 END
+			END;
+			IF tag = 81H THEN IF vl < 1 THEN RETURN FALSE END
+			ELSIF tag # -1 THEN RETURN FALSE
+			END;
+			IF o # e0 THEN RETURN FALSE END
+		END;
+		RETURN TRUE
+	END ValidPki;
+
 	(* Расшифровка EncryptedPrivateKeyInfo; der — новый массив ровно по длине открытого PKCS#8. res: Ok,
 	   ErrMalformed, ErrUnsupported (не PBES2, не PBKDF2, hmacWithSHA1, не AES-256-CBC/GCM) или ErrBadPassword. *)
 	PROCEDURE Decrypt* (IN enc : ARRAY OF SHORTCHAR; encLen : AO.SIZE; IN pw : ARRAY OF SHORTCHAR; pwLen : AO.SIZE;
@@ -378,7 +410,11 @@ MODULE CryptoPKCS8;
 				FOR i := 0 TO LEN(buf^) - 1 DO buf[i] := 0X END;
 				res := ErrBadPassword; RETURN FALSE
 			END;
-			derLen := dl - padN
+			derLen := dl - padN;
+			IF ~ValidPki(buf^, derLen) THEN
+				FOR i := 0 TO LEN(buf^) - 1 DO buf[i] := 0X END;
+				res := ErrBadPassword; derLen := 0; RETURN FALSE
+			END
 		ELSE
 			IF dl < icv THEN RETURN FALSE END;
 			derLen := dl - icv;
@@ -392,7 +428,11 @@ MODULE CryptoPKCS8;
 				res := ErrBadPassword; RETURN FALSE
 			END;
 			FOR i := 0 TO derLen - 1 DO buf[i] := plain[i] END;
-			FOR i := 0 TO LEN(plain^) - 1 DO plain[i] := 0X END
+			FOR i := 0 TO LEN(plain^) - 1 DO plain[i] := 0X END;
+			IF ~ValidPki(buf^, derLen) THEN
+				FOR i := 0 TO LEN(buf^) - 1 DO buf[i] := 0X END;
+				res := ErrMalformed; derLen := 0; RETURN FALSE
+			END
 		END;
 		NEW(der, derLen);
 		FOR i := 0 TO derLen - 1 DO der[i] := buf[i] END;

@@ -169,6 +169,42 @@ MODULE Crypto_devPKCS8;
 		Round(CryptoPKCS8.PrfSha512, CryptoPKCS8.SchemeGcm, "SHA-512 GCM")
 	END TestRoundTrip;
 
+	(* Детерминированный перебор соли и IV вместо случайных: чужой пароль у CBC проходит проверку дополнения в одном
+	   случае из 255 (последний байт 01), и Decrypt обязан отвергнуть такой мусор по строению PrivateKeyInfo (ADR 0120).
+	   Перебор из 4000 зёрен содержит заведомо десятки таких случаев; красным он был до проверки строения. *)
+	PROCEDURE TestWrongPasswordSweep*;
+		VAR plain, enc, der, salt, iv: Bytes; n, res, i, j, passed, wrong: INTEGER; pw: ARRAY 8 OF SHORTCHAR;
+			ok: BOOLEAN;
+	BEGIN
+		plain := Hex(D.MlPlain); pw := "krug"; NEW(salt, 16); NEW(iv, 16); wrong := 0; passed := 0;
+		FOR i := 0 TO 3999 DO
+			FOR j := 0 TO 15 DO salt[j] := SHORT(CHR((i * 7 + j * 13) MOD 256)); iv[j] := SHORT(CHR((i * 31 + j * 5 + i DIV 256) MOD 256)) END;
+			salt[0] := SHORT(CHR(i MOD 256)); salt[1] := SHORT(CHR(i DIV 256));
+			UnitAssert.True(CryptoPKCS8.EncryptDet(plain^, HexLen(D.MlPlain), pw, 4, CryptoPKCS8.PrfSha256, CryptoPKCS8.SchemeCbc, 1, salt^, 16, iv^, enc), "запись");
+			ok := CryptoPKCS8.Decrypt(enc^, LEN(enc^), "x", 1, der, n, res);
+			IF ok THEN INC(wrong) END;
+			IF ~ok & (res # CryptoPKCS8.ErrBadPassword) THEN INC(passed) END;
+			UnitAssert.True(CryptoPKCS8.Decrypt(enc^, LEN(enc^), pw, 4, der, n, res), "верный пароль принят");
+			UnitAssert.True(Same(der, n, plain, HexLen(D.MlPlain)), "верный пароль: тот же PKCS#8")
+		END;
+		UnitAssert.True(wrong = 0, "чужой пароль не принят ни в одном из 4000 зёрен");
+		UnitAssert.True(passed = 0, "причина отказа — пароль")
+	END TestWrongPasswordSweep;
+
+	(* Верный пароль, но открытый текст не PrivateKeyInfo (дополнение верно): не успех, и не PKCS#8 наружу. *)
+	PROCEDURE TestNotPrivateKeyInfo*;
+		VAR junk, enc, der, salt, iv: Bytes; n, res, i: INTEGER; pw: ARRAY 8 OF SHORTCHAR;
+	BEGIN
+		NEW(junk, 40); FOR i := 0 TO 39 DO junk[i] := SHORT(CHR(i + 1)) END;
+		NEW(salt, 16); NEW(iv, 16); pw := "krug";
+		UnitAssert.True(CryptoPKCS8.EncryptDet(junk^, 40, pw, 4, CryptoPKCS8.PrfSha256, CryptoPKCS8.SchemeCbc, 1, salt^, 16, iv^, enc), "CBC: запись");
+		UnitAssert.True(~CryptoPKCS8.Decrypt(enc^, LEN(enc^), pw, 4, der, n, res), "CBC: не PrivateKeyInfo — отказ");
+		UnitAssert.True(der = NIL, "CBC: открытый текст наружу не выдан");
+		UnitAssert.True(CryptoPKCS8.EncryptDet(junk^, 40, pw, 4, CryptoPKCS8.PrfSha256, CryptoPKCS8.SchemeGcm, 1, salt^, 16, iv^, enc), "GCM: запись");
+		UnitAssert.True(~CryptoPKCS8.Decrypt(enc^, LEN(enc^), pw, 4, der, n, res), "GCM: не PrivateKeyInfo — отказ");
+		UnitAssert.True(res = CryptoPKCS8.ErrMalformed, "GCM: тег верен, строение нет — повреждён")
+	END TestNotPrivateKeyInfo;
+
 	PROCEDURE Form (set, form: INTEGER; IN what: ARRAY OF CHAR);
 		VAR seed, sk, pk, dsk, der: Bytes; sk2: CryptoX509.MlDsaKey; set2, res, i: INTEGER;
 			wr: POINTER TO ARRAY OF SHORTCHAR;
