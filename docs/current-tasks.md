@@ -1103,3 +1103,8 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 - Obx_devWebForm.TestRegistration («значение сброшено») — не wine и не WebElm.NewApp, а гонка теста: после `e1` `Wait("<h2>Registration</h2>")` совпадает с прежним кадром (в нём тот же заголовок) и возвращается раньше ответа сервера; под wine ответ не успевает за первым опросом (2 из 6 прогонов красные, на свежем каталоге wine тоже). Исправлено `WaitGone` (ждать кадра без `welcome`): 8 из 8 зелёные.
 - Тесты красные на базе до кода (18 из 40 в Web_devH2Tail), порчи прогнаны (см. ADR 0122).
 - Не сделано: см. ADR 0122.
+
+## Пополнение ветки fixes для автора снимка (07.12.2026)
+
+- Ветка `fixes` пополнена: А13, Б11, А6 для Windows; патчи 0024–0039, сводка и письмо — `docs/upstream/`, запись ADR 0123. Ветка отправлена в github/fixes (поверх, без force).
+- Не сделано: самосборка новой ветки, `Win/Mod` (i386), запуск `CommTCP__Win` и `WinConsole` на Windows.
