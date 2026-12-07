@@ -50,6 +50,8 @@ MODULE Gl3dSdl ["libSDL2-2.0.so.0"];
 	PROCEDURE [ccall] RaiseWindow* ["SDL_RaiseWindow"] (win: Handle);
 	PROCEDURE [ccall] DestroyWindow* ["SDL_DestroyWindow"] (win: Handle);
 	PROCEDURE [ccall] SetWindowTitle* ["SDL_SetWindowTitle"] (win: Handle; IN title: ARRAY [untagged] OF SHORTCHAR);
+	PROCEDURE [ccall] GetWindowWMInfo* ["SDL_GetWindowWMInfo"] (win: Handle; info: SYSTEM.ADDRESS): INTEGER;
+	PROCEDURE [ccall] GL_LoadLibrary* ["SDL_GL_LoadLibrary"] (path: SYSTEM.ADDRESS): INTEGER;
 	PROCEDURE [ccall] GL_SetAttribute* ["SDL_GL_SetAttribute"] (attr, value: INTEGER): INTEGER;
 	PROCEDURE [ccall] GL_CreateContext* ["SDL_GL_CreateContext"] (win: Handle): Handle;
 	PROCEDURE [ccall] GL_DeleteContext* ["SDL_GL_DeleteContext"] (ctx: Handle);

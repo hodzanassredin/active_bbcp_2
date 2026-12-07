@@ -5,7 +5,31 @@ MODULE Gl3dWin;
 	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
 **)
 
-	IMPORT Console, SYSTEM, Sdl := Gl3dSdl, Log;
+	IMPORT Console, SYSTEM, Sdl := Gl3dSdl, Log, Dl := LinDl;
+
+	CONST
+		EglOpenGlApi = 30A2H; EglWindowBit = 4; EglOpenGlBit = 8; EglNone = 3038H;
+		EglSurfaceType = 3033H; EglRenderableType = 3040H; EglRed = 3024H; EglGreen = 3023H; EglBlue = 3022H; EglDepth = 3025H;
+		EglNativeVisualId = 302EH;
+		EglCtxMajor = 3098H; EglCtxMinor = 30FBH; EglCtxProfile = 30FDH; EglCoreBit = 1;
+		SdlSysWmX11 = 2;
+
+	TYPE
+		PGetDisplay = PROCEDURE [ccall] (native: SYSTEM.ADDRESS): SYSTEM.ADDRESS;
+		PInit = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; VAR major, minor: INTEGER): INTEGER;
+		PBindApi = PROCEDURE [ccall] (api: INTEGER): INTEGER;
+		PChoose = PROCEDURE [ccall] (dpy, attribs, configs: SYSTEM.ADDRESS; size: INTEGER; VAR n: INTEGER): INTEGER;
+		PCfgAttrib = PROCEDURE [ccall] (dpy, cfg: SYSTEM.ADDRESS; attr: INTEGER; VAR v: INTEGER): INTEGER;
+		PCreateSurface = PROCEDURE [ccall] (dpy, cfg: SYSTEM.ADDRESS; win: LONGINT; attribs: SYSTEM.ADDRESS): SYSTEM.ADDRESS;
+		PCreateContext = PROCEDURE [ccall] (dpy, cfg, share, attribs: SYSTEM.ADDRESS): SYSTEM.ADDRESS;
+		PMakeCurrent = PROCEDURE [ccall] (dpy, draw, read, ctx: SYSTEM.ADDRESS): INTEGER;
+		PSwapBuffers = PROCEDURE [ccall] (dpy, surf: SYSTEM.ADDRESS): INTEGER;
+		PSwapInterval = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; interval: INTEGER): INTEGER;
+		PDestroy = PROCEDURE [ccall] (dpy, obj: SYSTEM.ADDRESS): INTEGER;
+		PGetError = PROCEDURE [ccall] (): INTEGER;
+		PDefaultScreen = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS): INTEGER;
+		PDefaultVisual = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; screen: INTEGER): SYSTEM.ADDRESS;
+		PVisualId = PROCEDURE [ccall] (visual: SYSTEM.ADDRESS): LONGINT;
 
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
@@ -21,15 +45,27 @@ MODULE Gl3dWin;
 		freq: LONGINT;
 		ev: Sdl.Event;
 		wheel-: INTEGER;	(* прокрутка колеса за этот Poll (SDL_MouseWheelEvent.y: вверх > 0) *)
-		pressed-: INTEGER;	(* scancode последней клавиши, нажатой на этом Poll (0 — нет) *)
+		error-: ARRAY 400 OF CHAR;	(** причина последнего отказа Open; пусто, если отказа не было *)
+		pressed-: INTEGER;
+		(* свой EGL (OpenEgl): окно SDL без флага OPENGL, поверхность и контекст EGL — наши *)
+		ownEgl: BOOLEAN; eDpy, eSurf, eCtx: SYSTEM.ADDRESS;
+		eSwap: PSwapBuffers; eSwapInterval: PSwapInterval; eDestroySurface, eDestroyContext: PDestroy;
+		eMakeCurrent: PMakeCurrent; eGetError: PGetError;	(* scancode последней клавиши, нажатой на этом Poll (0 — нет) *)
 
-	PROCEDURE SdlError;
-		VAR t: Sdl.Text; s: ARRAY 256 OF CHAR; i: INTEGER;
+	PROCEDURE SdlText (OUT s: ARRAY OF CHAR);
+		VAR t: Sdl.Text; i: INTEGER;
 	BEGIN
 		t := Sdl.GetError(); i := 0;
-		IF t # NIL THEN WHILE (i < 255) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END;
-		s[i] := 0X; Log.String("SDL: " + s); Log.Ln; Console.WriteStr("SDL: " + s); Console.WriteLn
-	END SdlError;
+		IF t # NIL THEN WHILE (i < LEN(s) - 1) & (t[i] # 0X) DO s[i] := t[i]; INC(i) END END;
+		s[i] := 0X
+	END SdlText;
+
+	PROCEDURE Fail (IN what: ARRAY OF CHAR);
+	(* Причина отказа Open — в error, в журнале и в консоли. *)
+	BEGIN
+		error := "Gl3dWin: "; error := error + what;
+		Log.String(error$); Log.Ln; Console.WriteStr(error$); Console.WriteLn
+	END Fail;
 
 	PROCEDURE HiDpi* (on: BOOLEAN);
 	(** До Open: поверхность GL в физических пикселях (SDL_WINDOW_ALLOW_HIGHDPI). По умолчанию выключено: окно рисуется в логическом
@@ -39,18 +75,152 @@ MODULE Gl3dWin;
 
 	PROCEDURE Measure;
 	BEGIN
-		Sdl.GL_GetDrawableSize(win, width, height); Sdl.GetWindowSize(win, winWidth, winHeight);
+		Sdl.GetWindowSize(win, winWidth, winHeight);
+		IF ownEgl THEN width := winWidth; height := winHeight ELSE Sdl.GL_GetDrawableSize(win, width, height) END;
 		IF (winWidth > 0) & (width > winWidth) THEN scale := width DIV winWidth ELSE scale := 1 END
 	END Measure;
 
-	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
+	PROCEDURE Sym (lib: Dl.HANDLE; IN name: ARRAY OF SHORTCHAR): SYSTEM.ADDRESS;
+		VAR n: ARRAY 48 OF SHORTCHAR;
+	BEGIN
+		n := name$; RETURN Dl.dlsym(lib, SYSTEM.VAL(Dl.PtrSTR, SYSTEM.ADR(n)))
+	END Sym;
+
+	PROCEDURE Hex (x: INTEGER; OUT s: ARRAY OF CHAR);
+		VAR i, d, v: INTEGER; started: BOOLEAN;
+	BEGIN
+		s := "0x"; i := 2; started := FALSE;
+		FOR d := 7 TO 0 BY -1 DO
+			v := ASH(x, -4 * d) MOD 16;
+			IF started OR (v # 0) OR (d = 0) THEN
+				started := TRUE;
+				IF v < 10 THEN s[i] := CHR(ORD("0") + v) ELSE s[i] := CHR(ORD("A") + v - 10) END;
+				INC(i)
+			END
+		END;
+		s[i] := 0X
+	END Hex;
+
+	PROCEDURE EglFail (IN what: ARRAY OF CHAR; OUT why: ARRAY OF CHAR);
+		VAR c: ARRAY 16 OF CHAR;
+	BEGIN
+		why := what$;
+		IF eGetError # NIL THEN Hex(eGetError(), c); why := why + " (EGL " + c + ")" END
+	END EglFail;
+
+	PROCEDURE CloseEgl;
+		VAR r: INTEGER;
+	BEGIN
+		IF ownEgl THEN
+			IF eDpy # 0 THEN
+				IF eCtx # 0 THEN r := eMakeCurrent(eDpy, 0, 0, 0); r := eDestroyContext(eDpy, eCtx) END;
+				IF eSurf # 0 THEN r := eDestroySurface(eDpy, eSurf) END
+			END;
+			eCtx := 0; eSurf := 0; eDpy := 0; ownEgl := FALSE
+		END
+	END CloseEgl;
+
+	PROCEDURE OpenEgl (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN; OUT why: ARRAY OF CHAR): BOOLEAN;
+	(* Окно SDL без OPENGL (SDL не просит у EGL атрибут EGL_PRESENT_OPAQUE_EXT, который NVIDIA отвергает) и своя поверхность EGL
+		на его окне X11: GL-контекст живёт рядом с GTK4 и не использует GLX. Адреса функций GL берёт SDL_GL_GetProcAddress
+		(SDL загружает EGL: подсказка FORCE_EGL) — Gl3dGlx не меняется. *)
+		VAR r, maj, min, n, i, vid, scr: INTEGER; t, hn, hv: ARRAY 128 OF SHORTCHAR;
+			egl, x11: Dl.HANDLE; info: ARRAY 128 OF BYTE; xwin: LONGINT; xdpy, cfg, vis: SYSTEM.ADDRESS;
+			cfgs: ARRAY 64 OF SYSTEM.ADDRESS; ca: ARRAY 16 OF INTEGER; xa: ARRAY 8 OF INTEGER; ok: BOOLEAN;
+			getDisplay: PGetDisplay; init: PInit; bind: PBindApi; choose: PChoose; attrib: PCfgAttrib;
+			createSurface: PCreateSurface; createContext: PCreateContext; defScreen: PDefaultScreen;
+			defVisual: PDefaultVisual; visId: PVisualId; l1, l2: ARRAY 24 OF SHORTCHAR;
+	BEGIN
+		why := ""; ownEgl := FALSE; eDpy := 0; eSurf := 0; eCtx := 0; eGetError := NIL;
+		l1 := "libEGL.so.1"; l2 := "libX11.so.6";
+		egl := Dl.dlopen(SYSTEM.VAL(Dl.PtrSTR, SYSTEM.ADR(l1)), Dl.RTLD_LAZY);
+		x11 := Dl.dlopen(SYSTEM.VAL(Dl.PtrSTR, SYSTEM.ADR(l2)), Dl.RTLD_LAZY);
+		IF (egl = 0) OR (x11 = 0) THEN why := "нет libEGL.so.1 или libX11.so.6"; RETURN FALSE END;
+		getDisplay := SYSTEM.VAL(PGetDisplay, Sym(egl, "eglGetDisplay")); init := SYSTEM.VAL(PInit, Sym(egl, "eglInitialize"));
+		bind := SYSTEM.VAL(PBindApi, Sym(egl, "eglBindAPI")); choose := SYSTEM.VAL(PChoose, Sym(egl, "eglChooseConfig"));
+		attrib := SYSTEM.VAL(PCfgAttrib, Sym(egl, "eglGetConfigAttrib"));
+		createSurface := SYSTEM.VAL(PCreateSurface, Sym(egl, "eglCreateWindowSurface"));
+		createContext := SYSTEM.VAL(PCreateContext, Sym(egl, "eglCreateContext"));
+		eMakeCurrent := SYSTEM.VAL(PMakeCurrent, Sym(egl, "eglMakeCurrent")); eSwap := SYSTEM.VAL(PSwapBuffers, Sym(egl, "eglSwapBuffers"));
+		eSwapInterval := SYSTEM.VAL(PSwapInterval, Sym(egl, "eglSwapInterval"));
+		eDestroySurface := SYSTEM.VAL(PDestroy, Sym(egl, "eglDestroySurface"));
+		eDestroyContext := SYSTEM.VAL(PDestroy, Sym(egl, "eglDestroyContext")); eGetError := SYSTEM.VAL(PGetError, Sym(egl, "eglGetError"));
+		defScreen := SYSTEM.VAL(PDefaultScreen, Sym(x11, "XDefaultScreen"));
+		defVisual := SYSTEM.VAL(PDefaultVisual, Sym(x11, "XDefaultVisual")); visId := SYSTEM.VAL(PVisualId, Sym(x11, "XVisualIDFromVisual"));
+		IF (getDisplay = NIL) OR (init = NIL) OR (bind = NIL) OR (choose = NIL) OR (attrib = NIL) OR (createSurface = NIL)
+				OR (createContext = NIL) OR (eMakeCurrent = NIL) OR (eSwap = NIL) OR (eSwapInterval = NIL) OR (eDestroySurface = NIL)
+				OR (eDestroyContext = NIL) OR (eGetError = NIL) OR (defScreen = NIL) OR (defVisual = NIL) OR (visId = NIL) THEN
+			why := "в libEGL/libX11 нет нужных функций"; eGetError := NIL; RETURN FALSE
+		END;
+		t := SHORT(title$);
+		hn := "SDL_VIDEO_X11_FORCE_EGL"; hv := "1"; r := Sdl.SetHint(hn, hv);
+		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlText(why); RETURN FALSE END;
+		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w, h, Sdl.WINDOW_SHOWN);
+		IF win = 0 THEN SdlText(why); Sdl.Quit; RETURN FALSE END;
+		FOR i := 0 TO 127 DO info[i] := 0 END;
+		info[0] := 2;	(* SDL_SysWMinfo.version: major 2 *)
+		IF (Sdl.GetWindowWMInfo(win, SYSTEM.ADR(info)) # 1) THEN SdlText(why); Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE END;
+		SYSTEM.GET(SYSTEM.ADR(info) + 4, r);	(* subsystem *)
+		SYSTEM.GET(SYSTEM.ADR(info) + 8, xdpy); SYSTEM.GET(SYSTEM.ADR(info) + 16, xwin);	(* info.x11.display, info.x11.window *)
+		IF (r # SdlSysWmX11) OR (xdpy = 0) THEN
+			why := "окно SDL не X11"; Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE
+		END;
+		ok := FALSE;
+		eDpy := getDisplay(xdpy);
+		IF (eDpy # 0) & (init(eDpy, maj, min) # 0) & (bind(EglOpenGlApi) # 0) THEN
+			ca[0] := EglSurfaceType; ca[1] := EglWindowBit; ca[2] := EglRenderableType; ca[3] := EglOpenGlBit;
+			ca[4] := EglRed; ca[5] := 8; ca[6] := EglGreen; ca[7] := 8; ca[8] := EglBlue; ca[9] := 8; ca[10] := EglDepth; ca[11] := 24;
+			ca[12] := EglNone;
+			n := 0;
+			IF (choose(eDpy, SYSTEM.ADR(ca), SYSTEM.ADR(cfgs), 64, n) # 0) & (n > 0) THEN
+				scr := defScreen(xdpy); vis := defVisual(xdpy, scr); vid := SHORT(visId(vis));
+				cfg := 0; i := 0;
+				WHILE (i < n) & (cfg = 0) DO
+					r := 0;
+					IF (attrib(eDpy, cfgs[i], EglNativeVisualId, r) # 0) & (r = vid) THEN cfg := cfgs[i] END;
+					INC(i)
+				END;
+				IF cfg # 0 THEN
+					eSurf := createSurface(eDpy, cfg, xwin, 0);
+					IF eSurf = 0 THEN EglFail("eglCreateWindowSurface отказал", why)
+					ELSE
+						IF core THEN
+							xa[0] := EglCtxMajor; xa[1] := 3; xa[2] := EglCtxMinor; xa[3] := 3; xa[4] := EglCtxProfile; xa[5] := EglCoreBit;
+							xa[6] := EglNone
+						ELSE xa[0] := EglNone
+						END;
+						eCtx := createContext(eDpy, cfg, 0, SYSTEM.ADR(xa));
+						IF eCtx = 0 THEN EglFail("eglCreateContext отказал", why)
+						ELSIF eMakeCurrent(eDpy, eSurf, eSurf, eCtx) = 0 THEN EglFail("eglMakeCurrent отказал", why)
+						ELSE ok := TRUE
+						END
+					END
+				ELSE why := "нет конфигурации EGL под визуал окна"
+				END
+			ELSE EglFail("eglChooseConfig: подходящих конфигураций нет", why)
+			END
+		ELSE EglFail("eglInitialize отказал", why)
+		END;
+		IF ok THEN
+			ownEgl := TRUE;
+			IF vsync THEN r := eSwapInterval(eDpy, 1) ELSE r := eSwapInterval(eDpy, 0) END;
+			IF Sdl.GL_LoadLibrary(0) # 0 THEN SdlText(why); ok := FALSE END
+		END;
+		IF ~ok THEN
+			ownEgl := TRUE; CloseEgl; Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE
+		END;
+		RETURN TRUE
+	END OpenEgl;
+
+	PROCEDURE TryOpen (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync, egl: BOOLEAN; OUT why: ARRAY OF CHAR): BOOLEAN;
+	(* Одна попытка средствами SDL: контекст через EGL (egl) или через GLX. Причина отказа — в why; состояние после отказа чистое. *)
 		VAR r, flags: INTEGER; t, hn, hv: ARRAY 128 OF SHORTCHAR;
 	BEGIN
-		t := SHORT(title$);
-		(* GL-контекст SDL через EGL: GTK4 в том же процессе (окно BlackBox) держит свой GL-контекст, и GLX-контекст SDL не становился текущим
-			(BadAccess, «нет окна SDL/OpenGL»). Переменная SDL_VIDEO_X11_FORCE_EGL=0 в окружении отключает (подсказка её не перебивает). *)
-		hn := "SDL_VIDEO_X11_FORCE_EGL"; hv := "1"; r := Sdl.SetHint(hn, hv);
-		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlError; RETURN FALSE END;
+		why := ""; t := SHORT(title$);
+		hn := "SDL_VIDEO_X11_FORCE_EGL";
+		IF egl THEN hv := "1" ELSE hv := "0" END;
+		r := Sdl.SetHint(hn, hv);
+		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlText(why); RETURN FALSE END;
 		r := Sdl.GL_SetAttribute(Sdl.GL_DOUBLEBUFFER, 1);
 		r := Sdl.GL_SetAttribute(Sdl.GL_DEPTH_SIZE, 24);
 		IF core THEN
@@ -62,11 +232,34 @@ MODULE Gl3dWin;
 		IF highDpi THEN flags := flags + Sdl.WINDOW_ALLOW_HIGHDPI END;
 		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w, h,
 			flags);
-		IF win = 0 THEN SdlError; Sdl.Quit; RETURN FALSE END;
+		IF win = 0 THEN SdlText(why); Sdl.Quit; RETURN FALSE END;
 		ctx := Sdl.GL_CreateContext(win);
-		IF ctx = 0 THEN SdlError; Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE END;
+		IF ctx = 0 THEN SdlText(why); Sdl.DestroyWindow(win); win := 0; Sdl.Quit; RETURN FALSE END;
 		r := Sdl.GL_MakeCurrent(win, ctx);
 		IF vsync THEN r := Sdl.GL_SetSwapInterval(1) ELSE r := Sdl.GL_SetSwapInterval(0) END;
+		RETURN TRUE
+	END TryOpen;
+
+	PROCEDURE Open* (IN title: ARRAY OF CHAR; w, h: INTEGER; core, vsync: BOOLEAN): BOOLEAN;
+	(** Окно и контекст OpenGL, три попытки по порядку; причина каждого отказа — в error и в журнале (FALSE — отказали все).
+		1. SDL с контекстом через EGL: GTK4 в том же процессе (окно BlackBox) держит свой GLX-контекст, и GLX-контекст SDL там не
+		становился текущим (BadAccess). SDL 2.30 просит у поверхности EGL атрибут EGL_PRESENT_OPAQUE_EXT; драйвер NVIDIA 580 на X11
+		заявляет расширение, но отвечает EGL_BAD_ATTRIBUTE («Could not create GLES window surface»; проверено 07.12.2026 на
+		RTX 5070 Ti + 5060 Ti: выбор устройства ни при чём, EGL с X11 даёт 5070 Ti).
+		2. Своя поверхность EGL на окне SDL без OPENGL (OpenEgl): без этого атрибута, тоже рядом с GTK4.
+		3. SDL с GLX (подходит вне GUI). Переменная SDL_VIDEO_X11_FORCE_EGL в окружении главнее подсказки. **)
+		VAR r: INTEGER; e1, e2, e3: ARRAY 120 OF CHAR;
+	BEGIN
+		error := ""; ownEgl := FALSE;
+		IF ~TryOpen(title, w, h, core, vsync, TRUE, e1) THEN
+			Log.String("Gl3dWin: SDL+EGL отказал: " + e1$); Log.Ln;
+			IF ~OpenEgl(title, w, h, core, vsync, e2) THEN
+				Log.String("Gl3dWin: свой EGL отказал: " + e2$); Log.Ln;
+				IF ~TryOpen(title, w, h, core, vsync, FALSE, e3) THEN
+					Fail("SDL+EGL: " + e1 + "; свой EGL: " + e2 + "; GLX: " + e3); RETURN FALSE
+				END
+			END
+		END;
 		Measure;
 		freq := Sdl.GetPerformanceFrequency();
 		Sdl.RaiseWindow(win);
@@ -88,6 +281,7 @@ MODULE Gl3dWin;
 
 	PROCEDURE Close*;
 	BEGIN
+		CloseEgl;
 		IF ctx # 0 THEN Sdl.GL_DeleteContext(ctx); ctx := 0 END;
 		IF win # 0 THEN Sdl.DestroyWindow(win); win := 0; Sdl.Quit END
 	END Close;
@@ -99,7 +293,7 @@ MODULE Gl3dWin;
 
 	PROCEDURE Swap*;
 	BEGIN
-		Sdl.GL_SwapWindow(win)
+		IF ownEgl THEN IF eSwap(eDpy, eSurf) = 0 THEN END ELSE Sdl.GL_SwapWindow(win) END
 	END Swap;
 
 	PROCEDURE Poll*;
