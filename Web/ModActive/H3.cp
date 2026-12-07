@@ -1,9 +1,14 @@
 MODULE WebH3;
-(** HTTP/3 (RFC 9114) поверх WebQuic: сервер и небольшой клиент. QPACK — WebQpack (только статическая таблица:
-	SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0, поэтому потоки кодировщика и декодировщика не нужны). Запрос потока
-	переписывается в HTTP/1.1 с «connection: close» и идёт через виртуальное соединение WebServer.Server.NewVirtual,
-	как у HTTP/2 (WebH2): те же маршруты и обработчики. Ответ накапливается до закрытия виртуального соединения и уходит
-	кадрами HEADERS и DATA; потоковый ответ (SSE) и серверные push не поддержаны. Тело запроса — до maxBody байт.
+(** HTTP/3 (RFC 9114) поверх WebQuic: сервер и небольшой клиент. QPACK — WebQpack с динамической таблицей (ADR 0139): свои
+	потоки кодировщика и декодировщика, ёмкость QP.tabMax, блокированных потоков до QP.blockedMax; блок HEADERS, ждущий вставок,
+	лежит в потоке, пока они не придут. Запрос потока переписывается в HTTP/1.1 и идёт через виртуальное
+	соединение WebServer.Server.NewVirtual, как у HTTP/2 (WebH2): те же маршруты и обработчики. Ответ уходит потоком: заголовок
+	HTTP/1.1 — кадром HEADERS, тело (по длине, chunked или до закрытия) — кадрами DATA по мере записи, заключительные поля
+	chunked — вторым HEADERS; запись упирается в буфер потока QUIC (один кадр в записи Req), так обработчик ждёт клиента.
+	Тело запроса: если маршрут принимает поток (Handler.BodyLimit > 0, спрашивается Server.BodyLimitFor), виртуальное соединение
+	заводится сразу после HEADERS и DATA идут в Handler.Chunk по мере прихода (без длины — chunked); чтение потока QUIC
+	останавливается, пока обработчик не разобрал принятое (окно потока не возвращается). Иначе тело копится до maxBody.
+	Серверные push не поддержаны.
 	Расширение (Ext, ADR 0137): модуль-надстройка (WebH3Transport) получает SETTINGS, расширенный CONNECT, потоки неизвестных
 	типов, потоки с признаком 0x41, датаграммы QUIC; без Ext поведение прежнее.
 	Одна нить: все вызовы идут из цикла событий соединения QUIC. *)
@@ -22,12 +27,17 @@ MODULE WebH3;
 		maxBody* = 8388608;
 		maxHeaderBlock = 65536;
 		frameChunk = 16384;
+		obMax = 32768 + 64;				(* кадр ответа: HEADERS (заголовок до 16 КБ) или DATA *)
+		streamHigh = 65536;				(* непрочитанного тела потокового запроса больше — поток QUIC не читается *)
+
+		(* ответ: фаза *)
+		pHead = 0; pLen = 1; pChunk = 2; pClose = 3; pDone = 4;
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
 
 		Pipe = POINTER TO RECORD (CommStreams.Stream)
-			r: Req;
+			r: Req; s: Session;
 			dead: BOOLEAN
 		END;
 
@@ -39,13 +49,25 @@ MODULE WebH3;
 			body: Buf; bodyLen: INTEGER;
 			clWant: INTEGER;
 			isHead, needCl: BOOLEAN;
+			qblocked: BOOLEAN;					(* HEADERS ждёт вставок QPACK *)
 			(* запрос для виртуального соединения: заголовок, строка Content-Length, тело *)
 			hd: Buf; hdLen, hdPos: INTEGER;
 			cl: ARRAY 48 OF BYTE; clLen, clPos: INTEGER;
 			bodyPos: INTEGER; dataLeft: INTEGER;
+			stream, chunkIn, reading: BOOLEAN;	(* тело потоком в обработчик; без длины — chunked; идёт чтение потока QUIC *)
+			got: INTEGER;						(* принято байт тела потокового запроса *)
+			held: BOOLEAN;						(* чтение остановлено: обработчик не разобрал принятое *)
+			pumping, again: BOOLEAN;			(* PumpReq идёт; позван ещё раз изнутри *)
 			vc: WebServer.Conn; pipe: Pipe;
-			resp: Buf; respLen: INTEGER; respDone: BOOLEAN;
-			out: Buf; outLen, outPos: INTEGER;
+			respDone, abort: BOOLEAN;
+			wrote: INTEGER;						(* байт, принятых от виртуального соединения: признак движения *)
+			(* ответ потоком: разбор HTTP/1.1 и один кадр в ob *)
+			phase: INTEGER; left: LONGINT; cs, csz: INTEGER;
+			hb: ARRAY 16384 OF BYTE; hbLen: INTEGER;
+			tr: ARRAY 1024 OF BYTE; trLen: INTEGER;
+			ob: ARRAY obMax OF BYTE; obLen, obPos: INTEGER; obFin, finSent: BOOLEAN;
+			(* клиент: что слать *)
+			out: Buf; outLen, outPos: INTEGER; outFin: BOOLEAN;
 			(* клиент: что пришло *)
 			status: INTEGER;
 			hdrs: Buf; hdrsLen: INTEGER;
@@ -73,7 +95,10 @@ MODULE WebH3;
 			ctl: LONGINT;
 			peerCtl, peerEnc, peerDec: BOOLEAN;
 			ready-: BOOLEAN;
-			requests-: INTEGER
+			requests-: INTEGER;
+			enc: QP.Enc; dec: QP.Dec;			(* QPACK: наш кодировщик и декодер *)
+			encId-, decId-: LONGINT;			(* наши потоки кодировщика и декодировщика *)
+			nblocked: INTEGER
 		END;
 
 		(** Приёмщик соединений QUIC для сервера HTTP/3. *)
@@ -211,7 +236,8 @@ MODULE WebH3;
 	PROCEDURE NewSession (c: Q.Conn; srv: WebServer.Server): Session;
 		VAR s: Session;
 	BEGIN
-		NEW(s); s.c := c; s.srv := srv; s.server := srv # NIL; s.ctl := -1;
+		NEW(s); s.c := c; s.srv := srv; s.server := srv # NIL; s.ctl := -1; s.encId := -1; s.decId := -1;
+		s.enc.Init; s.dec.Init(QP.tabMax, QP.blockedMax);
 		NEW(s.reqs, 8); NEW(s.us, 4);
 		c.app := s;
 		RETURN s
@@ -241,6 +267,10 @@ MODULE WebH3;
 	BEGIN
 		IF r.gone THEN RETURN END;
 		r.gone := TRUE;
+		IF r.qblocked THEN r.qblocked := FALSE; DEC(s.nblocked); s.dec.Cancel(r.id) END;
+		IF s.server & ~r.claimed & ~r.gotFin & ~s.c.IsClosed() THEN
+			s.c.StopSending(r.id, eNoError)		(* ответ целый раньше конца запроса (RFC 9114, 4.1) *)
+		END;
 		IF r.pipe # NIL THEN r.pipe.dead := TRUE END;
 		vc := r.vc; r.vc := NIL;
 		FOR i := 0 TO s.nreq - 1 DO
@@ -276,9 +306,9 @@ MODULE WebH3;
 		s.ctl := s.c.OpenStream(FALSE);
 		IF s.ctl < 0 THEN s.ConnError(eStreamCreation, "no control stream"); RETURN END;
 		q := 0;
-		W.PutVar(pl, q, 1); W.PutVar(pl, q, 0);			(* SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0 *)
+		W.PutVar(pl, q, 1); W.PutVar(pl, q, QP.tabMax);		(* SETTINGS_QPACK_MAX_TABLE_CAPACITY *)
 		W.PutVar(pl, q, 6); W.PutVar(pl, q, maxHeaderBlock);	(* SETTINGS_MAX_FIELD_SECTION_SIZE *)
-		W.PutVar(pl, q, 7); W.PutVar(pl, q, 0);			(* SETTINGS_QPACK_BLOCKED_STREAMS = 0 *)
+		W.PutVar(pl, q, 7); W.PutVar(pl, q, QP.blockedMax);	(* SETTINGS_QPACK_BLOCKED_STREAMS *)
 		IF s.ext # NIL THEN s.ext.Settings(s, pl, q) END;
 		p := 0;
 		b[p] := 0; INC(p);						(* тип потока: управляющий *)
@@ -286,12 +316,31 @@ MODULE WebH3;
 		W.PutVar(b, p, q);
 		S.MOVE(S.ADR(pl[0]), S.ADR(b[p]), q); INC(p, q);
 		n := s.c.Write(s.ctl, b, 0, p, FALSE);
-		IF n # p THEN s.ConnError(eInternal, "settings write") END
+		IF n # p THEN s.ConnError(eInternal, "settings write"); RETURN END;
+		(* потоки QPACK: тип 2 — кодировщик, 3 — декодировщик (RFC 9204, 4.2) *)
+		s.encId := s.c.OpenStream(FALSE); s.decId := s.c.OpenStream(FALSE);
+		IF (s.encId < 0) OR (s.decId < 0) THEN s.ConnError(eStreamCreation, "no QPACK streams"); RETURN END;
+		b[0] := 2; n := s.c.Write(s.encId, b, 0, 1, FALSE);
+		b[0] := 3; n := s.c.Write(s.decId, b, 0, 1, FALSE)
 	END Start;
+
+	PROCEDURE (s: Session) QpackFlush (), NEW;
+		(* инструкции QPACK — в свои потоки; что не влезло, уйдёт после Writable *)
+		VAR n: INTEGER;
+	BEGIN
+		IF (s.encId >= 0) & (s.enc.outLen > 0) THEN
+			n := s.c.Write(s.encId, s.enc.out, 0, s.enc.outLen, FALSE);
+			IF n > 0 THEN s.enc.Sent(n) END
+		END;
+		IF (s.decId >= 0) & (s.dec.outLen > 0) THEN
+			n := s.c.Write(s.decId, s.dec.out, 0, s.dec.outLen, FALSE);
+			IF n > 0 THEN s.dec.Sent(n) END
+		END
+	END QpackFlush;
 
 	PROCEDURE (s: Session) ControlFrames (u: Uni), NEW;
 		(* кадры управляющего потока из u.inb *)
-		VAR pos, end, p, q, e: INTEGER; typ, len, id, v: LONGINT;
+		VAR pos, end, p, q, e: INTEGER; typ, len, id, v, qcap, qblk: LONGINT;
 	BEGIN
 		pos := 0; end := u.inLen;
 		LOOP
@@ -303,7 +352,7 @@ MODULE WebH3;
 			IF ~u.settings THEN
 				IF typ # tSettings THEN s.ConnError(eMissingSettings, "first frame is not SETTINGS"); RETURN END;
 				u.settings := TRUE;
-				q := p; e := p + SHORT(len);
+				q := p; e := p + SHORT(len); qcap := 0; qblk := 0;
 				WHILE q < e DO
 					IF ~W.GetVar(u.inb^, q, e, id) OR ~W.GetVar(u.inb^, q, e, v) THEN
 						s.ConnError(eFrameError, "bad SETTINGS"); RETURN
@@ -311,8 +360,10 @@ MODULE WebH3;
 					IF (id = 0) OR (id = 2) OR (id = 3) OR (id = 4) OR (id = 5) THEN
 						s.ConnError(eSettings, "reserved setting"); RETURN		(* HTTP/2-параметры (RFC 9114, 7.2.4.1) *)
 					END;
+					IF id = 1 THEN qcap := v ELSIF id = 7 THEN qblk := v END;
 					IF s.ext # NIL THEN s.ext.PeerSetting(s, id, v) END
-				END
+				END;
+				s.enc.SetPeer(qcap, qblk)
 			ELSIF (typ = tData) OR (typ = tHeaders) OR (typ = tPushPromise) THEN
 				s.ConnError(eFrameUnexpected, "frame on control stream"); RETURN
 			ELSIF typ = tSettings THEN
@@ -348,6 +399,8 @@ MODULE WebH3;
 		END
 	END DropUni;
 
+	PROCEDURE^ (s: Session) Unblock (), NEW;
+
 	PROCEDURE (s: Session) ReadUni (id: LONGINT), NEW;
 		VAR u: Uni; n, p, k: INTEGER; fin: BOOLEAN; t: LONGINT;
 	BEGIN
@@ -380,11 +433,12 @@ MODULE WebH3;
 				S.MOVE(S.ADR(rd[p]), S.ADR(u.inb[u.inLen]), n - p); INC(u.inLen, n - p);
 				s.ControlFrames(u)
 			ELSIF (n > p) & (u.kind = 2) THEN
-				(* поток кодировщика: таблица нулевая, вставок быть не может; допустимо лишь «ёмкость 0» (байт 20H: Chromium
-				   шлёт её в начале соединения), всё прочее — ошибка потока кодировщика *)
-				k := p;
-				WHILE (k < n) & (rd[k] = 20H) DO INC(k) END;
-				IF k < n THEN s.ConnError(eQpack + 1, "encoder instruction with zero capacity"); RETURN END
+				(* поток кодировщика собеседника: вставки в нашу таблицу (Chromium первым шлёт «ёмкость 0», байт 20H) *)
+				IF s.dec.Feed(rd, p, n - p) # QP.ok THEN s.ConnError(eQpack + 1, "QPACK encoder stream error"); RETURN END;
+				s.QpackFlush; s.Unblock
+			ELSIF (n > p) & (u.kind = 3) THEN
+				(* поток декодировщика собеседника: подтверждения наших блоков и вставок *)
+				IF s.enc.Feed(rd, p, n - p) # QP.ok THEN s.ConnError(eQpack + 2, "QPACK decoder stream error"); RETURN END
 			END;
 			IF fin & ((u.kind = 0) OR (u.kind = 2) OR (u.kind = 3)) THEN
 				s.ConnError(eCritical, "critical stream closed"); RETURN
@@ -430,7 +484,7 @@ MODULE WebH3;
 						IF (fld.buf[vb + k] < 48) OR (fld.buf[vb + k] > 57) THEN RETURN FALSE END;
 						cl := cl * 10 + fld.buf[vb + k] - 48
 					END;
-					IF cl > maxBody THEN RETURN FALSE END;
+					IF cl > MAX(INTEGER) THEN RETURN FALSE END;
 					IF (r.clWant >= 0) & (r.clWant # cl) THEN RETURN FALSE END;
 					r.clWant := SHORT(cl)
 				ELSIF Is(fld.buf^, nb, nl, "host") THEN IF ih < 0 THEN ih := i END
@@ -482,7 +536,8 @@ MODULE WebH3;
 			END;
 			ok := ok & WebHttp.PutCrlf(r.hd^, r.hdLen)
 		END;
-		ok := ok & Hd(r, "connection: close") & WebHttp.PutCrlf(r.hd^, r.hdLen);
+		(* без «connection: close»: потоковый ответ (BeginStream) закрыл бы соединение сразу после заголовка; конец ответа
+		   находит разбор (pDone), тогда виртуальное соединение закрывается *)
 		RETURN ok
 	END Synth;
 
@@ -515,21 +570,20 @@ MODULE WebH3;
 		IF k > 0 THEN
 			S.MOVE(S.ADR(r.body[r.bodyPos]), S.ADR(x[beg + read]), k);
 			INC(r.bodyPos, k); INC(read, k)
-		END
+		END;
+		IF r.stream & (r.bodyPos = r.bodyLen) THEN r.bodyPos := 0; r.bodyLen := 0 END	(* потоковое тело: в буфере только непрочитанное *)
 	END ReadBytes;
 
-	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
-		VAR r: Req;
-	BEGIN
-		written := len;
-		IF p.dead THEN RETURN END;
-		r := p.r;
-		IF r.respLen + len > 4 * maxBody THEN p.dead := TRUE; RETURN END;
-		Grow(r.resp, r.respLen, len);
-		S.MOVE(S.ADR(x[beg]), S.ADR(r.resp[r.respLen]), len); INC(r.respLen, len)
-	END WriteBytes;
+	PROCEDURE^ (s: Session) Out (r: Req; IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER), NEW;
+	PROCEDURE^ (s: Session) PumpReq (r: Req), NEW;
+	PROCEDURE^ (s: Session) ReadReq (id: LONGINT), NEW;
 
-	PROCEDURE^ (s: Session) Respond (r: Req), NEW;
+	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
+	BEGIN
+		IF p.dead THEN written := len; RETURN END;
+		p.s.Out(p.r, x, beg, len, written);
+		INC(p.r.wrote, written)
+	END WriteBytes;
 
 	PROCEDURE (p: Pipe) Close*;
 		VAR r: Req;
@@ -540,19 +594,7 @@ MODULE WebH3;
 		r.respDone := TRUE
 	END Close;
 
-	(* --- ответ: HTTP/1.1 из виртуального соединения в кадры --- *)
-
-	PROCEDURE Find4 (IN b: ARRAY OF BYTE; from, end: INTEGER): INTEGER;
-		(* позиция «CRLF CRLF» или -1 *)
-		VAR i: INTEGER;
-	BEGIN
-		i := from;
-		WHILE i + 3 < end DO
-			IF (b[i] = 13) & (b[i + 1] = 10) & (b[i + 2] = 13) & (b[i + 3] = 10) THEN RETURN i END;
-			INC(i)
-		END;
-		RETURN -1
-	END Find4;
+	(* --- ответ: HTTP/1.1 из виртуального соединения в кадры, потоком --- *)
 
 	PROCEDURE HexVal (c: INTEGER): INTEGER;
 	BEGIN
@@ -562,154 +604,285 @@ MODULE WebH3;
 		ELSE RETURN -1 END
 	END HexVal;
 
-	PROCEDURE Unchunk (IN b: ARRAY OF BYTE; from, end: INTEGER; VAR out: Buf; OUT n: INTEGER): BOOLEAN;
-		(* тело chunked b[from, end) → out[0, n) *)
-		VAR p, sz, d: INTEGER;
-	BEGIN
-		n := 0; p := from;
-		NEW(out, end - from + 1);
-		LOOP
-			sz := 0; d := 0;
-			WHILE (p < end) & (HexVal(b[p] MOD 256) >= 0) DO sz := sz * 16 + HexVal(b[p] MOD 256); INC(p); INC(d); IF sz > end THEN RETURN FALSE END END;
-			IF d = 0 THEN RETURN FALSE END;
-			WHILE (p < end) & (b[p] # 10) DO INC(p) END;			(* расширения куска и CR *)
-			IF p >= end THEN RETURN FALSE END;
-			INC(p);
-			IF sz = 0 THEN RETURN TRUE END;
-			IF p + sz > end THEN RETURN FALSE END;
-			S.MOVE(S.ADR(b[p]), S.ADR(out[n]), sz); INC(n, sz); INC(p, sz);
-			IF (p + 1 < end) & (b[p] = 13) & (b[p + 1] = 10) THEN INC(p, 2) ELSE RETURN FALSE END
-		END
-	END Unchunk;
-
-	PROCEDURE (s: Session) Flush (r: Req), NEW;
-		(* дописать накопленный ответ в поток; всё записано — запрос закончен *)
+	PROCEDURE (s: Session) FlushOb (r: Req): BOOLEAN, NEW;
+		(* кадр из r.ob — в поток; TRUE — ob пуст (и конец потока, если заказан, принят) *)
 		VAR n: INTEGER;
 	BEGIN
-		IF (r.out = NIL) OR r.gone THEN RETURN END;
-		n := s.c.Write(r.id, r.out^, r.outPos, r.outLen - r.outPos, TRUE);
-		IF n < 0 THEN s.Release(r); RETURN END;
-		INC(r.outPos, n);
-		IF r.outPos = r.outLen THEN
-			r.out := NIL; r.outLen := 0; r.outPos := 0;
-			IF s.server THEN s.Release(r) END
-		END
-	END Flush;
-
-	PROCEDURE (s: Session) Respond (r: Req), NEW;
-		(* виртуальное соединение закрыто: ответ → HEADERS и DATA *)
-		VAR p, e, hdEnd, st, nStart, colon, k, bl, pos, total, outN, take: INTEGER;
-			chunked, haveCl, ok: BOOLEAN; cl: LONGINT; body: Buf; tmp: Buf; c: INTEGER; hpos: INTEGER;
-	BEGIN
-		hdEnd := Find4(r.resp^, 0, r.respLen);
-		IF (hdEnd < 12) OR (r.respLen < 12) THEN s.StreamError(r, eInternal); RETURN END;
-		st := 0;
-		FOR k := 9 TO 11 DO st := st * 10 + (r.resp[k] - 48) END;
-		pos := 0;
-		(* временное «100 Continue» и подобные: ответ окончательный следует за ними *)
-		WHILE (st DIV 100 = 1) & (hdEnd + 4 < r.respLen) DO
-			pos := hdEnd + 4;
-			e := Find4(r.resp^, pos, r.respLen);
-			IF (e < 0) OR (r.respLen - pos < 12) THEN s.StreamError(r, eInternal); RETURN END;
-			hdEnd := e; st := 0;
-			FOR k := 9 TO 11 DO st := st * 10 + (r.resp[pos + k] - 48) END
+		IF (r.obPos < r.obLen) OR (r.obFin & ~r.finSent) THEN
+			n := s.c.Write(r.id, r.ob, r.obPos, r.obLen - r.obPos, r.obFin);
+			IF n < 0 THEN r.abort := TRUE; RETURN FALSE END;
+			INC(r.obPos, n);
+			IF r.obPos < r.obLen THEN RETURN FALSE END;
+			r.obPos := 0; r.obLen := 0;
+			IF r.obFin THEN r.finSent := TRUE END
 		END;
-		hpos := 0;
-		ok := QP.Prefix(blk, hpos);
-		(* :status *)
-		nm := ":status"; vl[0] := SHORT(CHR(48 + st DIV 100)); vl[1] := SHORT(CHR(48 + (st DIV 10) MOD 10));
-		vl[2] := SHORT(CHR(48 + st MOD 10)); vl[3] := 0X;
-		ok := ok & QP.Encode(blk, hpos, nm, vl);
+		RETURN TRUE
+	END FlushOb;
+
+	PROCEDURE (s: Session) Frame (r: Req; typ: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
+		(* кадр в пустой ob; len <= obMax - 16 *)
+	BEGIN
+		r.obLen := 0; r.obPos := 0;
+		PutFrameHead(r.ob, r.obLen, typ, len);
+		IF len > 0 THEN S.MOVE(S.ADR(x[beg]), S.ADR(r.ob[r.obLen]), len) END;
+		INC(r.obLen, len)
+	END Frame;
+
+	PROCEDURE (s: Session) Line (IN h: ARRAY OF BYTE; ls, le: INTEGER; trailer: BOOLEAN; VAR chunked, haveCl: BOOLEAN; VAR cl: LONGINT): BOOLEAN, NEW;
+		(* строка «имя: значение» h[ls, le) — поле блока кодировщика; поля соединения отбрасываются *)
+		VAR colon, vs, ve, nl, k: INTEGER; nb: ARRAY 256 OF BYTE;
+	BEGIN
+		colon := ls;
+		WHILE (colon < le) & (h[colon] # 58) DO INC(colon) END;
+		nl := colon - ls;
+		IF (colon >= le) OR (nl = 0) OR (nl > LEN(nb)) OR (h[ls] = 58) THEN RETURN TRUE END;
+		FOR k := 0 TO nl - 1 DO nb[k] := S.VAL(BYTE, Lower(h[ls + k] MOD 256)) END;
+		vs := colon + 1; ve := le;
+		WHILE (vs < ve) & ((h[vs] = 32) OR (h[vs] = 9)) DO INC(vs) END;
+		WHILE (ve > vs) & ((h[ve - 1] = 32) OR (h[ve - 1] = 9)) DO DEC(ve) END;
+		IF Is(nb, 0, nl, "transfer-encoding") THEN chunked := TRUE; RETURN TRUE END;
+		IF Is(nb, 0, nl, "connection") OR Is(nb, 0, nl, "keep-alive") OR Is(nb, 0, nl, "proxy-connection")
+				OR Is(nb, 0, nl, "upgrade") THEN RETURN TRUE END;
+		IF Is(nb, 0, nl, "content-length") THEN
+			IF trailer THEN RETURN TRUE END;
+			haveCl := TRUE; cl := 0;
+			FOR k := vs TO ve - 1 DO IF (h[k] >= 48) & (h[k] <= 57) THEN cl := cl * 10 + h[k] - 48 END END
+		END;
+		IF trailer & Is(nb, 0, nl, "te") THEN RETURN TRUE END;
+		RETURN s.enc.FieldB(nb, 0, nl, h, vs, ve - vs)
+	END Line;
+
+	PROCEDURE (s: Session) Head (r: Req): BOOLEAN, NEW;
+		(* заголовок ответа HTTP/1.1 в r.hb: кадр HEADERS в ob и фаза тела; временный ответ (1xx) пропускается; FALSE — не разобран *)
+		VAR st, k, p, e, hp: INTEGER; cl: LONGINT; chunked, haveCl, ok: BOOLEAN; num: ARRAY 4 OF SHORTCHAR;
+	BEGIN
+		IF (r.hbLen < 16) OR ~Is(r.hb, 0, 9, "HTTP/1.1 ") THEN RETURN FALSE END;
+		st := 0;
+		FOR k := 9 TO 11 DO
+			IF (r.hb[k] < 48) OR (r.hb[k] > 57) THEN RETURN FALSE END;
+			st := st * 10 + r.hb[k] - 48
+		END;
+		IF st DIV 100 = 1 THEN r.hbLen := 0; RETURN TRUE END;
+		num[0] := SHORT(CHR(48 + st DIV 100)); num[1] := SHORT(CHR(48 + (st DIV 10) MOD 10));
+		num[2] := SHORT(CHR(48 + st MOD 10)); num[3] := 0X;
+		s.enc.Begin;
+		ok := s.enc.Field(":status", num);
 		chunked := FALSE; haveCl := FALSE; cl := 0;
-		(* строки заголовка: от конца строки статуса *)
-		p := pos;
-		WHILE (p < hdEnd) & (r.resp[p] # 10) DO INC(p) END;
+		p := 0; WHILE (p < r.hbLen) & (r.hb[p] # 10) DO INC(p) END;
 		INC(p);
-		WHILE p < hdEnd + 2 DO
-			e := p; WHILE (e < hdEnd + 2) & (r.resp[e] # 13) DO INC(e) END;		(* e — конец строки *)
-			colon := p; WHILE (colon < e) & (r.resp[colon] # 58) DO INC(colon) END;
-			IF (colon < e) & (colon - p < 255) THEN
-				FOR k := 0 TO colon - p - 1 DO nm[k] := SHORT(CHR(Lower(r.resp[p + k] MOD 256))) END;
-				nm[colon - p] := 0X;
-				k := colon + 1; WHILE (k < e) & ((r.resp[k] = 32) OR (r.resp[k] = 9)) DO INC(k) END;
-				nStart := k;
-				IF e - nStart < LEN(vl) - 1 THEN
-					FOR k := nStart TO e - 1 DO vl[k - nStart] := SHORT(CHR(r.resp[k] MOD 256)) END;
-					vl[e - nStart] := 0X;
-					IF nm = "transfer-encoding" THEN
-						chunked := TRUE
-					ELSIF nm = "content-length" THEN
-						haveCl := TRUE; cl := 0;
-						FOR k := 0 TO e - nStart - 1 DO IF (vl[k] >= "0") & (vl[k] <= "9") THEN cl := cl * 10 + ORD(vl[k]) - 48 END END;
-						ok := ok & QP.Encode(blk, hpos, nm, vl)
-					ELSIF (nm # "connection") & (nm # "keep-alive") & (nm # "proxy-connection") & (nm # "upgrade") THEN
-						ok := ok & QP.Encode(blk, hpos, nm, vl)
-					END
-				END
-			END;
+		WHILE p < r.hbLen - 2 DO
+			e := p; WHILE (e < r.hbLen) & (r.hb[e] # 13) DO INC(e) END;
+			ok := ok & s.Line(r.hb, p, e, FALSE, chunked, haveCl, cl);
 			p := e + 2
 		END;
-		IF ~ok THEN s.StreamError(r, eInternal); RETURN END;
-		(* тело *)
-		p := hdEnd + 4; bl := 0; body := NIL;
-		IF r.isHead OR (st = 204) OR (st = 304) THEN bl := 0
-		ELSIF chunked THEN
-			IF ~Unchunk(r.resp^, p, r.respLen, tmp, bl) THEN s.StreamError(r, eInternal); RETURN END;
-			body := tmp
-		ELSE
-			bl := r.respLen - p;
-			IF haveCl & (cl < bl) THEN bl := SHORT(cl) END;
-			body := r.resp
+		hp := 0;
+		ok := ok & s.enc.End(r.id, blk, hp);
+		s.QpackFlush;
+		IF ~ok OR (hp + 16 > obMax) THEN RETURN FALSE END;
+		s.Frame(r, tHeaders, blk, 0, hp);
+		IF r.isHead OR (st = 204) OR (st = 304) OR (haveCl & (cl = 0) & ~chunked) THEN r.phase := pDone; r.obFin := TRUE
+		ELSIF chunked THEN r.phase := pChunk; r.cs := 0; r.csz := 0
+		ELSIF haveCl THEN r.phase := pLen; r.left := cl
+		ELSE r.phase := pClose END;
+		r.hbLen := 0;
+		RETURN TRUE
+	END Head;
+
+	PROCEDURE (s: Session) Trailers (r: Req), NEW;
+		(* заключительные поля chunked (строки r.tr через LF) — кадр HEADERS в пустой ob *)
+		VAR i, ls, hp: INTEGER; ok, ch, hc: BOOLEAN; cl: LONGINT;
+	BEGIN
+		s.enc.Begin; ok := TRUE; i := 0;
+		WHILE i < r.trLen DO
+			ls := i;
+			WHILE (i < r.trLen) & (r.tr[i] # 10) DO INC(i) END;
+			ok := ok & s.Line(r.tr, ls, i, TRUE, ch, hc, cl);
+			INC(i)
 		END;
-		(* кадры *)
-		total := 8 + hpos + bl + 8 * (bl DIV frameChunk + 1);
-		NEW(r.out, total); outN := 0;
-		PutFrameHead(r.out^, outN, tHeaders, hpos);
-		S.MOVE(S.ADR(blk[0]), S.ADR(r.out[outN]), hpos); INC(outN, hpos);
-		k := 0;
-		WHILE k < bl DO
-			take := bl - k; IF take > frameChunk THEN take := frameChunk END;
-			PutFrameHead(r.out^, outN, tData, take);
-			IF chunked THEN S.MOVE(S.ADR(body[k]), S.ADR(r.out[outN]), take)
-			ELSE S.MOVE(S.ADR(body[p + k]), S.ADR(r.out[outN]), take) END;
-			INC(outN, take); INC(k, take)
+		hp := 0;
+		ok := ok & s.enc.End(r.id, blk, hp);
+		s.QpackFlush;
+		IF ok & (hp + 16 <= obMax) THEN s.Frame(r, tHeaders, blk, 0, hp) ELSE r.obLen := 0; r.obPos := 0 END
+	END Trailers;
+
+	PROCEDURE AddTr (r: Req; c: INTEGER);
+	BEGIN
+		IF r.trLen < LEN(r.tr) THEN r.tr[r.trLen] := S.VAL(BYTE, c); INC(r.trLen) END
+	END AddTr;
+
+	PROCEDURE (s: Session) Chunked (r: Req; IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT used: INTEGER), NEW;
+		(* тело chunked: куски — кадры DATA, служебные байты съедаются; used — сколько байтов x обработано *)
+		VAR i, n, c, d: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE (i < len) & (r.phase = pChunk) DO
+			c := x[beg + i] MOD 256;
+			CASE r.cs OF
+				0: (* размер куска (расширения отбрасываются) *)
+					IF c = 13 THEN r.cs := 1
+					ELSE
+						d := HexVal(c);
+						IF (d >= 0) & (r.csz < 100000000) THEN r.csz := r.csz * 16 + d END
+					END;
+					INC(i)
+			| 1: INC(i); IF r.csz = 0 THEN r.cs := 5 ELSE r.cs := 2; r.left := r.csz END
+			| 2: (* данные куска *)
+					IF ~s.FlushOb(r) THEN used := i; RETURN END;
+					n := len - i; IF n > r.left THEN n := SHORT(r.left) END;
+					IF n > frameChunk THEN n := frameChunk END;
+					s.Frame(r, tData, x, beg + i, n);
+					INC(i, n); DEC(r.left, n);
+					IF r.left = 0 THEN r.cs := 3 END
+			| 3: INC(i); r.cs := 4
+			| 4: INC(i); r.cs := 0; r.csz := 0
+			| 5: INC(i); IF c = 13 THEN r.cs := 6 ELSE r.cs := 7; AddTr(r, c) END
+			| 6: (* конец тела: заключительные поля и конец потока *)
+					IF ~s.FlushOb(r) THEN used := i; RETURN END;
+					INC(i);
+					IF r.trLen > 0 THEN s.Trailers(r) END;
+					r.obFin := TRUE; r.phase := pDone
+			| 7: INC(i); IF c = 13 THEN r.cs := 8; AddTr(r, 10) ELSE AddTr(r, c) END
+			| 8: INC(i); r.cs := 5
+			END
 		END;
-		r.outLen := outN; r.outPos := 0;
-		r.resp := NIL; r.respLen := 0;
-		s.Flush(r)
-	END Respond;
+		used := i
+	END Chunked;
+
+	PROCEDURE (s: Session) Out (r: Req; IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER), NEW;
+		(* вывод виртуального соединения: принимается, пока в ob помещается кадр и поток QUIC его берёт *)
+		VAR n: INTEGER; found: BOOLEAN;
+	BEGIN
+		written := 0;
+		LOOP
+			IF r.gone OR r.abort THEN written := len; EXIT END;
+			IF ~s.FlushOb(r) THEN
+				IF r.abort THEN written := len END;
+				EXIT
+			END;
+			IF written = len THEN EXIT END;
+			IF r.phase = pDone THEN written := len; EXIT END;		(* лишнее после тела *)
+			CASE r.phase OF
+				pHead:
+					found := FALSE;
+					WHILE (written < len) & ~found DO
+						IF r.hbLen = LEN(r.hb) THEN r.abort := TRUE; written := len; RETURN END;
+						r.hb[r.hbLen] := x[beg + written]; INC(r.hbLen); INC(written);
+						found := (r.hbLen >= 4) & (r.hb[r.hbLen - 4] = 13) & (r.hb[r.hbLen - 3] = 10)
+							& (r.hb[r.hbLen - 2] = 13) & (r.hb[r.hbLen - 1] = 10)
+					END;
+					IF found & ~s.Head(r) THEN r.abort := TRUE; written := len; RETURN END
+			| pLen, pClose:
+					n := len - written; IF n > frameChunk THEN n := frameChunk END;
+					IF (r.phase = pLen) & (n > r.left) THEN n := SHORT(r.left) END;
+					s.Frame(r, tData, x, beg + written, n); INC(written, n);
+					IF r.phase = pLen THEN
+						DEC(r.left, n);
+						IF r.left = 0 THEN r.phase := pDone; r.obFin := TRUE END
+					END
+			| pChunk:
+					s.Chunked(r, x, beg + written, len - written, n); INC(written, n);
+					IF (n = 0) & (r.phase = pChunk) THEN EXIT END
+			ELSE EXIT
+			END
+		END
+	END Out;
 
 	(* --- выполнение запроса --- *)
 
-	PROCEDURE (s: Session) PumpReq (r: Req), NEW;
-		(* продвинуть виртуальное соединение, пока оно двигается; закрылось — отправить ответ *)
-		VAR before, bres, k: INTEGER; stall: INTEGER;
+	PROCEDURE (s: Session) StartVc (r: Req), NEW;
 	BEGIN
-		k := 0; stall := 0;
-		WHILE (r.vc # NIL) & ~r.respDone & ~r.gone & (stall < 2) & (k < 100000) DO
-			before := (r.hdLen - r.hdPos) + (r.bodyLen - r.bodyPos) + (r.clLen - r.clPos); bres := r.respLen;
-			r.vc.Pump;
-			INC(k);
-			IF (before = (r.hdLen - r.hdPos) + (r.bodyLen - r.bodyPos) + (r.clLen - r.clPos)) & (bres = r.respLen) THEN INC(stall) ELSE stall := 0 END
-		END;
-		IF r.respDone & ~r.gone & (r.out = NIL) THEN s.Respond(r) END
+		r.hdPos := 0; r.clPos := 0; r.bodyPos := 0;
+		NEW(r.pipe); r.pipe.r := r; r.pipe.s := s;
+		r.vc := s.srv.NewVirtual(r.pipe);
+		INC(s.requests)
+	END StartVc;
+
+	PROCEDURE (s: Session) PumpReq (r: Req), NEW;
+		(* продвинуть виртуальное соединение, пока оно двигается; кадры ответа — в поток; ответ целый — запрос закончен *)
+		VAR before, wr, k, stall: INTEGER;
+	BEGIN
+		IF r.pumping THEN r.again := TRUE; RETURN END;
+		r.pumping := TRUE;
+		REPEAT
+			r.again := FALSE;
+			k := 0; stall := 0;
+			WHILE (r.vc # NIL) & ~r.respDone & ~r.gone & ~r.abort & (stall < 2) & (k < 100000) DO
+				before := (r.hdLen - r.hdPos) + (r.bodyLen - r.bodyPos) + (r.clLen - r.clPos); wr := r.wrote;
+				r.vc.Pump;
+				INC(k);
+				IF (before = (r.hdLen - r.hdPos) + (r.bodyLen - r.bodyPos) + (r.clLen - r.clPos)) & (wr = r.wrote) THEN INC(stall) ELSE stall := 0 END
+			END;
+			IF r.gone THEN r.pumping := FALSE; RETURN END;
+			IF r.respDone & (r.phase = pClose) THEN r.phase := pDone; r.obFin := TRUE END;
+			IF r.abort OR (r.respDone & (r.phase # pDone)) THEN
+				r.pumping := FALSE; s.StreamError(r, eInternal); RETURN		(* ответ оборван или не разобран *)
+			END;
+			IF (r.phase = pDone) & s.FlushOb(r) & r.finSent THEN r.pumping := FALSE; s.Release(r); RETURN END;
+			IF r.abort THEN r.pumping := FALSE; s.StreamError(r, eInternal); RETURN END;
+			IF r.held & ~r.reading & (r.bodyLen - r.bodyPos <= streamHigh DIV 2) THEN
+				r.held := FALSE; s.ReadReq(r.id)		(* обработчик разобрал принятое: читать поток QUIC дальше *)
+			END
+		UNTIL ~r.again OR r.gone;
+		r.pumping := FALSE
 	END PumpReq;
 
 	PROCEDURE (s: Session) Run (r: Req), NEW;
+		(* тело целиком принято: запрос в виртуальное соединение *)
 		VAR pos: INTEGER; ok: BOOLEAN;
 	BEGIN
-		IF (r.clWant >= 0) & (r.clWant # r.bodyLen) THEN s.StreamError(r, eMessage); RETURN END;
+		IF ((r.clWant >= 0) & (r.clWant # r.bodyLen)) OR (r.bodyLen > maxBody) THEN s.StreamError(r, eMessage); RETURN END;
 		pos := 0;
 		IF (r.bodyLen > 0) OR r.needCl THEN
 			ok := WebHttp.Put(r.cl, pos, "content-length: ") & WebHttp.PutInt(r.cl, pos, r.bodyLen) & WebHttp.PutCrlf(r.cl, pos)
 		END;
 		ok := WebHttp.PutCrlf(r.cl, pos);
-		r.clLen := pos; r.clPos := 0; r.hdPos := 0; r.bodyPos := 0;
-		NEW(r.pipe); r.pipe.r := r;
-		r.vc := s.srv.NewVirtual(r.pipe);
-		INC(s.requests);
+		r.clLen := pos;
+		s.StartVc(r);
 		s.PumpReq(r)
 	END Run;
+
+	PROCEDURE (s: Session) TryStream (r: Req), NEW;
+		(* тело ещё придёт: если маршрут принимает его потоком (Handler.BodyLimit > 0), виртуальное соединение — сразу *)
+		VAR pos: INTEGER; ok: BOOLEAN;
+	BEGIN
+		pos := 0;
+		IF r.clWant >= 0 THEN
+			ok := WebHttp.Put(r.cl, pos, "content-length: ") & WebHttp.PutInt(r.cl, pos, r.clWant) & WebHttp.PutCrlf(r.cl, pos)
+		ELSE ok := WebHttp.Put(r.cl, pos, "transfer-encoding: chunked") & WebHttp.PutCrlf(r.cl, pos) END;
+		ok := ok & WebHttp.PutCrlf(r.cl, pos);
+		IF ok & (s.srv.BodyLimitFor(r.hd^, r.hdLen, r.cl, pos) > 0) THEN
+			r.stream := TRUE; r.chunkIn := r.clWant < 0; r.clLen := pos;
+			s.StartVc(r);
+			s.PumpReq(r)
+		END
+	END TryStream;
+
+	PROCEDURE (s: Session) BodyIn (r: Req; q: INTEGER), NEW;
+		(* q байт тела из r.inb[inPos] — в буфер потокового запроса (без длины — куском chunked) *)
+		VAR ok: BOOLEAN;
+	BEGIN
+		IF r.bodyPos > 0 THEN
+			IF r.bodyLen > r.bodyPos THEN S.MOVE(S.ADR(r.body[r.bodyPos]), S.ADR(r.body[0]), r.bodyLen - r.bodyPos) END;
+			DEC(r.bodyLen, r.bodyPos); r.bodyPos := 0
+		END;
+		Grow(r.body, r.bodyLen, q + 16);
+		IF r.chunkIn THEN ok := WebHttp.PutHex(r.body^, r.bodyLen, q) & WebHttp.PutCrlf(r.body^, r.bodyLen) END;
+		S.MOVE(S.ADR(r.inb[r.inPos]), S.ADR(r.body[r.bodyLen]), q); INC(r.bodyLen, q);
+		IF r.chunkIn THEN ok := WebHttp.PutCrlf(r.body^, r.bodyLen) END;
+		INC(r.inPos, q); DEC(r.dataLeft, q); INC(r.got, q)
+	END BodyIn;
+
+	PROCEDURE (s: Session) EndBody (r: Req), NEW;
+		(* конец потокового тела *)
+		VAR ok: BOOLEAN;
+	BEGIN
+		IF (r.clWant >= 0) & (r.got # r.clWant) THEN s.StreamError(r, eMessage); RETURN END;
+		IF r.chunkIn THEN
+			Grow(r.body, r.bodyLen, 8);
+			ok := WebHttp.Put(r.body^, r.bodyLen, "0") & WebHttp.PutCrlf(r.body^, r.bodyLen) & WebHttp.PutCrlf(r.body^, r.bodyLen)
+		END;
+		s.PumpReq(r)
+	END EndBody;
 
 	(* --- кадры потока запроса и ответа --- *)
 
@@ -725,25 +898,36 @@ MODULE WebH3;
 		RETURN m & pr
 	END IsConnect;
 
-	PROCEDURE (s: Session) HeadersFrame (r: Req; beg, len: INTEGER), NEW;
-		(* блок заголовков кадра HEADERS *)
+	PROCEDURE (s: Session) HeadersFrame (r: Req; beg, len: INTEGER): BOOLEAN, NEW;
+		(* блок заголовков кадра HEADERS; FALSE — блок ждёт вставок QPACK, кадр остаётся в r.inb *)
 		VAR res, i, k: INTEGER;
 	BEGIN
 		fld.Clear;		(* заключительные поля (второй HEADERS) декодируются для проверки, дальше не используются *)
-		res := QP.Decode(r.inb^, beg, len, fld);
+		res := s.dec.Decode(r.inb^, beg, len, r.id, fld);
+		IF res = QP.blocked THEN
+			IF ~r.qblocked THEN
+				IF s.nblocked >= QP.blockedMax THEN s.ConnError(eQpack, "too many blocked streams"); RETURN TRUE END;
+				r.qblocked := TRUE; INC(s.nblocked)
+			END;
+			RETURN FALSE
+		END;
+		IF r.qblocked THEN r.qblocked := FALSE; DEC(s.nblocked) END;
+		s.QpackFlush;
 		IF res # QP.ok THEN
 			IF res = QP.tooBig THEN
 				IF s.server THEN s.StreamError(r, eLoad) ELSE s.ConnError(eLoad, "headers too big") END
 			ELSE s.ConnError(eQpack, "QPACK decompression failed") END;
-			RETURN
+			RETURN TRUE
 		END;
-		IF r.gotHead THEN RETURN END;
+		IF r.gotHead THEN RETURN TRUE END;
 		r.gotHead := TRUE;
 		IF s.server THEN
 			IF (s.ext # NIL) & s.IsConnect() THEN
 				r.claimed := TRUE;
 				IF ~s.ext.Connect(s, r.id) THEN r.claimed := FALSE; s.StreamError(r, eMessage) END
-			ELSIF ~s.Synth(r) THEN s.StreamError(r, eMessage) END
+			ELSIF ~s.Synth(r) THEN s.StreamError(r, eMessage)
+			ELSIF (r.clWant > 0) OR ((r.clWant < 0) & r.needCl & ~r.gotFin) THEN s.TryStream(r)
+			END
 		ELSE
 			(* ответ: :status и остальные поля — строками «имя: значение» *)
 			r.status := 0;
@@ -763,7 +947,8 @@ MODULE WebH3;
 				END
 			END;
 			IF r.claimed THEN s.ext.Response(s, r.id, r.status) END
-		END
+		END;
+		RETURN TRUE
 	END HeadersFrame;
 
 	PROCEDURE (s: Session) Frames (r: Req), NEW;
@@ -779,6 +964,8 @@ MODULE WebH3;
 					INC(r.inPos, q); DEC(r.dataLeft, q);
 					s.ext.Capsules(s, r.id, r.inb^, r.inPos - q, q);
 					IF r.gone THEN RETURN END
+				ELSIF r.stream THEN
+					s.BodyIn(r, q)
 				ELSE
 					Grow(r.body, r.bodyLen, q);
 					S.MOVE(S.ADR(r.inb[r.inPos]), S.ADR(r.body[r.bodyLen]), q);
@@ -790,7 +977,9 @@ MODULE WebH3;
 				IF ~W.GetVar(r.inb^, p, r.inLen, len) THEN EXIT END;
 				IF typ = tData THEN
 					IF ~r.gotHead THEN s.ConnError(eFrameUnexpected, "DATA before HEADERS"); RETURN END;
-					IF ~r.claimed & (r.bodyLen + len > maxBody) THEN
+					IF r.stream THEN
+						IF (r.clWant >= 0) & (r.got + len > r.clWant) THEN s.StreamError(r, eMessage); RETURN END
+					ELSIF ~r.claimed & (r.bodyLen + len > maxBody) THEN
 						IF s.server THEN s.StreamError(r, eLoad) ELSE s.ConnError(eLoad, "body too big") END;
 						RETURN
 					END;
@@ -802,7 +991,7 @@ MODULE WebH3;
 					END;
 					IF p + len > r.inLen THEN EXIT END;
 					IF typ = tHeaders THEN
-						s.HeadersFrame(r, p, SHORT(len));
+						IF ~s.HeadersFrame(r, p, SHORT(len)) THEN EXIT END;
 						IF r.gone THEN RETURN END
 					ELSIF (typ = tSettings) OR (typ = tCancelPush) OR (typ = tGoaway) OR (typ = tMaxPush) OR (typ = tPushPromise) THEN
 						s.ConnError(eFrameUnexpected, "control frame on request stream"); RETURN
@@ -815,6 +1004,38 @@ MODULE WebH3;
 			S.MOVE(S.ADR(r.inb[r.inPos]), S.ADR(r.inb[0]), r.inLen - r.inPos); DEC(r.inLen, r.inPos); r.inPos := 0
 		END
 	END Frames;
+
+	PROCEDURE (s: Session) Settle (r: Req), NEW;
+		(* после чтения или разблокировки: сброс, конец потока, запуск запроса *)
+		VAR f: Q.Stream;
+	BEGIN
+		IF r.gone THEN RETURN END;
+		f := s.c.Get(r.id);
+		IF (f # NIL) & f.Reset() THEN
+			IF r.claimed THEN s.ext.RequestEnd(s, r.id, TRUE) END;
+			s.Release(r); s.QpackFlush; RETURN
+		END;
+		IF r.claimed THEN
+			IF r.gotFin & ~r.done THEN r.done := TRUE; s.ext.RequestEnd(s, r.id, FALSE) END;
+			RETURN
+		END;
+		IF r.gotFin & ~r.done & ~r.qblocked THEN
+			IF (r.inLen > 0) OR (r.dataLeft > 0) THEN
+				(* конец потока посреди кадра *)
+				IF s.server THEN s.StreamError(r, eFrameError) ELSE s.ConnError(eFrameError, "truncated frame") END;
+				RETURN
+			END;
+			IF ~r.gotHead THEN
+				IF s.server THEN s.StreamError(r, eMessage) ELSE s.ConnError(eFrameError, "no response headers") END;
+				RETURN
+			END;
+			r.done := TRUE;
+			IF s.server THEN
+				IF r.stream THEN s.EndBody(r) ELSE s.Run(r) END
+			END
+		ELSIF r.stream & (r.vc # NIL) THEN s.PumpReq(r)
+		END
+	END Settle;
 
 	PROCEDURE (s: Session) ReadReq (id: LONGINT), NEW;
 		VAR r: Req; n: INTEGER; fin, pre: BOOLEAN; f: Q.Stream;
@@ -832,39 +1053,41 @@ MODULE WebH3;
 			END;
 			NEW(r); r.id := id; r.status := 0; s.Add(r)
 		END;
-		REPEAT
-			IF pre THEN pre := FALSE ELSE s.c.Read(id, rd, 0, LEN(rd), n, fin) END;
+		IF r.reading THEN RETURN END;
+		r.reading := TRUE;
+		LOOP
+			IF ~pre THEN
+				IF r.stream & (r.bodyLen - r.bodyPos > streamHigh) THEN r.held := TRUE; EXIT END;	(* обработчик не успевает: окно потока не возвращаем *)
+				s.c.Read(id, rd, 0, LEN(rd), n, fin)
+			END;
+			pre := FALSE;
 			IF n > 0 THEN
 				Grow(r.inb, r.inLen, n);
 				S.MOVE(S.ADR(rd[0]), S.ADR(r.inb[r.inLen]), n); INC(r.inLen, n);
 				s.Frames(r);
 				IF r.gone THEN RETURN END
 			END;
-			IF fin THEN r.gotFin := TRUE END
-		UNTIL n = 0;
-		f := s.c.Get(id);
-		IF (f # NIL) & f.Reset() THEN
-			IF r.claimed THEN s.ext.RequestEnd(s, id, TRUE) END;
-			s.Release(r); RETURN
+			IF fin THEN r.gotFin := TRUE END;
+			IF n = 0 THEN EXIT END
 		END;
-		IF r.claimed THEN
-			IF r.gotFin & ~r.done THEN r.done := TRUE; s.ext.RequestEnd(s, id, FALSE) END;
-			RETURN
-		END;
-		IF r.gotFin & ~r.done THEN
-			IF (r.inLen > 0) OR (r.dataLeft > 0) THEN
-				(* конец потока посреди кадра *)
-				IF s.server THEN s.StreamError(r, eFrameError) ELSE s.ConnError(eFrameError, "truncated frame") END;
-				RETURN
-			END;
-			IF ~r.gotHead THEN
-				IF s.server THEN s.StreamError(r, eMessage) ELSE s.ConnError(eFrameError, "no response headers") END;
-				RETURN
-			END;
-			r.done := TRUE;
-			IF s.server THEN s.Run(r) END
-		END
+		r.reading := FALSE;
+		s.Settle(r)
 	END ReadReq;
+
+	(** Разблокировать потоки, чьи блоки HEADERS ждали вставок QPACK. *)
+	PROCEDURE (s: Session) Unblock (), NEW;
+		VAR i: INTEGER; r: Req;
+	BEGIN
+		i := 0;
+		WHILE (i < s.nreq) & (s.nblocked > 0) DO
+			r := s.reqs[i];
+			IF r.qblocked & ~r.reading THEN
+				s.Frames(r);
+				IF ~r.gone & ~r.qblocked THEN s.Settle(r) END
+			END;
+			IF (i < s.nreq) & (s.reqs[i] = r) THEN INC(i) END
+		END
+	END Unblock;
 
 	(* --- приложение QUIC --- *)
 
@@ -907,16 +1130,40 @@ MODULE WebH3;
 		IF s.ext # NIL THEN s.ext.Datagram(s, b, beg, len) END
 	END Datagram;
 
-	PROCEDURE (s: Session) Writable* (c: Q.Conn);
+	PROCEDURE (s: Session) CFlush (r: Req), NEW;
+		(* клиент: дописать запрос в поток *)
+		VAR n: INTEGER;
+	BEGIN
+		IF r.gone OR r.finSent OR ((r.outPos = r.outLen) & ~r.outFin) THEN RETURN END;
+		IF r.out = NIL THEN NEW(r.out, 16) END;
+		n := s.c.Write(r.id, r.out^, r.outPos, r.outLen - r.outPos, r.outFin);
+		IF n < 0 THEN s.Release(r); RETURN END;
+		INC(r.outPos, n);
+		IF r.outPos = r.outLen THEN
+			r.outPos := 0; r.outLen := 0;
+			IF r.outFin THEN r.finSent := TRUE END
+		END
+	END CFlush;
+
+	PROCEDURE (s: Session) Advance (), NEW;
+		(* продвинуть все запросы: вывод клиента, виртуальные соединения и кадры ответа сервера *)
 		VAR i: INTEGER; r: Req;
 	BEGIN
-		IF s.ext # NIL THEN s.ext.Writable(s) END;
+		s.QpackFlush;
 		i := 0;
 		WHILE i < s.nreq DO
 			r := s.reqs[i];
-			IF r.out # NIL THEN s.Flush(r) END;
+			IF s.server THEN
+				IF ~r.claimed & ~r.gone THEN s.PumpReq(r) END
+			ELSE s.CFlush(r) END;
 			IF (i < s.nreq) & (s.reqs[i] = r) THEN INC(i) END
 		END
+	END Advance;
+
+	PROCEDURE (s: Session) Writable* (c: Q.Conn);
+	BEGIN
+		IF s.ext # NIL THEN s.ext.Writable(s) END;
+		s.Advance
 	END Writable;
 
 	PROCEDURE (s: Session) Closed* (c: Q.Conn; code: LONGINT; remote, byApp: BOOLEAN);
@@ -927,16 +1174,8 @@ MODULE WebH3;
 
 	(** Продвинуть запросы, ждущие обработчик или место для вывода (звать из таймера). *)
 	PROCEDURE (s: Session) Tick* (), NEW;
-		VAR i: INTEGER; r: Req;
 	BEGIN
-		i := 0;
-		WHILE i < s.nreq DO
-			r := s.reqs[i];
-			IF r.vc # NIL THEN s.PumpReq(r)
-			ELSIF r.respDone & ~r.gone & (r.out = NIL) THEN s.Respond(r) END;
-			IF r.out # NIL THEN s.Flush(r) END;
-			IF (i < s.nreq) & (s.reqs[i] = r) THEN INC(i) END
-		END
+		s.Advance
 	END Tick;
 
 	(* --- сервер --- *)
@@ -1010,37 +1249,75 @@ MODULE WebH3;
 		IF r # NIL THEN s.Release(r) END
 	END Drop;
 
+	PROCEDURE (s: Session) Begin (IN method, path, authority: ARRAY OF SHORTCHAR; cl: INTEGER; OUT id: LONGINT): Req, NEW;
+		(* поток и кадр HEADERS запроса в r.out; cl < 0 — без content-length *)
+		VAR b: Buf; p, n, q: INTEGER; ok: BOOLEAN; r: Req; v: ARRAY 16 OF SHORTCHAR; t: ARRAY 16 OF BYTE;
+	BEGIN
+		id := s.c.OpenStream(TRUE);
+		IF id < 0 THEN RETURN NIL END;
+		s.enc.Begin;
+		ok := s.enc.Field(":method", method) & s.enc.Field(":scheme", "https") & s.enc.Field(":authority", authority)
+			& s.enc.Field(":path", path);
+		IF cl >= 0 THEN
+			q := 0; ok := ok & WebHttp.PutInt(t, q, cl);
+			FOR n := 0 TO q - 1 DO v[n] := SHORT(CHR(t[n] MOD 256)) END; v[q] := 0X;
+			ok := ok & s.enc.Field("content-length", v)
+		END;
+		p := 0;
+		ok := ok & s.enc.End(id, blk, p);
+		s.QpackFlush;
+		IF ~ok THEN RETURN NIL END;
+		NEW(b, p + 32); n := 0;
+		PutFrameHead(b^, n, tHeaders, p);
+		S.MOVE(S.ADR(blk[0]), S.ADR(b[n]), p); INC(n, p);
+		NEW(r); r.id := id; s.Add(r);
+		r.out := b; r.outLen := n; r.outPos := 0;
+		RETURN r
+	END Begin;
+
 	(** Запрос: заголовки и тело (blen байт, может быть 0); id — номер потока ответа. FALSE — потоков нет. *)
 	PROCEDURE (s: Session) Request* (IN method, path, authority: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE; blen: INTEGER;
 			OUT id: LONGINT): BOOLEAN, NEW;
-		VAR b: Buf; p, n: INTEGER; ok: BOOLEAN; r: Req; v: ARRAY 16 OF SHORTCHAR; t: ARRAY 16 OF BYTE; q: INTEGER;
+		VAR r: Req; cl: INTEGER;
 	BEGIN
-		id := s.c.OpenStream(TRUE);
-		IF id < 0 THEN RETURN FALSE END;
-		p := 0;
-		ok := QP.Prefix(blk, p);
-		nm := ":method"; ok := ok & QP.Encode(blk, p, nm, method);
-		nm := ":scheme"; vl := "https"; ok := ok & QP.Encode(blk, p, nm, vl);
-		nm := ":authority"; ok := ok & QP.Encode(blk, p, nm, authority);
-		nm := ":path"; ok := ok & QP.Encode(blk, p, nm, path);
+		IF blen > 0 THEN cl := blen ELSE cl := -1 END;
+		r := s.Begin(method, path, authority, cl, id);
+		IF r = NIL THEN RETURN FALSE END;
 		IF blen > 0 THEN
-			q := 0; ok := ok & WebHttp.PutInt(t, q, blen);
-			FOR n := 0 TO q - 1 DO v[n] := SHORT(CHR(t[n] MOD 256)) END; v[q] := 0X;
-			nm := "content-length"; ok := ok & QP.Encode(blk, p, nm, v)
+			Grow(r.out, r.outLen, blen + 16);
+			PutFrameHead(r.out^, r.outLen, tData, blen);
+			S.MOVE(S.ADR(body[0]), S.ADR(r.out[r.outLen]), blen); INC(r.outLen, blen)
 		END;
-		IF ~ok THEN RETURN FALSE END;
-		NEW(b, p + blen + 32); n := 0;
-		PutFrameHead(b^, n, tHeaders, p);
-		S.MOVE(S.ADR(blk[0]), S.ADR(b[n]), p); INC(n, p);
-		IF blen > 0 THEN
-			PutFrameHead(b^, n, tData, blen);
-			S.MOVE(S.ADR(body[0]), S.ADR(b[n]), blen); INC(n, blen)
-		END;
-		NEW(r); r.id := id; s.Add(r);
-		r.out := b; r.outLen := n; r.outPos := 0;
-		s.Flush(r);
+		r.outFin := TRUE;
+		s.CFlush(r);
 		RETURN TRUE
 	END Request;
+
+	(** Запрос с телом частями: заголовки (cl < 0 — без content-length), тело — Send. *)
+	PROCEDURE (s: Session) Open* (IN method, path, authority: ARRAY OF SHORTCHAR; cl: INTEGER; OUT id: LONGINT): BOOLEAN, NEW;
+		VAR r: Req;
+	BEGIN
+		r := s.Begin(method, path, authority, cl, id);
+		IF r = NIL THEN RETURN FALSE END;
+		s.CFlush(r);
+		RETURN TRUE
+	END Open;
+
+	(** Часть тела запроса id кадром DATA; fin — последняя. *)
+	PROCEDURE (s: Session) Send* (id: LONGINT; IN b: ARRAY OF BYTE; beg, len: INTEGER; fin: BOOLEAN): BOOLEAN, NEW;
+		VAR r: Req;
+	BEGIN
+		r := s.Find(id);
+		IF (r = NIL) OR r.outFin THEN RETURN FALSE END;
+		IF len > 0 THEN
+			Grow(r.out, r.outLen, len + 16);
+			PutFrameHead(r.out^, r.outLen, tData, len);
+			S.MOVE(S.ADR(b[beg]), S.ADR(r.out[r.outLen]), len); INC(r.outLen, len)
+		END;
+		r.outFin := fin;
+		s.CFlush(r);
+		RETURN TRUE
+	END Send;
 
 	(** Ответ на запрос id: готов ли, код, тело (копия в b). *)
 	PROCEDURE (s: Session) Response* (id: LONGINT; OUT status: INTEGER; VAR b: ARRAY OF BYTE; OUT n: INTEGER): BOOLEAN, NEW;
@@ -1055,6 +1332,25 @@ MODULE WebH3;
 		IF n > 0 THEN S.MOVE(S.ADR(r.body[0]), S.ADR(b[0]), n) END;
 		RETURN TRUE
 	END Response;
+
+	(** Ответ, пришедший к этому моменту: заголовки есть — код и тело до сих пор (копия в b). *)
+	PROCEDURE (s: Session) Partial* (id: LONGINT; OUT status: INTEGER; VAR b: ARRAY OF BYTE; OUT n: INTEGER): BOOLEAN, NEW;
+		VAR r: Req;
+	BEGIN
+		status := 0; n := 0;
+		r := s.Find(id);
+		IF (r = NIL) OR ~r.gotHead THEN RETURN FALSE END;
+		status := r.status;
+		n := r.bodyLen; IF n > LEN(b) THEN n := LEN(b) END;
+		IF n > 0 THEN S.MOVE(S.ADR(r.body[0]), S.ADR(b[0]), n) END;
+		RETURN TRUE
+	END Partial;
+
+	(** Вставок собеседника в нашу таблицу QPACK (его кодировщик). *)
+	PROCEDURE (s: Session) PeerInserted* (): INTEGER, NEW;
+	BEGIN
+		RETURN s.dec.Inserted()
+	END PeerInserted;
 
 BEGIN
 	fld.Init(maxHeaderBlock)

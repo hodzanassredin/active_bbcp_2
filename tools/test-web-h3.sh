@@ -5,7 +5,9 @@
 #   BB_KERNEL=active tools/iso.sh tools/test-web-h3.sh
 #
 # aioquic: uv venv ~/.local/aioquic-venv && VIRTUAL_ENV=~/.local/aioquic-venv uv pip install aioquic (не системно).
-# curl --http3: нужен curl с ngtcp2/nghttp3 (curl --version показывает HTTP3); системный curl 8.5.0 Ubuntu собран без него.
+# curl --http3: нужен curl с ngtcp2/nghttp3 (curl --version показывает HTTP3); системный curl 8.5.0 Ubuntu собран без него,
+# берётся $CURL или ~/.local/curl-h3/bin/curl. С curl: /hello, поток /sse, загрузка 2 МБ потоком в /up, /hdr дважды одним
+# соединением (QPACK nghttp3).
 set -u
 . "$(dirname "$0")/env.sh"
 [ -x "$INTERP" ] || { echo "test-web-h3: нет $INTERP" >&2; exit 2; }
@@ -31,10 +33,21 @@ out=$("$PY" "$BB/tools/h3-check.py" "$P" 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [Retry] /; s/^FAIL /FAIL [Retry] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
 kill $SPID 2>/dev/null; SPID=""
-if curl --version | grep -qi http3; then
+CURL="${CURL:-$HOME/.local/curl-h3/bin/curl}"; [ -x "$CURL" ] || CURL=curl
+if "$CURL" --version | grep -qi http3; then
 	start Web_devH3Serve.Serve
-	out=$(curl -k -s --http3-only --resolve localhost:$P:127.0.0.1 -w ' %{http_version}' "https://localhost:$P/hello" 2>&1)
+	C="$CURL -k -s --http3-only --resolve localhost:$P:127.0.0.1"
+	out=$($C -w ' %{http_version}' "https://localhost:$P/hello" 2>&1)
 	[ "$out" = "Hello h3 3" ] && check "curl --http3 /hello" ok || check "curl --http3" bad "$out"
+	out=$($C "https://localhost:$P/sse" 2>&1 | tr '\n' ' ')
+	[ "$out" = "tick 0 tick 1 tick 2 tick 3 tick 4 " ] && check "curl --http3 /sse потоком" ok || check "curl /sse" bad "$out"
+	head -c 2000000 /dev/urandom >"$TMP/up.bin"
+	out=$($C --data-binary @"$TMP/up.bin" "https://localhost:$P/up" 2>&1)
+	[ "$out" = "got 2000000" ] && check "curl --http3 POST /up 2 МБ" ok || check "curl /up" bad "$out"
+	out=$($C -H 'Transfer-Encoding: chunked' --data-binary @"$TMP/up.bin" "https://localhost:$P/up" 2>&1)
+	[ "$out" = "got 2000000" ] && check "curl --http3 POST /up без длины" ok || check "curl /up без длины" bad "$out"
+	out=$($C -D - "https://localhost:$P/hdr" "https://localhost:$P/hdr" 2>&1 | grep -ci '^x-trace: abcdefgh')
+	[ "$out" = "2" ] && check "curl --http3 /hdr дважды (QPACK)" ok || check "curl /hdr" bad "$out"
 	kill $SPID 2>/dev/null; SPID=""
 else
 	echo "SKIP curl --http3: curl без HTTP/3 (системный Ubuntu); внешняя сверка — aioquic выше"
