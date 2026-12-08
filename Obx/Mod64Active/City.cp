@@ -172,6 +172,7 @@ MODULE ObxCity;
 		(* Audit *)
 		auCnt: ARRAY 4 OF INTEGER; auHash: LONGINT; auPresent, auBad: INTEGER;
 		expN, expI: Ints;
+		endT, bPhase, bI: INTEGER;	(* граница часа кусками: час итога; фаза и место первой половины *)
 
 	(* --- числа ---------------------------------------------------------------------- *)
 
@@ -713,6 +714,62 @@ MODULE ObxCity;
 		serS[t] := s; serE[t] := e; serI[t] := ii; serR[t] := r;
 		IF t MOD 24 = 23 THEN Tidy END
 	END EndHour;
+
+	(* --- граница часа кусками (окно на нитях, ADR 0178) ------------------------------------ *)
+
+	PROCEDURE EndHourStart* (t: INTEGER);
+	(** Как EndHour, но выгрузка простоявших жителей и итог — кусками EndHourMore: заражения в местах (письма разобраны). Мир
+		между кусками стоит: писем жителям никто не шлёт, иначе выгрузка увидит другие ящики. **)
+	BEGIN
+		Exposure(t); INC(delivered, Settle()); endT := t
+	END EndHourStart;
+
+	PROCEDURE EndHourMore* (cells: INTEGER): BOOLEAN;
+	(** Следующий кусок EndHourStart: проход выгрузки по cells ячейкам вида жителей (ActorVGrain.Tick), в конце прохода —
+		счётчики, ряды, уборка хранилища, как у EndHour. Пред: cells > 0. Пост: TRUE — час закончен. **)
+		VAR n, s, e, ii, r: INTEGER;
+	BEGIN
+		ASSERT(cells > 0, 20);
+		IF idle > 0 THEN
+			n := VG.Tick(persons, cells);
+			IF persons.cursor # 0 THEN RETURN FALSE END
+		END;
+		Counts(s, e, ii, r);
+		serS[endT] := s; serE[endT] := e; serI[endT] := ii; serR[endT] := r;
+		IF endT MOD 24 = 23 THEN Tidy END;
+		RETURN TRUE
+	END EndHourMore;
+
+	PROCEDURE BeginHourStart* (t: INTEGER);
+	(** Как BeginHour, но кусками BeginHourMore: часы на t. Пред: t = now + 1; блокирующий режим (Launch не идёт). **)
+	BEGIN
+		ASSERT(~conducting, 20);
+		clock.t := t; now := t; bI := 0;
+		IF t = 0 THEN bPhase := 0 ELSE bPhase := 1 END
+	END BeginHourStart;
+
+	PROCEDURE BeginHourMore* (n: INTEGER): BOOLEAN;
+	(** Следующий кусок BeginHourStart, до n единиц работы: в час 0 — Begin жителям пачками по 4096 с разбором, как у BeginHour;
+		затем напоминания по n (ActorVRemind.Fire(n)) — письма копятся, обработчики не идут, поэтому порядок сроков тот же, что у
+		Fire(-1); затем разбор писем по n (ActorV.Run(n)). Пред: n > 0. Пост: TRUE — первая половина часа закончена. **)
+		VAR i, k: INTEGER; b: Begin;
+	BEGIN
+		ASSERT(n > 0, 20);
+		CASE bPhase OF
+		| 0:
+			b.a := 0; b.b := 0; k := bI + 4096; IF k > pop THEN k := pop END;
+			FOR i := bI TO k - 1 DO Send(persons, i, b) END;
+			bI := k; IF k MOD 4096 = 0 THEN INC(delivered, Settle()) END;	(* как у BeginHour: неполная последняя пачка — с Fire *)
+			IF k >= pop THEN bPhase := 1 END
+		| 1:
+			IF VR.Fire(n) < n THEN bPhase := 2 END
+		| 2:
+			IF ActorV.Ready() > 0 THEN INC(delivered, ActorV.Run(n)) END;
+			IF ActorV.Ready() = 0 THEN bPhase := 3 END
+		| 3:
+		END;
+		RETURN bPhase = 3
+	END BeginHourMore;
 
 	PROCEDURE Hour1 (t: INTEGER);
 	(* Один модельный час. *)

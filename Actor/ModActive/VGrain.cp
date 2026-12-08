@@ -222,7 +222,7 @@ MODULE ActorVGrain;
 			convs: Conv;
 			side: Addrs; nside: INTEGER;
 			tab: ARRAY nShards OF Chunks;	(* таблицы «ключ -> ячейка» кусками, по шардам ключа *)
-			cursor: INTEGER;
+			cursor-: INTEGER;	(** ячейка, с которой продолжит проход Tick; 0 — проход окончен (ADR 0178) *)
 			bstamp, bidx: INTEGER	(* номер пачки и номер вида в её словаре *)
 		END;
 

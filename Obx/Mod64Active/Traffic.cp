@@ -106,6 +106,7 @@ MODULE ObxTraffic;
 		parPlans: BOOLEAN;	(* план маршрутов — в параллельной половине шага, по стоимостям на начало шага (SetParPlans) *)
 		rctx: POINTER TO ARRAY OF Map.RouteCtx;	(* рабочие массивы A* по нитям *)
 		settlePend: BOOLEAN;	(* заказан шаг на нитях, SettleStep ещё не звали *)
+		paused: BOOLEAN;	(* нити на паузе (PauseThreads … ResumeThreads) *)
 		parSteps: BOOLEAN;	(* шаг на нитях: машины считают только свою половину, остальное — SettleStep по возрастанию номера *)
 		nThreads: INTEGER;	(* число рабочих нитей StartThreads: с ним ResumeThreads снова их запускает *)
 		cWake-, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
@@ -1161,11 +1162,11 @@ MODULE ObxTraffic;
 	BEGIN
 		IF n = 0 THEN
 			IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
-			parSteps := FALSE; parPlans := FALSE; RETURN TRUE
+			parSteps := FALSE; parPlans := FALSE; paused := FALSE; RETURN TRUE
 		END;
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
 		IF ~ActorV.StartWorkers(n) THEN RETURN FALSE END;
-		parSteps := TRUE; parPlans := plansWanted; nThreads := n;
+		parSteps := TRUE; paused := FALSE; parPlans := plansWanted; nThreads := n;
 		NEW(rctx, n);
 		FOR i := 0 TO n - 1 DO rctx[i] := Map.NewCtx() END;
 		RETURN TRUE
@@ -1177,7 +1178,8 @@ MODULE ObxTraffic;
 		запускает нити снова. Пред: шаг на нитях (StartThreads), мир затих (Idle) — 20. **)
 	BEGIN
 		ASSERT(parSteps & ~settlePend & ActorV.Quiesce(0), 20);
-		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END
+		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
+		paused := TRUE
 	END PauseThreads;
 
 	PROCEDURE ResumeThreads* (): BOOLEAN;
@@ -1185,6 +1187,7 @@ MODULE ObxTraffic;
 		запустились, мир последовательный (как StartThreads(0)). **)
 	BEGIN
 		ASSERT(parSteps, 20);
+		paused := FALSE;
 		IF ActorV.Workers() > 0 THEN RETURN TRUE END;
 		IF ~(mutNoResume IN mutations) & ActorV.StartWorkers(nThreads) THEN RETURN TRUE END;
 		parSteps := FALSE; parPlans := FALSE; RETURN FALSE
@@ -1252,10 +1255,11 @@ MODULE ObxTraffic;
 	END Order;
 
 	PROCEDURE Idle* (): BOOLEAN;
-	(** Мир затих: ни одного письма в пути. На нитях: тишина (ActorV.Quiesce) и доделанная вторая половина шага
+	(** Мир затих: ни одного письма в пути. На паузе нитей (PauseThreads) — TRUE: шаг не идёт (ADR 0178). На нитях: тишина (ActorV.Quiesce) и доделанная вторая половина шага
 		(SettleStep) — зовётся с главной нити, например из действия окна (ActorV.Poll). *)
 	BEGIN
 		IF parSteps THEN
+			IF paused THEN RETURN TRUE END;	(* пауза нитей (PauseThreads): шаг не идёт, письма жителей разбирает тот, кто поставил паузу *)
 			IF ~ActorV.Quiesce(0) THEN RETURN FALSE END;
 			IF settlePend THEN SettleStep END;
 			RETURN TRUE

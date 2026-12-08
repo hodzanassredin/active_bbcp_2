@@ -19,13 +19,17 @@ MODULE ObxTrafficCity;
 
 	Не публичный интерфейс ядра: модуль примера. *)
 
-	IMPORT Math, ActorV, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap, T := ObxTraffic, Map := ObxTrafficMap, Bus := ObxTrafficBus, Ped := ObxTrafficPed;
+	IMPORT Math, Services, ActorV, VG := ActorVGrain, City := ObxCity, CMap := ObxCityMap, T := ObxTraffic, Map := ObxTrafficMap, Bus := ObxTrafficBus, Ped := ObxTrafficPed;
 
 	CONST
 		ok* = 0;
 		hourTicks = 14400; minTicks = 240; cell = 250;
 		mCar* = 0; mWalk* = 1; mBus* = 2;	(** вид поездки **)
 		finCap = 262144; busRadius = 600; defCarFixed = 420;
+		mutWholeBoundary* = 0;	(** порча: граница часа на нитях — целиком в одном вызове Advance, как до ADR 0178 (кадр ждёт итога часа) **)
+		sliceMs = 4;	(* граница часа на нитях: работы на один вызов Advance, мс (ADR 0178) *)
+		pieceN = 512;	(* кусок начала часа: напоминаний или писем *)
+		pieceCells = 4096;	(* кусок итога часа: ячеек прохода выгрузки *)
 
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -45,6 +49,8 @@ MODULE ObxTrafficCity;
 		(** заказано поездок; приехало; ждали свободной машины; в пути сейчас; наибольшее число машин на дорогах в конце минуты;
 			часов проведено; часов пропущено целиком (дорога пуста) **)
 		ready, hourOpen: BOOLEAN; openHour: INTEGER;
+		hPhase, hNew: INTEGER;	(* граница часа кусками на нитях: 0 — нет, 1 — итог часа, 2 — начало часа hNew *)
+		mutations*: SET;
 
 	(* --- ближайший перекрёсток --------------------------------------------------------------- *)
 
@@ -352,36 +358,69 @@ MODULE ObxTrafficCity;
 		END
 	END DrainSoft;
 
-	PROCEDURE AdvancePar;
-	(* Advance при шаге на нитях (ADR 0148). Работа города на границе минуты и часа идёт письмами жителям (Arrived, BeginHour,
+	PROCEDURE HourPieces (): BOOLEAN;
+	(* Граница часа на нитях кусками (ADR 0178): итог часа (City.EndHourMore — выгрузка простоявших по pieceCells ячеек), затем
+		начало часа (City.BeginHourMore — напоминания и разбор писем по pieceN), пока не выйдет sliceMs. Мир между вызовами стоит
+		(нити на паузе, шаг не заказан), писем жителям никто не шлёт, кадр только читает — поэтому итог не зависит от того, сколько
+		кусков пришлось на вызов: тот же, что у Boundary целиком. Пост: TRUE — граница часа пройдена. *)
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := Services.Ticks();
+		LOOP
+			IF hPhase = 1 THEN
+				IF City.EndHourMore(pieceCells) THEN INC(hours); City.BeginHourStart(hNew); hPhase := 2 END
+			ELSIF City.BeginHourMore(pieceN) THEN hourOpen := TRUE; hPhase := 0; RETURN TRUE
+			END;
+			IF Services.Ticks() - t0 >= sliceMs THEN RETURN FALSE END
+		END
+	END HourPieces;
+
+	PROCEDURE AdvancePar (): BOOLEAN;
+	(* Advance при шаге на нитях (ADR 0148, 0178). Работа города на границе минуты и часа идёт письмами жителям (Arrived, BeginHour,
 		EndHour), обработчики жителей зовут Hook и хранилища без замков, а порядок их писем даёт порядок поездок — поэтому она
 		идёт последовательно: мир затих (Idle), нити на паузе (PauseThreads), Boundary с разбором писем ActorV.Run, нити снова
-		(ResumeThreads). Без прибытий и без границы часа нити не останавливаются: Dispatch и Assign писем жителям не шлют, а машина
-		на нитях принимает поездку сразу (T.OrderFor без письма). Хеш не зависит от числа нитей. *)
+		(ResumeThreads). Граница часа (сотни тысяч напоминаний и писем жителей, до 1,5 с) идёт кусками по sliceMs на вызов
+		(HourPieces): пока она не кончилась, нити на паузе, шаг не заказан (FALSE), кадр рисует стоящий мир; исполнитель-действие
+		ActorV снят (Detach), иначе главный цикл разбирал бы письма между кусками порциями по времени и порядок писем зависел бы
+		от часов. Без прибытий и без границы часа нити не останавливаются: Dispatch и Assign писем жителям не шлют, а машина
+		на нитях принимает поездку сразу (T.OrderFor без письма). Хеш не зависит от числа нитей и от того, сколько кусков пришлось на вызов. *)
 		VAR k, h, m: INTEGER; ok: BOOLEAN;
 	BEGIN
 		k := T.tick;
-		IF k MOD minTicks = 0 THEN
+		IF hPhase # 0 THEN
+			IF ~HourPieces() THEN RETURN FALSE END;
+			Dispatch(0); Assign; openHour := City.now;
+			ActorV.Attach; ok := T.ResumeThreads()
+		ELSIF k MOD minTicks = 0 THEN
 			h := k DIV hourTicks; m := (k MOD hourTicks) DIV minTicks;
-			IF (m = 0) & (h < City.days * 24) OR (T.Arrivals() > 0) OR (fnCount > 0) THEN
+			IF (m = 0) & (h < City.days * 24) & ~(mutWholeBoundary IN mutations) THEN
+				T.PauseThreads; ActorV.Detach;	(* исполнитель-действие (ObxTraffic.Init: Attach) не разбирает письма между кусками *)
+				Drain; hNew := h;
+				IF hourOpen THEN City.EndHourStart(City.now); hPhase := 1 ELSE City.BeginHourStart(h); hPhase := 2 END;
+				IF ~HourPieces() THEN RETURN FALSE END;
+				Dispatch(0); Assign; openHour := City.now;
+				ActorV.Attach; ok := T.ResumeThreads()
+			ELSIF (m = 0) & (h < City.days * 24) OR (T.Arrivals() > 0) OR (fnCount > 0) THEN
 				T.PauseThreads;
 				Boundary; IF hourOpen THEN openHour := City.now END;
 				ok := T.ResumeThreads()
 			ELSE Dispatch(m); Assign
 			END
 		END;
-		T.Launch
+		T.Launch;
+		RETURN TRUE
 	END AdvancePar;
 
 	PROCEDURE Advance* (): BOOLEAN;
 	(** Один шаг мира для окна (письмами, T.Launch; из обработчика кадра, без вложенного ActorV.Run). На нитях (T.StartThreads) —
-		граница минуты и часа на паузе нитей, последовательно (ADR 0148), шаг заказан всегда. Граница часа идёт письмами дирижёра
+		граница минуты последовательно на паузе нитей (ADR 0148), граница часа — кусками между кадрами (ADR 0178): пока она идёт,
+		шаг не заказывается (FALSE), нити на паузе. Без нитей граница часа идёт письмами дирижёра
 		города (City.FinishHour и StartHour): пока он работает, шаг не заказывается (FALSE), часы мира стоят. Граница минуты:
 		прибытия, заказы, свободные машины. Пред: T.Idle(). Пост: TRUE — шаг заказан. **)
 		VAR k, h, m: INTEGER;
 	BEGIN
 		ASSERT(ready, 20);
-		IF T.Threads() > 0 THEN AdvancePar; RETURN TRUE END;
+		IF T.Threads() > 0 THEN RETURN AdvancePar() END;
 		IF City.Busy() THEN RETURN FALSE END;
 		k := T.tick;
 		IF k MOD minTicks = 0 THEN
@@ -469,7 +508,7 @@ MODULE ObxTrafficCity;
 		NEW(queue, 1024); qHead := 0; qCount := 0;
 		FOR i := 0 TO 59 DO bucket[i] := -1 END;
 		inBuckets := 0; ordered := 0; arrived := 0; byCar := 0; byWalk := 0; byBus := 0; busFallback := 0; waited := 0; inFlight := 0; peakRoad := 0; hours := 0; skipped := 0;
-		City.travel := Hook; T.residents := Stats; T.driver := Advance; T.boundary := Boundary; hourOpen := FALSE;
+		City.travel := Hook; T.residents := Stats; T.driver := Advance; T.boundary := Boundary; hourOpen := FALSE; hPhase := 0;
 		ready := TRUE
 	END Open;
 
@@ -510,5 +549,5 @@ MODULE ObxTrafficCity;
 	END Hash;
 
 BEGIN
-	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed; popScale := 100
+	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed; popScale := 100; mutations := {}
 END ObxTrafficCity.
