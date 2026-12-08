@@ -30,7 +30,7 @@ MODULE WebH2;
 
 	Одна нить: разделяемые буферы модуля (поля заголовков, блок ответа) не защищены. *)
 
-	IMPORT S := SYSTEM, CommStreams, WebHttp, WebHpack, WebServer;
+	IMPORT S := SYSTEM, Services, CommStreams, WebHttp, WebHpack, WebServer;
 
 	CONST
 		(* типы кадров *)
@@ -67,6 +67,8 @@ MODULE WebH2;
 
 		PendPrio = RECORD id, urg: INTEGER; incr: BOOLEAN END;
 
+		Kick = POINTER TO RECORD (Services.Action) s: WebServer.Session END;	(* отложенный Wake: один на сессию, без выделений при записи *)
+
 		Session* = POINTER TO RECORD (WebServer.Session)
 			conn: WebServer.Conn;
 			srv: WebServer.Server;
@@ -101,7 +103,8 @@ MODULE WebH2;
 			inData: BOOLEAN;					(* разбирается пачка кадров клиента (Data): вывод копится до Flushed *)
 			altSent: BOOLEAN;					(* кадр ALTSVC уже послан (один на соединение) *)
 			waking: BOOLEAN;					(* идёт Wake: потоки пишут своим кругом *)
-			yield: BOOLEAN;						(* инкрементальный поток, писавший сразу, уступил после куска: Flushed зовёт Wake *)
+			yield: BOOLEAN;						(* поток, писавший сразу при разборе кадров, уступил: Flushed зовёт Wake *)
+			kick: Kick;							(* круг для потоков, уступивших при записи вне разбора кадров (ADR 0177) *)
 			starter: Starter;
 			nextS, prevS: Session				(* список сессий starter (для мягкого закрытия) *)
 		END;
@@ -133,6 +136,8 @@ MODULE WebH2;
 			urg: INTEGER; incr: BOOLEAN;			(* приоритет (RFC 9218): срочность 0..7 и инкрементальность *)
 			rr: BOOLEAN; slice: INTEGER;			(* круг инкрементальных потоков (Wake): сколько байт ещё можно в этом куске *)
 			sliced: BOOLEAN;						(* остановлен кончившимся куском, а не окном: есть что слать в следующем круге *)
+			gate: BOOLEAN;						(* пишет сразу, не в круге: уступает ждущему, который обслуживается раньше (Ahead) *)
+			held: BOOLEAN;						(* уступил по gate: ждёт круга *)
 			rtr: Buf; rtrLen: INTEGER;				(* заключительные поля запроса: «имя: значение» CRLF *)
 			stream: BOOLEAN;						(* тело запроса идёт потоком в Handler.Chunk: виртуальное соединение с заголовков (ADR 0133) *)
 			chunkIn: BOOLEAN;						(* тело в соединение — chunked (длины в запросе нет), иначе по Content-Length *)
@@ -153,6 +158,7 @@ MODULE WebH2;
 	PROCEDURE^ (s: Session) GoAway (code: INTEGER), NEW;
 	PROCEDURE^ (s: Session) Complete (p: Pipe), NEW;
 	PROCEDURE^ (s: Session) Switched, NEW;
+	PROCEDURE^ (s: Session) Ahead (p: Pipe): BOOLEAN, NEW;
 
 	(* --- байты ---------------------------------------------------------------------------- *)
 
@@ -597,6 +603,7 @@ MODULE WebH2;
 		s := p.sess;
 		IF s.conn.Pending() > outHigh THEN s.waitOut := TRUE; p.blocked := TRUE; RETURN 0 END;
 		IF p.rr & (p.slice <= 0) THEN p.blocked := TRUE; p.sliced := TRUE; RETURN 0 END;	(* кусок круга кончился: ждёт следующего круга *)
+		IF p.gate & s.Ahead(p) THEN p.blocked := TRUE; p.held := TRUE; RETURN 0 END;	(* ждущий раньше по приоритету: в круг *)
 		n := want;
 		IF p.rr & (n > p.slice) THEN n := p.slice END;
 		IF n > p.sendWin THEN n := p.sendWin END;
@@ -752,19 +759,24 @@ MODULE WebH2;
 	END Write;
 
 	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
-		(* ответ инкрементального потока, который пишется сразу при разборе кадров (Data), а не в круге Wake, тоже идёт кусками
-		   (RFC 9218, 4.2; ADR 0144): до круга — не больше quantum (p.slice, его же продолжает круг), потом поток уступает и ждёт
-		   круга, который Flushed начнёт после пачки. Так потоки, открытые одной пачкой, чередуются с первого кадра, а не первый
-		   забирает окно соединения целиком. *)
-		VAR s: Session; turn: BOOLEAN;
+		(* ответ, который пишется сразу — при разборе кадров (Data) или вне его (таймер, DoLater, Post), — идёт через тот же
+		   планировщик, что круг Wake (RFC 9218; ADR 0144, 0177): инкрементальный — не больше куска quantum (p.slice, его же
+		   продолжает круг), неинкрементальный и инкрементальный не пишут, пока ждёт поток, который обслуживается раньше
+		   (Allow, Ahead). Уступивший ждёт круга: при разборе кадров его начнёт Flushed после пачки, вне разбора — действие
+		   kick в главном цикле (Flushed вызывается изнутри записи, вложенный Wake продолжил бы этот же поток). *)
+		VAR s: Session;
 	BEGIN
 		s := p.sess;
 		IF ~s.upSent & ~p.dead THEN s.Switched END;	(* h2c потоком: ответ раньше конца тела *)
-		turn := p.incr & ~p.rr & s.inData & ~s.waking & ~p.dead;
-		IF ~turn THEN p.Write(x, beg, len, written)
+		IF p.rr OR s.waking OR p.dead THEN p.Write(x, beg, len, written)
 		ELSE	(* кусок не обновляется: записанный до круга остаток (Allow) — 0 байт и уступка *)
-			p.rr := TRUE; p.Write(x, beg, len, written); p.rr := FALSE;
-			IF p.sliced THEN s.yield := TRUE END
+			p.gate := TRUE; p.held := FALSE;
+			IF p.incr THEN p.rr := TRUE; p.Write(x, beg, len, written); p.rr := FALSE
+			ELSE p.Write(x, beg, len, written) END;
+			p.gate := FALSE;
+			IF (p.incr & p.sliced OR p.held) & ~p.dead THEN
+				IF s.inData THEN s.yield := TRUE ELSE Services.DoLater(s.kick, Services.now) END
+			END
 		END
 	END WriteBytes;
 
@@ -1148,6 +1160,19 @@ MODULE WebH2;
 		RETURN a.id < b.id
 	END Before;
 
+	PROCEDURE (s: Session) Ahead (p: Pipe): BOOLEAN, NEW;
+		(* ждёт ли поток, который обслуживается раньше p (Before): тогда p, пишущий сразу, уступает до круга (ждущий только
+		   своего окна потока в круге не пишет, и p продолжает там же). Инкрементальные одной срочности не уступают друг другу целиком — делят окно кусками. *)
+		VAR i: INTEGER; q: Pipe;
+	BEGIN
+		FOR i := 0 TO s.nstreams - 1 DO
+			q := s.streams[i];
+			IF (q # p) & q.blocked & ~q.dead & (q.vc # NIL) & Before(q, p)
+				& ~(q.incr & p.incr & (q.urg = p.urg)) THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Ahead;
+
 	PROCEDURE (s: Session) WakeGroup (IN list: ARRAY OF Pipe; i, j: INTEGER), NEW;
 		(* ждавшие потоки одной срочности list[i, j): неинкрементальные по очереди, каждый до упора; инкрементальные по
 		   кругу, за круг каждый не больше quantum (RFC 9218, 4.2), пока есть окна и место в очереди вывода *)
@@ -1197,6 +1222,14 @@ MODULE WebH2;
 			i := j
 		END
 	END Wake;
+
+	PROCEDURE (k: Kick) Do;
+		(* круг для уступивших вне разбора кадров *)
+		VAR s: Session;
+	BEGIN
+		s := k.s(Session);
+		IF ~s.dying THEN s.Wake END
+	END Do;
 
 	PROCEDURE (s: Session) OnData (flags, sid, len: INTEGER), NEW;
 		VAR pad, p0, dl, k: INTEGER; p: Pipe; nb: Buf;
@@ -1513,7 +1546,7 @@ MODULE WebH2;
 	PROCEDURE (s: Session) Closed* (c: WebServer.Conn);
 		VAR h: Starter;
 	BEGIN
-		s.dying := TRUE;
+		s.dying := TRUE; Services.RemoveAction(s.kick);
 		h := s.starter;
 		IF h # NIL THEN
 			IF s.prevS # NIL THEN s.prevS.nextS := s.nextS ELSE h.head := s.nextS END;
@@ -1557,7 +1590,7 @@ MODULE WebH2;
 		IF ~fieldsReady THEN fields.Init(hbMax); fieldsReady := TRUE END;
 		NEW(s); s.conn := c; s.srv := h.srv;
 		s.preface := 24; s.peerInit := 65535; s.peerMax := 16384; s.sendWin := 65535; s.recvWin := 65535;
-		NEW(s.hb, hbMax);
+		NEW(s.hb, hbMax); NEW(s.kick); s.kick.s := s;
 		s.dec.Init(WebHpack.tableMax); s.enc.Init; s.upSent := TRUE;
 		RETURN s
 	END NewSession;

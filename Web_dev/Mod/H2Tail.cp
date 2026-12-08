@@ -15,6 +15,7 @@ MODULE Web_devH2Tail;
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
 		Echo = POINTER TO RECORD (WebWsServer.Listener) END;
+		Timer = POINTER TO RECORD (Services.Action) END;	(* «таймер»: отвечает отложенным потокам вне разбора кадров *)
 
 	VAR
 		srv: WebServer.Server;
@@ -46,6 +47,19 @@ MODULE Web_devH2Tail;
 		INC(g.pos, n); eof := g.pos >= bigLen
 	END Fill;
 
+	PROCEDURE ReplyBig (c: WebServer.Conn);
+		VAR g: Gen;
+	BEGIN
+		NEW(g); g.pos := 0; c.ReplySource(200, "application/octet-stream", bigLen, g)
+	END ReplyBig;
+
+	PROCEDURE (t: Timer) Do;
+		(* ответы всем отложенным потокам по порядку, из главного цикла (как таймер, DoLater или Post) *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO ndeferred - 1 DO ReplyBig(deferred[i]) END
+	END Do;
+
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
 		VAR w: WebServer.Work; b: ARRAY 8 OF BYTE; g: Gen; v, v0: ARRAY 64 OF SHORTCHAR; n: INTEGER;
 	BEGIN
@@ -56,6 +70,10 @@ MODULE Web_devH2Tail;
 			ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
 		ELSIF c.PathIs("/big") THEN
 			NEW(g); g.pos := 0; c.ReplySource(200, "application/octet-stream", bigLen, g)
+		ELSIF c.PathIs("/kick") THEN
+			(* ответ первому отложенному потоку из обработчика другого потока, при разборе кадров *)
+			IF ndeferred > 0 THEN ReplyBig(deferred[0]) END;
+			c.ReplyStr(200, "text/plain", "kicked")
 		ELSIF c.PathIs("/later") THEN
 			IF ndeferred < LEN(deferred) THEN deferred[ndeferred] := c; INC(ndeferred) END;
 			c.Defer
@@ -930,6 +948,59 @@ MODULE Web_devH2Tail;
 		UnitAssert.True(H.Until(1, 8000), "ответ закончен");
 		UnitAssert.EqualInt(bigLen, H.bodyLen[0], "вся длина")
 	END TestIncrementalImmediateAlone;
+
+	PROCEDURE Fire;
+		(* отложенные ответы — из действия главного цикла, вне разбора кадров *)
+		VAR t: Timer;
+	BEGIN
+		NEW(t); Services.DoLater(t, Services.now)
+	END Fire;
+
+	PROCEDURE TestTimerIncremental*;
+		(* инкрементальный ответ из таймера пишется с куском и уступает: срочный поток, ответивший следом, получает окно
+		   не позже одного куска, а не после всего окна соединения (RFC 9218, 4.2; ADR 0144, «Не сделано») *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.auto := FALSE;
+		H.Request(1, "GET", "/later", "priority=u=7, i", TRUE);
+		H.Request(3, "GET", "/later", "priority=u=0", TRUE);
+		H.Wait(60);
+		IF ~Must(ndeferred = 2, "оба отложены") THEN RETURN END;
+		Fire;
+		IF ~Must(UntilOrder(4), "данные пошли") THEN RETURN END;
+		Order4(1, 3, 3, 3, "u=7 — один кусок, дальше окно срочному")
+	END TestTimerIncremental;
+
+	PROCEDURE TestTimerYields*;
+		(* неинкрементальный ответ из таймера уступает ждущему более срочному: ждущий u=0 (уступил после куска) идёт раньше,
+		   а не u=3, пишущий сразу *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.auto := FALSE;
+		H.Request(1, "GET", "/later", "priority=u=7, i", TRUE);
+		H.Request(3, "GET", "/later", "priority=u=0, i", TRUE);
+		H.Request(5, "GET", "/later", "priority=u=3", TRUE);
+		H.Wait(60);
+		IF ~Must(ndeferred = 3, "все отложены") THEN RETURN END;
+		Fire;
+		IF ~Must(UntilOrder(4), "данные пошли") THEN RETURN END;
+		Order4(1, 3, 3, 3, "u=3 не берёт окно, пока ждёт u=0")
+	END TestTimerYields;
+
+	PROCEDURE TestImmediateYields*;
+		(* неинкрементальный менее срочный ответ, записанный при разборе кадров (из обработчика другого потока), уступает
+		   ждущему более срочному инкрементальному: окно — срочному *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.auto := FALSE;
+		H.Request(1, "GET", "/later", "priority=u=7", TRUE);
+		H.Wait(60);
+		IF ~Must(ndeferred = 1, "отложен") THEN RETURN END;
+		H.Request(3, "GET", "/big", "priority=u=0, i", TRUE);
+		H.Request(5, "GET", "/kick", "", TRUE);
+		IF ~Must(UntilOrder(4), "данные пошли") THEN RETURN END;
+		Order4(3, 3, 3, 3, "u=7 ждёт, пока пишет u=0")
+	END TestImmediateYields;
 
 	(* --- PRIORITY_UPDATE для потока, которого ещё нет (RFC 9218, 7.1) ----------------------------------------------- *)
 

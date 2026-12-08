@@ -63,7 +63,7 @@ Web_devQuicCrypto||passed 7|Web_devQuicData WebQuicCrypto|active
 Web_devQuic||passed 45|WebQuicWire WebQuicCrypto WebQuic|active
 Web_devH3||passed 15|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3|active
 Web_devH3Transport||passed 30|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
-Web_devH2Tail|proc|passed 51|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
+Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
 Web_devH2Cli|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client|active
 Web_devH2Up|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebUpload WebHpack WebH2 Web_devH2Client|active
 Web_devWsActor|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer ActorV ActorVTask WebWsActor|active
