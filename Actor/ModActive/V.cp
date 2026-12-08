@@ -468,7 +468,9 @@ MODULE ActorV;
 		   здесь сдвигает все прежние. Горячие группы выше стоят в строках кеша по сдвигу, при котором steals лежит на 40-м
 		   байте строки (замер ADR 0150: сдвиг на 16 — «звезда» N=8 −18 %). Новые глобальные — только сюда и вместе с padTail
 		   ровно 64 байта (или кратно); сторож — Actor_devVPar.TestGlobalsLayoutPinned. *)
-		simOn: BOOLEAN; simNow: LONGINT;	(* часы таймеров: модельные (SetSimClock, ADR 0130) или Services.Ticks *)
+		simOn, simWatch: BOOLEAN; simNow: LONGINT;	(* часы таймеров: модельные (SetSimClock, ADR 0130) или Services.Ticks;
+		   simWatch = simOn & (recvLimit > 0) — сторож Receive последовательного Run по модельным часам (ADR 0151); байт simWatch
+		   лежит в выравнивании рядом с simOn — раскладка прежних не сдвигается (сторож TestGlobalsLayoutPinned) *)
 		padTail: ARRAY 12 OF INTEGER;	(* 16 + 48 = 64 байта *)
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
@@ -2942,7 +2944,7 @@ MODULE ActorV;
 	END Done;
 
 	PROCEDURE Process (k: Kind; i: INTEGER; budget: INTEGER);
-		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl: LONGINT;
+		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl, ts: LONGINT;
 	BEGIN
 		c := CellOf(k, i);
 		c.flags := ORD(BITS(c.flags) - {fReady} + {fRunning});
@@ -2966,8 +2968,10 @@ MODULE ActorV;
 				IF dbg # NIL THEN dbg(evRecv, curRef, b.from, b.mtype, 0) END;
 				prof := profOn;
 				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
+				ts := simNow;
 				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
 					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF simWatch & (simNow - ts > recvLimit) & ~(mut2NoHungWatch IN mutations2) THEN INC(hungs); HALT(hungTrap) END;	(* ADR 0151 *)
 				IF prof THEN Account(0, k.id, NowNs() - t0, dl, qlen) END;
 				INC(k.delivered); INC(runN); INC(q);
 				Done(stopping);
@@ -3365,9 +3369,11 @@ MODULE ActorV;
 	END WatchHung;
 
 	PROCEDURE SetReceiveLimit* (ms: INTEGER);
-	(** Срок одного Receive в режиме нитей, мс; 0 — сторож выключен (по умолчанию). Пред: ms >= 0 — 20. *)
+	(** Срок одного Receive, мс; 0 — сторож выключен (по умолчанию). В режиме нитей — по реальным часам (WatchHung); в
+		последовательном Run под SetSimClock — по модельным (ADR 0151): Receive, за который модельное время ушло дальше
+		срока, кончается отказом hungTrap после возврата, и это повторяется по зерну. Пред: ms >= 0 — 20. *)
 	BEGIN
-		ASSERT(ms >= 0, 20); recvLimit := ms
+		ASSERT(ms >= 0, 20); recvLimit := ms; simWatch := simOn & (ms > 0)
 	END SetReceiveLimit;
 
 	PROCEDURE Hung* (IN r: Ref): BOOLEAN;
@@ -4648,7 +4654,7 @@ MODULE ActorV;
 		Пост: SimClockOn. *)
 	BEGIN
 		SlowLock;
-		IF ~simOn THEN Rebase(Services.Ticks(), t); simNow := t; simOn := TRUE
+		IF ~simOn THEN Rebase(Services.Ticks(), t); simNow := t; simOn := TRUE; simWatch := recvLimit > 0
 		ELSE simNow := t END;
 		SlowUnlock
 	END SetSimClock;
@@ -4657,7 +4663,7 @@ MODULE ActorV;
 	(** Часы таймеров снова реальные; оставшиеся таймеры сохраняют остаток до срока. Пост: ~SimClockOn. *)
 	BEGIN
 		SlowLock;
-		IF simOn THEN simOn := FALSE; Rebase(simNow, Services.Ticks()) END;
+		IF simOn THEN simOn := FALSE; simWatch := FALSE; Rebase(simNow, Services.Ticks()) END;
 		SlowUnlock
 	END SimClockOff;
 

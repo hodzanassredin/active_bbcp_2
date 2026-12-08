@@ -30,6 +30,14 @@ MODULE ActorVSim;
 	Пул фиксирован (maxPending писем по slotBytes байт) и в горячем пути ничего не выделяет; письмо длиннее слота или
 	с указателем Send отвергает (FALSE).
 
+	Процессы и машины (ADR 0151). Узел сети — процесс: SetProc называет его машину и процедуру подъёма Boot (она
+	заводит акторы процесса, отмечает их Own и ставит получателя кадров Bind). Start поднимает процесс, Crash роняет
+	целиком: акторы, отмеченные Own, останавливаются (ActorV.Stop: их письма — в мёртвую почту), номер воплощения
+	(Epoch) растёт. Упавший процесс не шлёт (Send и SendFrame принимают и теряют) и не принимает; письмо или кадр,
+	отправленные прежнему воплощению, новое не получает — соединение порвано (счётчик deadDropped). CrashMachine и
+	StartMachine — все процессы машины. Падение и подъём — вызовы водителя, в хеш сети входят.
+	Сторож Receive под Begin (ActorV.SetReceiveLimit) меряет Receive модельными часами: время внутри обработчика идёт
+	только через Spend, отказ по сроку повторяется по зерну.
 	Крючок отладки у ActorV один: пока Install не снят Uninstall, ActorVDebug рядом ставить нельзя. *)
 
 	IMPORT S := SYSTEM, Kernel, ActorV;
@@ -49,6 +57,10 @@ MODULE ActorVSim;
 		mutFifo* = 1;	(** доставка по порядку постановки, а не по сроку: задержки не переставляют письма *)
 		mutNoLoss* = 2;	(** потеря не срабатывает: loss игнорируется *)
 		mutNoClock* = 3;	(** часы таймеров ActorV не ведутся: таймеры стоят на нуле и не наступают *)
+		mutNoEpoch* = 4;	(** письмо или кадр прежнему воплощению процесса доходит до нового *)
+		mutCrashKeeps* = 5;	(** Crash не останавливает акторы процесса *)
+		maxOwned* = 256;	(** акторов, отмеченных Own, во всех процессах вместе *)
+		kCrash = 7; kStart = 8; kDead = 9;
 		hmod = 1099511627776;	(* 2^40: след — по модулю степени двойки (деление не на степень двойки на i386 — трап 143) *)
 
 	TYPE
@@ -57,7 +69,8 @@ MODULE ActorVSim;
 			due, ord: LONGINT;	(* срок (модельное время) и порядковый номер постановки *)
 			to, from: ActorV.Ref;
 			t: Kernel.Type;
-			fr, dst, flen: INTEGER;	(* кадр провода: номер в frames (-1 — письмо), узел-получатель, длина *)
+			fr, dst, flen: INTEGER;	(* кадр провода: номер в frames (-1 — письмо), узел-получатель (-1 — таймер), длина *)
+			ep: INTEGER;	(* воплощение процесса-получателя при отправке *)
 			w: ARRAY slotWords OF LONGINT
 		END;
 
@@ -66,6 +79,9 @@ MODULE ActorVSim;
 
 		(** Получатель кадров узла сети: кадр b[0 .. len-1], доставленный по сроку. *)
 		Receiver* = PROCEDURE (IN b: ARRAY OF BYTE; len: INTEGER);
+		(** Подъём процесса p: завести его акторы (Own) и получателя кадров (Bind). *)
+		Boot* = PROCEDURE (p: INTEGER);
+		Owned = RECORD p: INTEGER; r: ActorV.Ref END;
 
 	VAR
 		mutations*: SET;	(** включённые мутации; пусто в рабочем пути *)
@@ -89,6 +105,13 @@ MODULE ActorVSim;
 		steps-: LONGINT;	(** разобранных писем с Install (служебные тоже) *)
 		trace-: LONGINT;	(** след: хеш (адресат, тип) разобранных писем *)
 		seed: LONGINT;
+		up: ARRAY maxNodes OF BOOLEAN;
+		epoch: ARRAY maxNodes OF INTEGER;
+		machine: ARRAY maxNodes OF INTEGER;
+		boot: ARRAY maxNodes OF Boot;
+		own: ARRAY maxOwned OF Owned;
+		nOwn: INTEGER;
+		crashes-, starts-, deadDropped-: LONGINT;	(** падений и подъёмов процессов; писем и кадров, потерянных из-за мёртвого процесса *)
 
 	PROCEDURE Hook (ev: INTEGER; IN to, from: ActorV.Ref; mtype, x: INTEGER);
 	BEGIN
@@ -176,12 +199,15 @@ MODULE ActorVSim;
 		FOR i := 0 TO maxNodes - 1 DO cut[i] := {} END;
 		pending := 0; clock := 0; order := 0; netTrace := 0;
 		sent := 0; delivered := 0; dropped := 0; cutOff := 0; duplicated := 0;
-		minDelay := 0; maxDelay := 0; loss := 0; dup := 0
+		minDelay := 0; maxDelay := 0; loss := 0; dup := 0;
+		FOR i := 0 TO maxNodes - 1 DO up[i] := TRUE; epoch[i] := 0; machine[i] := i; boot[i] := NIL END;
+		nOwn := 0; crashes := 0; starts := 0; deadDropped := 0
 	END NetReset;
 
 	PROCEDURE Begin* (seed: LONGINT);
 	(** Пост: новый прогон: крючок поставлен заново (счёт шагов и след обнулены), генератор — с зерна seed, сеть пуста и
-		исправна (задержка 0, потерь и дублей нет, разрывов нет, получатели кадров сняты), модельное время 0; часы таймеров
+		исправна (задержка 0, потерь и дублей нет, разрывов нет, получатели кадров сняты), все процессы подняты, без
+		Boot, каждый на своей машине, воплощение 0, отмеченных акторов нет; модельное время 0; часы таймеров
 		ActorV — модельные, с нуля (заведённые таймеры сохраняют остаток до срока). Пред — как у Install. *)
 	BEGIN
 		Uninstall; Install; Seed(seed); seed0 := seed; NetReset;
@@ -241,7 +267,7 @@ MODULE ActorVSim;
 		FOR a := 0 TO maxNodes - 1 DO cut[a] := {} END
 	END Heal;
 
-	PROCEDURE Put (due: LONGINT; IN to: ActorV.Ref; IN m: ActorV.Msg; IN from: ActorV.Ref): BOOLEAN;
+	PROCEDURE Put (due: LONGINT; dst: INTEGER; IN to: ActorV.Ref; IN m: ActorV.Msg; IN from: ActorV.Ref): BOOLEAN;
 	(* Письмо в свободный слот пула; FALSE — нет места, письмо не помещается или не кодируется. *)
 		VAR i, k, len: INTEGER; t: Kernel.Type;
 	BEGIN
@@ -253,7 +279,8 @@ MODULE ActorVSim;
 		FOR k := 0 TO slotWords - 1 DO pkt[i].w[k] := 0 END;
 		IF len > 0 THEN S.MOVE(S.ADR(tmp[0]), S.ADR(pkt[i].w[0]), len) END;
 		pkt[i].used := TRUE; pkt[i].due := due; pkt[i].ord := order; INC(order);
-		pkt[i].to := to; pkt[i].from := from; pkt[i].t := t; pkt[i].fr := -1;
+		pkt[i].to := to; pkt[i].from := from; pkt[i].t := t; pkt[i].fr := -1; pkt[i].dst := dst;
+		IF dst >= 0 THEN pkt[i].ep := epoch[dst] ELSE pkt[i].ep := 0 END;
 		INC(pending);
 		RETURN TRUE
 	END Put;
@@ -268,20 +295,22 @@ MODULE ActorVSim;
 		Rand, он определяет воспроизведение): разрыв связи — письмо потеряно, Rand не зовётся; потеря (Chance(loss), если
 		loss > 0); задержка (Rand, если minDelay < maxDelay); дубль (Chance(dup), если dup > 0) — вторая копия со своей
 		задержкой.
+		Упавший отправитель (Crash) — письмо потеряно (deadDropped), Rand не зовётся.
 		Пост: TRUE — сеть приняла письмо (в том числе тут же потеряла); FALSE — не принято: пул полон, запись длиннее
 		slotBytes или не кодируется (указатель в записи), узел вне 0..maxNodes-1. *)
 		VAR d: INTEGER;
 	BEGIN
 		IF (src < 0) OR (src >= maxNodes) OR (dst < 0) OR (dst >= maxNodes) THEN RETURN FALSE END;
 		INC(sent);
+		IF ~up[src] THEN INC(deadDropped); Mix(kDead, src, dst, clock); RETURN TRUE END;
 		IF (dst IN cut[src]) & ~(mutNoCut IN mutations) THEN INC(cutOff); Mix(kCut, src, dst, clock); RETURN TRUE END;
 		IF (loss > 0) & ~(mutNoLoss IN mutations) & Chance(loss) THEN INC(dropped); Mix(kDrop, src, dst, clock); RETURN TRUE END;
 		d := Delay();
-		IF ~Put(clock + d, to, m, from) THEN DEC(sent); RETURN FALSE END;
+		IF ~Put(clock + d, dst, to, m, from) THEN DEC(sent); RETURN FALSE END;
 		Mix(kSend, src, dst, clock + d);
 		IF (dup > 0) & Chance(dup) THEN
 			d := Delay();
-			IF Put(clock + d, to, m, from) THEN INC(duplicated); Mix(kDup, src, dst, clock + d) END
+			IF Put(clock + d, dst, to, m, from) THEN INC(duplicated); Mix(kDup, src, dst, clock + d) END
 		END;
 		RETURN TRUE
 	END Send;
@@ -304,7 +333,7 @@ MODULE ActorVSim;
 		IF len > 0 THEN S.MOVE(S.ADR(b[0]), S.ADR(frames[f][0]), len) END;
 		fused[f] := TRUE;
 		pkt[i].used := TRUE; pkt[i].due := due; pkt[i].ord := order; INC(order);
-		pkt[i].fr := f; pkt[i].dst := dst; pkt[i].flen := len;
+		pkt[i].fr := f; pkt[i].dst := dst; pkt[i].flen := len; pkt[i].ep := epoch[dst];
 		INC(pending);
 		RETURN TRUE
 	END PutFrame;
@@ -319,6 +348,7 @@ MODULE ActorVSim;
 		IF (src < 0) OR (src >= maxNodes) OR (dst < 0) OR (dst >= maxNodes) THEN RETURN FALSE END;
 		IF (len < 0) OR (len > frameBytes) OR (len > LEN(b)) THEN RETURN FALSE END;
 		INC(sent);
+		IF ~up[src] THEN INC(deadDropped); Mix(kDead, src, dst, clock); RETURN TRUE END;
 		IF (dst IN cut[src]) & ~(mutNoCut IN mutations) THEN INC(cutOff); Mix(kCut, src, dst, clock); RETURN TRUE END;
 		IF (loss > 0) & ~(mutNoLoss IN mutations) & Chance(loss) THEN INC(dropped); Mix(kDrop, src, dst, clock); RETURN TRUE END;
 		d := Delay();
@@ -336,10 +366,95 @@ MODULE ActorVSim;
 		Пред: delay >= 0 — 20. Пост: FALSE — пул полон или запись не помещается. *)
 	BEGIN
 		ASSERT(delay >= 0, 20);
-		IF ~Put(clock + delay, to, m, from) THEN RETURN FALSE END;
+		IF ~Put(clock + delay, -1, to, m, from) THEN RETURN FALSE END;
 		Mix(kTimer, delay, 0, clock);
 		RETURN TRUE
 	END After;
+
+	PROCEDURE Spend* (ms: INTEGER);
+	(** Обработчик тратит ms модельных мс: время и часы ActorV идут вперёд, ничего не доставляется (доставит следующий
+		скачок водителя). Зовётся из Receive: так сторож Receive (ActorV.SetReceiveLimit) видит долгий обработчик по
+		модельным часам. Пред: Begin — 20; ms >= 0 — 21. *)
+	BEGIN
+		ASSERT(on & simClock, 20); ASSERT(ms >= 0, 21);
+		INC(clock, ms); Sync
+	END Spend;
+
+	(* --- процессы и машины (ADR 0151) ------------------------------------------------------------ *)
+
+	PROCEDURE SetProc* (p, m: INTEGER; b: Boot);
+	(** Процесс p на машине m, подъём — b (NIL — без своих акторов); процесс опущен до Start.
+		Пред: p в 0..maxNodes-1, m >= 0 — 20. *)
+	BEGIN
+		ASSERT((p >= 0) & (p < maxNodes) & (m >= 0), 20);
+		machine[p] := m; boot[p] := b; up[p] := FALSE
+	END SetProc;
+
+	PROCEDURE Up* (p: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN (p >= 0) & (p < maxNodes) & up[p]
+	END Up;
+
+	PROCEDURE Epoch* (p: INTEGER): INTEGER;
+	(** Пост: номер воплощения процесса p: столько раз он падал с Begin. Пред: p в 0..maxNodes-1 — 20. *)
+	BEGIN
+		ASSERT((p >= 0) & (p < maxNodes), 20);
+		RETURN epoch[p]
+	END Epoch;
+
+	PROCEDURE Own* (p: INTEGER; IN r: ActorV.Ref): BOOLEAN;
+	(** Актор r принадлежит процессу p: Crash его остановит. Пред: p в 0..maxNodes-1 — 20.
+		Пост: FALSE — таблица полна (maxOwned). *)
+	BEGIN
+		ASSERT((p >= 0) & (p < maxNodes), 20);
+		IF nOwn = maxOwned THEN RETURN FALSE END;
+		own[nOwn].p := p; own[nOwn].r := r; INC(nOwn);
+		RETURN TRUE
+	END Own;
+
+	PROCEDURE Start* (p: INTEGER): BOOLEAN;
+	(** Подъём процесса p: он снова шлёт и принимает, зовётся его Boot. Пред: p в 0..maxNodes-1 — 20; не из Receive.
+		Пост: FALSE — процесс уже поднят. *)
+	BEGIN
+		ASSERT((p >= 0) & (p < maxNodes), 20);
+		IF up[p] THEN RETURN FALSE END;
+		up[p] := TRUE; INC(starts); Mix(kStart, p, epoch[p], clock);
+		IF boot[p] # NIL THEN boot[p](p) END;
+		RETURN TRUE
+	END Start;
+
+	PROCEDURE Crash* (p: INTEGER);
+	(** Падение процесса p целиком: его акторы (Own) останавливаются, номер воплощения растёт; письма и кадры к нему в
+		пути не дойдут ни до мёртвого, ни до следующего воплощения. Уже упавший — ничего. Пред: p в 0..maxNodes-1 — 20. *)
+		VAR i, j: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ASSERT((p >= 0) & (p < maxNodes), 20);
+		IF ~up[p] THEN RETURN END;
+		up[p] := FALSE; INC(epoch[p]); INC(crashes); Mix(kCrash, p, epoch[p], clock);
+		i := 0; j := 0;
+		WHILE i < nOwn DO
+			IF own[i].p = p THEN
+				IF ~(mutCrashKeeps IN mutations) & ActorV.Alive(own[i].r) THEN ok := ActorV.Stop(own[i].r) END
+			ELSE own[j] := own[i]; INC(j)
+			END;
+			INC(i)
+		END;
+		nOwn := j
+	END Crash;
+
+	PROCEDURE CrashMachine* (m: INTEGER);
+	(** Падение машины m: Crash всех её процессов по возрастанию номера. *)
+		VAR p: INTEGER;
+	BEGIN
+		FOR p := 0 TO maxNodes - 1 DO IF machine[p] = m THEN Crash(p) END END
+	END CrashMachine;
+
+	PROCEDURE StartMachine* (m: INTEGER);
+	(** Подъём машины m: Start всех её опущенных процессов по возрастанию номера. *)
+		VAR p: INTEGER; ok: BOOLEAN;
+	BEGIN
+		FOR p := 0 TO maxNodes - 1 DO IF machine[p] = m THEN ok := Start(p) END END
+	END StartMachine;
 
 	PROCEDURE Next (OUT due: LONGINT): INTEGER;
 	(* Слот с ближайшим сроком (при равных — поставленный раньше); -1 — пул пуст. *)
@@ -357,13 +472,18 @@ MODULE ActorVSim;
 
 	PROCEDURE DeliverDue (upTo: LONGINT);
 	(* Доставить письма и кадры со сроком <= upTo по порядку (срок, постановка); поставленное при доставке и уже
-		созревшее идёт в тот же проход. *)
+		созревшее идёт в тот же проход. Получатель упал или поднят заново после отправки — потеря (deadDropped). *)
 		VAR i, f, n, dst: INTEGER; due: LONGINT; ok: BOOLEAN; to, from: ActorV.Ref; t: Kernel.Type; r: Receiver;
 	BEGIN
 		i := Next(due);
 		WHILE (i >= 0) & (due <= upTo) DO
 			IF due > clock THEN clock := due END;
-			IF pkt[i].fr >= 0 THEN
+			dst := pkt[i].dst;
+			IF (dst >= 0) & (~up[dst] OR (pkt[i].ep # epoch[dst]) & ~(mutNoEpoch IN mutations)) THEN
+				IF pkt[i].fr >= 0 THEN fused[pkt[i].fr] := FALSE; pkt[i].fr := -1 END;
+				pkt[i].used := FALSE; DEC(pending);
+				INC(deadDropped); Mix(kDead, dst, pkt[i].ep, due)
+			ELSIF pkt[i].fr >= 0 THEN
 				f := pkt[i].fr; n := pkt[i].flen; dst := pkt[i].dst;
 				S.MOVE(S.ADR(frames[f][0]), S.ADR(fbuf[0]), n);
 				fused[f] := FALSE; pkt[i].fr := -1; pkt[i].used := FALSE; DEC(pending);
