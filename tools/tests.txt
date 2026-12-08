@@ -237,6 +237,8 @@ Web_devDeflate|proc|300|WebDeflate Web_devDeflateData||active
 Web_devHttp||180|WebHttp||active
 # Web: сервер HTTP/1.1 на localhost (keep-alive, конвейер, маршруты, тела, пределы, тайм-ауты, потоки, остановка).
 Web_devServer|proc|300|WebHttp Os LinOs WebDeflate WebServer WebStatic||active
+# Настройка WebServer без кода: параметры --WEB_…, команды WebServer.Set… в живом процессе, неверное значение — ошибка без изменений (ADR 0175).
+Web_devConfig||300|WebHttp Os LinOs WebDeflate WebServer||active
 Web_devSse|proc|300|WebHttp Os LinOs WebDeflate WebServer WebSse||active
 # Мини-фреймворк Web (ADR 0092): ответ и потоковая разметка/JSON (WebReply), маршруты, цепочка, обратная печать (WebChain); порчи mutations.
 Web_devReply|proc|300|WebHttp Os LinOs WebDeflate WebServer WebReply||active
