@@ -10,7 +10,7 @@ MODULE Gl3dTrafficGui;
 	  Автобусы и пешеходы (ADR 0078): в Run и Residents включены, параметр BUSES=0 выключает (автобусы ходят по маршрутам OpenStreetMap; пешеходы и выбор вида
 			поездки — только с жителями); WALK, BUS, CAR — доли видов поездки (веса, 600 300 500), WALKMAX — предел пешей поездки, м (1200);
 	  Gl3dTrafficGui.FastTransit — замер 8 с с жителями, автобусами и пешеходами (CARS, HALF); печатает «Transit, автобусов …»;
-	  параметр THREADS=n — шаг мира на n рабочих нитях ActorV, кадр его не ждёт (ADR 0138; без жителей); POP — жителей в процентах от карты (100);
+	  параметр THREADS=n — шаг мира на n рабочих нитях ActorV, кадр его не ждёт (ADR 0138; с жителями — ADR 0148); POP — жителей в процентах от карты (100);
 	  CARS — до Gl3dTraffic.MaxCars;
 	  параметр HIDPI=1 — поверхность GL в физических пикселях (резко на HiDPI), по умолчанию 0;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
@@ -32,7 +32,7 @@ MODULE Gl3dTrafficGui;
 		kind: ActorV.Kind; me: ActorV.Ref;
 		measure: BOOLEAN;
 		chain: INTEGER; poller: Poller;
-		lastDraw, lastSim, startT: LONGINT; stepsInFrame: INTEGER; frames, slow: INTEGER; worst: LONGINT; allocs0: LONGINT; tick0: INTEGER;
+		lastDraw, lastSim, startT: LONGINT; stepsInFrame: INTEGER; frames, slow: INTEGER; worst: LONGINT; allocs0, allocsStart: LONGINT; tick0: INTEGER;
 
 	PROCEDURE Num (x: LONGINT; VAR s: ARRAY OF CHAR);
 		VAR t: ARRAY 24 OF CHAR;
@@ -59,7 +59,7 @@ MODULE Gl3dTrafficGui;
 			s := s + " мс, кадров дольше 25 мс "; Num(slow, s);
 			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s); s := s + ", нитей "; Num(View.threads, s);
 			s := s + ", наездов "; Num(T.collisions, s);
-			s := s + ", выделений куча/кадр "; Tenths(a / frames, s);
+			s := s + ", выделений куча/кадр "; Tenths(a / frames, s); s := s + ", до первого кадра "; Num(allocsStart, s);
 			s := s + ", окно "; Num(Win.winWidth, s); s := s + "x"; Num(Win.winHeight, s);
 			s := s + ", поверхность "; Num(Win.width, s); s := s + "x"; Num(Win.height, s); s := s + ", масштаб "; Num(Win.scale, s);
 			Console.WriteStr(s); Console.WriteLn
@@ -71,6 +71,7 @@ MODULE Gl3dTrafficGui;
 			s := s + ", автобусов нарисовано "; Num(View.nBusDrawn, s); s := s + ", столбов "; Num(View.nPostDrawn, s);
 			Console.WriteStr(s); Console.WriteLn
 		END;
+		IF View.threads > 0 THEN WHILE ~T.Idle() DO END; ok := View.StartThreads(0) END;	(* нити — до закрытия города *)
 		IF T.residents # NIL THEN
 			IF measure THEN
 				s := "Gl3dTrafficGui: Residents, часов "; Num(TC.hours, s); s := s + ", поездок заказано "; Num(TC.ordered, s);
@@ -80,7 +81,6 @@ MODULE Gl3dTrafficGui;
 			TC.Close; City.Close({})
 		END;
 		View.Close;
-		IF View.threads > 0 THEN WHILE ~T.Idle() DO END; ok := View.StartThreads(0) END;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
@@ -95,7 +95,9 @@ MODULE Gl3dTrafficGui;
 		sinceDraw := SHORT(ENTIER(Win.Ms(now - lastDraw)));
 		IF sinceDraw >= FrameMs THEN
 			dt := Win.Ms(now - lastDraw) / 1000; d := now - lastDraw; lastDraw := now;
-			IF frames > 0 THEN
+			IF frames = 0 THEN	(* выделения до первого кадра (запуск окна) — отдельно от кадров *)
+				allocsStart := Kernel.AllocCount() - allocs0; allocs0 := Kernel.AllocCount()
+			ELSE
 				IF d > worst THEN worst := d END;
 				IF Win.Ms(d) > 25 THEN INC(slow) END
 			END;
@@ -170,7 +172,7 @@ MODULE Gl3dTrafficGui;
 		IF ~ActorV.Alive(me) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, me); ASSERT(ok, 102) END;
 		threads := GetInt("THREADS", 0);
 		IF (threads > 0) & ~View.StartThreads(threads) THEN
-			Console.WriteStr("Gl3dTrafficGui: THREADS не включены (с жителями — только последовательно)"); Console.WriteLn; threads := 0
+			Console.WriteStr("Gl3dTrafficGui: THREADS не включены (нити не запустились)"); Console.WriteLn; threads := 0
 		END;
 		allocs0 := Kernel.AllocCount();
 		tick0 := T.tick; startT := Win.Ticks(); lastDraw := startT; lastSim := startT; stepsInFrame := 0;

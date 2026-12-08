@@ -2523,6 +2523,17 @@ MODULE ActorVGrain;
 		RETURN res0
 	END NextActive;
 
+	PROCEDURE CountActive* (k: Kind): INTEGER;
+	(** Число поднятых ключей вида: один обход под одним замком gl.Lock и шардов (NextActive берёт их на каждый ключ — на
+		сотнях тысяч ключей в режиме нитей это сотни миллисекунд; ADR 0148). Пред: k # NIL — 20. *)
+		VAR pos, n: INTEGER; key: LONGINT;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		pos := 0; n := 0;
+		LockAll; WHILE NextActiveX(k, pos, key) DO INC(n) END; UnlockAll;
+		RETURN n
+	END CountActive;
+
 	PROCEDURE NextStoredX (k: Kind; VAR pos: INTEGER; OUT key: LONGINT): BOOLEAN;
 	(** Обход ключей вида со снимком в хранилище (Store.Next); вид без
 		хранилища — FALSE. Пред: k # NIL — 20. *)

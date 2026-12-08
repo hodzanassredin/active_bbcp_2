@@ -317,11 +317,8 @@ MODULE ObxTrafficCity;
 
 	PROCEDURE Stats (OUT total, inTrip, asleep: INTEGER);
 	(* Для HUD: жителей всего, в поездке, спят (нет в памяти: пассивные, лежат в хранилище). *)
-		VAR pos, loaded: INTEGER; key: LONGINT;
 	BEGIN
-		pos := 0; loaded := 0;
-		WHILE VG.NextActive(City.persons, pos, key) DO INC(loaded) END;
-		total := City.pop; inTrip := inFlight; asleep := total - loaded
+		total := City.pop; inTrip := inFlight; asleep := total - VG.CountActive(City.persons)
 	END Stats;
 
 	PROCEDURE Boundary*;
@@ -355,13 +352,36 @@ MODULE ObxTrafficCity;
 		END
 	END DrainSoft;
 
+	PROCEDURE AdvancePar;
+	(* Advance при шаге на нитях (ADR 0148). Работа города на границе минуты и часа идёт письмами жителям (Arrived, BeginHour,
+		EndHour), обработчики жителей зовут Hook и хранилища без замков, а порядок их писем даёт порядок поездок — поэтому она
+		идёт последовательно: мир затих (Idle), нити на паузе (PauseThreads), Boundary с разбором писем ActorV.Run, нити снова
+		(ResumeThreads). Без прибытий и без границы часа нити не останавливаются: Dispatch и Assign писем жителям не шлют, а машина
+		на нитях принимает поездку сразу (T.OrderFor без письма). Хеш не зависит от числа нитей. *)
+		VAR k, h, m: INTEGER; ok: BOOLEAN;
+	BEGIN
+		k := T.tick;
+		IF k MOD minTicks = 0 THEN
+			h := k DIV hourTicks; m := (k MOD hourTicks) DIV minTicks;
+			IF (m = 0) & (h < City.days * 24) OR (T.Arrivals() > 0) OR (fnCount > 0) THEN
+				T.PauseThreads;
+				Boundary; IF hourOpen THEN openHour := City.now END;
+				ok := T.ResumeThreads()
+			ELSE Dispatch(m); Assign
+			END
+		END;
+		T.Launch
+	END AdvancePar;
+
 	PROCEDURE Advance* (): BOOLEAN;
-	(** Один шаг мира для окна (письмами, T.Launch; из обработчика кадра, без вложенного ActorV.Run). Граница часа идёт письмами дирижёра
+	(** Один шаг мира для окна (письмами, T.Launch; из обработчика кадра, без вложенного ActorV.Run). На нитях (T.StartThreads) —
+		граница минуты и часа на паузе нитей, последовательно (ADR 0148), шаг заказан всегда. Граница часа идёт письмами дирижёра
 		города (City.FinishHour и StartHour): пока он работает, шаг не заказывается (FALSE), часы мира стоят. Граница минуты:
 		прибытия, заказы, свободные машины. Пред: T.Idle(). Пост: TRUE — шаг заказан. **)
 		VAR k, h, m: INTEGER;
 	BEGIN
 		ASSERT(ready, 20);
+		IF T.Threads() > 0 THEN AdvancePar; RETURN TRUE END;
 		IF City.Busy() THEN RETURN FALSE END;
 		k := T.tick;
 		IF k MOD minTicks = 0 THEN

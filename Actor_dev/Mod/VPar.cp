@@ -259,6 +259,7 @@ MODULE Actor_devVPar;
 	PROCEDURE Teardown*;
 	BEGIN
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
+		ActorV.Detach;
 		ActorV.mutations := {}; ActorV.mutations2 := {}; ActorV.testDelayUs := 0; ActorV.testRequeueUs := 0
 	END Teardown;
 
@@ -531,6 +532,31 @@ MODULE Actor_devVPar;
 	END TestProcSingleWorkerKeepsRunOrder;
 
 	(* Письма, ждавшие до StartWorkers и оставшиеся к StopWorkers, не пропадают. *)
+
+	PROCEDURE TestProcAttachedRunnerIdleOnThreads*;
+	(* Исполнитель-действие Services (Attach) заказан письмами до StartWorkers (окно 3D-трафика: мир создан последовательно, затем
+		нити, ADR 0148): в режиме нитей действие срабатывает и не трогает Run (трап 24 — отчёт о ловушке на главной нити, сотни
+		выделений и сборка), письма разбирают нити. *)
+		VAR refs: POINTER TO ARRAY OF ActorV.Ref; n, total, hash, k: INTEGER; t: LONGINT;
+	BEGIN
+		n := 20; NEW(refs, n);
+		NewNodes(n, refs^);
+		ActorV.Attach;
+		Tokens(refs^, n, 10, 5);	(* исполнитель заказан на сейчас *)
+		UnitAssert.True(ActorV.StartWorkers(2), "нити запущены");
+		FOR k := 1 TO 3 DO Services.actionHook.Step END;
+		UnitAssert.True(ActorV.Quiesce(60000), "тишина");
+		SumNodes(refs^, n, total, hash);
+		UnitAssert.EqualInt(10 * 6, total, "письма разобраны нитями");
+		Tokens(refs^, n, 200, 50);
+		ActorV.StopWorkers;	(* без тишины: остатки — в очередь Run, их разбирает снова исполнитель-действие *)
+		t := Services.Ticks() + 5000;
+		REPEAT Services.actionHook.Step UNTIL (ActorV.Ready() = 0) OR (Services.Ticks() > t);
+		SumNodes(refs^, n, total, hash);
+		UnitAssert.EqualInt(10 * 6 + 200 * 51, total, "остатки после StopWorkers разобрал исполнитель-действие");
+		StopAll(refs^, n); k := ActorV.Run(-1);
+		ActorV.Detach
+	END TestProcAttachedRunnerIdleOnThreads;
 
 	PROCEDURE TestProcModeSwitchKeepsLetters*;
 		VAR refs: POINTER TO ARRAY OF ActorV.Ref; n, total, hash, k, b0: INTEGER;

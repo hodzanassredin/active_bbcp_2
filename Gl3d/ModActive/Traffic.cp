@@ -18,10 +18,11 @@ MODULE Gl3dTraffic;
 	мира каждый 4-й, 2-й, каждый кадр: 3,75, 7,5 и 15 модельных секунд на секунду), H — подсветка дорог, N — звук (гул, моторы, гудки, птицы, ветер; Gl3dAudio), Esc — отпустить захват мыши, F10 или закрытие окна — выход.
 
 	Команды (консольная версия, нужен экран или SDL_VIDEODRIVER=offscreen, главная нить):
-	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин; число — --CARS);
+	  Gl3dTraffic.Run    — просмотр до F10 или закрытия окна (5000 машин);
+	  Gl3dTraffic.RunWith(машин, нитей) — то же с числом машин и рабочих нитей шага мира (ADR 0148);
 	  Gl3dTraffic.Snap   — кадры 1280x720 Gl3d/traffic-high.ppm (с высоты) и Gl3d/traffic-low.ppm (над улицей) и traffic-x3.ppm (низко, вертикальный масштаб ×3), traffic-dawn/-night/-night-high.ppm (утро, вечер, ночь) после 600 шагов мира;
 	  Gl3dTraffic.Bench  — мс на кадр (с glFinish), машин, шагов мира в секунду.
-	Шаг мира на рабочих нитях ActorV — StartThreads (ADR 0138): кадр рисует, пока нити считают шаг.
+	Шаг мира на рабочих нитях ActorV — StartThreads (ADR 0138, с жителями — 0148): кадр рисует, пока нити считают шаг.
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
 **)
 
@@ -1121,10 +1122,10 @@ MODULE Gl3dTraffic;
 	PROCEDURE StartThreads* (n: INTEGER): BOOLEAN;
 	(** Шаг мира на n рабочих нитях ActorV (ObxTraffic.StartThreads, ADR 0079 и 0138); n = 0 — снова последовательно. Кадр не ждёт
 		шага: Sim заказывает шаг (T.Launch), когда мир затих (T.Idle доделывает вторую половину шага по номерам на этой нити),
-		а Draw рисует мир, пока нити его пишут (каждое поле машины читается один раз). Хеш мира не зависит от n. Без жителей
-		(T.driver = NIL): граница часа жителей идёт письмами исполнителя Run. Пред: мир создан, письма в пути нет. **)
+		а Draw рисует мир, пока нити его пишут (каждое поле машины читается один раз). Хеш мира не зависит от n. С жителями
+		(T.driver # NIL, ObxTrafficCity) граница минуты и часа идёт на паузе нитей последовательно (ADR 0148): на кадре границы
+		часа шаг ждёт итога часа. Пред: мир создан, письма в пути нет (дирижёр города не работает). **)
 	BEGIN
-		IF (n > 0) & (T.driver # NIL) THEN RETURN FALSE END;
 		IF ~T.StartThreads(n) THEN threads := 0; RETURN FALSE END;
 		threads := n; RETURN TRUE
 	END StartThreads;
@@ -1259,18 +1260,32 @@ MODULE Gl3dTraffic;
 		Close
 	END Pace;
 
-	PROCEDURE Run*;
+	PROCEDURE RunWith* (cars, n: INTEGER);
+	(** Просмотр до F10 или закрытия окна: cars машин (1 .. MaxCars), шаг мира на n рабочих нитях ActorV (0 — последовательно,
+		блокирующими шагами между кадрами; n > 0 — StartThreads, кадр не ждёт шага, ADR 0148). Нити не запустились — последовательно.
+		Пример: echo 'Gl3dTraffic.RunWith(50000, 8)' | tools/run64.sh --active. **)
 		VAR t0, t1: LONGINT; dt: REAL; res: INTEGER;
 	BEGIN
-		T.Init(5000, 1, res); ASSERT(res = 0, 100);
+		IF cars < 1 THEN cars := 1 ELSIF cars > MaxCars THEN cars := MaxCars END;
+		IF threads > 0 THEN IF StartThreads(0) THEN END END;
+		T.Init(cars, 1, res); ASSERT(res = 0, 100);
 		IF ~Open("Gl3dTraffic", TRUE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
+		IF (n > 0) & ~StartThreads(n) THEN Log.String("Gl3dTraffic: нити не запущены, шаг последовательный"); Log.Ln END;
 		Sound;
 		t0 := Win.Ticks();
 		WHILE ~Win.quit DO
 			t1 := Win.Ticks(); dt := Win.Ms(t1 - t0) / 1000.0; t0 := t1;
-			SimBlocking(dt, 10); Step(dt, TRUE, FALSE)
+			IF threads = 0 THEN SimBlocking(dt, 10) END;
+			Step(dt, TRUE, threads > 0)
 		END;
-		Close
+		Close;
+		IF threads > 0 THEN WHILE ~T.Idle() DO END; IF StartThreads(0) THEN END END
+	END RunWith;
+
+	PROCEDURE Run*;
+	(** RunWith(5000, 0). **)
+	BEGIN
+		RunWith(5000, 0)
 	END Run;
 
 	PROCEDURE Listen*;

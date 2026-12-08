@@ -69,6 +69,7 @@ MODULE ObxTraffic;
 		Light = RECORD (ActorV.State) node, off: INTEGER END;
 		Clock = RECORD (ActorV.State) pad: INTEGER END;
 		Settler = RECORD (ActorV.Visitor) n, what: INTEGER END;	(* переход машины после параллельной половины шага (SettleStep) *)
+		Orderer = RECORD (ActorV.Visitor) t: Trip END;	(* поездка машине без письма: на нитях, мир затих (OrderFor) *)
 
 	VAR
 		mutations*: SET;
@@ -104,7 +105,8 @@ MODULE ObxTraffic;
 		rctx: POINTER TO ARRAY OF Map.RouteCtx;	(* рабочие массивы A* по нитям *)
 		settlePend: BOOLEAN;	(* заказан шаг на нитях, SettleStep ещё не звали *)
 		parSteps: BOOLEAN;	(* шаг на нитях: машины считают только свою половину, остальное — SettleStep по возрастанию номера *)
-		cWake, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
+		nThreads: INTEGER;	(* число рабочих нитей StartThreads: с ним ResumeThreads снова их запускает *)
+		cWake-, cP0, cIn, cOut: Ints;	(* пробуждение (такт), мезо: место входа мм, такт входа, такт выхода *)
 		eMeso-, mesoN-, mesoCap, lastOut, nextExit, eFlip: Ints;	(** участок: 1 — мезо; машин в очереди; вместимость; запланированный выход; наименьший такт следующего выхода *)
 		boundary*: PROCEDURE;	(** то же, что driver, без Launch: границы минут и часов жителей перед синхронным T.Step **)
 		driver*: PROCEDURE (): BOOLEAN;	(** NIL — окно само заказывает шаг (Launch); иначе зовёт driver: TRUE — шаг заказан, FALSE — мир занят границей часа (жители), шаг позже **)
@@ -655,6 +657,11 @@ MODULE ObxTraffic;
 		END
 	END MesoStep;
 
+	PROCEDURE TakeTrip (VAR s: Car; IN m: Trip);
+	BEGIN
+		IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; s.owner := m.who; cWake[s.idx] := m.depart END
+	END TakeTrip;
+
 	PROCEDURE (VAR s: Car) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Move DO
@@ -690,7 +697,7 @@ MODULE ObxTraffic;
 			END;
 			cEdge[s.idx] := -1; cNext[s.idx] := -1; cMode[s.idx] := 0; cWake[s.idx] := s.depart
 		| m: Trip DO	(* поездка извне: перекрёсток отправления, цель и срок *)
-			IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; s.owner := m.who; cWake[s.idx] := m.depart END
+			TakeTrip(s, m)
 		ELSE
 		END
 	END Receive;
@@ -1026,13 +1033,22 @@ MODULE ObxTraffic;
 		startTod := sec MOD 86400
 	END SetStart;
 
+	PROCEDURE (VAR v: Orderer) Do (IN self: ActorV.Ref; VAR s: ActorV.State);
+	BEGIN
+		WITH s: Car DO TakeTrip(s, v.t) END
+	END Do;
+
 	PROCEDURE OrderFor* (car, who, from, to, depart: INTEGER): BOOLEAN;
 	(** Поездка жителя who машине car (свободной: в гараже, без заказа): из перекрёстка from в to, выезд на шаге depart.
-		О приезде скажет NextArrival. FALSE — нет такой машины. **)
-		VAR t: Trip;
+		О приезде скажет NextArrival. FALSE — нет такой машины. На нитях (StartThreads) машина принимает поездку сразу, без
+		письма (ActorV.With, ADR 0148): письмо разбирала бы рабочая нить, а часы следующего шага могли бы прочесть срок
+		пробуждения машины раньше — мир зависел бы от гонки нитей. Пред на нитях: мир затих (Idle), зовёт одна нить. **)
+		VAR o: Orderer;
 	BEGIN
-		t.from := from; t.to := to; t.depart := depart; t.who := who;
-		RETURN (car >= 0) & (car < nPriv) & ActorV.Tell(carRef[car], t)
+		IF (car < 0) OR (car >= nPriv) THEN RETURN FALSE END;
+		o.t.from := from; o.t.to := to; o.t.depart := depart; o.t.who := who;
+		IF parSteps THEN RETURN ActorV.With(carRef[car], o) END;
+		RETURN ActorV.Tell(carRef[car], o.t)
 	END OrderFor;
 
 	PROCEDURE NextArrival* (OUT car, who: INTEGER): BOOLEAN;
@@ -1140,11 +1156,43 @@ MODULE ObxTraffic;
 		END;
 		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END;
 		IF ~ActorV.StartWorkers(n) THEN RETURN FALSE END;
-		parSteps := TRUE; parPlans := plansWanted;
+		parSteps := TRUE; parPlans := plansWanted; nThreads := n;
 		NEW(rctx, n);
 		FOR i := 0 TO n - 1 DO rctx[i] := Map.NewCtx() END;
 		RETURN TRUE
 	END StartThreads;
+
+	PROCEDURE PauseThreads*;
+	(** Остановить рабочие нити на время работы, которой нужен последовательный исполнитель (письма жителей ObxCity на границе
+		минуты и часа: ActorV.Run, ADR 0148). Режим шага на нитях остаётся (вторая половина, маршруты, хеш — прежние); ResumeThreads
+		запускает нити снова. Пред: шаг на нитях (StartThreads), мир затих (Idle) — 20. **)
+	BEGIN
+		ASSERT(parSteps & ~settlePend & ActorV.Quiesce(0), 20);
+		IF ActorV.Workers() > 0 THEN ActorV.StopWorkers END
+	END PauseThreads;
+
+	PROCEDURE ResumeThreads* (): BOOLEAN;
+	(** Снова nThreads рабочих нитей после PauseThreads. Пред: письма в пути нет. Пост: TRUE — нити запущены; FALSE — не
+		запустились, мир последовательный (как StartThreads(0)). **)
+	BEGIN
+		ASSERT(parSteps, 20);
+		IF ActorV.Workers() > 0 THEN RETURN TRUE END;
+		IF ActorV.StartWorkers(nThreads) THEN RETURN TRUE END;
+		parSteps := FALSE; parPlans := FALSE; RETURN FALSE
+	END ResumeThreads;
+
+	PROCEDURE Threads* (): INTEGER;
+	(** Пост: рабочих нитей шага (StartThreads, в паузе тоже); 0 — шаг последовательный. **)
+	BEGIN
+		IF parSteps THEN RETURN nThreads END;
+		RETURN 0
+	END Threads;
+
+	PROCEDURE Arrivals* (): INTEGER;
+	(** Пост: приехавших поездок, ещё не взятых NextArrival. **)
+	BEGIN
+		RETURN arrCount
+	END Arrivals;
 
 	PROCEDURE SetParPlans* (on: BOOLEAN);
 	(** Маршруты считаются в параллельной половине шага (нити), по стоимостям участков на начало шага; в последовательной
