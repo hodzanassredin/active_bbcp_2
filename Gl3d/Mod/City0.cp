@@ -298,11 +298,13 @@ MODULE Gl3dCity0;
 		Gl.Enable(Gl.GL_DEPTH_TEST); Gl.Enable(Gl.GL_CULL_FACE);
 		Glf.ClearColor(0.62, 0.72, 0.85, 1);
 		SetFree; pathS := 0; built := TRUE;
+		Win.Release;	(* сцена загружена: текущим снова чужой контекст (GTK4), кадр возьмёт свой Bind *)
 		RETURN TRUE
 	END Open;
 
 	PROCEDURE Close*;
 	BEGIN
+		Win.Bind;
 		IF built THEN
 			Glx.DeleteBuffers(1, SYSTEM.ADR(vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(vao)); Glx.DeleteProgram(prog); built := FALSE
 		END;
@@ -332,6 +334,7 @@ MODULE Gl3dCity0;
 			END
 		END;
 		IF path THEN FollowPath(dt) ELSE Fly(dt, input) END;
+		Win.Bind;	(* контекст окна — текущий (GTK4 в GUI-процессе держит свой); Swap вернёт чужой *)
 		Draw;
 		Win.Swap
 	END Step;

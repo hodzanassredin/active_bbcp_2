@@ -245,6 +245,16 @@ MODULE Gl3dWin;
 		RETURN hwnd # 0
 	END IsOpen;
 
+	PROCEDURE Bind*;
+	(** Как в Linux (ADR 0156): контекст окна — текущий перед кадром. Окно WGL здесь одно на нить, чужого контекста нет: ничего. **)
+	BEGIN
+	END Bind;
+
+	PROCEDURE Release*;
+	(** Пара Bind: вернуть чужой контекст. В Windows — ничего. **)
+	BEGIN
+	END Release;
+
 	PROCEDURE Swap*;
 		VAR r: INTEGER;
 	BEGIN
