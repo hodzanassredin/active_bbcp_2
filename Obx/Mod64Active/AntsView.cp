@@ -580,4 +580,6 @@ BEGIN
 	color[2] := Ports.RGBColor(39, 174, 96); color[3] := Ports.RGBColor(242, 153, 74);
 	color[4] := Ports.RGBColor(155, 81, 224); color[5] := Ports.RGBColor(0, 172, 193);
 	color[6] := Ports.RGBColor(198, 120, 40); color[7] := Ports.RGBColor(216, 67, 161)
+CLOSE
+	Services.RemoveAction(timer)	(* своё действие снимает сам (ADR 0167) *)
 END ObxAntsView.

@@ -163,6 +163,7 @@ MODULE WebQuicServer;
 		s.ep.Close;
 		s.acc.Close;	(* сторож выгрузки WebH3 больше не держит слушателей приёмщика *)
 		s.Flush;
+		Services.RemoveAction(s.tick);	(* таймер сервера снимает тот, кто его ставил (ADR 0167) *)
 		Os.hook.NetClose(s.fd); s.fd := -1
 	END Stop;
 

@@ -890,4 +890,6 @@ MODULE DemoAnts;
 
 BEGIN
 	speed := defaultSpeed
+CLOSE
+	Services.RemoveAction(timer)	(* своё действие снимает сам (ADR 0167) *)
 END DemoAnts.

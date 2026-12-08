@@ -160,4 +160,6 @@ MODULE ObxTickers;
 
 BEGIN
 	NEW(action); actionIsActive := FALSE; seed := SHORT(Services.Ticks())
+CLOSE
+	Services.RemoveAction(action)	(* своё действие снимает сам (ADR 0167) *)
 END ObxTickers.

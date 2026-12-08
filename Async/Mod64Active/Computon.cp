@@ -953,4 +953,6 @@ MODULE AsyncComputon;
 
 BEGIN
 	Init
+CLOSE
+	Services.RemoveAction(mpiPoll)	(* своё действие снимает сам (ADR 0167) *)
 END AsyncComputon.
