@@ -49,6 +49,7 @@ MODULE ObxTraffic;
 		mutNoAdmit* = 1;	(** вход на участок без проверки места *)
 		mutNoLight* = 2;	(** красный сигнал не видят *)
 		mutNoResume* = 3;	(** ResumeThreads не запускает нити (как отказ ActorV.StartWorkers): мир последовательный (ADR 0160) *)
+		mutAllocStep* = 4;	(** шаг машины на нити выделяет из кучи (NEW): тест «шаг на нитях без выделений» должен краснеть *)
 
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -663,10 +664,17 @@ MODULE ObxTraffic;
 		IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; s.owner := m.who; cWake[s.idx] := m.depart END
 	END TakeTrip;
 
+	PROCEDURE AllocJunk;	(* порча mutAllocStep: одно выделение; отдельная процедура — у Receive нет указателя на стеке *)
+		VAR junk: Ints;
+	BEGIN
+		NEW(junk, 1)
+	END AllocJunk;
+
 	PROCEDURE (VAR s: Car) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Move DO
 			IF parSteps THEN	(* нить: только то, что не трогает общие таблицы; остальное — SettleStep, по номерам *)
+				IF mutAllocStep IN mutations THEN AllocJunk END;
 				IF s.edge >= 0 THEN
 					IF cMode[s.idx] = 1 THEN cPend[s.idx] := 2
 					ELSIF DriveA(s) THEN cPend[s.idx] := 1; IF parPlans THEN PlanA(s, m.n) END

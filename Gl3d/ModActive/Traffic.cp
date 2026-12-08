@@ -26,7 +26,7 @@ MODULE Gl3dTraffic;
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
 **)
 
-	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
+	IMPORT SYSTEM, Kernel, Log, Math, Dialog, Strings, ActorV, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
 		Sdl := Gl3dSdl, Aud := Gl3dAudio, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Sky := Gl3dSky, Lc := ObxTrafficLc, T := ObxTraffic, Bus := ObxTrafficBus, Ped := ObxTrafficPed;
 
 	CONST
@@ -1277,7 +1277,12 @@ MODULE Gl3dTraffic;
 		IF threads > 0 THEN IF StartThreads(0) THEN END END;
 		T.Init(cars, 1, res); ASSERT(res = 0, 100);
 		IF ~Open("Gl3dTraffic", TRUE) THEN Log.String("Gl3dTraffic: нет окна"); Log.Ln; RETURN END;
-		IF (n > 0) & ~StartThreads(n) THEN Log.String("Gl3dTraffic: нити не запущены, шаг последовательный"); Log.Ln END;
+		IF n > 0 THEN
+			IF StartThreads(n) THEN Log.String("Gl3dTraffic: рабочих нитей "); Log.Int(ActorV.Workers())
+			ELSE Log.String("Gl3dTraffic: нити не запущены (ActorV.StartWorkers = FALSE), шаг последовательный")
+			END;
+			Log.Ln
+		END;
 		Sound;
 		t0 := Win.Ticks();
 		WHILE ~Win.quit DO
@@ -1289,10 +1294,20 @@ MODULE Gl3dTraffic;
 		IF threads > 0 THEN WHILE ~T.Idle() DO END; IF StartThreads(0) THEN END END
 	END RunWith;
 
-	PROCEDURE Run*;
-	(** RunWith(5000, 0). **)
+	PROCEDURE Par* (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
+	(** Целый параметр командной строки --key=n (Dialog.GetPar); нет или не число — def. **)
+		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
 	BEGIN
-		RunWith(5000, 0)
+		Dialog.GetPar(key, s, res); IF res # 0 THEN RETURN def END;
+		Strings.StringToInt(s, x, res); IF res # 0 THEN RETURN def END;
+		RETURN x
+	END Par;
+
+	PROCEDURE Run*;
+	(** RunWith(CARS, THREADS): параметры командной строки, как у окна Gl3dTrafficGui (--CARS=5000, --THREADS=0 по умолчанию).
+		Пример: tools/run64.sh --active --CARS=50000 --THREADS=8 и команда Gl3dTraffic.Run. **)
+	BEGIN
+		RunWith(Par("CARS", 5000), Par("THREADS", 0))
 	END Run;
 
 	PROCEDURE Listen*;

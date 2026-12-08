@@ -12,6 +12,7 @@ MODULE Gl3d_devTraffic;
 
 	PROCEDURE Teardown*;
 	BEGIN
+		T.mutations := {};
 		IF ActorV.Workers() > 0 THEN UnitAssert.True(View.StartThreads(0), "нити остановлены") END;
 		IF T.driver # NIL THEN TC.Close; City.Close({}) END
 	END Teardown;
@@ -74,18 +75,36 @@ MODULE Gl3d_devTraffic;
 		WHILE ~T.Idle() DO END
 	END StepsBySim;
 
-	PROCEDURE TestNoAllocsPerStepOnThreads*;
-	(* Шаг мира на нитях без выделений из кучи (ADR 0148): 20 000 машин, первые 100 шагов, заказанных Sim (заказ, тишина,
-		вторая половина, маршруты на нитях), — ни одного NEW. *)
+	PROCEDURE AllocsOnThreads (n, k: INTEGER; buses: BOOLEAN): LONGINT;
+	(* Выделений из кучи (Kernel.AllocCount: главная и рабочие нити) за k шагов, заказанных Sim, на n нитях; 20 000 машин. *)
 		VAR a: LONGINT;
 	BEGIN
-		MakeN(20000, FALSE);
-		UnitAssert.True(View.StartThreads(2), "нити запущены");
+		MakeN(20000, buses);
+		UnitAssert.True(View.StartThreads(n), "нити запущены");
+		UnitAssert.EqualInt(n, ActorV.Workers(), "рабочих нитей столько, сколько заказано");
 		View.SetSpeed(3);
-		a := Kernel.AllocCount(); StepsBySim(100); a := Kernel.AllocCount() - a;
+		a := Kernel.AllocCount(); StepsBySim(k); a := Kernel.AllocCount() - a;
 		UnitAssert.True(View.StartThreads(0), "нити остановлены");
-		UnitAssert.EqualInt(0, SHORT(a), "выделений за 100 шагов на нитях")
+		RETURN a
+	END AllocsOnThreads;
+
+	PROCEDURE TestNoAllocsPerStepOnThreads*;
+	(* Шаг мира на нитях без выделений из кучи (ADR 0148, пункт 52 очереди): 20 000 машин, 300 шагов, заказанных Sim (заказ,
+		тишина, вторая половина, маршруты на нитях), на 2 и на 8 нитях, без автобусов и с автобусами, — ни одного NEW. *)
+	BEGIN
+		UnitAssert.EqualInt(0, SHORT(AllocsOnThreads(2, 300, FALSE)), "выделений за 300 шагов на 2 нитях");
+		UnitAssert.EqualInt(0, SHORT(AllocsOnThreads(8, 300, FALSE)), "выделений за 300 шагов на 8 нитях");
+		UnitAssert.EqualInt(0, SHORT(AllocsOnThreads(8, 300, TRUE)), "выделений за 300 шагов на 8 нитях с автобусами")
 	END TestNoAllocsPerStepOnThreads;
+
+	PROCEDURE TestAllocOnThreadsIsCounted*;
+	(* Счётчик видит выделение на рабочей нити: порча T.mutAllocStep (NEW в шаге машины на нити) — выделений не меньше числа
+		шагов. Без этого «0 выделений» выше мог бы значить «счётчик не видит нитей». *)
+		VAR a: LONGINT;
+	BEGIN
+		T.mutations := {T.mutAllocStep}; a := AllocsOnThreads(8, 20, FALSE); T.mutations := {};
+		UnitAssert.True(a >= 20, "выделения шага на нитях посчитаны")
+	END TestAllocOnThreadsIsCounted;
 
 	PROCEDURE TestOrderForOnThreadsAtOnce*;
 	(* Заказ поездки на нитях (ADR 0148): машина принимает поездку до возврата OrderFor, а не письмом рабочей нити — иначе часы
