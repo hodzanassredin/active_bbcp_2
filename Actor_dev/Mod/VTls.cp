@@ -14,7 +14,7 @@ MODULE Actor_devVTls;
 	звена, предел глубины), срок собственного сертификата при открытии и на живом соединении (ADR 0118). Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
 	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
-	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, CryptoX509, CryptoSLHDSA,
+	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, VOs := ActorVOs, CryptoX509, CryptoSLHDSA,
 		D := Actor_devVTlsData, SD := Crypto_devX509SlhData, SH := Crypto_devSlhCerts, UnitAssert;
 
 	CONST
@@ -22,6 +22,7 @@ MODULE Actor_devVTls;
 		aes256 = 4866;	(* TLS_AES_256_GCM_SHA384 *)
 
 	VAR wa, wb: ActorVNetTcp.Wire;
+		adm: ActorVTls.Config; admT: VOs.Thread; admDone, admStarted: INTEGER;	(* TestProcAdminTwoThreads *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
 		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
@@ -45,7 +46,7 @@ MODULE Actor_devVTls;
 		IF wa # NIL THEN ActorVNetTcp.Shutdown(wa); wa := NIL END;
 		IF wb # NIL THEN ActorVNetTcp.Shutdown(wb); wb := NIL END;
 		ActorVNet.Leave;
-		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}; ActorVTls.clockSkewDays := 0
+		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}; ActorVTls.clockSkewDays := 0; ActorVTls.testPause := NIL
 	END Teardown;
 
 	PROCEDURE Adr (x: INTEGER; OUT adr: ARRAY OF CHAR);
@@ -1139,6 +1140,50 @@ MODULE Actor_devVTls;
 	END TestProcOwnExpiryLive;
 
 	(* --- отозванный центр снимается из набора (ADR 0134) ------------------------------------------------------ *)
+
+	(* --- два потока администратора (ADR 0146) --- *)
+
+	PROCEDURE AdmBody (arg: SYSTEM.ADDRESS);
+		VAR res: INTEGER;
+	BEGIN
+		VOs.hook.BlockSignals;
+		IF ~Kernel.RegisterThread() THEN admStarted := -1; RETURN END;
+		admStarted := 1;
+		ActorVTls.AddIssuers(adm, D.Ica, res);
+		admDone := 1;
+		Kernel.UnregisterThread
+	END AdmBody;
+
+	PROCEDURE AdmPause;
+	(* первый вызов внутри AddIssuers: центр ещё не вставлен; второй поток зовёт тот же AddIssuers и ждём его до 500 мс *)
+		VAR t0: LONGINT;
+	BEGIN
+		ActorVTls.testPause := NIL;
+		IF VOs.hook.Start(AdmBody, 0, admT) THEN
+			t0 := Kernel.Time();
+			WHILE (admDone = 0) & (Kernel.Time() - t0 < 500) DO VOs.hook.Yield END
+		ELSE admStarted := -2
+		END
+	END AdmPause;
+
+	PROCEDURE TestProcAdminTwoThreads*;
+	(* AddIssuers одного центра из двух потоков одновременно: второй ждёт первого, центр не удваивается *)
+		VAR res: INTEGER;
+	BEGIN
+		UnitAssert.True(Kernel.AllowThreads(), "многонитевой режим");
+		adm := Cfg(D.Root, D.ACert, D.AKey, FALSE);
+		UnitAssert.EqualInt(0, adm.issuerCount, "центров нет");
+		admDone := 0; admStarted := 0;
+		ActorVTls.testPause := AdmPause;
+		ActorVTls.AddIssuers(adm, D.Ica, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "центр принят");
+		UnitAssert.True(admStarted >= 0, "второй поток запущен");
+		VOs.hook.Join(admT);
+		UnitAssert.EqualInt(1, admStarted, "второй поток зарегистрирован");
+		UnitAssert.EqualInt(1, admDone, "второй поток закончил");
+		UnitAssert.EqualInt(1, adm.issuerCount, "центр не удвоился");
+		adm := NIL
+	END TestProcAdminTwoThreads;
 
 	PROCEDURE TestProcIssuerDropLive*;
 	(* соединение с узлом от центра открыто; пришёл CRL корня с центром: соединение рвётся с причиной, центр снят из набора;

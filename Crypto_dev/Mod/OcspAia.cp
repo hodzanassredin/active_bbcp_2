@@ -1,0 +1,204 @@
+MODULE Crypto_devOcspAia;
+(** OCSP по AIA, nonce и must-staple (ADR 0146): разбор AIA и tls_feature в CryptoX509, запрос OCSPRequest (сверка с openssl),
+	проверка nonce ответа, отказ клиента TLS без ответа у сертификата must-staple, разбор URL и ответа HTTP в CryptoOcspFetch.
+	Живой запрос к ответчику openssl — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData. *)
+
+	IMPORT CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData;
+
+	VAR der, out: ARRAY 4096 OF SHORTCHAR;
+
+	PROCEDURE Cert (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
+		VAR res: INTEGER;
+	BEGIN
+		RETURN CryptoX509.ReadPemCert(pem, res)
+	END Cert;
+
+	PROCEDURE Nonce (OUT n: ARRAY OF SHORTCHAR; first: INTEGER);
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO 15 DO n[i] := SHORT(CHR(first + i)) END
+	END Nonce;
+
+	PROCEDURE TestAiaAndMustStaple*;
+		VAR c: CryptoX509.Certificate;
+	BEGIN
+		c := Cert(D.StaplePem);
+		UnitAssert.True(c # NIL, "лист разобран");
+		UnitAssert.True(~c.critUnsupported, "расширения известны");
+		UnitAssert.True((c.ocspUrl # NIL) & (c.ocspUrl^ = "http://127.0.0.1:8888/ocsp"), "URL ответчика из AIA");
+		UnitAssert.True(c.mustStaple, "must-staple");
+		c := Cert(D.PlainPem);
+		UnitAssert.True(c.ocspUrl = NIL, "AIA без id-ad-ocsp: URL нет");
+		UnitAssert.True(~c.mustStaple, "без tls_feature");
+		UnitAssert.True(Cert(D.CaPem).ocspUrl = NIL, "корень без AIA")
+	END TestAiaAndMustStaple;
+
+	PROCEDURE TestRequestLikeOpenssl*;
+	(* без nonce — байт в байт как openssl ocsp -no_nonce -reqout *)
+		VAR n, len, i: INTEGER; same: BOOLEAN; e: ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		n := CryptoBase64.Decode(D.Req, der);
+		UnitAssert.True(CryptoX509.MakeOcspRequest(Cert(D.StaplePem), Cert(D.CaPem), e, 0, out, len), "запрос собран");
+		UnitAssert.EqualInt(n, len, "длина как у openssl");
+		same := TRUE; FOR i := 0 TO n - 1 DO same := same & (der[i] = out[i]) END;
+		UnitAssert.True(same, "байты как у openssl")
+	END TestRequestLikeOpenssl;
+
+	PROCEDURE TestRequestNonce*;
+	(* с nonce: requestExtensions [2] с id-pkix-ocsp-nonce, значение — OCTET STRING с nonce; длины внешних заголовков растут *)
+		VAR len, i: INTEGER; nc: ARRAY 16 OF SHORTCHAR; tail: ARRAY 40 OF SHORTCHAR; same: BOOLEAN; n: INTEGER;
+	BEGIN
+		n := CryptoBase64.Decode(D.Req, der);
+		Nonce(nc, 1);
+		UnitAssert.True(CryptoX509.MakeOcspRequest(Cert(D.StaplePem), Cert(D.CaPem), nc, 16, out, len), "запрос собран");
+		UnitAssert.EqualInt(n + 37, len, "+ 37 байтов расширения");
+		(* A2 23 30 21 30 1F 06 09 <oid 9> 04 12 04 10 <nonce 16> *)
+		tail[0] := 0A2X; tail[1] := 23X; tail[2] := 30X; tail[3] := 21X; tail[4] := 30X; tail[5] := 1FX; tail[6] := 06X; tail[7] := 09X;
+		tail[8] := 2BX; tail[9] := 06X; tail[10] := 01X; tail[11] := 05X; tail[12] := 05X; tail[13] := 07X; tail[14] := 30X;
+		tail[15] := 01X; tail[16] := 02X; tail[17] := 04X; tail[18] := 12X; tail[19] := 04X; tail[20] := 10X;
+		FOR i := 0 TO 15 DO tail[21 + i] := nc[i] END;
+		same := TRUE; FOR i := 0 TO 36 DO same := same & (out[len - 37 + i] = tail[i]) END;
+		UnitAssert.True(same, "хвост — расширение nonce");
+		UnitAssert.True(~CryptoX509.MakeOcspRequest(Cert(D.StaplePem), Cert(D.CaPem), nc, 33, out, len), "nonce длиннее 32 — нет")
+	END TestRequestNonce;
+
+	PROCEDURE Ocsp (IN b64: ARRAY OF SHORTCHAR): CryptoX509.Ocsp;
+		VAR n, res: INTEGER;
+	BEGIN
+		n := CryptoBase64.Decode(b64, der);
+		RETURN CryptoX509.ReadOcsp(der, 0, n, res)
+	END Ocsp;
+
+	PROCEDURE TestNonceCheck*;
+		VAR o: CryptoX509.Ocsp; nc: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		o := Ocsp(D.Nonce);
+		UnitAssert.True((o # NIL) & (o.nonce # NIL), "nonce ответа разобран");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.CheckOcsp(o, Cert(D.StaplePem), Cert(D.CaPem), {}), "ответ good");
+		Nonce(nc, 1);
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.CheckOcspNonce(o, nc, 16, TRUE), "свой nonce");
+		Nonce(nc, 2);
+		UnitAssert.EqualInt(CryptoX509.ErrNonce, CryptoX509.CheckOcspNonce(o, nc, 16, FALSE), "чужой nonce");
+		UnitAssert.EqualInt(CryptoX509.ErrNonce, CryptoX509.CheckOcspNonce(o, nc, 15, FALSE), "другая длина");
+		o := Ocsp(D.NoNonce);
+		UnitAssert.True((o # NIL) & (o.nonce = NIL), "ответ без nonce");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoX509.CheckOcspNonce(o, nc, 16, FALSE), "без nonce — можно, если не строго");
+		UnitAssert.EqualInt(CryptoX509.ErrNonce, CryptoX509.CheckOcspNonce(o, nc, 16, TRUE), "строго — нельзя")
+	END TestNonceCheck;
+
+	(* ---------------- TLS: must-staple ---------------- *)
+
+	PROCEDURE Pump (a, b: CryptoTLSPush.Session): BOOLEAN;
+		VAR buf: ARRAY 4096 OF BYTE; n: INTEGER; moved: BOOLEAN;
+	BEGIN
+		moved := FALSE;
+		LOOP
+			a.Output(buf, 0, LEN(buf), n);
+			IF n <= 0 THEN EXIT END;
+			a.Consumed(n); b.Feed(buf, 0, n); b.Step; moved := TRUE
+		END;
+		RETURN moved
+	END Pump;
+
+	PROCEDURE Handshake (IN certPem, keyPem, staple: ARRAY OF SHORTCHAR; mode: INTEGER): BOOLEAN;
+		(* TRUE, если оба конца дошли до Established; staple = "" — сервер без OCSP-ответа *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; n, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		sctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(certPem), "сертификат сервера");
+		IF ~sctx.LoadPrivateKeyPem(keyPem) THEN ok := sctx.LoadEcPrivateKeyPem(keyPem) END;
+		IF staple # "" THEN
+			n := CryptoBase64.Decode(staple, der);
+			UnitAssert.True(sctx.SetOcspResponse(der, n), "ответ принят сервером")
+		END;
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(D.CaPem), "корень клиента");
+		cctx.SetOcsp(mode);
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		k := 0;
+		WHILE (k < 20) & ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		RETURN s.Established() & c.Established()
+	END Handshake;
+
+	PROCEDURE TestMustStaple*;
+	(* сертификат с tls_feature status_request: клиент, просящий OCSP (режим 1), без ответа отказывает; с ответом — нет *)
+	BEGIN
+		CryptoTLS.mutations := {};
+		UnitAssert.True(~Handshake(D.StaplePem, D.StapleKeyPem, "", 1), "must-staple без ответа — отказ");
+		UnitAssert.True(Handshake(D.StaplePem, D.StapleKeyPem, D.NoNonce, 1), "must-staple с ответом");
+		UnitAssert.True(Handshake(D.StaplePem, D.StapleKeyPem, "", 0), "режим 0 не просит и не требует");
+		UnitAssert.True(~Handshake(D.StaplePem, D.StapleKeyPem, "", 2), "режим 2 — как раньше");
+		UnitAssert.True(Handshake(D.PlainPem, D.PlainKeyPem, "", 1), "без must-staple ответ не нужен")
+	END TestMustStaple;
+
+	PROCEDURE TestMutNoMustStaple*;
+	(* порча mutNoMustStaple: отказа нет — тест TestMustStaple её ловит *)
+	BEGIN
+		CryptoTLS.mutations := {CryptoTLS.mutNoMustStaple};
+		UnitAssert.True(Handshake(D.StaplePem, D.StapleKeyPem, "", 1), "порча: must-staple не требуется");
+		CryptoTLS.mutations := {}
+	END TestMutNoMustStaple;
+
+	(* ---------------- CryptoOcspFetch: URL и HTTP ---------------- *)
+
+	PROCEDURE TestParseUrl*;
+		VAR adr, host, path: ARRAY 256 OF CHAR;
+	BEGIN
+		UnitAssert.True(F.ParseUrl("http://127.0.0.1:8888/ocsp", adr, host, path), "с портом");
+		UnitAssert.True((adr = "127.0.0.1:8888") & (host = "127.0.0.1:8888") & (path = "/ocsp"), "части с портом");
+		UnitAssert.True(F.ParseUrl("HTTP://ocsp.example", adr, host, path), "без порта и пути");
+		UnitAssert.True((adr = "ocsp.example:80") & (host = "ocsp.example") & (path = "/"), "порт 80, путь /");
+		UnitAssert.True(~F.ParseUrl("https://ocsp.example/", adr, host, path), "https нет");
+		UnitAssert.True(~F.ParseUrl("http://", adr, host, path), "пусто");
+		UnitAssert.True(~F.ParseUrl("http://a b/", adr, host, path), "пробел");
+		UnitAssert.True(~F.ParseUrl("http://u@h/", adr, host, path), "userinfo");
+		UnitAssert.True(~F.ParseUrl("http://h:/", adr, host, path), "пустой порт")
+	END TestParseUrl;
+
+	PROCEDURE Http (IN s: ARRAY OF SHORTCHAR; VAR b: ARRAY OF SHORTCHAR): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE s[i] # 0X DO IF s[i] = "|" THEN b[i] := 0DX ELSIF s[i] = "~" THEN b[i] := 0AX ELSE b[i] := s[i] END; INC(i) END;
+		RETURN i
+	END Http;
+
+	PROCEDURE TestHttpBody*;
+		VAR b: ARRAY 256 OF SHORTCHAR; n, ofs, len: INTEGER; complete: BOOLEAN;
+	BEGIN
+		n := Http("HTTP/1.0 200 OK|~Content-Type: application/ocsp-response|~content-length: 5|~|~abcdefg", b);
+		UnitAssert.EqualInt(F.ok, F.HttpBody(b, n, ofs, len, complete), "200 с длиной");
+		UnitAssert.True(complete & (len = 5) & (b[ofs] = "a"), "тело по Content-Length");
+		n := Http("HTTP/1.0 200 OK|~Content-Length: 9|~|~abc", b);
+		UnitAssert.EqualInt(F.ok, F.HttpBody(b, n, ofs, len, complete), "тело не дочитано");
+		UnitAssert.True(~complete, "не целиком");
+		n := Http("HTTP/1.1 200 OK|~|~xyz", b);
+		UnitAssert.EqualInt(F.ok, F.HttpBody(b, n, ofs, len, complete), "без длины");
+		UnitAssert.True(complete & (len = 3), "до конца");
+		n := Http("HTTP/1.0 404 Not Found|~|~", b);
+		UnitAssert.EqualInt(F.badHttp, F.HttpBody(b, n, ofs, len, complete), "404");
+		n := Http("HTTP/1.0 200 OK|~Content-Le", b);
+		UnitAssert.EqualInt(F.timeout, F.HttpBody(b, n, ofs, len, complete), "заголовки не дочитаны");
+		n := Http("HTTP/1.0 200 OK|~Content-Length: x|~|~", b);
+		UnitAssert.EqualInt(F.badHttp, F.HttpBody(b, n, ofs, len, complete), "длина не число")
+	END TestHttpBody;
+
+	PROCEDURE Refresh (ctx: CryptoTLS.Context; issuer: CryptoX509.Certificate): INTEGER;
+		VAR next: Dates.DateTime; has: BOOLEAN;
+	BEGIN
+		RETURN F.Refresh(ctx, issuer, FALSE, 1000, next, has)
+	END Refresh;
+
+	PROCEDURE TestFetchNoUrl*;
+	(* сервер с листом без URL ответчика: Refresh отвечает noUrl; без издателя — noIssuer *)
+		VAR ctx: CryptoTLS.Context;
+	BEGIN
+		ctx := CryptoTLS.NewContext();
+		UnitAssert.True(ctx.LoadCertificatePem(D.PlainPem), "сертификат");
+		UnitAssert.True(ctx.OwnChain() # NIL, "свой сертификат виден");
+		UnitAssert.EqualInt(F.noUrl, Refresh(ctx, Cert(D.CaPem)), "нет URL");
+		UnitAssert.EqualInt(F.noIssuer, Refresh(ctx, NIL), "издателя в цепочке нет")
+	END TestFetchNoUrl;
+
+END Crypto_devOcspAia.

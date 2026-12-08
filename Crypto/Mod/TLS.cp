@@ -232,6 +232,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutNoStrike* = 9;	(* реестр повторов ранних данных (тикеты без хранения) выключен *)
 		mutNoPrevKey* = 10;	(* тикет под прежним ключом после ротации не принимается *)
 		mutClientBadTicket* = 11;	(* клиент портит последний байт состояния в тикете: подлинность проверяет сервер *)
+		mutNoMustStaple* = 12;	(* клиент не требует OCSP-ответ у сертификата с tls_feature status_request (ADR 0146) *)
 	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
 		TkVersion = 2X;
@@ -2785,6 +2786,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END SetOcspResponse;
 
+	PROCEDURE (SELF: Context) OwnChain* (): X509.Certificate, NEW;
+	(** Сервер: собственный сертификат (лист, затем центры из того же текста) или NIL; для запроса OCSP по AIA (ADR 0146). *)
+	BEGIN
+		RETURN SELF.certChain
+	END OwnChain;
+
 	PROCEDURE (SELF: Context) LoadOcspFile* (IN path : ARRAY OF CHAR): BOOLEAN, NEW;
 	(** Сервер: ответ OCSP из файла в DER (так его пишет «openssl ocsp -respout»). *)
 		VAR buf : POINTER TO ARRAY OF SHORTCHAR; len : INTEGER;
@@ -2881,11 +2888,6 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	END ForgetTickets;
 
 	(* ------------------- Тикеты без хранения (ADR 0140) ------------------- *)
-
-	PROCEDURE r4 (IN b : ARRAY OF SHORTCHAR; pos : AO.SIZE): LONGINT;
-	BEGIN
-		RETURN ((ORD(b[pos]) * 256 + ORD(b[pos + 1])) * 256 + ORD(b[pos + 2])) * 256 + ORD(b[pos + 3])
-	END r4;
 
 	PROCEDURE (SELF: Context) InstallTicketKey (IN raw : ARRAY OF SHORTCHAR), NEW;
 	(* исходные 32 байта -> имя и ключ шифрования; текущий ключ становится прежним *)
@@ -3003,8 +3005,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF ~ok & (mutTicketNoAuth IN mutations) THEN ChaCha20.StreamXor(SELF.tkKeys[k].enc, nonce, 1, ct, n, plain); ok := TRUE END;
 		IF ~ok THEN RETURN FALSE END;
 		st.suite := ORD(plain[0]) * 256 + ORD(plain[1]);
-		st.issued := r4(plain, 2) * 4294967296 + r4(plain, 6);
-		st.lifetime := r4(plain, 10); st.ageAdd := r4(plain, 14);
+		st.issued := U32(plain, 2) * 4294967296 + U32(plain, 6);	(* r4 в INTEGER давал отрицательное при бите 31 (ADR 0146) *)
+		st.lifetime := U32(plain, 10); st.ageAdd := U32(plain, 14);
 		st.earlyOk := plain[18] = 1X;
 		al := ORD(plain[19]);
 		IF (al > 31) OR (21 + al > n) THEN RETURN FALSE END;
@@ -4703,8 +4705,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						END
 					END;
 					SELF.hs.pskBindersAt := b0; SELF.hs.pskBinderPos := bp + 1; SELF.hs.pskBinderLen := bi;
-					SELF.hs.pskAgeObf := ((ORD(data[p + 2 + idl]) * 256 + ORD(data[p + 3 + idl])) * 256
-						+ ORD(data[p + 4 + idl])) * 256 + ORD(data[p + 5 + idl]);
+					SELF.hs.pskAgeObf := U32(data, p + 2 + idl);
 					RETURN 1
 				END
 			END;
@@ -4774,7 +4775,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		hl := SELF.HashLen13();
 		Rng.Generate(id, 0, TicketIdLen);
 		Rng.Generate(ab, 0, 4);
-		ageAdd := ((ORD(ab[0]) * 256 + ORD(ab[1])) * 256 + ORD(ab[2])) * 256 + ORD(ab[3]);
+		ageAdd := U32(ab, 0);
 		nonce[0] := 0X;
 		IF ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, 1, psk, hl) THEN RETURN END;
 		data := SELF.outbuf;
@@ -4818,8 +4819,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF ~SELF.client THEN SELF.SendError(UnexpectedMessage); RETURN END;
 		e := ofs + len;
 		IF len < 4 + 4 + 1 + 2 + 2 THEN SELF.SendError(DecodeError); RETURN END;
-		lifetime := ((ORD(data[ofs]) * 256 + ORD(data[ofs + 1])) * 256 + ORD(data[ofs + 2])) * 256 + ORD(data[ofs + 3]);
-		ageAdd := ((ORD(data[ofs + 4]) * 256 + ORD(data[ofs + 5])) * 256 + ORD(data[ofs + 6])) * 256 + ORD(data[ofs + 7]);
+		lifetime := U32(data, ofs);
+		ageAdd := U32(data, ofs + 4);
 		nl := ORD(data[ofs + 8]); p := ofs + 9;
 		IF p + nl + 2 > e THEN SELF.SendError(DecodeError); RETURN END;
 		FOR i := 0 TO nl - 1 DO nonce[i] := data[p + i] END;
@@ -6374,7 +6375,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		IF SELF.context.ocspMode = 0 THEN RETURN TRUE END;
 		IF staple = NIL THEN
-			IF SELF.context.ocspMode = 2 THEN
+			IF (SELF.context.ocspMode = 2) OR (chain # NIL) & chain.mustStaple & ~(mutNoMustStaple IN mutations) THEN
 				LastCertError := 300;
 				SELF.SendError(BadCertificate);
 				RETURN FALSE
@@ -6429,7 +6430,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) StapleMissing (): BOOLEAN, NEW;
 	(* TLS 1.2, ocspMode 2: к концу сообщений сертификата OCSP-ответа нет. *)
 	BEGIN
-		IF (SELF.context.ocspMode = 2) & ~SELF.stapleOk THEN
+		IF ((SELF.context.ocspMode = 2) OR (SELF.context.ocspMode = 1) & (SELF.serverCert # NIL) & SELF.serverCert.mustStaple
+				& ~(mutNoMustStaple IN mutations)) & ~SELF.stapleOk THEN
 			LastCertError := 300;
 			SELF.SendError(BadCertificate);
 			RETURN TRUE

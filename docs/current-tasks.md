@@ -1076,7 +1076,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
 4. Хвосты по пользе: ~~потоковые ответы HTTP/3 и динамическая QPACK (0132)~~ — сделано (0139); ~~тикеты TLS без хранения (0128)~~ — сделано (0140);
    Raft и несколько процессов на модельной сети, сторож Receive на модельных часах (0130).
 5. Прочие хвосты: QUIC миграция/0-RTT/key update, UDP-сервер Windows и 32 бит (0132); ~~h2c Upgrade потоком, круг для
-   сразу пишущихся ответов (0133)~~ — сделано (0144); OCSP по AIA, nonce, must-staple (0131); администратор TLS из двух потоков (0134);
+   сразу пишущихся ответов (0133)~~ — сделано (0144); ~~OCSP по AIA, nonce, must-staple (0131); администратор TLS из двух потоков (0134)~~ — сделано (0146);
    «Не сделано» 0117 (частично — 0142: общий срок SwapKinds, тест ссылки между видами); Windows — проверка на настоящей машине, Gl3dTest/Bench, i386 (0127); WebForm вложенные записи (0126).
 6. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
    или codesign -s - в CI) и загрузчик Mach-O → консольное ядро Darwin и Unit на macos-15 (Rosetta) → сеть kqueue → Cocoa;
@@ -1329,3 +1329,16 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Сверка нашла дефект `WebH3.Session.Frames` (буфер, заполненный ровно — TRAP 135 при загрузке curl); поправлен с тестом.
 - Сверка: `tools/test-web-h3.sh` — aioquic, новый раздел quic-check (обновление ключей ×3, миграция, NAT, 0-RTT), curl/nghttp3.
 - Не сделано: порча «нет `LoseZero`» выживает, preferred_address, приём stateless reset, ECN, PMTUD; 0-RTT curl не проверен.
+
+## 08.12.2026 — OCSP по AIA, nonce, must-staple; замок администратора VTls (ветка ocsp2, ADR 0146)
+
+**Решения (решил сам):**
+- Сервер сам берёт OCSP-ответ: `CryptoOcspFetch.Refresh` (AIA → POST с nonce 16 байтов → `CheckOcspNonce` + `CheckOcsp` →
+  `SetOcspResponse`); расписание обновления — у вызывающего (`next`). Ответ без nonce — по флагу `strict`.
+- `CryptoX509`: `ocspUrl`, `mustStaple`, `MakeOcspRequest` (без nonce — байт в байт как openssl), `Ocsp.nonce`, `ErrNonce`.
+- Клиент TLS в режиме 1 отказывает листу must-staple без ответа (порча `mutNoMustStaple`).
+- `ActorVTls`: мьютекс в `Config`, экспортируемые вызовы администратора под ним (порча 14, тест двух потоков).
+- Дефект: время выдачи тикета без хранения при бите 31 младшего слова (половина времени) — тикет «просрочен»; `r4` → `U32`.
+- Проверено: openssl 3.5 `ocsp`-ответчик и `s_client -status` / `s_server -status_file` (`tools/test-tls-ocsp.sh`, 21 проверка).
+- Не сделано: автообновление по таймеру, степлинг центров, https/GET, клиентский запрос по AIA.
+
