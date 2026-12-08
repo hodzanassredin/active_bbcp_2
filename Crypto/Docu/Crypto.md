@@ -283,7 +283,7 @@ fallback `CryptoArch.MontCorePas`), as are modular add/subtract (`CryptoMontAsm.
 - Certificate transparency is not checked; CRLs are checked by `CryptoX509.CheckCrl`. OCSP is checked for a
   response stapled in TLS 1.3 (`Context.SetOcsp`, `SetOcspResponse`; ADR 0131); a client asking for status (`SetOcsp(1)`)
   refuses a must-staple certificate (`tls_feature` status_request) without a response. A server fetches its own response
-  from the AIA responder with a nonce (`CryptoOcspFetch.Refresh`, ADR 0146); the client does not fetch responses by URL.
+  from the AIA responder with a nonce (`CryptoOcspFetch.Refresh`, ADR 0146); a client without a staple may query the leaf's AIA responder itself (`Context.SetOcspAia(ms)`, off by default; soft fail — no answer, the connection proceeds; revoked, bad signature or nonce — refusal; ADR 0169).
   The trust decision is the configured root set.
 - The big-number arithmetic (RSA private operations) and X25519 are not constant-time at the
   machine level. The X25519 ladder uses a branch-free conditional swap, but modular
