@@ -8,9 +8,13 @@ MODULE Web_devReload;
 	кода — swapDesc; маршрут и сессия остаются на v1, временного имени нет); три приложения WebElm в одном модуле
 	(Web_devReloadMulti) — сессии двух видов переносятся одним SwapKinds; свой Listener на Endpoint фреймворка
 	(Web_devReloadWsl) держит модуль, пока маршрут в таблице или открыт WebSocket.
+	ADR 0154: звено и условие приложения внутри развилки WebChain (Web_devReloadChain) держат модуль, пока маршрут в
+	таблице (WebChain.Handler.Delegates); источник тела приложения за обёрткой фреймворка (Relay над
+	Web_devReloadSrc) — пока тело идёт (Source.Delegates).
 	Клиенты — сырые потоки, ведомые тем же главным циклом, что сервер и последовательный исполнитель ActorV. *)
 
-	IMPORT S := SYSTEM, Kernel, CommStreams, CommTCP, Poller, ActorV, WebServer, WebWs, WebElm, WebReload, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, CommStreams, CommTCP, Poller, ActorV, WebHttp, WebServer, WebWs, WebElm, WebReload,
+		Box := Web_devReloadBox, UnitAssert;
 
 	CONST
 		rxCap = 65536;
@@ -19,6 +23,7 @@ MODULE Web_devReload;
 		noClose = "Web_devReloadNoClose"; half = "Web_devReloadHalf";
 		rb = "Web_devReloadRb"; rbFile = "Web_devReloadRbB";
 		multi = "Web_devReloadMulti"; multiFile = "Web_devReloadMultiB"; wsl = "Web_devReloadWsl";
+		chainApp = "Web_devReloadChain"; srcApp = "Web_devReloadSrc";
 
 	TYPE
 		Cli = RECORD
@@ -27,9 +32,37 @@ MODULE Web_devReload;
 			n: INTEGER
 		END;
 
+		(* обёртка фреймворка над источником приложения (как сжатие тела): отвечает за него Delegates *)
+		Relay = POINTER TO RECORD (WebServer.Source) in: WebServer.Source END;
+		RelayH = POINTER TO RECORD (WebServer.Handler) END;
+
 	VAR
 		srv: WebServer.Server;
 		ws, ws2, sse, get: Cli;
+		cut: BOOLEAN;	(* модуль источника выгружен (порча): обёртка его больше не зовёт *)
+
+	PROCEDURE (r: Relay) Fill (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; OUT eof: BOOLEAN);
+	BEGIN
+		IF cut OR (r.in = NIL) THEN n := 0; eof := TRUE ELSE r.in.Fill(x, beg, max, n, eof) END
+	END Fill;
+
+	PROCEDURE (r: Relay) Release;
+	BEGIN
+		IF ~cut & (r.in # NIL) THEN r.in.Release END;
+		r.in := NIL
+	END Release;
+
+	PROCEDURE (r: Relay) Delegates (mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN ~cut & (r.in # NIL) & (Kernel.TypeOf(r.in^).mod = mod)
+	END Delegates;
+
+	PROCEDURE (h: RelayH) Serve (c: WebServer.Conn);
+		VAR r: Relay;
+	BEGIN
+		NEW(r); r.in := Box.src;
+		c.ReplySource(200, "application/octet-stream", 64 * 1024 * 1024, r)
+	END Serve;
 
 	PROCEDURE Pump (ms: INTEGER);
 		VAR t0: LONGINT;
@@ -177,6 +210,7 @@ MODULE Web_devReload;
 		i := 0; WHILE (WebReload.Poll() > 0) & (i < 100) DO Pump(5); INC(i) END;
 		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {};
 		UnloadTemps(rb); Unload(app); Unload(noClose); Unload(half); Unload(rb); Unload(multi); Unload(wsl);
+		Unload(chainApp); Unload(srcApp);
 		IF srv # NIL THEN srv.CloseAll; Pump(30); srv := NIL END
 	END Teardown;
 
@@ -309,6 +343,48 @@ MODULE Web_devReload;
 		END
 	END WslScenario;
 
+	PROCEDURE ChainScenario;
+		(* ADR 0154: звено и условие приложения внутри развилки WebChain держат модуль, пока маршрут в таблице *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := Kernel.ThisMod(chainApp);
+		UnitAssert.True(m # NIL, "модуль загружен");
+		Kernel.UnloadMod(m);
+		UnitAssert.True(Kernel.ThisLoadedMod(chainApp) # NIL, "таблица со звеньями приложения: выгрузки нет");
+		UnitAssert.True(WebServer.refused = "/c", "отказ с именем маршрута");
+		IF srv.Unhandle("/c", srv.Handler("/c")) THEN END;
+		IF Kernel.ThisLoadedMod(chainApp) # NIL THEN
+			Kernel.UnloadMod(m);
+			UnitAssert.True(Kernel.ThisLoadedMod(chainApp) = NIL, "без маршрута — выгружен")
+		END
+	END ChainScenario;
+
+	PROCEDURE SrcScenario;
+		(* ADR 0154: источник тела приложения за обёрткой фреймворка держит модуль, пока тело идёт *)
+		VAR m: Kernel.Module; h: RelayH;
+	BEGIN
+		cut := FALSE; Box.src := NIL;
+		m := Kernel.ThisMod(srcApp);
+		UnitAssert.True((m # NIL) & (Box.src # NIL), "модуль загружен, источник отдан");
+		NEW(h); srv.Handle("/s", {WebHttp.mGet}, TRUE, h);
+		UnitAssert.True(Connect(sse), "клиент");
+		SendS(sse, "GET /s HTTP/1.1" + crlf + "Host: t" + crlf + crlf);
+		Pump(100);	(* клиент не читает: тело стоит в сокете *)
+		Box.src := NIL;
+		Kernel.UnloadMod(m);
+		IF Kernel.ThisLoadedMod(srcApp) = NIL THEN
+			cut := TRUE;
+			UnitAssert.True(FALSE, "тело из источника приложения идёт: выгрузки нет")
+		ELSE
+			UnitAssert.True(WebServer.refused = "/s", "отказ с именем маршрута");
+			Close(sse); Pump(50);
+			Kernel.UnloadMod(m);
+			UnitAssert.True(Kernel.ThisLoadedMod(srcApp) = NIL, "тело оборвано — выгружен")
+		END;
+		Close(sse); Pump(20);
+		IF srv.Unhandle("/s", h) THEN END
+	END SrcScenario;
+
 	(* --- тесты ------------------------------------------------------------------------------------------- *)
 
 	PROCEDURE TestProcRollback*;
@@ -322,6 +398,14 @@ MODULE Web_devReload;
 	PROCEDURE TestProcOwnListener*;
 	BEGIN WslScenario
 	END TestProcOwnListener;
+
+	PROCEDURE TestProcChainSteps*;
+	BEGIN ChainScenario
+	END TestProcChainSteps;
+
+	PROCEDURE TestProcSourceRelay*;
+	BEGIN SrcScenario
+	END TestProcSourceRelay;
 
 	PROCEDURE TestProcReload*;
 	BEGIN ReloadScenario
@@ -405,6 +489,14 @@ MODULE Web_devReload;
 	PROCEDURE TestProcMutNoDelegate*;
 	BEGIN UnitAssert.True(Red(WebServer.mutNoDelegate, WslScenario), "Listener без Delegates ловится")
 	END TestProcMutNoDelegate;
+
+	PROCEDURE TestProcMutNoDelegateChain*;
+	BEGIN UnitAssert.True(Red(WebServer.mutNoDelegate, ChainScenario), "звенья WebChain без Delegates ловятся")
+	END TestProcMutNoDelegateChain;
+
+	PROCEDURE TestProcMutNoDelegateSource*;
+	BEGIN UnitAssert.True(Red(WebServer.mutNoDelegate, SrcScenario), "источник за обёрткой без Delegates ловится")
+	END TestProcMutNoDelegateSource;
 
 	PROCEDURE TestProcMutRouteAppend*;
 	BEGIN UnitAssert.True(Red(WebServer.mutRouteAppend, ReloadScenario), "замена маршрута не на месте ловится")

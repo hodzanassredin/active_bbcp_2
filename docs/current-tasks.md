@@ -1480,3 +1480,12 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 - Xvfb или экран: рисование кадра 3D под wine (X-ошибка GLXCreateContext при `DISPLAY=:0`), живой показ окон WebForm (`gtk4-broadwayd`), дробные масштабы GTK на настоящем композиторе, ввод и IME, перенос между окном BlackBox и диалогом — ADR 0127, 0126, п.28, 53.
 - macOS: зависание `wineboot` на `macos-15-intel`, код подсистемы macOS (оценка 6,5–9 тыс. строк CP), падения на arm (`System_devOs.TestProcListenOnBusyPortFails`, `Obx_devWebElm.TestApp`, таймауты `Obx_devTraffic`/`Gl3d_devAudio`) — ADR 0129.
 - Слух: звук на слух, расхождение учёта очереди winmm и SDL — ADR 0127.
+
+
+## 08.12.2026 — хвосты 0117/0142: многомерные массивы, держатели, Delegates (ветка swap5, ADR 0154)
+
+- Многомерный массив записей другой формы переносится по индексам измерений (`TestGridByIndices`, порча `SWAP_MUT=14`).
+- `ActorV.SwapKindsWith` — виды других модулей, держащие адреса в заменяемые состояния (`TestSwapKindsWithHolder`, порча 15).
+- `WebServer.Source.Delegates`, `WebChain.Handler.Delegates` (`Web_devReload.TestProcChainSteps`, `TestProcSourceRelay`);
+  `WebH2`, `WebForm`, `WebSse`, `WebElm` просмотрены — правки не нужны.
+- Не сделано: автоматический поиск держателей; массивы базовых типов другой формы; массивы указателей кучи — не нужны.
