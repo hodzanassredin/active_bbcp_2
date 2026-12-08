@@ -7073,6 +7073,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.SendError(CloseNotify)
 	END ReceiveWarning;
 
+	PROCEDURE (SELF: Connection) PeerClosed* (): BOOLEAN, NEW;
+		(** Собеседник закрыл сеанс предупреждением close_notify — конец данных честный, а не обрыв (усечение). *)
+	BEGIN
+		RETURN SELF.tlsErrorCause = CloseNotify
+	END PeerClosed;
+
 	PROCEDURE (SELF: Connection) ReceiveError (alertType : AO.SIGNED32), NEW;
 
 	BEGIN

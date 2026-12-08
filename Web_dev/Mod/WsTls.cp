@@ -2,14 +2,15 @@ MODULE Web_devWsTls;
 (** wss:// и HTTPS: сервер WebServer с WebTls и клиент WebWsClient в одном процессе (ядро active).
 	Сертификат и ключ — тестовые (ECDSA P-256, localhost, 100 лет), нигде больше не используются. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, WebServer, WebWsServer, WebWsClient, WebTls, CryptoTLS, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, CommStreams, CommTCP, WebHttp, WebServer, WebWsServer, WebWsClient, WebTls, CryptoTLS, UnitAssert;
 
 	CONST
-		opEcho = 1; opBig = 2; opBadCert = 3;
+		opEcho = 1; opBig = 2; opBadCert = 3; opRaw = 4;
 
 	TYPE
 		Echo = POINTER TO RECORD (WebWsServer.Listener) END;
 		Job = POINTER TO RECORD (Tasks.Task) op: INTEGER END;
+		Ok = POINTER TO RECORD (WebServer.Handler) END;
 
 	VAR
 		srv: WebServer.Server;
@@ -20,6 +21,13 @@ MODULE Web_devWsTls;
 		r1, r2, r3, got, firstByte, lastByte: INTEGER;
 		big: ARRAY 70000 OF BYTE;
 		cert, key: ARRAY 2048 OF SHORTCHAR;
+		tls, rawS: CommStreams.Stream;	(* opRaw: поток TLS клиента после рукопожатия и сокет под ним *)
+		rx: ARRAY 4096 OF BYTE; rxLen: INTEGER;
+		port: ARRAY 8 OF SHORTCHAR;
+
+	PROCEDURE (h: Ok) Serve (c: WebServer.Conn);
+	BEGIN c.ReplyStr(200, "text/plain", "ok")
+	END Serve;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -68,7 +76,7 @@ MODULE Web_devWsTls;
 	END Pump;
 
 	PROCEDURE (t: Job) Run;
-		VAR c: WebWsClient.Conn; i: INTEGER; bad: CryptoTLS.Context; ok: BOOLEAN;
+		VAR c: WebWsClient.Conn; i: INTEGER; bad: CryptoTLS.Context; ok: BOOLEAN; raw: CommStreams.Stream;
 	BEGIN
 		r1 := -1; r2 := -1; r3 := -1;
 		CASE t.op OF
@@ -89,6 +97,11 @@ MODULE Web_devWsTls;
 				got := c.msgLen; firstByte := c.msg[1] MOD 256; lastByte := c.msg[69999] MOD 256;
 				c.Close(1000)
 			END
+		| opRaw:
+			(* только рукопожатие: дальше главный цикл пишет и читает поток сам *)
+			CommTCP.NewStream("", "127.0.0.1:" + LONG(port$), raw, i);
+			rawS := raw;
+			IF (raw # NIL) & WebTls.NewClient(raw, clientCtx, "localhost", 5000, tls) THEN r1 := 0 END
 		| opBadCert:
 			(* контекст без нашего корня: сертификат самоподписанный, соединение отвергается *)
 			bad := CryptoTLS.NewContext();
@@ -98,7 +111,7 @@ MODULE Web_devWsTls;
 	END Run;
 
 	PROCEDURE Setup*;
-		VAR l: Echo; p: INTEGER; t: ARRAY 8 OF SHORTCHAR; ok: BOOLEAN;
+		VAR l: Echo; p: INTEGER; t: ARRAY 8 OF SHORTCHAR; ok: BOOLEAN; h: Ok;
 	BEGIN
 		Pems;
 		serverCtx := CryptoTLS.NewContext();
@@ -109,18 +122,20 @@ MODULE Web_devWsTls;
 		srv := WebServer.NewServer(); NEW(l);
 		ep := WebWsServer.NewEndpoint(l);
 		srv.Handle("/ws", {1}, TRUE, ep);
+		NEW(h); srv.Handle("/ok", {WebHttp.mPost}, TRUE, h);
 		srv.SetWrap(WebTls.NewWrapper(serverCtx));
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		p := srv.Port();
 		t[0] := SHORT(CHR(48 + p DIV 10000 MOD 10)); t[1] := SHORT(CHR(48 + p DIV 1000 MOD 10));
 		t[2] := SHORT(CHR(48 + p DIV 100 MOD 10)); t[3] := SHORT(CHR(48 + p DIV 10 MOD 10)); t[4] := SHORT(CHR(48 + p MOD 10));
-		t[5] := 0X;
+		t[5] := 0X; port := t$;
 		url := "wss://localhost:"; url := url + t; url := url + "/ws";
 		got := 0; done := FALSE
 	END Setup;
 
 	PROCEDURE Teardown*;
 	BEGIN
+		IF tls # NIL THEN tls.Close; tls := NIL END; rawS := NIL;
 		srv.CloseAll; Pump(20); srv := NIL; ep := NIL
 	END Teardown;
 
@@ -153,5 +168,49 @@ MODULE Web_devWsTls;
 		UnitAssert.True(RunOp(opBadCert, 8000), "завершён");
 		UnitAssert.EqualInt(WebWsClient.errConnect, r1, "чужой сертификат отвергнут")
 	END TestUntrustedCert;
+
+	PROCEDURE Has (IN pat: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i, j: INTEGER;
+	BEGIN
+		FOR i := 0 TO rxLen - 1 DO
+			j := 0;
+			WHILE (pat[j] # 0X) & (i + j < rxLen) & (rx[i + j] MOD 256 = ORD(pat[j])) DO INC(j) END;
+			IF pat[j] = 0X THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Has;
+
+	PROCEDURE TestErrorLingerTls*;
+		(* ответ-ошибка под TLS при недочитанном запросе: close_notify, FIN и дочитывание, а не close с RST — клиент, который
+		   ещё шлёт тело, не получает сброса, ответ и close_notify дошли (ADR 0157; открытый текст — TestErrorLinger, ADR 0152) *)
+		VAR b: ARRAY 1300 OF BYTE; i, n, w, ok: INTEGER; s: ARRAY 1300 OF SHORTCHAR; t0: LONGINT;
+	BEGIN
+		UnitAssert.True(RunOp(opRaw, 8000) & (r1 = 0), "рукопожатие");
+		s := "POST /ok HTTP/1.1" + 0DX + 0AX + "Host: t" + 0DX + 0AX + "Transfer-Encoding: chunked" + 0DX + 0AX + 0DX + 0AX + "1;";
+		n := 0; WHILE s[n] # 0X DO b[n] := S.VAL(BYTE, ORD(s[n])); INC(n) END;
+		WHILE n < 1200 DO b[n] := ORD("e"); INC(n) END;
+		i := 0; t0 := Kernel.Time();
+		WHILE (i < n) & (Kernel.Time() - t0 < 2000) DO tls.WriteBytes(b, i, n - i, w); INC(i, w); Pump(1) END;
+		UnitAssert.EqualInt(n, i, "запрос ушёл");
+		rxLen := 0; t0 := Kernel.Time();
+		WHILE ~Has("HTTP/1.1 400") & (Kernel.Time() - t0 < 2000) DO
+			Pump(2); tls.ReadBytes(rx, rxLen, LEN(rx) - rxLen, w); IF w > 0 THEN INC(rxLen, w) END
+		END;
+		UnitAssert.True(Has("HTTP/1.1 400"), "400");
+		t0 := Kernel.Time();
+		WHILE ~tls(WebTls.Stream).PeerClosed() & (Kernel.Time() - t0 < 2000) DO
+			Pump(2); tls.ReadBytes(rx, rxLen, LEN(rx) - rxLen, w); IF w > 0 THEN INC(rxLen, w) END
+		END;
+		UnitAssert.True(tls(WebTls.Stream).PeerClosed(), "close_notify от сервера");
+		(* клиент дописывает тело: записи, отправленные до прихода ответа, ещё в пути — пишем в сокет под сеансом (сеанс клиента
+		   уже принял close_notify и сам не пишет; сервер выбрасывает вход, не расшифровывая) *)
+		FOR i := 0 TO 511 DO b[i] := ORD("e") END;
+		ok := 0;
+		FOR i := 1 TO 5 DO
+			Pump(30);
+			IF rawS.Handle() # -1 THEN rawS.WriteBytes(b, 0, 512, w); IF w = 512 THEN INC(ok) END END
+		END;
+		UnitAssert.EqualInt(5, ok, "запись после ответа-ошибки не сброшена сервером")
+	END TestErrorLingerTls;
 
 END Web_devWsTls.

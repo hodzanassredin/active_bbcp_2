@@ -66,6 +66,8 @@ MODULE WebServer;
 		mutKeepLarger* = 6;	(** сжатое берётся, даже если оно не короче исходного *)
 		mutNoLinger* = 7;	(** после ответа-ошибки соединение закрывается сразу, без плавного закрытия *)
 		mutEarlyAny* = 3;	(** политика ранних данных не действует: небезопасный метод из 0-RTT обслуживается *)
+		mutShortKeep* = 8;	(** источник кончился раньше Content-Length, а соединение остаётся живым: клиент ждёт недостающее *)
+		mutTlsAbrupt* = 9;	(** после ответа-ошибки под TLS — закрытие сразу (без close_notify и дочитывания): RST стирает ответ *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -231,6 +233,13 @@ MODULE WebServer;
 	BEGIN
 		RETURN FALSE
 	END IsH2;
+
+	PROCEDURE (w: StreamWrap) CloseNotify* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
+	(** Плавное закрытие после ответа-ошибки: закрыть запись сеанса (TLS — close_notify) и вывести её в сокет. TRUE — всё
+		ушло; FALSE — сокет занят, сервер позовёт снова (повтор только доводит вывод). По умолчанию — нечего слать. *)
+	BEGIN
+		RETURN TRUE
+	END CloseNotify;
 
 	PROCEDURE (w: StreamWrap) Early* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
 	(** Байты, возвращённые последним чтением s, пришли как ранние данные TLS 1.3 (0-RTT): их может переиграть злоумышленник
@@ -413,14 +422,30 @@ MODULE WebServer;
 	PROCEDURE^ (c: Conn) Pump*, NEW;
 
 	PROCEDURE (c: Conn) Drain, NEW;
-		(* sLinger: прочитать и выбросить пришедшее; конец потока или предел — закрыть *)
-		VAR n: INTEGER;
+		(* sLinger: прочитать и выбросить пришедшее; конец потока или предел — закрыть. Под обёрткой (TLS) сначала уходит
+		   close_notify (c.linger — запись ещё не закрыта), затем FIN; вход читается из сокета мимо сеанса: сеанс закрыт,
+		   а шифрованные записи клиента выбрасываются, не расшифровываясь *)
+		VAR n: INTEGER; eof: BOOLEAN;
 	BEGIN
-		REPEAT
-			c.s.ReadBytes(scratch, 0, LEN(scratch), n);
-			IF n > 0 THEN INC(c.drained, n) END
-		UNTIL (n <= 0) OR (c.drained > lingerMax);
-		IF (c.drained > lingerMax) OR ~c.s.IsConnected() THEN c.Close ELSE c.Arm(Poller.In) END
+		IF c.linger THEN
+			IF ~c.srv.wrap.CloseNotify(c.s) THEN c.Arm(Poller.Out); RETURN END;
+			Os.hook.ShutdownWr(c.fd); c.linger := FALSE
+		END;
+		eof := FALSE;
+		IF c.srv.wrap = NIL THEN
+			REPEAT
+				c.s.ReadBytes(scratch, 0, LEN(scratch), n);
+				IF n > 0 THEN INC(c.drained, n) END
+			UNTIL (n <= 0) OR (c.drained > lingerMax);
+			eof := ~c.s.IsConnected()
+		ELSE
+			REPEAT
+				n := Os.hook.NetRecv(c.fd, S.ADR(scratch[0]), LEN(scratch));
+				IF n > 0 THEN INC(c.drained, n) END
+			UNTIL (n <= 0) OR (c.drained > lingerMax);
+			eof := n # -1	(* 0 — конец потока, -2 — ошибка; -1 — пока пусто *)
+		END;
+		IF (c.drained > lingerMax) OR eof THEN c.Close ELSE c.Arm(Poller.In) END
 	END Drain;
 
 	PROCEDURE (c: Conn) Linger, NEW;
@@ -428,7 +453,7 @@ MODULE WebServer;
 		   ответил бы RST — клиент (Windows, wine) теряет уже принятый ответ. Запись закрывается (FIN), вход выбрасывается
 		   до конца потока, lingerMax байт или lingerMs. *)
 	BEGIN
-		Os.hook.ShutdownWr(c.fd);
+		IF c.srv.wrap = NIL THEN Os.hook.ShutdownWr(c.fd); c.linger := FALSE END;	(* под TLS FIN — после close_notify (Drain) *)
 		c.state := sLinger; c.drained := 0;
 		IF c.w # NIL THEN c.srv.PutWork(c.w); c.w := NIL END;
 		c.srv.Touch(c, lstBusy);
@@ -437,9 +462,10 @@ MODULE WebServer;
 	END Linger;
 
 	PROCEDURE (c: Conn) CloseAfter, NEW;
-		(* ответ ушёл: закрыть; после ответа-ошибки на открытом TCP — плавно (под TLS — сразу: FIN под сеансом без close_notify) *)
+		(* ответ ушёл: закрыть; после ответа-ошибки — плавно (под TLS — close_notify, затем FIN и дочитывание) *)
 	BEGIN
-		IF c.linger & ~c.virt & (c.fd >= 0) & (c.s # NIL) & (c.srv.wrap = NIL) & ~(mutNoLinger IN mutations) THEN c.Linger ELSE c.Close END
+		IF c.linger & ~c.virt & (c.fd >= 0) & (c.s # NIL) & ~(mutNoLinger IN mutations)
+			& ((c.srv.wrap = NIL) OR ~(mutTlsAbrupt IN mutations)) THEN c.Linger ELSE c.Close END
 	END CloseAfter;
 
 	PROCEDURE (c: Conn) Reserve (n: INTEGER): BOOLEAN, NEW;
@@ -881,6 +907,12 @@ MODULE WebServer;
 			IF take > 0 THEN c.src.Fill(w.out^, 0, SHORT(take), k, eof) ELSE eof := TRUE END;
 			w.outLen := k;
 			IF c.srcLeft >= 0 THEN DEC(c.srcLeft, k); IF c.srcLeft <= 0 THEN eof := TRUE END END;
+			IF eof & (c.srcLeft > 0) & ~(mutShortKeep IN mutations) THEN
+				(* источник кончился раньше обещанной длины (файл укоротили во время отдачи): тело неполно, клиент ждал бы
+				   недостающее до своего срока, а следующий ответ на том же соединении принял бы за хвост тела —
+				   отдать, что есть, и закрыть (RFC 9112, 6.3) *)
+				c.closeAfter := TRUE
+			END;
 			IF eof THEN c.DropSrc END;
 			IF (k = 0) & (c.src # NIL) THEN RETURN TRUE END	(* источник пока пуст: не крутиться *)
 		END

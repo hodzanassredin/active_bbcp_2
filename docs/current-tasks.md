@@ -1084,8 +1084,8 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    оценка 6,5–9 тыс. строк CP. Стенд — .github/workflows/macos-scout.yml (ручной запуск), tools/macho-check.sh.
    Хвосты разведки: wine на macos-15-intel виснет в wineboot; на arm падают System_devOs.TestProcListenOnBusyPortFails,
    Obx_devWebElm.TestApp (гонка), таймауты Obx_devTraffic/Gl3d_devAudio.
-Флейки под наблюдением: Web_devServer.TestStaticBig/TestStatic под wine под нагрузкой (остановка отдачи на границе 64 КБ, похоже
-на потерянное POLLOUT у WSAPoll; ADR 0152). Сняты в ADR 0152: Comm_devFixes/Comm_devFixesLin (постоянный порт), Web_devServer.TestRequestTrailersBad
+Флейки под наблюдением: нет. Сняты в ADR 0157: Web_devServer.TestStaticBig/TestStatic под wine (общий каталог файлов у одновременных
+прогонов под одним префиксом wine, не POLLOUT). Сняты в ADR 0152: Comm_devFixes/Comm_devFixesLin (постоянный порт), Web_devServer.TestRequestTrailersBad
 (RST после ответа-ошибки — плавное закрытие), System_devWinThreadHeap (сборки без передышки), Obx_devTrafficCity (срок 180 с под wine);
 Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
@@ -1380,7 +1380,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
   при непрочитанном теле стирал у клиента 400/413 под wine (`TestRequestTrailersBad`, `TestLimits`); тест `TestErrorLinger`, порча `mutNoLinger`.
 - `System_devWinThreadHeap`: `Sleep(1)` между сборками главной нити и проверка «сборки были»; модуль 39 -> 5 с.
 - `test-win64.sh`: срок модуля — не меньше срока в `tests.txt` (`Obx_devTrafficCity` 63 с без нагрузки, 141 с под нагрузкой при общем 180).
-- Не сделано: `TestStaticBig`/`TestStatic` под wine останавливаются под нагрузкой (5–8 из 30) — в списке флейков.
+- Не сделано: `TestStaticBig`/`TestStatic` под wine останавливаются под нагрузкой (5–8 из 30) — снято в ADR 0157 (общий каталог файлов).
 ## 08.12.2026 — хвосты ADR 0127 под wine (ветка `win4`, ADR 0153)
 
 - `Gl3dTest`/`Gl3dBench` собираются и грузятся на Windows x64 (один текст; `Gl3dGlRaw.PTranslatef`, `Gl3dSdl.GL_GetProcAddress` в `ModWin`);
@@ -1411,8 +1411,8 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 Формат: что — ADR — польза — объём — зависимости. «Внешн.» — нужна среда, которой нет в этой сессии (в списке «Ждёт среды» ниже).
 
 ### Дефекты и тихие поломки (сначала)
-1. Флейк `Web_devServer.TestStaticBig/TestStatic` под wine при нагрузке (5–8 из 30, похоже на потерянное POLLOUT у WSAPoll) — 0152, 0153 — отдача файла может встать на границе 64 КБ, тесты красные — M — без зависимостей.
-2. Плавное закрытие под TLS (`sLinger` только для открытого текста) — 0152 — под HTTPS RST всё ещё стирает 400/413 у клиента — S — после п.1 или независимо.
+1. СДЕЛАНО (ADR 0157, ветка q12). Флейк `Web_devServer.TestStaticBig/TestStatic` под wine при нагрузке (5–8 из 30, похоже на потерянное POLLOUT у WSAPoll) — 0152, 0153 — отдача файла может встать на границе 64 КБ, тесты красные — M — без зависимостей.
+2. СДЕЛАНО (ADR 0157, ветка q12). Плавное закрытие под TLS (`sLinger` только для открытого текста) — 0152 — под HTTPS RST всё ещё стирает 400/413 у клиента — S — после п.1 или независимо.
 3. Одновременные вызовы администратора `VTls` (`RevokeCrl`, `AddIssuers` из двух потоков) не сериализованы — 0134 — гонка может испортить набор центров — S — каталог `Actor/*`, правка VTls.
 4. Детерминированный тест гонки поколения при сверке (VTls) — 0134, 0146 — гонку ловит лишь случайно — S — вместе с п.3.
 5. Закрытие окна BlackBox не освобождает место WebForm (нет общего хука закрытия окна) — 0126 — утечка места при долгой работе окон — M — хук в ядре окон.
@@ -1495,3 +1495,14 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 - `WebServer.Source.Delegates`, `WebChain.Handler.Delegates` (`Web_devReload.TestProcChainSteps`, `TestProcSourceRelay`);
   `WebH2`, `WebForm`, `WebSse`, `WebElm` просмотрены — правки не нужны.
 - Не сделано: автоматический поиск держателей; массивы базовых типов другой формы; массивы указателей кучи — не нужны.
+
+## 08.12.2026 — очередь «Не сделано», пп. 1–2 (ветка `q12`, ADR 0157)
+
+- Флейк `TestStaticBig`/`TestStatic` под wine: причина — общий `<TempDir>/webstatic` у одновременных прогонов под одним префиксом wine;
+  `Setup` другого процесса усекал `big.bin`/`a.txt` посреди отдачи. Не POLLOUT: один процесс под нагрузкой — 30/30. Тест — каталог
+  `webstatic-<порт>`; сервер — неполное тело (источник кончился раньше Content-Length) закрывает соединение (`TestShortSource`,
+  порча `mutShortKeep`).
+- Плавное закрытие под TLS: close_notify (`StreamWrap.CloseNotify`, `CryptoTLSPush.Session.CloseNotify`), FIN, дочитывание сокета мимо
+  сеанса; `TestErrorLingerTls`, порча `mutTlsAbrupt`; `PeerClosed` у `CryptoTLS`/`CryptoTLSPush`/`WebTls.Stream`.
+- Прогоны под wine (4 одновременных цикла, 16 пустых циклов): `Web_devServer` было 86/120, стало 120/120; `Web_devWsTls` 45/45
+  (3 цикла, 12 пустых).

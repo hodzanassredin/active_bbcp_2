@@ -223,6 +223,19 @@ MODULE CryptoTLSPush;
 		RETURN TRUE
 	END Write;
 
+	PROCEDURE (s: Session) CloseNotify* (), NEW;
+		(** Конец записи сеанса: предупреждение close_notify (RFC 8446, 6.1) в очередь вывода; сессия дальше не принимает и не
+			пишет. Повторный вызов ничего не делает. Очередь вывода (Output/Consumed) отдаётся и после. *)
+	BEGIN
+		IF ~s.dead THEN s.tls.Close; s.dead := TRUE END
+	END CloseNotify;
+
+	PROCEDURE (s: Session) PeerClosed* (): BOOLEAN, NEW;
+		(** Собеседник прислал close_notify: данные кончились честно, а не оборваны. *)
+	BEGIN
+		RETURN s.tls.PeerClosed()
+	END PeerClosed;
+
 	PROCEDURE (s: Session) Pending* (): INTEGER, NEW;
 		(** Сколько шифрованных байтов ждёт отправки в сокет. *)
 	BEGIN
