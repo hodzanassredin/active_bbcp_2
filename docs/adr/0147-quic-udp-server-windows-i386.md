@@ -1,4 +1,4 @@
-# 0146. Сервер QUIC/HTTP/3 на Windows и i386: UDP в Os, один `WebQuicServer`
+# 0147. Сервер QUIC/HTTP/3 на Windows и i386: UDP в Os, один `WebQuicServer`
 
 Статус: принято (решения исполнителя 08.12.2026; ветка `udpwin`). Хвост ADR 0132 и 0145 («UDP — только Linux»), пункт 5
 очереди в `docs/current-tasks.md`.

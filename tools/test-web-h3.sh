@@ -6,7 +6,7 @@
 #   tools/iso.sh tools/test-web-h3.sh --world 32      # сервер на i386 (build/BB32LIN-active; сначала tools/test32.sh --kernel active)
 #   tools/iso.sh tools/test-web-h3.sh --world win64   # сервер под wine (build/BB64WIN-active; сначала tools/test-win64.sh --kernel active)
 #
-# Сервер — WebQuicServer (ADR 0146) на Os: один исходник для трёх миров; клиенты (aioquic, curl) — на Linux.
+# Сервер — WebQuicServer (ADR 0147) на Os: один исходник для трёх миров; клиенты (aioquic, curl) — на Linux.
 #
 # aioquic: uv venv ~/.local/aioquic-venv && VIRTUAL_ENV=~/.local/aioquic-venv uv pip install aioquic (не системно).
 # curl --http3: нужен curl с ngtcp2/nghttp3 (curl --version показывает HTTP3); системный curl 8.5.0 Ubuntu собран без него,

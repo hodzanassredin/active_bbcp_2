@@ -120,7 +120,7 @@ MODULE Os;
 	PROCEDURE (h: Hook) NetPoll* (VAR items: ARRAY OF PollItem; n, ms: INTEGER): INTEGER, NEW, ABSTRACT;
 	(** Ждать до ms мс события на первых n элементах. Пост: число элементов с событием; 0 — тишина или ошибка. *)
 
-	(* --- UDP (ADR 0146): IPv4, адрес — как у TCP; сокет без ожидания, закрывается NetClose, ждётся NetPoll или Poller --- *)
+	(* --- UDP (ADR 0147): IPv4, адрес — как у TCP; сокет без ожидания, закрывается NetClose, ждётся NetPoll или Poller --- *)
 
 	PROCEDURE (h: Hook) UdpOpen* (ip, port: INTEGER; OUT bound: INTEGER): INTEGER, NEW, ABSTRACT;
 	(** Привязать UDP-сокет к ip:port (0 — любой адрес, порт 0 — любой свободный). Пост: дескриптор >= 0 и bound — порт,
