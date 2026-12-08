@@ -301,7 +301,7 @@ BIT := CryptoAosBIT, OsRandom := CryptoOsRandom;
 	BEGIN
 		d := 0X;
 		FOR i := 0 TO len - 1 DO
-			d := BIT.CXOR(d, BIT.CXOR(a[aOfs + i], b[bOfs + i]))
+			d := BIT.COR(d, BIT.CXOR(a[aOfs + i], b[bOfs + i]))	(* OR: разницы не гасят друг друга (ADR 0162) *)
 		END;
 		RETURN d = 0X
 	END EqualBytesCT;

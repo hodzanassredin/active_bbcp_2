@@ -254,6 +254,8 @@ MODULE WebQuic;
 		pk: ARRAY 4 OF RECORD lv, start, pnOfs, lenPos, plen: INTEGER; pn: LONGINT; sent: Sent; key: C.Keys; long: BOOLEAN END;
 		npk: INTEGER;
 		ackr: W.Ranges;
+		testZero*: ARRAY 16 OF BYTE;		(** тесты: байты, дописываемые в каждый пакет 0-RTT клиента (кадр, запрещённый в 0-RTT; ADR 0145) *)
+		testZeroLen*: INTEGER;				(** сколько байтов testZero дописывать; 0 — ничего *)
 
 	PROCEDURE (a: App) Opened* (c: Conn), NEW, ABSTRACT;
 		(** Рукопожатие завершено, можно открывать потоки. *)
@@ -1832,7 +1834,10 @@ MODULE WebQuic;
 			WHILE p < pend DO out[p] := 0; INC(p) END
 		ELSIF zero THEN
 			(* 0-RTT: без ACK и CRYPTO (RFC 9000, 12.5) *)
-			c.WriteApp(out, p, pend, s, elicit, room)
+			c.WriteApp(out, p, pend, s, elicit, room);
+			IF (p > p0) & (testZeroLen > 0) & (pend - p >= testZeroLen) THEN
+				FOR i := 0 TO testZeroLen - 1 DO out[p] := testZero[i]; INC(p) END
+			END
 		ELSE
 			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now))) THEN
 				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END

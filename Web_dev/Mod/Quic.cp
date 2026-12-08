@@ -251,6 +251,7 @@ MODULE Web_devQuic;
 		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
+		Q.testZeroLen := 0;
 		cAddr := cliAddr; spoofNext := FALSE; evilIn := 0; evilOut := 0; mark := 0;
 		Q.DefaultConfig(cfgS);
 		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
@@ -913,13 +914,13 @@ MODULE Web_devQuic;
 		sfin := FALSE; cfin := FALSE; sfinQ := FALSE
 	END Ticket;
 
-	PROCEDURE ZeroStart (VAR flight: ARRAY OF BYTE; VAR lens: ARRAY OF INTEGER; OUT nf: INTEGER);
-		(* второе соединение с 0-RTT: поток с 1000 байтами открыт до рукопожатия; первый полёт клиента — в flight *)
+	PROCEDURE ZeroStart (len: INTEGER; VAR flight: ARRAY OF BYTE; VAR lens: ARRAY OF INTEGER; OUT nf: INTEGER);
+		(* второе соединение с 0-RTT: поток с len байтами открыт до рукопожатия; первый полёт клиента — в flight *)
 		VAR c: Q.Config; n, at: INTEGER;
 	BEGIN
 		Q.DefaultConfig(c); Connect(c);
 		UnitAssert.True(cl.EarlyOffered(), "0-RTT предложен");
-		Reload(1000);
+		Reload(len);
 		cstream := cl.OpenStream(TRUE);
 		UnitAssert.True(cstream >= 0, "поток открыт до рукопожатия");
 		CFeed;
@@ -944,7 +945,7 @@ MODULE Web_devQuic;
 		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER;
 	BEGIN
 		Ticket(stateless);
-		ZeroStart(flight, lens, nf);
+		ZeroStart(1000, flight, lens, nf);
 		Deliver(ep, flight, lens, nf, cliAddr);
 		UnitAssert.True(srv # NIL, "соединение на сервере");
 		UnitAssert.True(srv.EarlyAccepted(), "сервер принял 0-RTT");
@@ -971,7 +972,7 @@ MODULE Web_devQuic;
 		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER; a: Acc; ep2: Q.Endpoint;
 	BEGIN
 		Ticket(stateless);
-		ZeroStart(flight, lens, nf);
+		ZeroStart(1000, flight, lens, nf);
 		Deliver(ep, flight, lens, nf, cliAddr);
 		UnitAssert.True(srv.zeroPkts > 0, "подлинный полёт принят");
 		UnitAssert.True(Run(3, 5000), "эхо");
@@ -993,19 +994,90 @@ MODULE Web_devQuic;
 	END TestZeroRttReplayStateless;
 
 	PROCEDURE TestZeroRttRejectedRetransmits*;
-		(* у сервера уменьшились пределы (контекст ранних данных другой): 0-RTT отвергнут, данные уходят заново в 1-RTT *)
-		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf: INTEGER;
+		(* у сервера уменьшились пределы (контекст ранних данных другой): 0-RTT отвергнут, данные уходят заново в 1-RTT
+		   сразу по концу рукопожатия (LoseZero): первый же полёт клиента после ответа сервера несёт все данные потока —
+		   без подтверждений сервера и без таймера потерь *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf, n: INTEGER; to: LONGINT;
 	BEGIN
 		Ticket(FALSE);
 		ep.cfg.maxData := 500000;
-		ZeroStart(flight, lens, nf);
+		ZeroStart(1000, flight, lens, nf);
 		Deliver(ep, flight, lens, nf, cliAddr);
 		UnitAssert.True(~srv.EarlyAccepted(), "0-RTT отвергнут");
 		UnitAssert.EqualInt(0, srv.zeroPkts, "пакеты 0-RTT не разобраны");
+		n := ep.Poll(dg, to, now);
+		WHILE n > 0 DO cl.Recv(dg, 0, n, srvAddr, now); n := ep.Poll(dg, to, now) END;
+		UnitAssert.True(cl.Established(), "клиент закончил рукопожатие");
+		UnitAssert.True(~cl.EarlyAccepted(), "клиент знает об отказе");
+		n := cl.Send(dg, now);
+		WHILE n > 0 DO ep.Datagram(dg, 0, n, cliAddr, now); n := cl.Send(dg, now) END;
+		UnitAssert.EqualInt(1000, sn, "данные 0-RTT пришли в первом полёте 1-RTT");
 		UnitAssert.True(Run(3, 10000), "эхо после повтора в 1-RTT");
-		UnitAssert.True(SameData(1000), "содержимое");
-		UnitAssert.True(~cl.EarlyAccepted(), "клиент знает об отказе")
+		UnitAssert.True(SameData(1000), "содержимое")
 	END TestZeroRttRejectedRetransmits;
+
+	PROCEDURE ZeroExtra (forbidden: BOOLEAN);
+		(* в каждый пакет 0-RTT клиента дописан кадр: PATH_RESPONSE запрещён в 0-RTT (RFC 9000, 12.4) — сервер закрывает
+		   соединение; PING разрешён — 0-RTT принят *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf, i: INTEGER;
+	BEGIN
+		Ticket(FALSE);
+		IF forbidden THEN
+			Q.testZero[0] := 1BH; FOR i := 1 TO 8 DO Q.testZero[i] := SHORT(SHORT(i)) END; Q.testZeroLen := 9
+		ELSE Q.testZero[0] := 1; Q.testZeroLen := 1 END;
+		ZeroStart(1000, flight, lens, nf);
+		Q.testZeroLen := 0;
+		Deliver(ep, flight, lens, nf, cliAddr);
+		UnitAssert.True(srv # NIL, "соединение на сервере");
+		IF forbidden THEN
+			UnitAssert.True(srv.errText = "frame not allowed in 0-RTT", "PATH_RESPONSE в 0-RTT — ошибка протокола")
+		ELSE
+			UnitAssert.True(srv.errText = "", "PING в 0-RTT разрешён");
+			UnitAssert.True(srv.zeroPkts > 0, "пакеты 0-RTT с PING разобраны");
+			UnitAssert.True(Run(3, 5000), "эхо");
+			UnitAssert.True(SameData(1000), "содержимое")
+		END
+	END ZeroExtra;
+
+	PROCEDURE TestZeroRttForbiddenFrame*;
+	BEGIN
+		ZeroExtra(TRUE)
+	END TestZeroRttForbiddenFrame;
+
+	PROCEDURE TestZeroRttAllowedFrame*;
+	BEGIN
+		ZeroExtra(FALSE)
+	END TestZeroRttAllowedFrame;
+
+	PROCEDURE TestZeroRttKeysDropped*;
+		(* сервер забывает ключи приёма 0-RTT по концу рукопожатия (RFC 9001, 4.9.3): датаграмма с пакетом 0-RTT, задержанная
+		   до конца рукопожатия, не разбирается; её данные доходят повтором в 1-RTT *)
+		VAR flight: ARRAY 16000 OF BYTE; lens: ARRAY 12 OF INTEGER; nf, i, at, held, heldAt, z, b: INTEGER;
+	BEGIN
+		Ticket(FALSE);
+		ZeroStart(3000, flight, lens, nf);
+		held := -1; heldAt := 0; at := 0;
+		FOR i := 0 TO nf - 1 DO
+			b := flight[at] MOD 256;
+			IF (b >= 0C0H) & ((b DIV 16) MOD 4 = 1) THEN held := i; heldAt := at END;
+			INC(at, lens[i])
+		END;
+		UnitAssert.True(held >= 0, "в полёте есть датаграмма только с 0-RTT");
+		at := 0;
+		FOR i := 0 TO nf - 1 DO
+			IF i # held THEN ep.Datagram(flight, at, lens[i], cliAddr, now) END;
+			INC(at, lens[i])
+		END;
+		UnitAssert.True(srv # NIL, "соединение на сервере");
+		UnitAssert.True(srv.zeroPkts > 0, "остальные пакеты 0-RTT разобраны");
+		UnitAssert.True(Run(3, 10000), "эхо: задержанные данные пришли повтором");
+		UnitAssert.True(SameData(3000), "содержимое");
+		UnitAssert.True(srv.Established(), "рукопожатие закончено");
+		z := srv.zeroPkts;
+		ep.Datagram(flight, heldAt, lens[held], cliAddr, now);
+		UnitAssert.EqualInt(z, srv.zeroPkts, "после рукопожатия пакет 0-RTT не разобран: ключей приёма нет");
+		UnitAssert.True(srv.errText = "", "соединение живо")
+	END TestZeroRttKeysDropped;
 
 BEGIN
 END Web_devQuic.
