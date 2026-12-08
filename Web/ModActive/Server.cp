@@ -73,6 +73,7 @@ MODULE WebServer;
 		mutAltOnH3* = 12;	(** Alt-Svc и в ответе HTTP/3 (NoAltSvc виртуального соединения не действует) *)
 		mutAltKeep* = 13;	(** AdvertiseH3(0) не снимает Alt-Svc: после остановки h3 клиентов зовут на мёртвый порт *)
 		mutNoAltFrame* = 14;	(** HTTP/2 не шлёт кадр ALTSVC (WebH2) *)
+		mutNoTicketSettings* = 15;	(** SetTicketKeys не доходит до обёртки (TLS): настройка тикетов теряется *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -157,6 +158,8 @@ MODULE WebServer;
 			l: CommStreams.Listener;
 			lw: LWaiter;
 			wrap: StreamWrap;
+			tkSet, tkOn: BOOLEAN;	(* SetTicketKeys вызван; тикеты без хранения *)
+			tkRot: LONGINT;		(* период ротации ключа тикетов, с; 0 — без ротации *)
 			h2: H2Starter;
 			h2cUp, h2cPrior: BOOLEAN;	(* h2c без TLS: по Upgrade и по приглашению клиента *)
 			earlyUnsafe: BOOLEAN;	(* запросы небезопасными методами из ранних данных обслуживаются; по умолчанию — 425 *)
@@ -254,6 +257,12 @@ MODULE WebServer;
 	BEGIN
 		RETURN TRUE
 	END CloseNotify;
+
+	PROCEDURE (w: StreamWrap) Tickets* (stateless: BOOLEAN; rotationSec: LONGINT), NEW, EMPTY;
+	(** Настройка тикетов возобновления от Server.SetTicketKeys (TLS: WebTls). Без TLS — ничего. *)
+
+	PROCEDURE (w: StreamWrap) RotateTicketKey*, NEW, EMPTY;
+	(** Ручная ротация ключа тикетов от Server.RotateTicketKey. Без TLS — ничего. *)
 
 	PROCEDURE (w: StreamWrap) Early* (s: CommStreams.Stream): BOOLEAN, NEW, EXTENSIBLE;
 	(** Байты, возвращённые последним чтением s, пришли как ранние данные TLS 1.3 (0-RTT): их может переиграть злоумышленник
@@ -1639,10 +1648,28 @@ MODULE WebServer;
 	END SetH2c;
 
 	PROCEDURE (srv: Server) SetWrap* (w: StreamWrap), NEW;
-		(** Принятые соединения оборачиваются w.Wrap (HTTPS: WebTls). До Listen. *)
+		(** Принятые соединения оборачиваются w.Wrap (HTTPS: WebTls). До Listen. Заданное раньше SetTicketKeys передаётся w. *)
 	BEGIN
-		srv.wrap := w
+		srv.wrap := w;
+		IF srv.tkSet & (w # NIL) & ~(mutNoTicketSettings IN mutations) THEN w.Tickets(srv.tkOn, srv.tkRot) END
 	END SetWrap;
+
+	PROCEDURE (srv: Server) SetTicketKeys* (stateless: BOOLEAN; rotationSec: LONGINT), NEW;
+		(** Тикеты возобновления TLS 1.3 без хранения (ADR 0140): stateless — включить (заодно включается выдача тикетов),
+			rotationSec — ключ тикетов сменяется сам раньше, чем раз в столько секунд (тикет под прежним ключом годен ещё
+			период, потом — полное рукопожатие); 0 — без ротации. До или после SetWrap; без TLS — ничего. Своё хранилище
+			ключей (общее для процессов) — WebTls.Wrapper.SetTicketStore. *)
+	BEGIN
+		IF rotationSec < 0 THEN rotationSec := 0 END;
+		srv.tkSet := TRUE; srv.tkOn := stateless; srv.tkRot := rotationSec;
+		IF (srv.wrap # NIL) & ~(mutNoTicketSettings IN mutations) THEN srv.wrap.Tickets(stateless, rotationSec) END
+	END SetTicketKeys;
+
+	PROCEDURE (srv: Server) RotateTicketKey*, NEW;
+		(** Сменить ключ тикетов сейчас (например, по команде оператора): прежний ещё принимается, позапрошлый забыт. *)
+	BEGIN
+		IF srv.wrap # NIL THEN srv.wrap.RotateTicketKey END
+	END RotateTicketKey;
 
 	PROCEDURE (srv: Server) Listen* (IN addr: ARRAY OF CHAR): BOOLEAN, NEW;
 		VAR res: INTEGER; ta: TickAction;

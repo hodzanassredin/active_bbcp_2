@@ -149,6 +149,27 @@ MODULE WebTls;
 		END
 	END IsH2;
 
+	PROCEDURE (w: Wrapper) Tickets* (stateless: BOOLEAN; rotationSec: LONGINT);
+		(* от WebServer.Server.SetTicketKeys: включённые тикеты без хранения включают и выдачу тикетов *)
+	BEGIN
+		IF stateless THEN w.ctx.SetTickets(TRUE) END;
+		w.ctx.SetStatelessTickets(stateless);
+		w.ctx.SetTicketKeyRotation(rotationSec)
+	END Tickets;
+
+	PROCEDURE (w: Wrapper) RotateTicketKey*;
+	BEGIN
+		w.ctx.RotateTicketKey
+	END RotateTicketKey;
+
+	PROCEDURE (w: Wrapper) SetTicketStore* (s: CryptoTLS.TicketStore), NEW;
+		(** Своё хранилище ключей тикетов и реестра повторов 0-RTT (ADR 0165), например общее для процессов за одним
+			адресом; включает тикеты без хранения и их выдачу. NIL — назад к хранилищу в памяти процесса. *)
+	BEGIN
+		IF s # NIL THEN w.ctx.SetTickets(TRUE) END;
+		w.ctx.SetTicketStore(s)
+	END SetTicketStore;
+
 	PROCEDURE NewClient* (raw: CommStreams.Stream; ctx: CryptoTLS.Context; IN name: ARRAY OF SHORTCHAR;
 			timeoutMs: LONGINT; OUT s: CommStreams.Stream): BOOLEAN;
 		(** Клиентский TLS поверх raw: рукопожатие до конца (задача ждёт сокет, не нить). ctx — NIL: корни системы. *)
