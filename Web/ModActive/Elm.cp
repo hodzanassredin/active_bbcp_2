@@ -19,7 +19,9 @@ MODULE WebElm;
 	(подтвердить: режим кредита). В SSE — события «v»/«V» и в начале «s» с «сессия жетон». Сценарий страницы ставит
 	слушатели click, input, change, submit на корень; элемент с атрибутом data-click="код" (data-input, data-change,
 	data-submit) шлёт событие с кодом; аргумент — data-arg, иначе значение элемента, у формы — значение первого
-	поля (поле очищается). Вид заменяет содержимое корня (innerHTML); фокус и выделение элемента с id сохраняются.
+	поля (поле очищается). Поле выбора файла с data-upload="адрес" и data-change="код" сначала отправляет
+	файл само (POST multipart/form-data на адрес, fetch + FormData), затем шлёт событие с кодом: имя файла — принят,
+	«!статус» — отказ сервера («!0» — ошибка сети). Вид заменяет содержимое корня (innerHTML); фокус и выделение элемента с id сохраняются.
 
 	Diff (App.SetDiff, до Mount). Вместо вида целиком сервер шлёт разницу с прошлым видом, отправленным этой сессии:
 	«d<p> <s>» + перевод строки + середина (в SSE — события «d»/«D», та же полезная нагрузка), где p — байт общего
@@ -717,7 +719,14 @@ MODULE WebElm;
 		Put(b, n, 'function on(k,v){var el=v.target.closest("[data-"+k+"]");if(!el||!R.contains(el))return;');
 		Put(b, n, 'if(k=="submit")v.preventDefault();var g=el.getAttribute("data-arg");');
 		Put(b, n, 'if(g===null){if(k=="submit"){var f=el.querySelector("input,textarea");g=f?f.value:"";if(f)f.value=""}');
-		Put(b, n, 'else g=el.value===undefined?"":el.value}snd("e"+el.getAttribute("data-"+k)+" "+g)}');
+		Put(b, n, 'else g=el.value===undefined?"":el.value}var c=el.getAttribute("data-"+k);');
+		Put(b, n, 'if(k=="change"&&el.getAttribute("data-upload")!==null){up(el,c);return}snd("e"+c+" "+g)}');
+		(* загрузка файла самой страницей (ADR 0180): поле с data-upload отправляет файл на этот адрес (fetch + FormData,
+			часть с именем поля), затем шлёт событие поля: имя файла — принят, «!код» — отказ (0 — сеть) *)
+		Put(b, n, 'function up(el,c){var f=el.files&&el.files[0],d;if(!f){snd("e"+c+" ");return}');
+		Put(b, n, 'd=new FormData;d.append(el.name||"file",f,f.name);');
+		Put(b, n, 'fetch(el.getAttribute("data-upload"),{method:"POST",body:d}).then(function(r){');
+		Put(b, n, 'snd("e"+c+" "+(r.ok?f.name:"!"+r.status))},function(){snd("e"+c+" !0")})}');
 		Put(b, n, '["click","input","change","submit"].forEach(function(k){R.addEventListener(k,function(v){on(k,v)})});');
 		Put(b, n, 'if(S){var es=new EventSource(B+"sse");es.addEventListener("s",function(m){T=m.data});');
 		Put(b, n, '["v","V","d","D"].forEach(function(c){es.addEventListener(c,function(m){got(c,m.data)})})}');

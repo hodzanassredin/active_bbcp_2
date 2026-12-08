@@ -394,6 +394,12 @@ MODULE WebReply;
 		j.Before; j.out.PutInt(v)
 	END Int;
 
+	PROCEDURE (VAR j: Json) Num* (IN s: ARRAY OF SHORTCHAR), NEW;
+		(** Число JSON готовым текстом (дробное, с показателем): текст пишется как есть — его проверяет вызывающий. *)
+	BEGIN
+		j.Before; j.out.Put(s)
+	END Num;
+
 	PROCEDURE (VAR j: Json) Bool* (v: BOOLEAN), NEW;
 	BEGIN
 		j.Before;

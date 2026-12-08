@@ -5,7 +5,7 @@ MODULE Web_devForm;
 	зависимость не в ту сторону, проверка скрытых полей. Модуль не открывает сокетов — события строятся напрямую; путь
 	«браузер → WebElm → форма» проверяет Obx_devWebForm. *)
 
-	IMPORT S := SYSTEM, Kernel, Console, Strings, ActorV, WebReply, WebElm, WebForm, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Console, Strings, Ifaces := IfaceIfaces, ActorV, WebReply, WebElm, WebForm, UnitAssert;
 
 	CONST
 		base = 10;
@@ -38,7 +38,23 @@ MODULE Web_devForm;
 			tail*: SHORTINT
 		END;
 
+		(** LONGINT, REAL, SHORTREAL, SHORTCHAR-массив, запись по указателю (ADR 0180) *)
+		Inner* = RECORD v*: INTEGER; s*: ARRAY 8 OF SHORTCHAR END;
+		Wide* = RECORD
+			big*: LONGINT;
+			r*: REAL;
+			sr*: SHORTREAL;
+			code*: ARRAY 6 OF SHORTCHAR;
+			p*: POINTER TO Inner;
+			tail*: INTEGER
+		END;
+
+		(** повторяемые строки: счётчик и массив записей *)
+		Item* = RECORD sku*: ARRAY 8 OF CHAR; qty*: INTEGER END;
+		Cart* = RECORD n*: INTEGER; items*: ARRAY 3 OF Item; note*: INTEGER END;
+
 	VAR
+		evenK, tmpK: Ifaces.Kind;
 		form, big: WebForm.Form;
 		body: WebReply.Body;
 		pform: WebForm.Form;
@@ -388,8 +404,8 @@ MODULE Web_devForm;
 		VAR n, i: INTEGER; k: ARRAY 12 OF SHORTCHAR;
 	BEGIN
 		PBuild(n);
-		UnitAssert.EqualInt(6, n, "шесть полей записи: имя, возраст, членство, уровень, о себе, tiny");
-		UnitAssert.EqualInt(6, pform.n, "в форме те же поля");
+		UnitAssert.EqualInt(7, n, "семь полей записи: имя, возраст, членство, уровень, о себе, tiny, total");
+		UnitAssert.EqualInt(7, pform.n, "в форме те же поля");
 		UnitAssert.True(pform.Bound(), "форма привязана");
 		pform.Name(0, k); UnitAssert.True(k = "name", "порядок — по смещению: первое name");
 		pform.Name(4, k); UnitAssert.True(k = "about", "пятое about");
@@ -399,7 +415,8 @@ MODULE Web_devForm;
 		UnitAssert.EqualInt(WebForm.select, pform.Kind(3), "AsKind: список");
 		UnitAssert.EqualInt(WebForm.int, pform.Kind(5), "SHORTINT — int");
 		UnitAssert.EqualInt(-1, pform.Index("secret"), "неэкспортированное поле пропущено");
-		UnitAssert.EqualInt(-1, pform.Index("total"), "LONGINT пропущен");
+		UnitAssert.EqualInt(6, pform.Index("total"), "LONGINT привязан (ADR 0180)");
+		UnitAssert.EqualInt(WebForm.int, pform.Kind(6), "LONGINT — int");
 		UnitAssert.EqualInt(-1, pform.Index("ptr"), "указатель пропущен");
 		FOR i := 0 TO 5 DO IF pform.Kind(i) = WebForm.check THEN END END
 	END MetaFieldsScenario;
@@ -634,6 +651,303 @@ MODULE Web_devForm;
 	BEGIN UnitAssert.True(Red(WebForm.mutNoPrefix, MultiScenario), "одинаковые id двух форм ловятся")
 	END TestMutNoPrefix;
 
+	(* --- LONGINT, REAL, SHORTCHAR, указатель; проверяльщик; строки; JSON; загрузка (ADR 0180) ----------------- *)
+
+	PROCEDURE Even (IN v: ARRAY OF SHORTCHAR; num, arg: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN num MOD arg = 0
+	END Even;
+
+	PROCEDURE Never (IN v: ARRAY OF SHORTCHAR; num, arg: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN FALSE
+	END Never;
+
+	PROCEDURE Bytes (IN s: ARRAY OF SHORTCHAR; OUT b: ARRAY OF BYTE; OUT n: INTEGER);
+	BEGIN
+		n := 0; WHILE s[n] # 0X DO b[n] := S.VAL(BYTE, ORD(s[n])); INC(n) END
+	END Bytes;
+
+	PROCEDURE WideScenario;
+		VAR f: WebForm.Form; s: WebForm.State; w, q: Wide; n, i: INTEGER; v, zh: ARRAY 64 OF SHORTCHAR; j: WebReply.Json;
+			a0, a1: LONGINT; ok: BOOLEAN;
+	BEGIN
+		f.Init(400, "Save");
+		n := f.FromRecord(w);
+		UnitAssert.EqualInt(7, n, "big, r, sr, code, p.v, p.s, tail");
+		f.Name(4, v); UnitAssert.True(v = "p.v", "поле записи по указателю — после полей до указателя");
+		f.Name(5, v); UnitAssert.True(v = "p.s", "второе поле записи по указателю");
+		f.Name(6, v); UnitAssert.True(v = "tail", "после указателя — поле внешней записи");
+		UnitAssert.EqualInt(WebForm.int, f.Kind(0), "LONGINT — int");
+		UnitAssert.EqualInt(WebForm.real, f.Kind(1), "REAL — real");
+		UnitAssert.EqualInt(WebForm.real, f.Kind(2), "SHORTREAL — real");
+		UnitAssert.EqualInt(WebForm.text, f.Kind(3), "ARRAY OF SHORTCHAR — text");
+		NEW(w.p); w.big := 1234567890123; w.r := 2.5; w.sr := -0.25; w.code := "ab"; w.p.v := 42; w.p.s := "xy"; w.tail := 9;
+		s.Init(f); s.Load(f, w);
+		s.Str(0, v); UnitAssert.True(v = "1234567890123", "LONGINT целиком");
+		UnitAssert.EqualInt(MAX(INTEGER), s.Int(0), "число поля LONGINT — до границы INTEGER");
+		s.Str(1, v); UnitAssert.True(v = "2.5", "REAL текстом с точкой");
+		s.Str(2, v); UnitAssert.True(v = "-0.25", "SHORTREAL текстом");
+		s.Str(3, v); UnitAssert.True(v = "ab", "SHORTCHAR-массив");
+		UnitAssert.EqualInt(42, s.Int(4), "целое записи по указателю");
+		s.Str(5, v); UnitAssert.True(v = "xy", "текст записи по указателю");
+		s.Set(f, 1, "x"); UnitAssert.EqualInt(WebForm.errNotInt, s.err[1], "не число в REAL");
+		s.Set(f, 1, ".5"); UnitAssert.EqualInt(WebForm.errNotInt, s.err[1], "число JSON: цифра перед точкой");
+		s.Set(f, 1, "3,75"); UnitAssert.EqualInt(WebForm.ok, s.err[1], "запятая — тоже разделитель");
+		s.Set(f, 2, "1e2"); UnitAssert.EqualInt(100, s.Int(2), "показатель степени");
+		s.Set(f, 0, "-9000000000"); UnitAssert.EqualInt(WebForm.ok, s.err[0], "LONGINT за пределом INTEGER — верно");
+		UnitAssert.EqualInt(MIN(INTEGER), s.Int(0), "число — граница INTEGER");
+		zh[0] := 0D0X; zh[1] := 096X; zh[2] := 0D1X; zh[3] := 083X; zh[4] := 0D0X; zh[5] := 0BAX; zh[6] := 0X;	(* «Жук» UTF-8 *)
+		s.Set(f, 3, zh); s.Set(f, 5, zh);
+		UnitAssert.True(s.Submit(f), "принято");
+		NEW(q.p); q.p.v := 0;
+		UnitAssert.True(s.Store(f, q), "Store");
+		UnitAssert.True(q.big = -9000000000, "LONGINT записан целиком");
+		UnitAssert.True(q.r = 3.75, "REAL записан");
+		UnitAssert.True(q.sr = 100.0, "SHORTREAL записан");
+		UnitAssert.True((q.code[0] = 0D0X) & (q.code[1] = 096X) & (q.code[2] = 0D1X) & (q.code[3] = 083X) & (q.code[4] = 0X),
+			"SHORTCHAR: «Жу» — обрезано по границе знака UTF-8");
+		UnitAssert.True((q.p.v = 42) & (LEN(q.p.s$) = 6), "запись по указателю записана");
+		UnitAssert.EqualInt(9, q.tail, "хвост записан");
+		body.Reset(); j.Init(body); s.WriteJson(f, j);
+		UnitAssert.True(body.Find('"big":-9000000000,') > 0, "JSON: LONGINT целиком");
+		UnitAssert.True(body.Find('"r":3.75,') > 0, "JSON: REAL числом с точкой");
+		(* указатель NIL: Load даёт пустые поля, Store их пропускает *)
+		w.p := NIL; s.Load(f, w);
+		s.Str(5, v); UnitAssert.True((v = "") & (s.Int(4) = 0), "NIL — пустые поля");
+		ok := s.Submit(f); q.p := NIL;
+		UnitAssert.True(s.Store(f, q) & (q.p = NIL) & (q.tail = 9), "NIL — Store не трогает указатель");
+		NEW(w.p); w.p.v := 1;
+		FOR i := 1 TO 20 DO s.Load(f, w); ok := s.Submit(f); ok := s.Store(f, q) END;
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 200 DO s.Load(f, w); ok := s.Submit(f); ok := s.Store(f, q) END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(0, a1 - a0, "LONGINT, REAL, SHORTCHAR, указатель — без выделений")
+	END WideScenario;
+
+	PROCEDURE CustomScenario;
+		VAR f: WebForm.Form; s: WebForm.State; i: INTEGER; t: ARRAY 48 OF SHORTCHAR; k: Ifaces.Kind; h: WebReply.Html;
+	BEGIN
+		UnitAssert.True(WebForm.FindCheck("Web_devForm.Even", k), "проверяльщик зарегистрирован");
+		f.Init(500, "Go");
+		f.Add("n", "N", WebForm.int, i); f.Custom(i, k, 2);
+		f.Add("m", "M", WebForm.int, i); f.Custom(i, tmpK, 0);
+		s.Init(f);
+		UnitAssert.EqualInt(WebForm.ok, s.err[0], "пустое поле проверяльщик не зовёт");
+		s.Set(f, 0, "3");
+		UnitAssert.True(s.err[0] >= WebForm.errCustom, "нечётное — ошибка проверяльщика");
+		WebForm.ErrorText(f, 0, s.err[0], t); UnitAssert.True(t = "must be even", "текст ошибки — из регистрации");
+		body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll;
+		UnitAssert.True(body.Find('id="e-n">must be even') > 0, "ошибка в разметке");
+		s.Set(f, 0, "4"); UnitAssert.EqualInt(WebForm.ok, s.err[0], "чётное верно");
+		s.Set(f, 1, "1"); UnitAssert.True(s.err[1] >= WebForm.errCustom, "второй проверяльщик");
+		(* выгруженный проверяльщик: поле не проходит (отказ, а не молчаливый пропуск) *)
+		WebForm.UnregisterCheck(tmpK);
+		s.Set(f, 1, "2"); UnitAssert.True(s.err[1] >= WebForm.errCustom, "снятый проверяльщик — ошибка");
+		WebForm.ErrorText(f, 1, s.err[1], t); UnitAssert.True(t = "invalid", "текст снятого — invalid");
+		UnitAssert.True(~s.Submit(f), "форма со снятым проверяльщиком не принимается");
+		WebForm.RegisterCheck("Web_devForm.Never", Never, "never", tmpK)
+	END CustomScenario;
+
+	PROCEDURE CartForm (VAR f: WebForm.Form; OUT r: INTEGER);
+		VAR c: Cart; n, k: INTEGER; nm: ARRAY 24 OF SHORTCHAR;
+	BEGIN
+		f.Init(600, "Order");
+		n := f.FromRecord(c);
+		f.Repeat(f.Index("items.0.sku"), 2, 3, f.Index("n"), r);
+		FOR k := 0 TO 2 DO
+			nm := "items.0.sku"; nm[6] := SHORT(CHR(48 + k)); f.Required(f.Index(nm))
+		END
+	END CartForm;
+
+	PROCEDURE RowsScenario;
+		VAR f: WebForm.Form; s: WebForm.State; c, q: Cart; r, i, x: INTEGER; v: ARRAY 16 OF SHORTCHAR; h: WebReply.Html;
+			j: WebReply.Json; e: WebElm.Event; a0, a1: LONGINT;
+	BEGIN
+		CartForm(f, r);
+		c.n := 2; c.items[0].sku := "a"; c.items[0].qty := 1; c.items[1].sku := "b"; c.items[1].qty := 2;
+		c.items[2].sku := ""; c.note := 5;
+		s.Init(f);
+		UnitAssert.EqualInt(0, s.Rows(r), "после Init строк нет");
+		s.Load(f, c);
+		UnitAssert.EqualInt(2, s.Rows(r), "строк — из счётчика записи");
+		UnitAssert.True(s.Visible(f.Index("items.1.qty")) & ~s.Visible(f.Index("items.2.sku")), "строки за счётчиком скрыты");
+		UnitAssert.True(~s.Visible(f.Index("n")), "счётчик не показывается");
+		UnitAssert.True(s.Submit(f), "скрытая строка с Required не держит приём");
+		UnitAssert.True(s.AddRow(f, r), "добавить строку");
+		UnitAssert.EqualInt(3, s.Rows(r), "три строки");
+		UnitAssert.True(~s.AddRow(f, r), "больше предела — нельзя");
+		UnitAssert.True(~s.Submit(f), "новая пустая строка проверяется");
+		s.Set(f, f.Index("items.2.sku"), "c"); s.Set(f, f.Index("items.2.qty"), "3");
+		UnitAssert.True(s.DeleteRow(f, r, 0), "удалить первую строку");
+		UnitAssert.EqualInt(2, s.Rows(r), "две строки");
+		s.Str(f.Index("items.0.sku"), v); UnitAssert.True(v = "b", "строки сдвинулись: первая — бывшая вторая");
+		UnitAssert.EqualInt(3, s.Int(f.Index("items.1.qty")), "вторая — бывшая третья");
+		UnitAssert.True(~s.Visible(f.Index("items.2.sku")), "последняя строка скрыта");
+		UnitAssert.True(~s.DeleteRow(f, r, 2), "строки за счётчиком нет");
+		UnitAssert.True(s.Submit(f), "принято");
+		q.n := 9; q.note := 0;
+		UnitAssert.True(s.Store(f, q), "Store");
+		UnitAssert.True((q.n = 2) & (q.items[0].sku = "b") & (q.items[0].qty = 2) & (q.items[1].sku = "c") & (q.items[1].qty = 3),
+			"счётчик и строки записаны");
+		UnitAssert.EqualInt(5, q.note, "поле после строк записано");
+		body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll;
+		UnitAssert.True(~h.bad, "разметка закрыта");
+		UnitAssert.True(body.Find('id="f-n"') < 0, "счётчик не нарисован");
+		UnitAssert.True((body.Find('data-arg="-0.1"') > 0) & (body.Find('data-arg="-0.2"') < 0), "кнопки удаления — у видимых строк");
+		UnitAssert.True(body.Find('data-click="728" data-arg="+0"') > 0, "кнопка добавления — кодом отправки");
+		body.Reset(); j.Init(body); s.WriteJson(f, j);
+		UnitAssert.True((body.Find('"items.1.sku":"c"') > 0) & (body.Find("items.2") < 0) & (body.Find('"n"') < 0), "JSON: видимые строки, без счётчика");
+		Ev(600 + WebForm.maxField, "+0", e); UnitAssert.EqualInt(WebForm.hEdit, s.Handle(f, e), "событие добавления");
+		UnitAssert.EqualInt(3, s.Rows(r), "строка добавлена событием");
+		Ev(600 + WebForm.maxField, "-0.2", e); UnitAssert.EqualInt(WebForm.hEdit, s.Handle(f, e), "событие удаления");
+		UnitAssert.EqualInt(2, s.Rows(r), "строка удалена событием");
+		FOR i := 1 TO 20 DO
+			Ev(600 + WebForm.maxField, "+0", e); x := s.Handle(f, e); Ev(600 + WebForm.maxField, "-0.0", e); x := s.Handle(f, e);
+			body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll
+		END;
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 200 DO
+			Ev(600 + WebForm.maxField, "+0", e); x := s.Handle(f, e); Ev(600 + WebForm.maxField, "-0.0", e); x := s.Handle(f, e);
+			body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll
+		END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(0, a1 - a0, "строки: добавление, удаление, вид — без выделений")
+	END RowsScenario;
+
+	PROCEDURE JsonScenario;
+		VAR s, s2: WebForm.State; ld: WebForm.Loader; b, b2: ARRAY 512 OF BYTE; n, applied, res, i, r: INTEGER;
+			v: ARRAY 16 OF SHORTCHAR; j: WebReply.Json; cf: WebForm.Form; cs: WebForm.State; a0, a1: LONGINT;
+	BEGIN
+		ld := WebForm.NewLoader();
+		s.Init(form);
+		Bytes('{"name":"bob","email":"b@c.de","age":41,"type":"firm","terms":true,"company":"X","zzz":5,"nested":{"name":"no"}}', b, n);
+		res := ld.Load(form, s, b, 0, n, applied);
+		UnitAssert.EqualInt(0, res, "разобрано");
+		UnitAssert.EqualInt(6, applied, "шесть известных ключей; неизвестный и вложенный пропущены");
+		s.Str(fName, v); UnitAssert.True(v = "bob", "текст");
+		UnitAssert.EqualInt(41, s.Int(fAge), "число");
+		UnitAssert.EqualInt(1, s.Int(fType), "вариант — по подписи");
+		UnitAssert.True(s.Checked(fTerms) & s.Visible(fCompany), "флажок; группа открылась");
+		UnitAssert.True(~s.Shown(fPass) & (s.err[fPass] = WebForm.errRequired), "ошибки проверены, но не показаны");
+		Bytes('{"email":"bad"}', b, n); res := ld.Load(form, s, b, 0, n, applied);
+		UnitAssert.True((s.err[fEmail] = WebForm.errEmail) & ~s.Shown(fEmail), "загруженное с ошибкой не показано");
+		Bytes('{"name":"zed","age":', b, n); res := ld.Load(form, s, b, 0, n, applied);
+		UnitAssert.True(res # 0, "оборванный JSON — ошибка");
+		s.Str(fName, v); UnitAssert.True(v = "bob", "при ошибке состояние не тронуто");
+		Bytes('[1,2]', b, n); UnitAssert.True(ld.Load(form, s, b, 0, n, applied) # 0, "не объект — ошибка");
+		Bytes('{"age":null,"email":"b@c.de"}', b, n); res := ld.Load(form, s, b, 0, n, applied);
+		s.Str(fAge, v); UnitAssert.True(v = "", "null — пусто");
+		(* туда и обратно: WriteJson -> Load -> WriteJson *)
+		Fill(s); body.Reset(); j.Init(body); s.WriteJson(form, j);
+		n := body.n; body.CopyTo(b2, 0);
+		s2.Init(form); res := ld.Load(form, s2, b2, 0, n, applied);
+		body.Reset(); j.Init(body); s2.WriteJson(form, j);
+		UnitAssert.EqualInt(n, body.n, "туда и обратно — та же длина");
+		UnitAssert.True(s2.Submit(form), "загруженное принимается");
+		(* строки: число строк — по ключам *)
+		CartForm(cf, r); cs.Init(cf);
+		Bytes('{"items.0.sku":"a","items.1.sku":"b","items.1.qty":2}', b, n); res := ld.Load(cf, cs, b, 0, n, applied);
+		UnitAssert.EqualInt(2, cs.Rows(r), "строк — по ключам JSON");
+		UnitAssert.EqualInt(2, cs.Int(cf.Index("items.1.qty")), "значение строки");
+		Bytes('{"name":"bob","age":41,"terms":true}', b, n);
+		FOR i := 1 TO 20 DO res := ld.Load(form, s, b, 0, n, applied) END;
+		a0 := Kernel.AllocCount();
+		FOR i := 1 TO 200 DO res := ld.Load(form, s, b, 0, n, applied) END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(0, a1 - a0, "JSON -> State: без выделений (разборщик создан заранее)")
+	END JsonScenario;
+
+	PROCEDURE UploadScenario;
+		VAR f: WebForm.Form; s: WebForm.State; i: INTEGER; h: WebReply.Html; v: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		f.Init(70, "Send"); f.SetUpload("/up/");
+		f.Add("doc", "Document", WebForm.file, i); f.Required(i); f.MaxSize(i, 1000);
+		s.Init(f);
+		body.Reset(); h.Init(body); s.Render(f, h); h.CloseAll;
+		UnitAssert.True(body.Find('<input id="f-doc" type="file" name="doc" data-change="70" data-upload="/up/">') > 0,
+			"страница отправит файл сама: адрес загрузки и код события");
+		(* приложение узнало размер раньше, чем страница прислала событие: размер не сбрасывается *)
+		s.SetFile(f, 0, "a.pdf", 500);
+		s.Set(f, 0, "C:\fakepath\a.pdf");
+		UnitAssert.EqualInt(500, s.Int(0), "тот же файл — размер из загрузки сохранён");
+		s.Set(f, 0, "b.pdf"); UnitAssert.EqualInt(0, s.Int(0), "другой файл — размер неизвестен");
+		s.Set(f, 0, "!413");
+		UnitAssert.EqualInt(WebForm.errTooBig, s.err[0], "отказ 413 — файл велик");
+		s.Str(0, v); UnitAssert.True(v = "", "файл не принят");
+		s.Set(f, 0, "!500"); UnitAssert.EqualInt(WebForm.errUpload, s.err[0], "другой отказ — ошибка загрузки");
+		s.Set(f, 0, "c.pdf"); UnitAssert.EqualInt(WebForm.ok, s.err[0], "следующая загрузка снимает ошибку")
+	END UploadScenario;
+
+	PROCEDURE TestWideTypes*;
+	BEGIN WideScenario
+	END TestWideTypes;
+
+	PROCEDURE TestMutLongCut*;
+	BEGIN UnitAssert.True(Red(WebForm.mutLongCut, WideScenario), "LONGINT через INTEGER ловится")
+	END TestMutLongCut;
+
+	PROCEDURE TestMutPtrNoDeref*;
+	BEGIN UnitAssert.True(Red(WebForm.mutPtrNoDeref, WideScenario), "поле записи по указателю без разыменования ловится")
+	END TestMutPtrNoDeref;
+
+	PROCEDURE TestMutSCharCut*;
+	BEGIN UnitAssert.True(Red(WebForm.mutSCharCut, WideScenario), "обрезка SHORTCHAR посреди знака ловится")
+	END TestMutSCharCut;
+
+	PROCEDURE TestMutRealInt*;
+	BEGIN UnitAssert.True(Red(WebForm.mutRealInt, WideScenario), "REAL через целое ловится")
+	END TestMutRealInt;
+
+	PROCEDURE TestCustomCheck*;
+	BEGIN CustomScenario
+	END TestCustomCheck;
+
+	PROCEDURE TestMutCustomOff*;
+	BEGIN UnitAssert.True(Red(WebForm.mutCustomOff, CustomScenario), "пропуск проверяльщика ловится")
+	END TestMutCustomOff;
+
+	PROCEDURE TestMutCustomDeadOk*;
+	BEGIN UnitAssert.True(Red(WebForm.mutCustomDeadOk, CustomScenario), "снятый проверяльщик пропускает — ловится")
+	END TestMutCustomDeadOk;
+
+	PROCEDURE TestRows*;
+	BEGIN RowsScenario
+	END TestRows;
+
+	PROCEDURE TestMutRowsVisible*;
+	BEGIN UnitAssert.True(Red(WebForm.mutRowsVisible, RowsScenario), "строки за счётчиком видны — ловится")
+	END TestMutRowsVisible;
+
+	PROCEDURE TestMutRowNoShift*;
+	BEGIN UnitAssert.True(Red(WebForm.mutRowNoShift, RowsScenario), "удаление без сдвига ловится")
+	END TestMutRowNoShift;
+
+	PROCEDURE TestJsonLoad*;
+	BEGIN JsonScenario
+	END TestJsonLoad;
+
+	PROCEDURE TestMutJsonPartial*;
+	BEGIN UnitAssert.True(Red(WebForm.mutJsonPartial, JsonScenario), "частичное применение при ошибке JSON ловится")
+	END TestMutJsonPartial;
+
+	PROCEDURE TestMutJsonTouched*;
+	BEGIN UnitAssert.True(Red(WebForm.mutJsonTouched, JsonScenario), "JSON помечает поля тронутыми — ловится")
+	END TestMutJsonTouched;
+
+	PROCEDURE TestUploadFromPage*;
+	BEGIN UploadScenario
+	END TestUploadFromPage;
+
+	PROCEDURE TestMutFileSizeReset*;
+	BEGIN UnitAssert.True(Red(WebForm.mutFileSizeReset, UploadScenario), "сброс размера тем же файлом ловится")
+	END TestMutFileSizeReset;
+
 BEGIN
-	body := WebReply.NewBody(4096)
+	body := WebReply.NewBody(4096);
+	WebForm.RegisterCheck("Web_devForm.Even", Even, "must be even", evenK);
+	WebForm.RegisterCheck("Web_devForm.Never", Never, "never", tmpK)
+CLOSE
+	WebForm.UnregisterCheck(evenK);
+	IF WebForm.CheckAlive(tmpK) THEN WebForm.UnregisterCheck(tmpK) END
 END Web_devForm.
