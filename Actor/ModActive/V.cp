@@ -3057,6 +3057,7 @@ MODULE ActorV;
 		VAR n: INTEGER; dl, t0: LONGINT;
 	BEGIN
 		scheduled := FALSE;
+		IF par THEN RETURN END;	(* заказан до StartWorkers: письма разбирают нити, Run здесь — трап 24 (ADR 0148) *)
 		t0 := Services.Ticks();
 		REPEAT n := Run(sliceBatch) UNTIL (rqCount = 0) OR (Services.Ticks() - t0 >= sliceMs);
 		IF rqCount > 0 THEN Order(Services.now); Hurry(TRUE)	(* порция кончилась по времени: цикл успеет GTK, потом снова мы *)
@@ -3679,7 +3680,8 @@ MODULE ActorV;
 			Unmap(S.VAL(S.ADDRESS, wrk[i]), wBytes); wrk[i] := NIL
 		END;
 		Unmap(S.VAL(S.ADDRESS, mu), wBytes); mu := NIL; cv := NIL;
-		nw := 0; created := 0; quitting := 0; extT := 0
+		nw := 0; created := 0; quitting := 0; extT := 0;
+		IF rqCount > 0 THEN Wake END	(* исполнитель-действие (Attach) снова разбирает очередь Run *)
 	END StopWorkers;
 
 

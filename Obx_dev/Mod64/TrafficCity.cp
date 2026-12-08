@@ -129,8 +129,21 @@ MODULE Obx_devTrafficCity;
 		UnitAssert.True(City.persons.loads > 500, "и поднимали к сроку");
 		pos := 0; active := 0;
 		WHILE VG.NextActive(City.persons, pos, key) DO INC(active) END;
-		UnitAssert.True(active * 2 < City.pop, "в памяти меньше половины жителей")
+		UnitAssert.True(active * 2 < City.pop, "в памяти меньше половины жителей");
+		UnitAssert.EqualInt(active, VG.CountActive(City.persons), "CountActive — столько же, сколько обход NextActive")
 	END TestPassiveOnDisk;
+
+	PROCEDURE TestCountActive*;
+	(* VG.CountActive (счётчик HUD, ADR 0148) — столько же, сколько обход NextActive: в час 0 подняты все. *)
+		VAR pos, active: INTEGER; key: LONGINT;
+	BEGIN
+		Make(7, 1000, 2, 3);
+		TC.RunTo(0);
+		pos := 0; active := 0;
+		WHILE VG.NextActive(City.persons, pos, key) DO INC(active) END;
+		UnitAssert.True(active > 0, "поднятые есть");
+		UnitAssert.EqualInt(active, VG.CountActive(City.persons), "CountActive — столько же, сколько обход NextActive")
+	END TestCountActive;
 
 	(* --- замеры --- *)
 
