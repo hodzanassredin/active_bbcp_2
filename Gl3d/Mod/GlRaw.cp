@@ -12,6 +12,8 @@ MODULE Gl3dGlRaw ["libGL.so.1"];
 	Проверка — Gl3dTest.Floats (матрица после Translatef/Rotatef/Scalef); пока она красная, обход нужен.
 **)
 
+	TYPE PTranslatef* = PROCEDURE [ccall] (x, y, z: SHORTREAL);	(** glTranslatef по адресу (Gl3dTest.Raw): SHORTREAL прямо, без обхода *)
+
 	PROCEDURE [ccall] ClearColor* ["glClearColor"] (r, g, b, a: REAL);
 	PROCEDURE [ccall] Color3f* ["glColor3f"] (r, g, b: REAL);
 	PROCEDURE [ccall] Color4f* ["glColor4f"] (r, g, b, a: REAL);

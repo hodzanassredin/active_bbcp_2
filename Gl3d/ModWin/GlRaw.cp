@@ -5,6 +5,8 @@ MODULE Gl3dGlRaw ["Opengl32.dll"];
 	(Ms64PreCall) float идёт в xmm своей позиции, поэтому подписи прямые — SHORTREAL. Gl3dGlf даёт те же публичные подписи.
 **)
 
+	TYPE PTranslatef* = PROCEDURE [ms64] (x, y, z: SHORTREAL);	(** glTranslatef по адресу (Gl3dTest.Raw): SHORTREAL прямо, без обхода *)
+
 	PROCEDURE [ms64] ClearColor* ["glClearColor"] (r, g, b, a: SHORTREAL);
 	PROCEDURE [ms64] Color3f* ["glColor3f"] (r, g, b: SHORTREAL);
 	PROCEDURE [ms64] Color4f* ["glColor4f"] (r, g, b, a: SHORTREAL);

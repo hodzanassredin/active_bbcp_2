@@ -5,14 +5,29 @@ MODULE Gl3dTest;
 	  Gl3dTest.Floats — матрица после Translatef/Rotatef/Scalef через Gl3dGlf (контекст совместимости): красная — нужен
 	                    обход Gl3dGlRaw (дыра компилятора, SHORTREAL в [ccall]); зелёная — обход работает или снят.
 	  Gl3dTest.Raw    — то же БЕЗ обхода (прямой вызов glTranslatef с SHORTREAL): показывает, исправлен ли компилятор.
-	Итог — строки «OK ...»/«FAIL ...» и «Gl3dTest: ok|fail».
+	Итог — строки «OK ...»/«FAIL ...» и «Gl3dTest: ok|fail», и result (для тестов: Gl3d_devWin).
+	Модуль один для Linux и Windows (ADR 0153): соглашение прямого вызова — тип Gl3dGlGlRaw.PTranslatef своей платформы
+	([ccall] или [ms64]), адрес — Gl3dSdl.GL_GetProcAddress.
 **)
 
-	IMPORT SYSTEM, Log, Sdl := Gl3dSdl, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem;
+	IMPORT SYSTEM, Log, Sdl := Gl3dSdl, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
+		GlRaw := Gl3dGlRaw;
 
-	TYPE PTranslate = PROCEDURE [ccall] (x, y, z: SHORTREAL);
+	CONST ok* = 0; fail* = 1; noWindow* = 2;	(** значения result *)
 
-	VAR failed: BOOLEAN;
+	VAR
+		failed: BOOLEAN;
+		result-: INTEGER;	(** итог последней команды: ok, fail или noWindow (окно не открылось, причина в Gl3dWin.error) *)
+
+	PROCEDURE Done;
+	BEGIN
+		IF failed THEN Log.String("Gl3dTest: fail"); result := fail ELSE Log.String("Gl3dTest: ok"); result := ok END; Log.Ln
+	END Done;
+
+	PROCEDURE NoWindow;
+	BEGIN
+		Log.String("Gl3dTest: fail (окно)"); Log.Ln; result := noWindow
+	END NoWindow;
 
 	PROCEDURE Check (ok: BOOLEAN; IN what: ARRAY OF CHAR);
 	BEGIN
@@ -35,7 +50,7 @@ MODULE Gl3dTest;
 		VAR s: ARRAY 160 OF CHAR; prog, vao, vbo, n, loc, i: INTEGER; mem: SYSTEM.ADDRESS; f: Mem.Floats; mask: INTEGER;
 	BEGIN
 		failed := FALSE;
-		IF ~Win.Open("Gl3dTest", 320, 240, TRUE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
+		IF ~Win.Open("Gl3dTest", 320, 240, TRUE, FALSE) THEN NoWindow; RETURN END;
 		Str(Gl.GetString(Gl.GL_VERSION), s); Log.String("GL_VERSION  " + s); Log.Ln;
 		Str(Gl.GetString(Gl.GL_RENDERER), s); Log.String("GL_RENDERER " + s); Log.Ln;
 		Gl.GetIntegerv(Gl.GL_MAJOR_VERSION, SYSTEM.ADR(n)); Check(n >= 3, "GL_MAJOR_VERSION >= 3");
@@ -65,14 +80,14 @@ MODULE Gl3dTest;
 		END;
 		Check(Gl.GetError() = Gl.GL_NO_ERROR, "glGetError = 0");
 		Win.Close;
-		IF failed THEN Log.String("Gl3dTest: fail") ELSE Log.String("Gl3dTest: ok") END; Log.Ln
+		Done
 	END Info;
 
 	PROCEDURE Floats*;
 		VAR m: ARRAY 16 OF SHORTREAL; v: ARRAY 4 OF INTEGER;
 	BEGIN
 		failed := FALSE;
-		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
+		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN NoWindow; RETURN END;
 		Gl.MatrixMode(Gl.GL_MODELVIEW);
 		Gl.LoadIdentity; Glf.Translatef(2, 3, 4); Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
 		Check(Near(m[12], 2) & Near(m[13], 3) & Near(m[14], 4), "Translatef(2,3,4)");
@@ -87,15 +102,17 @@ MODULE Gl3dTest;
 		Check(Near(m[0], 0.25) & Near(m[1], 0.5) & Near(m[2], 0.75) & Near(m[3], 1), "ClearColor(0.25,0.5,0.75,1)");
 		Check(Gl.GetError() = Gl.GL_NO_ERROR, "glGetError = 0");
 		Win.Close;
-		IF failed THEN Log.String("Gl3dTest: fail") ELSE Log.String("Gl3dTest: ok") END; Log.Ln
+		Done
 	END Floats;
 
 	PROCEDURE Raw*;
-	(** glTranslatef, объявленный напрямую с SHORTREAL, без обхода: «дыра есть» — компилятор ещё не исправлен. *)
-		VAR m: ARRAY 16 OF SHORTREAL; tr: PTranslate;
+	(** glTranslatef, объявленный напрямую с SHORTREAL, без обхода: «дыра есть» — компилятор ещё не исправлен (result = fail;
+		на Windows, [ms64], дыры нет — result = ok). *)
+		VAR m: ARRAY 16 OF SHORTREAL; tr: GlRaw.PTranslatef;
 	BEGIN
-		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN Log.String("Gl3dTest: fail (окно)"); Log.Ln; RETURN END;
-		tr := SYSTEM.VAL(PTranslate, Sdl.GL_GetProcAddress("glTranslatef"));
+		failed := FALSE;
+		IF ~Win.Open("Gl3dTest", 320, 240, FALSE, FALSE) THEN NoWindow; RETURN END;
+		tr := SYSTEM.VAL(GlRaw.PTranslatef, Sdl.GL_GetProcAddress("glTranslatef"));
 		Gl.MatrixMode(Gl.GL_MODELVIEW); Gl.LoadIdentity; tr(2, 3, 4);
 		Gl.GetFloatv(Gl.GL_MODELVIEW_MATRIX, SYSTEM.ADR(m));
 		IF Near(m[12], 2) & Near(m[13], 3) & Near(m[14], 4) THEN
@@ -103,10 +120,11 @@ MODULE Gl3dTest;
 		ELSE
 			Log.String("Gl3dTest.Raw: дыра есть — translate(2,3,4) дал сдвиг ");
 			Log.RealForm(m[12], 6, 0, -3, " "); Log.Char(" "); Log.RealForm(m[13], 6, 0, -3, " "); Log.Char(" ");
-			Log.RealForm(m[14], 6, 0, -3, " "); Log.String("; обход Gl3dGlRaw нужен")
+			Log.RealForm(m[14], 6, 0, -3, " "); Log.String("; обход Gl3dGlRaw нужен"); failed := TRUE
 		END;
 		Log.Ln;
-		Win.Close
+		Win.Close;
+		IF failed THEN result := fail ELSE result := ok END
 	END Raw;
 
 END Gl3dTest.

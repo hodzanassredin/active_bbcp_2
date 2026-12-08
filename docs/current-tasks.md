@@ -1085,7 +1085,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    Хвосты разведки: wine на macos-15-intel виснет в wineboot; на arm падают System_devOs.TestProcListenOnBusyPortFails,
    Obx_devWebElm.TestApp (гонка), таймауты Obx_devTraffic/Gl3d_devAudio.
 Флейки под наблюдением: Web_devServer.TestStaticBig/TestStatic под wine под нагрузкой (остановка отдачи на границе 64 КБ, похоже
-на потерянное POLLOUT у WSAPoll; ADR 0152). Сняты в ADR 0152: Comm_devFixes/Comm_devFixesLin (постоянный порт), Web_devServer.TestRequestTrailersBad
+на потерянное POLLOUT у WSAPoll; ADR 0153). Сняты в ADR 0153: Comm_devFixes/Comm_devFixesLin (постоянный порт), Web_devServer.TestRequestTrailersBad
 (RST после ответа-ошибки — плавное закрытие), System_devWinThreadHeap (сборки без передышки), Obx_devTrafficCity (срок 180 с под wine);
 Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
@@ -1372,7 +1372,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
   `ActorVGrain.CountActive` — HUD жителей на нитях не тормозит кадр.
 - Не сделано: граница часа — один длинный кадр (0,56 с на весь город).
 
-## 08.12.2026 — флейки под наблюдением (ветка flakes, ADR 0152)
+## 08.12.2026 — флейки под наблюдением (ветка flakes, ADR 0153)
 
 **Решения (решил сам):**
 - `Comm_devFixes`/`Comm_devFixesLin`: порт ОС (`127.0.0.1:0`) вместо 47821/47822 — постоянный порт делили одновременные прогоны копий.
@@ -1381,3 +1381,9 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 - `System_devWinThreadHeap`: `Sleep(1)` между сборками главной нити и проверка «сборки были»; модуль 39 -> 5 с.
 - `test-win64.sh`: срок модуля — не меньше срока в `tests.txt` (`Obx_devTrafficCity` 63 с без нагрузки, 141 с под нагрузкой при общем 180).
 - Не сделано: `TestStaticBig`/`TestStatic` под wine останавливаются под нагрузкой (5–8 из 30) — в списке флейков.
+## 08.12.2026 — хвосты ADR 0127 под wine (ветка `win4`, ADR 0153)
+
+- `Gl3dTest`/`Gl3dBench` собираются и грузятся на Windows x64 (один текст; `Gl3dGlRaw.PTranslatef`, `Gl3dSdl.GL_GetProcAddress` в `ModWin`);
+  рисование — только на настоящей Windows (wine без экрана).
+- Windows i386: `tools/test-win32.sh` — мир собирается, линкуется (`Kernel$+`), 5 тестов под wine зелёные; кириллица в 32-битном `WinConsole` починена.
+- Не сделано: active на Windows i386, GUI i386 (COM), проверка на настоящей Windows.
