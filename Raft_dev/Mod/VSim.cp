@@ -9,7 +9,10 @@ MODULE Raft_devVSim;
 	- коммит не теряется: команда, на которую клиент получил ok, стоит под своим индексом у всех узлов в конце;
 	- живость после лечения: все узлы применили одно и то же, не меньше подтверждённого.
 	Прогон с тем же зерном повторяется шаг в шаг (ActorVSim.Fingerprint). Порчи RaftCore, RaftVNode и RaftVStore обязаны
-	находиться перебором зёрен (ActorVSim.Hunt). *)
+	находиться перебором зёрен (ActorVSim.Hunt).
+	Узел — процесс модели (ActorVSim.SetProc, ADR 0151): падение — Crash, подъём — Start с Boot. Процесс может умереть
+	посреди обработчика (ADR 0158): точки ActorVSim.Hazard — перед каждой записью события в журнал (посреди Save) и
+	перед каждой отправкой кадра. Рисунок 8 статьи Raft — направленный сценарий Figure8 на той же модельной сети. *)
 
 	IMPORT Console, Strings, ActorV, ActorJournal, Sim := ActorVSim, Core := RaftCore, RaftSm, VN := RaftVNode,
 		Store := RaftVStore, UnitAssert;
@@ -25,12 +28,14 @@ MODULE Raft_devVSim;
 		Counter = POINTER TO RECORD (RaftSm.StateMachine) sum: INTEGER END;
 
 		DoPropose = RECORD (ActorV.Msg) to: ActorV.Ref; seq, pad: INTEGER END;
+		(* журнал узла p: перед каждой записью — точка смерти процесса p (падение посреди Save) *)
+		Flaky = POINTER TO RECORD (ActorJournal.Journal) j: ActorJournal.Journal; p: INTEGER END;
 		Client = RECORD (ActorV.State) END;
 
 	VAR
 		cfg: ARRAY n OF VN.Config;
-		up: ARRAY n OF BOOLEAN;	(* узел поднят сценарием (cfg.running — только после Started) *)
 		journal: ActorJournal.Journal;
+		fj: ARRAY n OF Flaky;	(* журнал узла: общий journal с точкой смерти *)
 		wire: SimWire; trace: Trace;
 		clients: ActorV.Kind; cl, none: ActorV.Ref;
 		(* таблицы свойств одного прогона *)
@@ -40,10 +45,13 @@ MODULE Raft_devVSim;
 		bad: INTEGER; why: ARRAY 128 OF CHAR;
 		seq, hint: INTEGER;
 		burst, compact, lossMax, delayMax, faultEvery: INTEGER;	(* сжатие; наибольшие потери %, задержка мс; сбой раз в faultEvery мс *)
+		die: INTEGER;	(* смерть посреди обработчика: из 10000 на точку Hazard *)
 		(* счётчики прогона *)
 		terms, crashes, restarts, splits, full: INTEGER;
 		(* итог перебора *)
-		sumAck, sumTerms, sumCrash, sumRestart, sumSplit, maxCommit: INTEGER;
+		sumAck, sumTerms, sumCrash, sumRestart, sumSplit, maxCommit, sumDies: INTEGER;
+		(* рисунок 8: сколько раз сценарий сложился *)
+		fig8Reached: INTEGER;
 
 	(* --- автомат: сумма ------------------------------------------------------- *)
 
@@ -105,8 +113,30 @@ MODULE Raft_devVSim;
 
 	PROCEDURE (w: SimWire) Send (from, to: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER);
 	BEGIN
+		Sim.Hazard(from);	(* процесс может умереть между отправками *)
 		IF ~Sim.SendFrame(from, to, b, len) THEN INC(full) END
 	END Send;
+
+	PROCEDURE (f: Flaky) Last (IN stream: ARRAY OF CHAR): LONGINT;
+	BEGIN RETURN f.j.Last(stream) END Last;
+
+	PROCEDURE (f: Flaky) Append (IN stream: ARRAY OF CHAR; expected: LONGINT; IN m: ActorJournal.Meta;
+		IN body: ARRAY OF BYTE; len: INTEGER; OUT res: INTEGER);
+	BEGIN
+		Sim.Hazard(f.p);	(* падение посреди Save: прежние события записаны, остальные нет *)
+		f.j.Append(stream, expected, m, body, len, res)
+	END Append;
+
+	PROCEDURE (f: Flaky) Read (IN stream: ARRAY OF CHAR; from: LONGINT; k: ActorJournal.Sink; OUT res: INTEGER);
+	BEGIN f.j.Read(stream, from, k, res) END Read;
+
+	PROCEDURE (f: Flaky) SaveSnapshot (IN stream: ARRAY OF CHAR; seq: LONGINT; IN data: ARRAY OF BYTE; len: INTEGER;
+		OUT res: INTEGER);
+	BEGIN f.j.SaveSnapshot(stream, seq, data, len, res) END SaveSnapshot;
+
+	PROCEDURE (f: Flaky) LoadSnapshot (IN stream: ARRAY OF CHAR; OUT seq: LONGINT; OUT data: ActorJournal.Bytes;
+		OUT len: INTEGER; OUT res: INTEGER);
+	BEGIN f.j.LoadSnapshot(stream, seq, data, len, res) END LoadSnapshot;
 
 	PROCEDURE Rx (i: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER);
 	BEGIN
@@ -196,25 +226,36 @@ MODULE Raft_devVSim;
 	PROCEDURE Name (i: INTEGER; OUT s: ARRAY OF CHAR);
 	BEGIN s := "raft0"; s[4] := CHR(ORD("0") + i) END Name;
 
-	PROCEDURE Up (i: INTEGER);
+	PROCEDURE Boot (p: INTEGER);
+	(* подъём процесса p: узел из того, что на носителе; прежнее воплощение (упало, может быть, посреди обработчика)
+		памяти не оставляет *)
 		VAR s: ARRAY 8 OF CHAR;
 	BEGIN
-		Name(i, s); cfg[i].storage := Store.New(journal, s);
-		IF VN.Start(cfg[i], none) THEN END;
-		up[i] := TRUE
+		Name(p, s); cfg[p].storage := Store.New(fj[p], s);
+		IF cfg[p].running THEN VN.Stop(cfg[p]) END;	(* умер посреди обработчика: Stopping ещё не разобран *)
+		IF VN.Start(cfg[p], none) & Sim.Own(p, cfg[p].ref) THEN END;
+		CASE p OF 0: Sim.Bind(0, Rx0) | 1: Sim.Bind(1, Rx1) | 2: Sim.Bind(2, Rx2) | 3: Sim.Bind(3, Rx3) | 4: Sim.Bind(4, Rx4) END
+	END Boot;
+
+	PROCEDURE Up (i: INTEGER);
+	BEGIN
+		IF Sim.Start(i) THEN END
 	END Up;
 
 	PROCEDURE Down (i: INTEGER);
 	BEGIN
-		VN.Stop(cfg[i]); up[i] := FALSE
+		VN.Stop(cfg[i]); Sim.Crash(i)
 	END Down;
+
+	PROCEDURE IsUp (i: INTEGER): BOOLEAN;
+	BEGIN RETURN Sim.Up(i) END IsUp;
 
 	PROCEDURE Teardown;
 	(* узлы остановлены, письма разобраны, таймеры прошлого прогона отработали: следующий Begin начинает с той же
 		кучи таймеров, иначе порядок таймеров с равным сроком зависит от истории и прогон не повторяется *)
 		VAR i, k: INTEGER;
 	BEGIN
-		FOR i := 0 TO n - 1 DO IF cfg[i] # NIL THEN Down(i) END END;
+		FOR i := 0 TO n - 1 DO IF cfg[i] # NIL THEN VN.Stop(cfg[i]) END END;
 		k := ActorV.Run(-1);
 		IF Sim.Installed() & Sim.Settle(100000) THEN END
 	END Teardown;
@@ -229,13 +270,12 @@ MODULE Raft_devVSim;
 		terms := 0; crashes := 0; restarts := 0; splits := 0; full := 0;
 		journal := ActorJournal.NewMem();
 		FOR i := 0 TO n - 1 DO
-			Name(i, s);
-			cfg[i] := VN.NewConfig(i, n, wire, Store.New(journal, s), NewCounter);
+			Name(i, s); NEW(fj[i]); fj[i].j := journal; fj[i].p := i;
+			cfg[i] := VN.NewConfig(i, n, wire, Store.New(fj[i], s), NewCounter);
 			cfg[i].tickMs := 10; cfg[i].electionTicks := 10; cfg[i].compactEvery := compact;
 			cfg[i].seed := seed * 16 + i; cfg[i].tracer := trace;
-			Up(i)
-		END;
-		Sim.Bind(0, Rx0); Sim.Bind(1, Rx1); Sim.Bind(2, Rx2); Sim.Bind(3, Rx3); Sim.Bind(4, Rx4)
+			Sim.SetProc(i, i, Boot); Up(i)
+		END
 	END Setup;
 
 	PROCEDURE Tick (ms: INTEGER);
@@ -268,8 +308,8 @@ MODULE Raft_devVSim;
 		VAR i, r: INTEGER; g: SET;
 	BEGIN
 		r := Sim.Rand(10); i := Sim.Rand(n);
-		IF r < 2 THEN IF up[i] THEN Down(i); INC(crashes) END
-		ELSIF r < 4 THEN IF ~up[i] THEN Up(i); INC(restarts) END
+		IF r < 2 THEN IF IsUp(i) THEN Down(i); INC(crashes) END
+		ELSIF r < 4 THEN IF ~IsUp(i) THEN Up(i); INC(restarts) END
 		ELSIF r = 4 THEN
 			g := {}; FOR i := 0 TO n - 1 DO IF Sim.Chance(40) THEN INCL(g, i) END END;
 			Sim.Heal; Sim.Split(g); INC(splits)
@@ -304,7 +344,9 @@ MODULE Raft_devVSim;
 		VAR t, i: INTEGER;
 	BEGIN
 		Setup(seed);
-		IF chaos THEN Sim.SetNet(1, 5 + Sim.Rand(delayMax), Sim.Rand(lossMax + 1), Sim.Rand(10)) ELSE Sim.SetNet(1, 10, 0, 0) END;
+		IF chaos THEN Sim.SetNet(1, 5 + Sim.Rand(delayMax), Sim.Rand(lossMax + 1), Sim.Rand(10)); Sim.SetDie(die)
+		ELSE Sim.SetNet(1, 10, 0, 0)
+		END;
 		t := 0;
 		WHILE t < chaosMs DO
 			Tick(10); INC(t, 10);
@@ -312,8 +354,8 @@ MODULE Raft_devVSim;
 			IF chaos & (t MOD faultEvery = 0) THEN Fault END;
 			IF t MOD 50 = 0 THEN CheckLogs END
 		END;
-		Sim.Heal; Sim.SetNet(1, 10, 0, 0);
-		FOR i := 0 TO n - 1 DO IF ~up[i] THEN Up(i); INC(restarts) END END;
+		Sim.Heal; Sim.SetNet(1, 10, 0, 0); Sim.SetDie(0);
+		FOR i := 0 TO n - 1 DO IF ~IsUp(i) THEN Up(i); INC(restarts) END END;
 		t := 0;
 		WHILE t < healMs DO
 			Tick(10); INC(t, 10);
@@ -322,6 +364,7 @@ MODULE Raft_devVSim;
 		END;
 		Final;
 		INC(sumAck, nAck); INC(sumTerms, terms); INC(sumCrash, crashes); INC(sumRestart, restarts); INC(sumSplit, splits);
+		INC(sumDies, SHORT(Sim.dies));
 		RETURN bad = 0
 	END Run;
 
@@ -332,8 +375,8 @@ MODULE Raft_devVSim;
 	BEGIN
 		ActorV.SetRootStrategy(ActorV.stop, 0);	(* трап узла (под порчей) — падение, подъём решает сценарий *)
 		Core.mutations := {}; VN.mutations := {}; Store.mutations := {}; Sim.mutations := {};
-		compact := 0; lossMax := 20; delayMax := 30; faultEvery := 100; burst := 2;
-		sumAck := 0; sumTerms := 0; sumCrash := 0; sumRestart := 0; sumSplit := 0; maxCommit := 0
+		compact := 0; lossMax := 20; delayMax := 30; faultEvery := 100; burst := 2; die := 0;
+		sumAck := 0; sumTerms := 0; sumCrash := 0; sumRestart := 0; sumSplit := 0; maxCommit := 0; sumDies := 0; fig8Reached := 0
 	END Reset;
 
 	PROCEDURE Line (IN key: ARRAY OF CHAR; x: INTEGER);
@@ -449,6 +492,7 @@ MODULE Raft_devVSim;
 		Console.WriteStr("Raft_devVSim зёрен="); Line("", count); Line(" сжатие=", cmp);
 		Line(" подтверждено=", sumAck); Line(" сроков с лидером=", sumTerms); Line(" падений=", sumCrash);
 		Line(" подъёмов=", sumRestart); Line(" разделений=", sumSplit); Line(" наиб.применено=", maxCommit);
+		Line(" смертей в обработчике=", sumDies);
 		Console.WriteLn;
 		why := ""; Cat("зёрен "); Num(count); Cat(", подтверждено "); Num(sumAck); Cat(", сроков с лидером "); Num(sumTerms);
 		Cat(", падений "); Num(sumCrash); Cat(", разделений "); Num(sumSplit);
@@ -476,14 +520,17 @@ MODULE Raft_devVSim;
 
 	(* --- порчи: перебор зёрен обязан найти нарушение -------------------------------- *)
 
-	PROCEDURE Caught (IN name: ARRAY OF CHAR; seeds: INTEGER): BOOLEAN;
+	PROCEDURE CaughtBy (IN name: ARRAY OF CHAR; seeds: INTEGER; sc: Sim.Scenario): BOOLEAN;
 		VAR failed: LONGINT; found: BOOLEAN;
 	BEGIN
-		found := Sim.Hunt(1, seeds, Chaos, failed);
+		found := Sim.Hunt(1, seeds, sc, failed);
 		IF found THEN Console.WriteStr(name); Line(" поймана на зерне ", SHORT(failed)); Console.WriteStr(" — "); Console.WriteStr(why); Console.WriteLn END;
 		Done;
 		RETURN found
-	END Caught;
+	END CaughtBy;
+
+	PROCEDURE Caught (IN name: ARRAY OF CHAR; seeds: INTEGER): BOOLEAN;
+	BEGIN RETURN CaughtBy(name, seeds, Chaos) END Caught;
 
 	PROCEDURE TestProcMutCore*;
 	BEGIN
@@ -493,7 +540,7 @@ MODULE Raft_devVSim;
 		Reset; Core.mutations := {Core.mutNoTruncate}; UnitAssert.True(Caught("mutNoTruncate", 300), "хвост не откатан")
 
 		(* mutOldTermCommit (рисунок 8 статьи Raft) хаос не находит и за 400 зёрен при любых задержках и частоте сбоев (замер
-			07.12.2026): нужен точный порядок выборов и падений; её ловит направленный сценарий Raft_devSim *)
+			07.12.2026): нужен точный порядок выборов и падений — её ловит направленный сценарий Figure8 (TestFigure8Safe, TestFigure8MutOldTermCommit) *)
 	END TestProcMutCore;
 
 	PROCEDURE TestProcMutNode*;
@@ -517,6 +564,175 @@ MODULE Raft_devVSim;
 		Done;
 		UnitAssert.True(t1 < t0, "разделение сети вызывает перевыборы")
 	END TestProcMutNet;
+
+	(* --- смерть посреди обработчика (ADR 0158) ------------------------------------------------------ *)
+
+	PROCEDURE TestProcSafetyDie*;
+	(* хаос со смертями посреди Save и между отправками: свойства держатся *)
+	BEGIN
+		Reset; die := 20; Sweep(400001, 500, 0);
+		UnitAssert.True(sumDies > 0, "процессы умирали посреди обработчика")
+	END TestProcSafetyDie;
+
+	PROCEDURE TestProcSafetyDieSnap*;
+	BEGIN
+		Reset; die := 20; Sweep(500001, 300, 10);
+		UnitAssert.True(sumDies > 0, "процессы умирали посреди обработчика")
+	END TestProcSafetyDieSnap;
+
+	PROCEDURE TestProcMutSendFirst*;
+	(* отправка до сохранения: голос или подтверждение ушли, а процесс умер до записи на носитель *)
+	BEGIN
+		Reset; die := 20; VN.mutations := {VN.mutSendFirst};
+		UnitAssert.True(Caught("mutSendFirst", 100), "отправка до сохранения при смерти посреди обработчика")
+	END TestProcMutSendFirst;
+
+	PROCEDURE TestProcMutDieLate*;
+	(* порча модели: смерть только между письмами (как до ADR 0158) — mutSendFirst не видна на тех же зёрнах *)
+	BEGIN
+		Reset; die := 20; VN.mutations := {VN.mutSendFirst}; Sim.mutations := {Sim.mutDieLate};
+		UnitAssert.True(~Caught("mutSendFirst при mutDieLate", 100), "смерть между письмами не открывает окно отправки до сохранения")
+	END TestProcMutDieLate;
+
+	(* --- рисунок 8 статьи Raft на модельной сети ---------------------------------------------------- *)
+
+	PROCEDURE Pace;
+	(* одно письмо, а если готовых нет — 1 мс модельного времени; узлы — по одной записи в письме, без предвыборов и
+		проверки кворума (иначе отрезанный узел не поднимает срок, и порядок выборов не задать) *)
+		VAR i: INTEGER;
+	BEGIN
+		IF ~Sim.Step() THEN Sim.Advance(1) END;
+		CheckLeaders;
+		FOR i := 0 TO n - 1 DO
+			IF cfg[i].running & (cfg[i].nd # NIL) THEN Core.SetBatch(cfg[i].nd, 1); Core.SetFeatures(cfg[i].nd, FALSE, FALSE) END
+		END
+	END Pace;
+
+	PROCEDURE Role (i: INTEGER): INTEGER;
+	BEGIN
+		IF cfg[i].running & (cfg[i].nd # NIL) THEN RETURN cfg[i].nd.role ELSE RETURN -1 END
+	END Role;
+
+	PROCEDURE Leader (): INTEGER;
+	(* поднятый лидер с наибольшим сроком; -1 — нет *)
+		VAR i, b: INTEGER;
+	BEGIN
+		b := -1;
+		FOR i := 0 TO n - 1 DO
+			IF (Role(i) = Core.leader) & ((b < 0) OR (cfg[i].nd.term > cfg[b].nd.term)) THEN b := i END
+		END;
+		RETURN b
+	END Leader;
+
+	PROCEDURE Settled (a: INTEGER): BOOLEAN;
+	(* лидер a, у всех поднятых записано и зафиксировано всё, что у a *)
+		VAR i: INTEGER;
+	BEGIN
+		IF Role(a) # Core.leader THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO
+			IF ~cfg[i].running OR (cfg[i].nd = NIL) OR (cfg[i].nd.commit # cfg[a].nd.last) THEN RETURN FALSE END
+		END;
+		RETURN TRUE
+	END Settled;
+
+	PROCEDURE Isolate (f: SET);
+	(* узлы f не слышат друг друга (в обе стороны) *)
+		VAR x, y: INTEGER;
+	BEGIN
+		FOR x := 0 TO n - 1 DO FOR y := 0 TO n - 1 DO IF (x # y) & (x IN f) & (y IN f) THEN Sim.Cut(x, y, TRUE) END END END
+	END Isolate;
+
+	PROCEDURE Figure8 (seed: LONGINT; OUT reached: BOOLEAN);
+	(* Рисунок 8 статьи Raft. A — лидер срока t1, X — его запись k только у него (A отрезан). C — лидер следующего срока
+		голосами остальных, его пустая запись k только у C (C отрезан в сторону остальных, как только стал кандидатом), и
+		C падает. A — снова лидер (остальные F не слышат друг друга: выбрать могут только A) и копирует X на F по одной
+		записи; как только узел x взял X, связь A -> x рвётся, и следующая запись A (его пустая, своего срока) до x не
+		доходит. Теперь X на большинстве, но срок X старый: фиксировать её по счёту реплик нельзя. A падает, C поднимается и
+		выигрывает голосами F (его последний срок новее) и затирает X своей записью k. Порча mutOldTermCommit: A
+		зафиксировал и применил X — под индексом k применены разные записи. reached — сценарий сложился (X у двух узлов F,
+		C выиграл и зафиксировал). *)
+		VAR a, c, x, i, k, t1, t2, got: INTEGER; f, mark: SET; t0: LONGINT; d: DoPropose;
+	BEGIN
+		reached := FALSE;
+		Setup(seed); Sim.SetNet(1, 3, 0, 0);
+		(* 1: лидер выбран, его пустая запись у всех *)
+		t0 := Sim.Now(); a := -1;
+		WHILE ((a < 0) OR ~Settled(a)) & (Sim.Now() - t0 < 3000) DO Pace; a := Leader() END;
+		IF (a < 0) OR ~Settled(a) THEN RETURN END;
+		t1 := cfg[a].nd.term; k := cfg[a].nd.last + 1;
+		(* 2: A отрезан, X — только у A *)
+		Sim.Split({a});
+		INC(seq); d.to := cfg[a].ref; d.seq := seq; IF ActorV.Tell(cl, d) THEN END;
+		t0 := Sim.Now();
+		WHILE (cfg[a].nd.last < k) & (Sim.Now() - t0 < 100) DO Pace END;
+		IF cfg[a].nd.last < k THEN RETURN END;
+		(* 3: C — первый кандидат среди остальных; его письма после просьб о голосе не доходят *)
+		t0 := Sim.Now(); c := -1;
+		WHILE (c < 0) & (Sim.Now() - t0 < 3000) DO
+			Pace;
+			FOR i := 0 TO n - 1 DO IF (c < 0) & (i # a) & (Role(i) = Core.candidate) & (cfg[i].nd.term > t1) THEN c := i END END
+		END;
+		IF c < 0 THEN RETURN END;
+		FOR i := 0 TO n - 1 DO IF i # c THEN Sim.Cut(c, i, TRUE) END END;
+		t0 := Sim.Now();
+		WHILE (Role(c) # Core.leader) & (Sim.Now() - t0 < 500) DO Pace END;
+		IF (Role(c) # Core.leader) OR (cfg[c].nd.last # k) THEN RETURN END;
+		t2 := cfg[c].nd.term;
+		Down(c);
+		(* 4: A — лидер: F не слышат друг друга, A их слышит *)
+		f := {0 .. n - 1} - {a, c};
+		Sim.Heal; Isolate(f);
+		t0 := Sim.Now();
+		WHILE ((Role(a) # Core.leader) OR (cfg[a].nd.term <= t2)) & (Sim.Now() - t0 < 5000) DO Pace END;
+		IF (Role(a) # Core.leader) OR (cfg[a].nd.term <= t2) THEN RETURN END;
+		(* 5: X — на F по одной записи; взявшему X связь от A рвётся до следующей записи *)
+		mark := {}; got := 0; t0 := Sim.Now();
+		WHILE (cfg[a].nd.commit < k) & ((got < 2) OR (Sim.Now() - t0 < 30)) & (Sim.Now() - t0 < 2000) DO
+			Pace;
+			FOR x := 0 TO n - 1 DO
+				IF (x IN f) & ~(x IN mark) & cfg[x].running & (cfg[x].nd.last >= k) & (Core.TermAt(cfg[x].nd, k) = t1) THEN
+					Sim.Cut(a, x, TRUE); INCL(mark, x); INC(got); IF got = 2 THEN t0 := Sim.Now() END
+				END
+			END
+		END;
+		IF got < 2 THEN RETURN END;
+		Down(a);
+		(* 6: C поднимается и выигрывает голосами F *)
+		Sim.Heal; Isolate(f); Up(c);
+		t0 := Sim.Now();
+		WHILE ((Role(c) # Core.leader) OR (cfg[c].nd.commit <= k)) & (Sim.Now() - t0 < 5000) DO Pace END;
+		IF (Role(c) # Core.leader) OR (cfg[c].nd.commit <= k) THEN RETURN END;
+		reached := TRUE;
+		(* 7: все вместе; свойства в конце *)
+		Sim.Heal; Up(a);
+		t0 := Sim.Now(); WHILE Sim.Now() - t0 < 1000 DO Pace END;
+		Final
+	END Figure8;
+
+	PROCEDURE Fig8 (seed: LONGINT): BOOLEAN;
+		VAR r: BOOLEAN;
+	BEGIN
+		Figure8(seed, r); IF r THEN INC(fig8Reached) END;
+		RETURN bad = 0
+	END Fig8;
+
+	PROCEDURE TestFigure8Safe*;
+	(* без порчи: сценарий складывается, X затёрт, никто не применил разное *)
+		VAR failed: LONGINT; found: BOOLEAN;
+	BEGIN
+		Reset; found := Sim.Hunt(1, 20, Fig8, failed);
+		UnitAssert.True(~found, why);
+		Line("Raft_devVSim рисунок 8 сложился на зёрнах: ", fig8Reached); Line(" из ", 20); Console.WriteLn;
+		UnitAssert.True(fig8Reached >= 10, "рисунок 8 складывается");
+		Done
+	END TestFigure8Safe;
+
+	PROCEDURE TestFigure8MutOldTermCommit*;
+	(* порча RaftCore.mutOldTermCommit: запись прошлого срока зафиксирована по счёту реплик и затёрта *)
+	BEGIN
+		Reset; Core.mutations := {Core.mutOldTermCommit};
+		UnitAssert.True(CaughtBy("mutOldTermCommit", 20, Fig8), "фиксация записи прошлого срока (рисунок 8)")
+	END TestFigure8MutOldTermCommit;
 
 	PROCEDURE Init;
 		VAR c: Client; res: INTEGER; dp: DoPropose;

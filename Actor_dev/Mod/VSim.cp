@@ -6,7 +6,7 @@ MODULE Actor_devVSim;
 	постановке, 2 — потери нет, 3 — часы таймеров ActorV не ведутся). Таймеры ActorV (After, Request, перезапуск после
 	задержки) под Begin идут по модельному времени (ADR 0130). Процессы и машины модельной сети: падение процесса целиком,
 	подъём, сеть между процессами; сторож Receive по модельным часам (ADR 0151). Порчи 4 (кадр старому воплощению), 5 (акторы
-	упавшего процесса живут); SIM_MUT >= 32 — в ActorV.mutations2 (37 — сторож Receive молчит). *)
+	упавшего процесса живут), 6 (смерть в Hazard не обрывает обработчик, ADR 0158); SIM_MUT >= 32 — в ActorV.mutations2 (37 — сторож Receive молчит). *)
 
 	IMPORT Os, ActorV, Sim := ActorVSim, UnitAssert;
 
@@ -20,6 +20,7 @@ MODULE Actor_devVSim;
 		Ask = RECORD (ActorV.Msg) to, ms: INTEGER END;
 		Beat = RECORD (ActorV.Msg) ms: INTEGER END;
 		Slow = RECORD (ActorV.Msg) ms: INTEGER END;	(* обработчик тратит ms модельных мс *)
+		Risky = RECORD (ActorV.Msg) p: INTEGER END;	(* обработчик: шаг, точка смерти Hazard(p), шаг *)
 		Node = RECORD (ActorV.State) n, last, inv, timeouts, beats, lastId: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
 		Get = RECORD (ActorV.Visitor) n, inv, timeouts, beats, lastId: INTEGER END;
 
@@ -28,6 +29,7 @@ MODULE Actor_devVSim;
 		refs: ARRAY ring OF ActorV.Ref;
 		prefs: ARRAY ring OF ActorV.Ref;	(* актор процесса p модельной сети (ADR 0151) *)
 		boots, rxN: ARRAY ring OF INTEGER;	(* подъёмов процесса; кадров, принятых процессом *)
+		before, after: INTEGER;	(* Risky: шагов до и после точки смерти *)
 
 	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt, id: INTEGER; b: Beat;
@@ -39,6 +41,7 @@ MODULE Actor_devVSim;
 			t.hops := 0; ok := ActorV.Request(refs[m.to], t, m.ms, id)
 		| m: ActorV.Timeout DO INC(s.timeouts)
 		| m: Slow DO Sim.Spend(m.ms); INC(s.n)
+		| m: Risky DO INC(before); Sim.Hazard(m.p); INC(after)
 		| m: Beat DO
 			INC(s.beats); b.ms := m.ms; ok := ActorV.After(self, m.ms, b, id); s.lastId := id
 		| m: Pkt DO
@@ -660,5 +663,40 @@ MODULE Actor_devVSim;
 		UnitAssert.True((n1 = n2) & (g1 = g2) & (d1 = d2), "то же зерно — тот же прогон с падениями");
 		UnitAssert.True(n1 # n3, "другое зерно — другой прогон")
 	END TestProcChaosBySeed;
+
+	(* --- смерть посреди обработчика (ADR 0158) ------------------------------------------------------ *)
+
+	PROCEDURE RiskyRun (rate: INTEGER);
+		VAR r: Risky; ok: BOOLEAN;
+	BEGIN
+		Procs(1); Sim.SetNet(5, 5, 0, 0); before := 0; after := 0;
+		Sim.SetDie(rate); r.p := 1; ok := ActorV.Tell(prefs[1], r);
+		UnitAssert.True(Sim.Drain(10), "разобрано")
+	END RiskyRun;
+
+	PROCEDURE TestDieMidHandler*;
+	(* точка смерти выпала: остаток обработчика не выполнен, процесс упал целиком после шага *)
+		VAR old: ActorV.Ref;
+	BEGIN
+		RiskyRun(10000); old := prefs[1];
+		UnitAssert.EqualInt(1, before, "обработчик начат");
+		UnitAssert.EqualInt(0, after, "остаток обработчика не выполнен");
+		UnitAssert.True(~Sim.Up(1), "процесс упал");
+		UnitAssert.True(Sim.dies = 1, "смерть посчитана");
+		UnitAssert.True(~ActorV.Alive(old), "акторы процесса остановлены");
+		UnitAssert.True(Sim.Up(0) & ActorV.Alive(prefs[0]), "соседний процесс жив");
+		UnitAssert.True(Sim.Start(1), "подъём");
+		UnitAssert.EqualInt(1, Sim.Epoch(1), "новое воплощение")
+	END TestDieMidHandler;
+
+	PROCEDURE TestNoDieWhenOff*;
+	(* частота 0: точка смерти — ничего, Rand не зовётся *)
+		VAR x: INTEGER;
+	BEGIN
+		RiskyRun(0);
+		UnitAssert.EqualInt(1, after, "обработчик дошёл до конца");
+		UnitAssert.True(Sim.Up(1) & (Sim.dies = 0), "процесс жив");
+		Sim.Begin(7); x := Sim.Rand(1000); Sim.Begin(7); Sim.Hazard(0); UnitAssert.EqualInt(x, Sim.Rand(1000), "Hazard без частоты не трогает генератор")
+	END TestNoDieWhenOff;
 
 END Actor_devVSim.

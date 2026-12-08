@@ -38,6 +38,9 @@ MODULE ActorVSim;
 	StartMachine — все процессы машины. Падение и подъём — вызовы водителя, в хеш сети входят.
 	Сторож Receive под Begin (ActorV.SetReceiveLimit) меряет Receive модельными часами: время внутри обработчика идёт
 	только через Spend, отказ по сроку повторяется по зерну.
+	Падение посреди обработчика (ADR 0158): SetDie задаёт частоту, Hazard(p) — точка в коде обработчика, где процесс p
+	может умереть (между записями на носитель, между отправками). Выпало по зерну — Receive обрывается трапом dieTrap
+	(остаток обработчика не выполняется), а после шага (Step) процесс p падает целиком, как Crash.
 	Крючок отладки у ActorV один: пока Install не снят Uninstall, ActorVDebug рядом ставить нельзя. *)
 
 	IMPORT S := SYSTEM, Kernel, ActorV;
@@ -59,8 +62,10 @@ MODULE ActorVSim;
 		mutNoClock* = 3;	(** часы таймеров ActorV не ведутся: таймеры стоят на нуле и не наступают *)
 		mutNoEpoch* = 4;	(** письмо или кадр прежнему воплощению процесса доходит до нового *)
 		mutCrashKeeps* = 5;	(** Crash не останавливает акторы процесса *)
+		mutDieLate* = 6;	(** Hazard не обрывает обработчик: процесс падает только после шага, между письмами *)
+		dieTrap* = 125;	(** трап Receive: процесс умер посреди обработчика (Hazard) *)
 		maxOwned* = 256;	(** акторов, отмеченных Own, во всех процессах вместе *)
-		kCrash = 7; kStart = 8; kDead = 9;
+		kCrash = 7; kStart = 8; kDead = 9; kDie = 10;
 		hmod = 1099511627776;	(* 2^40: след — по модулю степени двойки (деление не на степень двойки на i386 — трап 143) *)
 
 	TYPE
@@ -112,6 +117,9 @@ MODULE ActorVSim;
 		own: ARRAY maxOwned OF Owned;
 		nOwn: INTEGER;
 		crashes-, starts-, deadDropped-: LONGINT;	(** падений и подъёмов процессов; писем и кадров, потерянных из-за мёртвого процесса *)
+		dieRate: INTEGER;	(* из 10000 на точку Hazard; 0 — не умирают *)
+		dying: INTEGER;	(* процесс, умерший в текущем шаге; -1 — нет *)
+		dies-: LONGINT;	(** смертей посреди обработчика с Begin *)
 
 	PROCEDURE Hook (ev: INTEGER; IN to, from: ActorV.Ref; mtype, x: INTEGER);
 	BEGIN
@@ -147,12 +155,18 @@ MODULE ActorVSim;
 		RETURN ActorV.Ready() = 0
 	END Idle;
 
+	PROCEDURE ^ Crash* (p: INTEGER);
+
 	PROCEDURE Step* (): BOOLEAN;
 	(** Пред: Install — 20; вызов не из обработчика (Run не идёт) — 22.
-		Пост: FALSE — готовых писем не было; TRUE — разобрано одно письмо первого готового актора. *)
+		Пост: FALSE — готовых писем не было; TRUE — разобрано одно письмо первого готового актора; процесс, умерший в
+		этом письме (Hazard), упал (Crash). *)
+		VAR got: BOOLEAN; p: INTEGER;
 	BEGIN
 		ASSERT(on, 20);
-		RETURN ActorV.Run(1) > 0
+		got := ActorV.Run(1) > 0;
+		IF dying >= 0 THEN p := dying; dying := -1; Crash(p) END;
+		RETURN got
 	END Step;
 
 	PROCEDURE Drain* (max: INTEGER): BOOLEAN;
@@ -201,7 +215,8 @@ MODULE ActorVSim;
 		sent := 0; delivered := 0; dropped := 0; cutOff := 0; duplicated := 0;
 		minDelay := 0; maxDelay := 0; loss := 0; dup := 0;
 		FOR i := 0 TO maxNodes - 1 DO up[i] := TRUE; epoch[i] := 0; machine[i] := i; boot[i] := NIL END;
-		nOwn := 0; crashes := 0; starts := 0; deadDropped := 0
+		nOwn := 0; crashes := 0; starts := 0; deadDropped := 0;
+		dieRate := 0; dying := -1; dies := 0
 	END NetReset;
 
 	PROCEDURE Begin* (seed: LONGINT);
@@ -442,6 +457,25 @@ MODULE ActorVSim;
 		nOwn := j
 	END Crash;
 
+	PROCEDURE SetDie* (per10k: INTEGER);
+	(** Частота смерти процесса в точке Hazard: per10k из 10000 (0 — не умирают). Begin сбрасывает в 0.
+		Пред: 0 <= per10k <= 10000 — 20. *)
+	BEGIN
+		ASSERT((per10k >= 0) & (per10k <= 10000), 20);
+		dieRate := per10k
+	END SetDie;
+
+	PROCEDURE Hazard* (p: INTEGER);
+	(** Точка в обработчике процесса p, где он может умереть: с частотой SetDie (по зерну) остаток обработчика не
+		выполняется (трап dieTrap), процесс падает после шага (Step). Rand зовётся, только если частота не 0 и p поднят.
+		Пред: зов из Receive актора процесса p. *)
+	BEGIN
+		IF on & (dieRate > 0) & (p >= 0) & (p < maxNodes) & up[p] & (dying < 0) & (Rand(10000) < dieRate) THEN
+			dying := p; INC(dies); Mix(kDie, p, epoch[p], clock);
+			IF ~(mutDieLate IN mutations) THEN HALT(dieTrap) END
+		END
+	END Hazard;
+
 	PROCEDURE CrashMachine* (m: INTEGER);
 	(** Падение машины m: Crash всех её процессов по возрастанию номера. *)
 		VAR p: INTEGER;
@@ -597,6 +631,8 @@ MODULE ActorVSim;
 		Txt(s, at, " разрезано="); Num(s, at, cutOff);
 		Txt(s, at, " дублей="); Num(s, at, duplicated);
 		Txt(s, at, " без получателя="); Num(s, at, unbound);
+		Txt(s, at, " падений="); Num(s, at, crashes);
+		Txt(s, at, " смертей в обработчике="); Num(s, at, dies);
 		f := Fingerprint();
 		Txt(s, at, " след="); Num(s, at, SHORT(f MOD 1073741824));
 		s[at] := 0X
