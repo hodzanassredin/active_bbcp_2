@@ -377,10 +377,87 @@ MODULE Web_devHpack;
 		e.Init;
 		Req(e, out, n1, 1);
 		e.Poison;
+		Req(e, out, n1, 1);		(* первый блок после Poison несёт обновления размера (0 и 4096) *)
 		Req(e, out, n1, 1); Req(e, out, n2, 1);
 		UnitAssert.EqualInt(n1, n2, "повтор не короче: индексов нет");
 		UnitAssert.EqualInt(4, e.Count(), "таблица не менялась")
 	END TestEncPoison;
+
+	PROCEDURE ShrinkScenario;
+		(* RFC 7541, 4.2 и 6.3: наш предел упал (SETTINGS принят собеседником) — первый блок после этого обязан начаться
+		   с обновления размера не больше предела; иначе ошибка сжатия. Кодировщик, получивший тот же предел, так и делает:
+		   4096 -> 64 -> 0 -> 4096, таблицы двух сторон совпадают на каждом шаге *)
+		VAR e: WebHpack.Encoder; d, d2: WebHpack.Decoder; out: ARRAY 512 OF BYTE; pos, i: INTEGER;
+	BEGIN
+		d2.Init(4096); d2.SetLimit(64);
+		out[0] := S.VAL(BYTE, 82H);
+		f.Clear; UnitAssert.EqualInt(WebHpack.malformed, d2.Decode(out, 0, 1, f), "предел упал, блок без обновления — ошибка");
+		d2.Init(4096); d2.SetLimit(64);
+		out[0] := S.VAL(BYTE, 3FH); out[1] := S.VAL(BYTE, 0E1H); out[2] := 1FH; out[3] := S.VAL(BYTE, 82H);
+		f.Clear; UnitAssert.EqualInt(WebHpack.malformed, d2.Decode(out, 0, 4, f), "обновление выше нового предела — ошибка");
+		e.Init; d.Init(4096);
+		Req(e, out, pos, 1);
+		f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "до смены");
+		d.SetLimit(64); e.SetPeerLimit(64);
+		FOR i := 0 TO 2 DO
+			Req(e, out, pos, i);
+			f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "64: блок принят");
+			UnitAssert.True(d.Size() <= 64, "64: таблица декодера в пределе"); SameTables(e, d)
+		END;
+		d.SetLimit(0); e.SetPeerLimit(0);
+		FOR i := 0 TO 2 DO
+			Req(e, out, pos, i);
+			f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "0: блок принят");
+			UnitAssert.EqualInt(0, d.Count(), "0: таблица пуста"); SameTables(e, d)
+		END;
+		d.SetLimit(4096); e.SetPeerLimit(4096);
+		Req(e, out, pos, 1);
+		f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "рост: блок принят");
+		UnitAssert.True(d.Count() > 0, "рост: таблица снова в деле"); SameTables(e, d)
+	END ShrinkScenario;
+
+	PROCEDURE TestDecLimitShrink*;
+	BEGIN ShrinkScenario
+	END TestDecLimitShrink;
+
+	PROCEDURE PoisonScenario;
+		(* блок с обновлением размера не ушёл (Poison): обновление должно уйти со следующим блоком, иначе строгий
+		   декодер, уже уменьшивший предел, отвергнет блок *)
+		VAR e: WebHpack.Encoder; d: WebHpack.Decoder; out: ARRAY 512 OF BYTE; pos: INTEGER;
+	BEGIN
+		e.Init; d.Init(4096);
+		Req(e, out, pos, 1);
+		f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "первый блок");
+		e.SetPeerLimit(64); d.SetLimit(64);
+		pos := 0; UnitAssert.True(e.BeginBlock(out, pos), "блок"); Fld(e, out, pos, "server", "lost");
+		e.Poison;		(* блок не отправлен *)
+		pos := 0; UnitAssert.True(e.BeginBlock(out, pos), "блок"); Fld(e, out, pos, "server", "abb-web");
+		f.Clear; UnitAssert.EqualInt(WebHpack.ok, d.Decode(out, 0, pos, f), "обновление размера повторено после Poison");
+		UnitAssert.True(d.Size() <= 64, "таблица декодера в пределе")
+	END PoisonScenario;
+
+	PROCEDURE TestEncPoisonResignal*;
+	BEGIN PoisonScenario
+	END TestEncPoisonResignal;
+
+	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebHpack.mutations := {m};
+		sc;
+		WebHpack.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END Red;
+
+	PROCEDURE TestMutations*;
+		(* порчи WebHpack ловятся сценариями выше *)
+	BEGIN
+		UnitAssert.True(Red(WebHpack.mutNoNeed, ShrinkScenario), "декодер без требования обновления — ловится");
+		UnitAssert.True(Red(WebHpack.mutNoRearm, PoisonScenario), "Poison без повтора обновления — ловится")
+	END TestMutations;
 
 	PROCEDURE TestTooBig*;
 		VAR d: WebHpack.Decoder; small: WebHpack.Fields; n: INTEGER;

@@ -17,7 +17,9 @@ MODULE WebH2;
 	берёт тоже не больше куска, ADR 0144); h2c по Upgrade с телом, которое обработчик принимает потоком: сессия берёт соединение
 	сразу после головы, тело HTTP/1.1 до приглашения идёт в Handler.Chunk, 101 — с началом ответа потока 1 (ADR 0144); PRIORITY_UPDATE для потока, которого ещё нет, запоминается (до 32 записей);
 	приоритеты RFC 7540 игнорируются (SETTINGS_NO_RFC7540_PRIORITIES = 1). Кодировщик HPACK ведёт динамическую таблицу
-	(WebHpack.Encoder) в пределах SETTINGS_HEADER_TABLE_SIZE клиента. Заключительные поля запроса доступны обработчику
+	(WebHpack.Encoder) в пределах SETTINGS_HEADER_TABLE_SIZE клиента; свой SETTINGS_HEADER_TABLE_SIZE (SetHeaderTable, 0..4096)
+	декодер соблюдает строго: после подтверждения уменьшения первый блок клиента обязан начаться с обновления размера (RFC 7541, 4.2;
+	ADR 0179), смена на ходу доходит до открытых соединений новым SETTINGS. Заключительные поля запроса доступны обработчику
 	через Conn.RequestTrailer. Окно потока туннеля WebSocket возвращается по мере чтения туннеля, а не при приёме.
 	Stop сервера — двухфазный GOAWAY.
 
@@ -78,6 +80,8 @@ MODULE WebH2;
 			preface: INTEGER;						(* сколько байтов приглашения клиента ещё ждём *)
 			dec: WebHpack.Decoder;
 			enc: WebHpack.Encoder;				(* динамическая таблица заголовков ответов (ADR 0118) *)
+			htab: INTEGER;						(* наш SETTINGS_HEADER_TABLE_SIZE, последний посланный *)
+			htabWait: BOOLEAN;					(* посланный htab ждёт ACK: тогда он становится пределом декодера *)
 			draining: BOOLEAN;					(* Stop: послано предупреждение (GOAWAY, PING), ждём PING-ACK *)
 			hb: Buf; hbLen: INTEGER;				(* блок заголовков в сборке *)
 			hbStream, hbFlags: INTEGER;
@@ -153,6 +157,7 @@ MODULE WebH2;
 		fieldsReady: BOOLEAN;
 		pref: ARRAY 32 OF CHAR;			(* приглашение клиента, 24 байта *)
 		wt: ARRAY 8 OF LONGINT;			(* наши параметры WebTransport (SetWebTransport), wt[код - 2B60H]; 0 — не посылаются *)
+		headTable: INTEGER;				(* наш SETTINGS_HEADER_TABLE_SIZE (SetHeaderTable) *)
 
 	PROCEDURE^ (p: Pipe) Unread (): INTEGER, NEW;
 	PROCEDURE^ (s: Session) GoAway (code: INTEGER), NEW;
@@ -302,6 +307,10 @@ MODULE WebH2;
 		s.ob[21] := 0; s.ob[22] := 8; Put32(s.ob, 23, 1);		(* SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441) *)
 		s.ob[27] := 0; s.ob[28] := 9; Put32(s.ob, 29, 1);		(* SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218, 2.1) *)
 		n := 24;
+		s.htab := headTable;
+		IF headTable # WebHpack.tableMax THEN		(* SETTINGS_HEADER_TABLE_SIZE: предел декодера — после ACK *)
+			s.ob[9 + n] := 0; s.ob[10 + n] := 1; Put32(s.ob, 11 + n, headTable); INC(n, 6); s.htabWait := TRUE
+		END;
 		FOR i := 1 TO 6 DO
 			IF wt[i] > 0 THEN		(* WebTransport (draft-ietf-webtrans-http2, 11.2): начальные пределы потока данных *)
 				s.ob[9 + n] := 2BH; s.ob[10 + n] := S.VAL(BYTE, 60H + i); Put32(s.ob, 11 + n, SHORT(wt[i])); INC(n, 6)
@@ -309,6 +318,14 @@ MODULE WebH2;
 		END;
 		s.Send(tSettings, 0, 0, n)
 	END SendSettings;
+
+	PROCEDURE (s: Session) Resettle, NEW;
+		(* SetHeaderTable на ходу: новый SETTINGS_HEADER_TABLE_SIZE открытому соединению; предел декодера — после ACK *)
+	BEGIN
+		s.htab := headTable; s.htabWait := TRUE;
+		s.ob[9] := 0; s.ob[10] := 1; Put32(s.ob, 11, headTable);
+		s.Send(tSettings, 0, 0, 6)
+	END Resettle;
 
 	PROCEDURE (s: Session) SendAltSvc (sid: INTEGER), NEW;
 		(* кадр ALTSVC на потоке запроса с пустым origin (RFC 7838, 4: относится к origin этого потока), один на соединение;
@@ -1366,7 +1383,8 @@ MODULE WebH2;
 	BEGIN
 		IF sid # 0 THEN s.ConnError(eProto); RETURN END;
 		IF flags DIV flAck MOD 2 = 1 THEN
-			IF len # 0 THEN s.ConnError(eFrameSize) END;
+			IF len # 0 THEN s.ConnError(eFrameSize); RETURN END;
+			IF s.htabWait THEN s.dec.SetLimit(s.htab); s.htabWait := FALSE END;		(* ACK по порядку: Resettle ждёт прежнего *)
 			RETURN
 		END;
 		IF len MOD 6 # 0 THEN s.ConnError(eFrameSize); RETURN END;
@@ -1429,6 +1447,7 @@ MODULE WebH2;
 		len := ((s.fb[0] MOD 256) * 256 + s.fb[1] MOD 256) * 256 + s.fb[2] MOD 256;
 		typ := s.fb[3] MOD 256; flags := s.fb[4] MOD 256; sid := Get32(s.fb, 5);
 		IF (s.hbStream # 0) & (typ # tCont) THEN s.ConnError(eProto); RETURN END;
+		IF (s.htab # headTable) & ~s.htabWait THEN s.Resettle END;
 		CASE typ OF
 			tData: s.OnData(flags, sid, len)
 		| tHeaders: s.OnHeaders(flags, sid, len)
@@ -1591,7 +1610,7 @@ MODULE WebH2;
 		NEW(s); s.conn := c; s.srv := h.srv;
 		s.preface := 24; s.peerInit := 65535; s.peerMax := 16384; s.sendWin := 65535; s.recvWin := 65535;
 		NEW(s.hb, hbMax); NEW(s.kick); s.kick.s := s;
-		s.dec.Init(WebHpack.tableMax); s.enc.Init; s.upSent := TRUE;
+		s.dec.Init(WebHpack.tableMax); s.enc.Init; s.htab := headTable; s.upSent := TRUE;
 		RETURN s
 	END NewSession;
 
@@ -1750,6 +1769,15 @@ MODULE WebH2;
 		RETURN h.Switch(c, TRUE)
 	END UpgradeStream;
 
+	PROCEDURE SetHeaderTable* (n: INTEGER);
+		(** SETTINGS_HEADER_TABLE_SIZE сервера — предел таблицы HPACK, которую ведёт кодировщик клиента (0..tableMax, по умолчанию
+			tableMax — тогда не посылается). Новые соединения объявляют его сразу, открытые — новым SETTINGS при следующем кадре
+			клиента (после ACK прежнего). Уменьшенный предел декодер требует обновлением размера в первом блоке после ACK. *)
+	BEGIN
+		IF (n < 0) OR (n > WebHpack.tableMax) THEN n := WebHpack.tableMax END;
+		headTable := n
+	END SetHeaderTable;
+
 	PROCEDURE SetWebTransport* (maxData, maxStreamData, maxStreams: LONGINT);
 		(** WebTransport поверх HTTP/2 (draft-ietf-webtrans-http2, 4.3.1): начальные пределы, которые сервер объявляет в SETTINGS
 			новых соединений — потока данных на сессию, данных на поток (три параметра с одним значением) и числа потоков (оба
@@ -1781,5 +1809,6 @@ MODULE WebH2;
 	END EnableH2c;
 
 BEGIN
+	headTable := WebHpack.tableMax;
 	pref := "PRI * HTTP/2.0" + 0DX + 0AX + 0DX + 0AX + "SM" + 0DX + 0AX + 0DX + 0AX
 END WebH2.

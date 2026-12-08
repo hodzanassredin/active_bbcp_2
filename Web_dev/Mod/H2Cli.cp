@@ -8,7 +8,7 @@ MODULE Web_devH2Cli;
 	CONST
 		bigLen = 1000000;
 		opGet = 1; opPost = 2; opBig = 3; opUpgrade = 4; opTrail = 5; opWs = 6; opNoUpgrade = 7; opTooBig = 8;
-		opRefused = 9; opDyn = 10;
+		opRefused = 9; opDyn = 10; opTable = 11; opShrink = 12;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
@@ -31,7 +31,9 @@ MODULE Web_devH2Cli;
 		wsStatus: INTEGER;
 		wsClosed: INTEGER;
 		dbuf: ARRAY 100000 OF BYTE;
-		hb1, hb2, hb3, encN: INTEGER;		(* длины блоков заголовков трёх запросов и записей в таблице кодировщика клиента *)
+		hb1, hb2, hb3, encN: INTEGER;
+		hbSum*, okN, encN0, encN1: INTEGER;		(* сумма блоков заголовков за серию запросов, ответов 200, записей таблицы клиента *)
+		nReq*: INTEGER;							(* запросов в серии opTable *)		(* длины блоков заголовков трёх запросов и записей в таблице кодировщика клиента *)
 
 	PROCEDURE (l: Echo) Message (ws: WebWsServer.Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN);
 	BEGIN ws.SendBytes(data, beg, len, binary)
@@ -155,6 +157,26 @@ MODULE Web_devH2Cli;
 				IF err = WebH2Client.ok THEN DoWs END
 		| opRefused:
 				err := WebH2Client.Open("http://127.0.0.1:1", 3000, NIL, c)
+		| opTable:
+				err := WebH2Client.Open(base, 3000, NIL, c);
+				IF err = WebH2Client.ok THEN
+					FOR i := 1 TO nReq DO
+						r1 := c.Get("/hello"); INC(hbSum, c.headBlock);
+						IF (r1.err = WebH2Client.ok) & (r1.status = 200) THEN INC(okN) END
+					END;
+					encN := c.EncodedFields()
+				END
+		| opShrink:
+				err := WebH2Client.Open(base, 3000, NIL, c);
+				IF err = WebH2Client.ok THEN
+					FOR i := 1 TO 15 DO
+						IF i = 6 THEN encN := c.EncodedFields(); WebH2.SetHeaderTable(0) END;
+						IF i = 11 THEN encN0 := c.EncodedFields(); WebH2.SetHeaderTable(4096) END;
+						r1 := c.Get("/hello");
+						IF (r1.err = WebH2Client.ok) & (r1.status = 200) THEN INC(okN) END
+					END;
+					encN1 := c.EncodedFields()
+				END
 		| opDyn:
 				err := WebH2Client.Open(base, 3000, NIL, c);
 				IF err = WebH2Client.ok THEN
@@ -318,6 +340,80 @@ MODULE Web_devH2Cli;
 		UnitAssert.True(hb3 < hb1, "новый путь, остальные поля из таблицы — короче первого");
 		UnitAssert.True(encN >= 3, "в таблице authority, user-agent и пути")
 	END TestDynamicTable;
+
+	PROCEDURE TableRun (size, n: INTEGER);
+	BEGIN
+		WebH2.SetHeaderTable(size); nReq := n; hbSum := 0; okN := 0; encN := -1;
+		IF ~RunOp(opTable, 10000) THEN UnitAssert.Fail("не завершён") END;
+		WebH2.SetHeaderTable(4096)
+	END TableRun;
+
+	PROCEDURE SmallScenario;
+		(* сервер объявляет малый SETTINGS_HEADER_TABLE_SIZE и строго ждёт обновления размера: клиент соблюдает предел *)
+	BEGIN
+		TableRun(0, 20);
+		UnitAssert.EqualInt(WebH2Client.ok, err, "0: соединение");
+		UnitAssert.EqualInt(20, okN, "0: все запросы приняты сервером");
+		UnitAssert.EqualInt(0, encN, "0: таблица клиента пуста");
+		TableRun(64, 20);
+		UnitAssert.EqualInt(20, okN, "64: все запросы приняты");
+		TableRun(256, 20);
+		UnitAssert.EqualInt(20, okN, "256: все запросы приняты");
+		UnitAssert.True(encN > 0, "256: таблица в деле")
+	END SmallScenario;
+
+	PROCEDURE TestSmallTable*;
+	BEGIN SmallScenario
+	END TestSmallTable;
+
+	PROCEDURE ShrinkScenario;
+		(* предел уменьшается на ходу (новый SETTINGS открытому соединению), потом растёт: RFC 7541, 6.3 *)
+	BEGIN
+		okN := 0; encN := -1; encN0 := -1; encN1 := -1;
+		IF ~RunOp(opShrink, 10000) THEN UnitAssert.Fail("не завершён"); RETURN END;
+		WebH2.SetHeaderTable(4096);
+		UnitAssert.EqualInt(WebH2Client.ok, err, "соединение");
+		UnitAssert.EqualInt(15, okN, "все 15 запросов приняты: до, после уменьшения до 0 и после роста");
+		UnitAssert.True(encN > 0, "до уменьшения таблица в деле");
+		UnitAssert.EqualInt(0, encN0, "после уменьшения до 0 таблица клиента пуста");
+		UnitAssert.True(encN1 > 0, "после роста таблица снова в деле")
+	END ShrinkScenario;
+
+	PROCEDURE TestShrinkMidConnection*;
+	BEGIN ShrinkScenario
+	END TestShrinkMidConnection;
+
+	PROCEDURE TestHeaderBytes*;
+		(* 100 одинаковых запросов: при таблице 4096 блоки заголовков втрое короче, чем без таблицы *)
+		VAR without, with: INTEGER;
+	BEGIN
+		TableRun(0, 100); without := hbSum;
+		UnitAssert.EqualInt(100, okN, "без таблицы: 100 ответов");
+		TableRun(4096, 100); with := hbSum;
+		UnitAssert.EqualInt(100, okN, "с таблицей: 100 ответов");
+		UnitAssert.True(with * 3 < without, "с таблицей втрое короче")
+	END TestHeaderBytes;
+
+	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebH2Client.mutations := {m};
+		sc;
+		WebH2Client.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END Red;
+
+	PROCEDURE TestMutNoPeerLimit*;
+		(* порча: клиент не слушает SETTINGS_HEADER_TABLE_SIZE — строгий сервер рвёт соединение *)
+	BEGIN
+		UnitAssert.True(Red(WebH2Client.mutNoPeerLimit, SmallScenario), "малый предел — ловится");
+		IF c # NIL THEN c.Close; c := NIL END;
+		srv.CloseAll; Pump(20); NewSrv(TRUE);
+		UnitAssert.True(Red(WebH2Client.mutNoPeerLimit, ShrinkScenario), "уменьшение на ходу — ловится")
+	END TestMutNoPeerLimit;
 
 	PROCEDURE TestRefused*;
 	BEGIN
