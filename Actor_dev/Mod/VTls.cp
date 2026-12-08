@@ -14,7 +14,7 @@ MODULE Actor_devVTls;
 	звена, предел глубины), срок собственного сертификата при открытии и на живом соединении (ADR 0118). Порчи — переменные среды VTLS_MUT (ActorVTls.mutations) и
 	VNETTCP_MUT (ActorVNetTcp.mutations). *)
 
-	IMPORT SYSTEM, Libc := LinLibc, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, VOs := ActorVOs, CryptoX509, CryptoSLHDSA,
+	IMPORT SYSTEM, Kernel, Os, Strings, Dates := CryptoAosDates, ActorVNet, ActorVNetTcp, ActorVTls, VOs := ActorVOs, CryptoX509, CryptoSLHDSA,
 		D := Actor_devVTlsData, SD := Crypto_devX509SlhData, SH := Crypto_devSlhCerts, UnitAssert;
 
 	CONST
@@ -26,15 +26,12 @@ MODULE Actor_devVTls;
 		genCfg: ActorVTls.Config; genHex: ARRAY 64 OF CHAR; genHits: INTEGER;	(* TestProcGenDuringCheck *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
-		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
+	(* Через Os.hook, а не LinLibc.getenv: тест собирается и под Windows (tests-win.txt). *)
+		VAR n: LONGINT;
 	BEGIN
-		s := name$;
-		p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(s)));
-		IF p = NIL THEN RETURN {} END;
-		n := 0; i := 0;
-		WHILE (p[i] >= "0") & (p[i] <= "9") DO n := n * 10 + ORD(p[i]) - ORD("0"); INC(i) END;
-		IF i = 0 THEN RETURN {} END;
-		RETURN {n}
+		n := Os.hook.EnvInt(name);
+		IF (n < 0) OR (n >= 32) THEN RETURN {} END;
+		RETURN {SHORT(n)}
 	END EnvMut;
 
 	PROCEDURE Setup*;
