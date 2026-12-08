@@ -23,6 +23,7 @@ MODULE Actor_devVTls;
 
 	VAR wa, wb: ActorVNetTcp.Wire;
 		adm: ActorVTls.Config; admT: VOs.Thread; admDone, admStarted: INTEGER;	(* TestProcAdminTwoThreads *)
+		genCfg: ActorVTls.Config; genHex: ARRAY 64 OF CHAR; genHits: INTEGER;	(* TestProcGenDuringCheck *)
 
 	PROCEDURE EnvMut (IN name: ARRAY OF SHORTCHAR): SET;
 		VAR p: Libc.PtrSTR; s: ARRAY 16 OF SHORTCHAR; n, i: INTEGER;
@@ -46,7 +47,8 @@ MODULE Actor_devVTls;
 		IF wa # NIL THEN ActorVNetTcp.Shutdown(wa); wa := NIL END;
 		IF wb # NIL THEN ActorVNetTcp.Shutdown(wb); wb := NIL END;
 		ActorVNet.Leave;
-		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}; ActorVTls.clockSkewDays := 0; ActorVTls.testPause := NIL
+		ActorVTls.mutations := {}; ActorVNetTcp.mutations := {}; ActorVTls.clockSkewDays := 0; ActorVTls.testPause := NIL;
+		ActorVTls.testCheckPause := NIL; genCfg := NIL
 	END Teardown;
 
 	PROCEDURE Adr (x: INTEGER; OUT adr: ARRAY OF CHAR);
@@ -1184,6 +1186,34 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(1, adm.issuerCount, "центр не удвоился");
 		adm := NIL
 	END TestProcAdminTwoThreads;
+
+	PROCEDURE GenPause (c: ActorVTls.Config);
+	(* внутри Check клиента: сверка уже прошла, поколение ещё не отмечено — отзываем сервер *)
+	BEGIN
+		IF c = genCfg THEN
+			ActorVTls.testCheckPause := NIL; INC(genHits);
+			IF ~ActorVTls.Revoke(c, genHex) THEN genHits := -100 END
+		END
+	END GenPause;
+
+	PROCEDURE TestProcGenDuringCheck*;
+	(* список сменился между сверкой нового канала и отметкой его поколения (ADR 0134, гонка 1): смена не теряется —
+	   канал рвётся на следующем обращении *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		UnitAssert.True(ActorVTls.SerialOfPem(D.BCert, genHex), "поколение: номер сервера");
+		genCfg := ca; genHits := 0;
+		ActorVTls.testCheckPause := GenPause;
+		Pair(ca, cb, "b");
+		IF Deliver("b", 2) = 0 THEN END;	(* рукопожатие; сколько кадров успеет до разрыва — не важно *)
+		PollBoth(20);
+		UnitAssert.EqualInt(1, genHits, "поколение: отзыв посреди сверки сделан");
+		UnitAssert.EqualInt(1, ca.listed, "поколение: номер в списке");
+		UnitAssert.EqualInt(1, SHORT(ca.revoked), "поколение: смена списка посреди сверки не потеряна — канал отозван");
+		UnitAssert.EqualInt(1, SHORT(wa.lost), "поколение: соединение закрыто");
+		genCfg := NIL
+	END TestProcGenDuringCheck;
 
 	PROCEDURE TestProcIssuerDropLive*;
 	(* соединение с узлом от центра открыто; пришёл CRL корня с центром: соединение рвётся с причиной, центр снят из набора;

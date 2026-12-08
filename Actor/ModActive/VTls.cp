@@ -101,6 +101,7 @@ MODULE ActorVTls;
 		mutNoIssuerDrop* = 12;	(** отозванный центр остаётся в наборе: его CRL принимается (ADR 0134) *)
 		mutNoCarry* = 13;	(** при проверке центров прежние CRL других издателей не учитываются (ADR 0134) *)
 		mutNoAdminLock* = 14;	(** вызовы администратора из разных потоков не сериализуются (ADR 0146) *)
+		mutGenLate* = 15;	(** Check читает поколение списков после сверки: смена списка посреди сверки теряется (ADR 0134, 0159) *)
 
 	TYPE
 		Serial = RECORD n: INTEGER; b: ARRAY maxSerial OF SHORTCHAR END;
@@ -155,6 +156,7 @@ MODULE ActorVTls;
 		mutations*: SET;
 		clockSkewDays*: INTEGER;	(** только для тестов: сдвиг часов хоста в днях при проверке срока живого соединения *)
 		testPause*: PROCEDURE;	(** только для тестов: зовётся в AddIssuers между поиском известного центра и вставкой *)
+		testCheckPause*: PROCEDURE (c: Config);	(** только для тестов: зовётся в Check между сверкой нового канала и отметкой поколения *)
 
 	(* --- настройка --------------------------------------------------------------------- *)
 
@@ -885,6 +887,8 @@ MODULE ActorVTls;
 		IF ~Trace(l, cert) THEN RETURN END;
 		g := l.c.gen;	(* поколение до сверки: список, сменившийся во время сверки, будет сверен на следующем обращении *)
 		IF ~(mutNoRevoke IN mutations) & PathListed(l) THEN Reject(l); RETURN END;
+		IF testCheckPause # NIL THEN testCheckPause(l.c) END;
+		IF mutGenLate IN mutations THEN g := l.c.gen END;
 		l.peerCert := cert; l.lookAt := Os.hook.NowMs();
 		l.seen := g; l.verified := TRUE; INC(l.c.ready)
 	END Check;
