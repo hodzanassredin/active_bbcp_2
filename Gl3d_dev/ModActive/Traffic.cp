@@ -6,13 +6,13 @@ MODULE Gl3d_devTraffic;
 	же фокусом камеры; Sim не ждёт шага — пока нити считают, следующий вызов возвращает FALSE сразу; нитей ровно столько,
 	сколько заказано. *)
 
-	IMPORT Kernel, ActorV, UnitAssert, T := ObxTraffic, View := Gl3dTraffic, City := ObxCity, TC := ObxTrafficCity;
+	IMPORT Kernel, Services, ActorV, UnitAssert, T := ObxTraffic, View := Gl3dTraffic, City := ObxCity, TC := ObxTrafficCity;
 
-	CONST cars = 600; steps = 120; rsteps = 1440; wsteps = 14400 + 1440;	(* окно: от 7:00 через границу 8:00 и утренние поездки *)
+	CONST cars = 600; steps = 120; rsteps = 1440; wsteps = 14400 + 1440; pauseMs = 50;	(* окно: от 7:00 через границу 8:00 и утренние поездки *)
 
 	PROCEDURE Teardown*;
 	BEGIN
-		T.mutations := {};
+		T.mutations := {}; TC.mutations := {};
 		IF ActorV.Workers() > 0 THEN UnitAssert.True(View.StartThreads(0), "нити остановлены") END;
 		IF T.driver # NIL THEN TC.Close; City.Close({}) END
 	END Teardown;
@@ -218,5 +218,60 @@ MODULE Gl3d_devTraffic;
 		UnitAssert.True(T.tick >= t0 + rsteps, "мир идёт дальше последовательно");
 		TC.Close; City.Close({}); TC.Transit(FALSE)
 	END TestWindowResumeRefused;
+
+	PROCEDURE ByHour (n, half: INTEGER; whole: BOOLEAN; OUT ordered, worst: INTEGER): LONGINT;
+	(* Граница часа на нитях (ADR 0178): кусок карты 2 * half м, 07:59, шаги из Sim (как из кадра) на n нитях через 8:00; whole —
+		порча TC.mutWholeBoundary (граница целиком, как до 0178). worst — наибольший вызов Sim, мс. *)
+		VAR res, k: INTEGER; h, t0, d: LONGINT;
+	BEGIN
+		TC.mutations := {}; IF whole THEN TC.mutations := {TC.mutWholeBoundary} END;
+		TC.Open(7, 5, 3000, 2, 3, half, res); UnitAssert.EqualInt(0, res, "мир жителей создан");
+		TC.Prepare(8, 240);
+		IF ~View.StartThreads(n) THEN UnitAssert.True(FALSE, "нити с жителями запущены"); TC.Close; City.Close({}); RETURN -1 END;
+		View.SetSpeed(3); k := rsteps; worst := 0;
+		WHILE k > 0 DO
+			t0 := Services.Ticks();
+			IF View.Sim(0.25, TRUE) THEN DEC(k) END;
+			d := Services.Ticks() - t0; IF d > worst THEN worst := SHORT(d) END
+		END;
+		WHILE ~T.Idle() DO END;
+		UnitAssert.EqualInt(n, ActorV.Workers(), "нити снова работают после границы");
+		UnitAssert.EqualInt(8, TC.hours, "граница часа 8:00 пройдена");
+		UnitAssert.True(View.StartThreads(0), "нити остановлены");
+		h := TC.Hash(); ordered := TC.ordered;
+		TC.Close; City.Close({}); TC.mutations := {};
+		RETURN h
+	END ByHour;
+
+	PROCEDURE TestHourPiecesSameHash*;
+	(* Граница часа кусками даёт тот же мир, что граница целиком (прежнее поведение, порча mutWholeBoundary), при 1 и 8 нитях. *)
+		VAR hw, h1, h8: LONGINT; ow, o1, o8, w: INTEGER;
+	BEGIN
+		hw := ByHour(8, 1500, TRUE, ow, w); IF hw < 0 THEN RETURN END;
+		UnitAssert.True(ow > 0, "поездки заказаны");
+		h1 := ByHour(1, 1500, FALSE, o1, w);
+		UnitAssert.EqualInt(SHORT(hw), SHORT(h1), "хеш кусками при 1 нити тот же, что у границы целиком");
+		UnitAssert.EqualInt(ow, o1, "заказов столько же (1 нить)");
+		h8 := ByHour(8, 1500, FALSE, o8, w);
+		UnitAssert.EqualInt(SHORT(hw), SHORT(h8), "хеш кусками при 8 нитях тот же, что у границы целиком");
+		UnitAssert.EqualInt(ow, o8, "заказов столько же (8 нитей)")
+	END TestHourPiecesSameHash;
+
+	PROCEDURE TestHourPauseShort*;
+	(* Граница часа на нитях не держит кадр (ADR 0178): кусок карты 6 км, наибольший вызов Sim через 8:00
+		короче pauseMs (кусками — 7–15 мс под нагрузкой; целиком — 350 мс). Порча mutWholeBoundary — красный. *)
+		VAR h: LONGINT; o, w: INTEGER;
+	BEGIN
+		h := ByHour(8, 3000, FALSE, o, w); IF h < 0 THEN RETURN END;
+		UnitAssert.True(w < pauseMs, "граница часа кусками: наибольший вызов Sim короче порога")
+	END TestHourPauseShort;
+
+	PROCEDURE TestWholeHourPauseLong*;
+	(* Проверка замера TestHourPauseShort: та же граница целиком (порча mutWholeBoundary, поведение до ADR 0178) длиннее порога. *)
+		VAR h: LONGINT; o, w: INTEGER;
+	BEGIN
+		h := ByHour(8, 3000, TRUE, o, w); IF h < 0 THEN RETURN END;
+		UnitAssert.True(w >= pauseMs, "граница целиком держит вызов Sim дольше порога")
+	END TestWholeHourPauseLong;
 
 END Gl3d_devTraffic.
