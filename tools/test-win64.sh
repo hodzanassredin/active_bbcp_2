@@ -80,6 +80,8 @@ fi
 #    и их компиляция: Unit, затем модули выбранного ядра.
 WINLIST="$BB/tools/tests-win.txt"
 kernel_of() { # модуль, колонка из tests-win.txt -> ядро
+	# «active» в tests-win.txt сильнее tests.txt: Crypto в std-обходе @Win не собирается (ADR 0173), а на Linux тест есть у обоих ядер.
+	[ "$2" = active ] && { echo active; return; }
 	k=$(grep -v '^[[:space:]]*#' "$BB/tools/tests.txt" | awk -F'|' -v m="$1" '$1==m { print ($6=="" ? "std" : $6); f=1 } END { if (!f) print "" }')
 	echo "${k:-$2}"
 }
