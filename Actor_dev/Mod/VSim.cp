@@ -4,7 +4,9 @@ MODULE Actor_devVSim;
 	Модельное время и сеть (ADR 0125): задержка, потеря, дубль, перестановка, разрыв и разделение; воспроизведение
 	прогона и провала по зерну. Порча ActorVSim.mutations — из среды SIM_MUT (0 — нет разрыва, 1 — доставка по
 	постановке, 2 — потери нет, 3 — часы таймеров ActorV не ведутся). Таймеры ActorV (After, Request, перезапуск после
-	задержки) под Begin идут по модельному времени (ADR 0130). *)
+	задержки) под Begin идут по модельному времени (ADR 0130). Процессы и машины модельной сети: падение процесса целиком,
+	подъём, сеть между процессами; сторож Receive по модельным часам (ADR 0151). Порчи 4 (кадр старому воплощению), 5 (акторы
+	упавшего процесса живут); SIM_MUT >= 32 — в ActorV.mutations2 (37 — сторож Receive молчит). *)
 
 	IMPORT Os, ActorV, Sim := ActorVSim, UnitAssert;
 
@@ -17,12 +19,15 @@ MODULE Actor_devVSim;
 		(* Ask — запросить refs[to] с тайм-аутом ms; Beat — письмо-такт: считает и заводит следующее через ms *)
 		Ask = RECORD (ActorV.Msg) to, ms: INTEGER END;
 		Beat = RECORD (ActorV.Msg) ms: INTEGER END;
+		Slow = RECORD (ActorV.Msg) ms: INTEGER END;	(* обработчик тратит ms модельных мс *)
 		Node = RECORD (ActorV.State) n, last, inv, timeouts, beats, lastId: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
 		Get = RECORD (ActorV.Visitor) n, inv, timeouts, beats, lastId: INTEGER END;
 
 	VAR
 		node: ActorV.Kind; sample: Node;
 		refs: ARRAY ring OF ActorV.Ref;
+		prefs: ARRAY ring OF ActorV.Ref;	(* актор процесса p модельной сети (ADR 0151) *)
+		boots, rxN: ARRAY ring OF INTEGER;	(* подъёмов процесса; кадров, принятых процессом *)
 
 	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt, id: INTEGER; b: Beat;
@@ -33,6 +38,7 @@ MODULE Actor_devVSim;
 		| m: Ask DO
 			t.hops := 0; ok := ActorV.Request(refs[m.to], t, m.ms, id)
 		| m: ActorV.Timeout DO INC(s.timeouts)
+		| m: Slow DO Sim.Spend(m.ms); INC(s.n)
 		| m: Beat DO
 			INC(s.beats); b.ms := m.ms; ok := ActorV.After(self, m.ms, b, id); s.lastId := id
 		| m: Pkt DO
@@ -93,7 +99,8 @@ MODULE Actor_devVSim;
 		VAR res, i: INTEGER; none: ActorV.Ref; ok: BOOLEAN; n: INTEGER; mut: LONGINT;
 	BEGIN
 		mut := Os.hook.EnvInt("SIM_MUT");
-		IF mut >= 0 THEN Sim.mutations := {SHORT(mut)} ELSE Sim.mutations := {} END;
+		Sim.mutations := {}; ActorV.mutations2 := {};
+		IF mut >= 32 THEN ActorV.mutations2 := {SHORT(mut) - 32} ELSIF mut >= 0 THEN Sim.mutations := {SHORT(mut)} END;
 		n := ActorV.Run(-1);
 		IF node = NIL THEN ActorV.RegisterKind(sample, node, res); ASSERT(res = ActorV.ok, 100) END;
 		ActorV.Clear(none);
@@ -104,7 +111,8 @@ MODULE Actor_devVSim;
 	PROCEDURE Teardown*;
 		VAR i, n: INTEGER; ok: BOOLEAN;
 	BEGIN
-		Sim.Uninstall; Sim.mutations := {};
+		Sim.Uninstall; Sim.mutations := {}; ActorV.mutations2 := {}; ActorV.SetReceiveLimit(0);
+		FOR i := 0 TO ring - 1 DO IF ActorV.Alive(prefs[i]) THEN ok := ActorV.Stop(prefs[i]) END END;
 		ActorV.SetRootBackoff(0, 0, 1, 0);
 		FOR i := 0 TO ring - 1 DO ok := ActorV.Stop(refs[i]) END;
 		n := ActorV.Run(-1)
@@ -500,5 +508,157 @@ MODULE Actor_devVSim;
 		UnitAssert.True((f1 = f2) & (t1 = t2), "то же зерно — тот же прогон с таймерами");
 		UnitAssert.True(f1 # f3, "другое зерно — другой прогон")
 	END TestTimersAndNetAreDeterministicBySeed;
+
+	(* --- сторож Receive по модельным часам (ADR 0151) ---------------------------------------------- *)
+
+	PROCEDURE TestReceiveLimitOnModelClock*;
+		VAR w: Slow; ok: BOOLEAN; h0, n0: INTEGER;
+	BEGIN
+		ActorV.SetRootBackoff(0, 0, 1, 0);
+		ActorV.SetReceiveLimit(50); Sim.Begin(1);
+		h0 := ActorV.hungs; n0 := N(refs[2]);
+		w.ms := 50; ok := ActorV.Tell(refs[2], w);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(Sim.Now() = 50, "Receive потратил 50 модельных мс");
+		UnitAssert.EqualInt(h0, ActorV.hungs, "ровно срок — не зависание");
+		UnitAssert.EqualInt(n0 + 1, N(refs[2]), "актор жив, состояние цело");
+		w.ms := 51; ok := ActorV.Tell(refs[2], w);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(h0 + 1, ActorV.hungs, "срок превышен по модельным часам — сторож заметил");
+		UnitAssert.EqualInt(0, N(refs[2]), "актор отказал и поднят заново: состояние новое");
+		UnitAssert.True(Sim.Now() = 101, "модельное время 101");
+		ActorV.SetReceiveLimit(0);
+		w.ms := 1000; ok := ActorV.Tell(refs[2], w);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(h0 + 1, ActorV.hungs, "сторож выключен — долгий Receive не отказ")
+	END TestReceiveLimitOnModelClock;
+
+	(* --- процессы и машины модельной сети (ADR 0151) ---------------------------------------------- *)
+
+	PROCEDURE Rx0 (IN b: ARRAY OF BYTE; len: INTEGER); BEGIN INC(rxN[0]) END Rx0;
+	PROCEDURE Rx1 (IN b: ARRAY OF BYTE; len: INTEGER); BEGIN INC(rxN[1]) END Rx1;
+	PROCEDURE Rx2 (IN b: ARRAY OF BYTE; len: INTEGER); BEGIN INC(rxN[2]) END Rx2;
+
+	PROCEDURE BootP (p: INTEGER);
+	(* Подъём процесса p: свой актор и получатель кадров. *)
+		VAR none: ActorV.Ref; ok: BOOLEAN;
+	BEGIN
+		ActorV.Clear(none); ok := ActorV.Spawn(node, none, prefs[p]); ASSERT(ok, 100);
+		ok := Sim.Own(p, prefs[p]); ASSERT(ok, 101);
+		CASE p OF 0: Sim.Bind(0, Rx0) | 1: Sim.Bind(1, Rx1) | 2: Sim.Bind(2, Rx2) END;
+		INC(boots[p])
+	END BootP;
+
+	PROCEDURE Procs (seed: LONGINT);
+		VAR p: INTEGER;
+	BEGIN
+		Sim.Begin(seed);
+		FOR p := 0 TO 2 DO boots[p] := 0; rxN[p] := 0; Sim.SetProc(p, p DIV 2, BootP); UnitAssert.True(Sim.Start(p), "подъём") END
+	END Procs;
+
+	PROCEDURE PSend (src, dst: INTEGER): BOOLEAN;
+		VAR p: Pkt; none: ActorV.Ref;
+	BEGIN
+		ActorV.Clear(none); p.seq := 0; p.hops := 0; p.at := dst;
+		RETURN Sim.Send(src, dst, prefs[dst], p, none)
+	END PSend;
+
+	PROCEDURE Frame (src, dst: INTEGER): BOOLEAN;
+		VAR b: ARRAY 4 OF BYTE;
+	BEGIN
+		b[0] := 1; b[1] := 2; b[2] := 3; b[3] := 4;
+		RETURN Sim.SendFrame(src, dst, b, 4)
+	END Frame;
+
+	PROCEDURE TestProcStartBoots*;
+	BEGIN
+		Procs(1);
+		UnitAssert.True(Sim.Up(0) & Sim.Up(1) & Sim.Up(2), "процессы подняты");
+		UnitAssert.EqualInt(1, boots[1], "подъём зовёт Boot");
+		UnitAssert.True(~Sim.Start(1), "поднятый процесс второй раз не поднимается");
+		UnitAssert.True(ActorV.Alive(prefs[1]), "актор процесса жив");
+		Sim.SetNet(5, 5, 0, 0);
+		UnitAssert.True(PSend(0, 1), "письмо между процессами");
+		UnitAssert.True(Frame(0, 2), "кадр между процессами");
+		UnitAssert.True(Sim.Settle(10), "покой");
+		UnitAssert.EqualInt(1, N(prefs[1]), "письмо дошло");
+		UnitAssert.EqualInt(1, rxN[2], "кадр дошёл")
+	END TestProcStartBoots;
+
+	PROCEDURE TestProcCrashStopsActors*;
+		VAR old: ActorV.Ref; d0: LONGINT;
+	BEGIN
+		Procs(1); Sim.SetNet(5, 5, 0, 0);
+		old := prefs[1];
+		Sim.Crash(1);
+		UnitAssert.True(~Sim.Up(1), "процесс упал");
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(~ActorV.Alive(old), "акторы упавшего процесса остановлены");
+		UnitAssert.True(ActorV.Alive(prefs[0]), "соседний процесс жив");
+		d0 := Sim.deadDropped;
+		UnitAssert.True(PSend(1, 0), "отправка из мёртвого процесса принята сетью");
+		UnitAssert.True(Frame(0, 1), "кадр мёртвому процессу принят сетью");
+		UnitAssert.True(Sim.Settle(10), "покой");
+		UnitAssert.EqualInt(0, N(prefs[0]), "мёртвый процесс не шлёт");
+		UnitAssert.EqualInt(0, rxN[1], "мёртвый процесс не принимает");
+		UnitAssert.True(Sim.deadDropped = d0 + 2, "оба потеряны как мёртвые");
+		UnitAssert.True(Sim.Start(1), "подъём");
+		UnitAssert.EqualInt(2, boots[1], "второе воплощение");
+		UnitAssert.EqualInt(1, Sim.Epoch(1), "номер воплощения");
+		UnitAssert.True(~ActorV.Same(old, prefs[1]) & ActorV.Alive(prefs[1]), "новый актор")
+	END TestProcCrashStopsActors;
+
+	PROCEDURE TestProcRestartDropsOldTraffic*;
+		VAR d0: LONGINT;
+	BEGIN
+		Procs(1); Sim.SetNet(10, 10, 0, 0);
+		UnitAssert.True(Frame(0, 1), "кадр в пути до t=10");
+		Sim.Advance(3); Sim.Crash(1); Sim.Advance(2); UnitAssert.True(Sim.Start(1), "подъём на t=5");
+		d0 := Sim.deadDropped;
+		Sim.Advance(10);
+		UnitAssert.EqualInt(0, rxN[1], "кадр прежнему воплощению новое не получает (соединение порвано)");
+		UnitAssert.True(Sim.deadDropped = d0 + 1, "кадр потерян как мёртвый");
+		UnitAssert.True(Frame(0, 1), "новый кадр");
+		Sim.Advance(10);
+		UnitAssert.EqualInt(1, rxN[1], "новое воплощение принимает новое")
+	END TestProcRestartDropsOldTraffic;
+
+	PROCEDURE TestMachineCrash*;
+	BEGIN
+		Procs(1);
+		Sim.CrashMachine(0);
+		UnitAssert.True(~Sim.Up(0) & ~Sim.Up(1) & Sim.Up(2), "машина 0 — процессы 0 и 1");
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(~ActorV.Alive(prefs[0]) & ~ActorV.Alive(prefs[1]) & ActorV.Alive(prefs[2]), "акторы машины остановлены");
+		Sim.StartMachine(0);
+		UnitAssert.True(Sim.Up(0) & Sim.Up(1), "машина поднята");
+		UnitAssert.True((boots[0] = 2) & (boots[1] = 2) & (boots[2] = 1), "подъёмы по процессам")
+	END TestMachineCrash;
+
+	PROCEDURE ChaosRun (seed: LONGINT; OUT net: LONGINT; OUT got, dd: INTEGER);
+	(* Хаос по зерну: письма и кадры между тремя процессами, падения и подъёмы по Rand. *)
+		VAR t, p, q: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Procs(seed); Sim.SetNet(1, 20, 10, 5);
+		FOR t := 0 TO 499 DO
+			p := Sim.Rand(3); q := Sim.Rand(3);
+			IF p # q THEN ok := Frame(p, q); ok := PSend(p, q) END;
+			IF Sim.Chance(3) THEN p := Sim.Rand(3); IF Sim.Up(p) THEN Sim.Crash(p) ELSE ok := Sim.Start(p) END END;
+			Sim.Advance(1); ok := Sim.Drain(100)
+		END;
+		FOR p := 0 TO 2 DO ok := Sim.Start(p) END;
+		ok := Sim.Settle(100);
+		(* netTrace не сравниваем: в нём номера ячеек акторов, а они зависят от прошлых прогонов (ADR 0141, решение 6) *)
+		net := ((Sim.delivered * 1000 + Sim.dropped) * 1000 + Sim.crashes) * 1000 + Sim.starts; got := rxN[0] + rxN[1] * 1000 + rxN[2] * 1000000; dd := SHORT(Sim.deadDropped)
+	END ChaosRun;
+
+	PROCEDURE TestProcChaosBySeed*;
+		VAR n1, n2, n3: LONGINT; g1, g2, g3, d1, d2, d3: INTEGER;
+	BEGIN
+		ChaosRun(11, n1, g1, d1); ChaosRun(11, n2, g2, d2); ChaosRun(12, n3, g3, d3);
+		UnitAssert.True(d1 > 0, "хаос ронял процессы на ходу");
+		UnitAssert.True((n1 = n2) & (g1 = g2) & (d1 = d2), "то же зерно — тот же прогон с падениями");
+		UnitAssert.True(n1 # n3, "другое зерно — другой прогон")
+	END TestProcChaosBySeed;
 
 END Actor_devVSim.
