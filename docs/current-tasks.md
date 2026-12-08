@@ -1084,8 +1084,10 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    оценка 6,5–9 тыс. строк CP. Стенд — .github/workflows/macos-scout.yml (ручной запуск), tools/macho-check.sh.
    Хвосты разведки: wine на macos-15-intel виснет в wineboot; на arm падают System_devOs.TestProcListenOnBusyPortFails,
    Obx_devWebElm.TestApp (гонка), таймауты Obx_devTraffic/Gl3d_devAudio.
-Флейки под наблюдением: Web_devUpload под wine (разбирается, ветка upflake), Obx_devTrafficCity и
-System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixesLin. PKCS8 снят — исправлен в ADR 0120.
+Флейки под наблюдением: Web_devServer.TestStaticBig/TestStatic под wine под нагрузкой (остановка отдачи на границе 64 КБ, похоже
+на потерянное POLLOUT у WSAPoll; ADR 0152). Сняты в ADR 0152: Comm_devFixes/Comm_devFixesLin (постоянный порт), Web_devServer.TestRequestTrailersBad
+(RST после ответа-ошибки — плавное закрытие), System_devWinThreadHeap (сборки без передышки), Obx_devTrafficCity (срок 180 с под wine);
+Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 Процесс: тесты сначала красные на базе (в 0114/0116 не соблюдено).
 
 ## 06.12.2026 — хвосты горячей замены (ветка swap3, ADR 0117)
@@ -1369,3 +1371,13 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - «1–2 выделения на кадр» — трап 24 исполнителя-действия `ActorV` после `StartWorkers` (отчёт `DevDebug`), исправлен в `ActorV`;
   `ActorVGrain.CountActive` — HUD жителей на нитях не тормозит кадр.
 - Не сделано: граница часа — один длинный кадр (0,56 с на весь город).
+
+## 08.12.2026 — флейки под наблюдением (ветка flakes, ADR 0152)
+
+**Решения (решил сам):**
+- `Comm_devFixes`/`Comm_devFixesLin`: порт ОС (`127.0.0.1:0`) вместо 47821/47822 — постоянный порт делили одновременные прогоны копий.
+- `WebServer`: плавное закрытие после ответа-ошибки (`Os.Hook.ShutdownWr`, состояние `sLinger`, срок 2 с, до 1 МиБ входа) — RST от `close`
+  при непрочитанном теле стирал у клиента 400/413 под wine (`TestRequestTrailersBad`, `TestLimits`); тест `TestErrorLinger`, порча `mutNoLinger`.
+- `System_devWinThreadHeap`: `Sleep(1)` между сборками главной нити и проверка «сборки были»; модуль 39 -> 5 с.
+- `test-win64.sh`: срок модуля — не меньше срока в `tests.txt` (`Obx_devTrafficCity` 63 с без нагрузки, 141 с под нагрузкой при общем 180).
+- Не сделано: `TestStaticBig`/`TestStatic` под wine останавливаются под нагрузкой (5–8 из 30) — в списке флейков.

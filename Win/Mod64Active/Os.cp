@@ -372,6 +372,12 @@ MODULE WinOs;
 		NoDelay(fd)
 	END NoDelay;
 
+	PROCEDURE (h: Impl) ShutdownWr (fd: INTEGER);
+		VAR r: INTEGER;
+	BEGIN
+		IF fd >= 0 THEN r := K.shutdown(fd, K.SD_SEND) END
+	END ShutdownWr;
+
 	PROCEDURE ToFd (s: S.ADDRESS): INTEGER;
 	BEGIN
 		IF s = K.invalidSocket THEN RETURN -1 END;

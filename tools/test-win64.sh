@@ -130,11 +130,18 @@ fi
 timeout 600 wineboot -u >"$OUT/wineboot.log" 2>&1 || {
 	echo "test-win64: wineboot не удался:" >&2; tail -10 "$OUT/wineboot.log" >&2; exit 1; }
 
+# Срок модуля: 180 с, но не меньше его срока в tests.txt (колонка 3): долгие модули (Obx_devTrafficCity — 63 с под wine
+# без нагрузки, на Linux срок 900) на машине, где параллельно идут прогоны других копий, не упираются в общий срок (ADR 0152).
+tmo_of() {
+	t=$(grep -v '^[[:space:]]*#' "$BB/tools/tests.txt" | awk -F'|' -v m="$1" '$1==m && $3 ~ /^[0-9]+$/ { print $3; exit }')
+	[ -n "$t" ] && [ "$t" -gt 180 ] && echo "$t" || echo 180
+}
+
 run() {
 	mod="$1"; marks="$2"; expect="$3"
 	out="$OUT/run-$mod.out"
 	(cd "$OUT" && printf 'UnitRunner.Run %s %s quit\n' "$mod" "$marks" \
-		| timeout 180 wine ./blackbox-console.exe) >"$out" 2>&1
+		| timeout "$(tmo_of "$mod")" wine ./blackbox-console.exe) >"$out" 2>&1
 	rc=$?
 	grep -E '^(PASS|FAIL|EMPTY|SKIP|== Unit|System_devWinTasks:)' "$out" || true
 	if [ $rc -ne 0 ] || ! grep -q 'failed 0,' "$out" || ! grep -q "$expect" "$out"; then
