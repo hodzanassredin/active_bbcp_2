@@ -97,6 +97,21 @@ out=$(cat "$TMP/big.bin" | curl -s --http2 -T - -w ' %{http_version}' "$C/raw")
 [ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2 (Upgrade h2c): PUT 8 МиБ без длины (chunked)" ok || check "curl Upgrade PUT chunked" bad "$out"
 out=$(curl -s --http2 -F "note=hi" -F "file=@$TMP/big.bin" -w ' %{http_version}' "$C/up")
 [ "$out" = "bytes=8388608 sum=$want 2" ] && check "curl --http2 (Upgrade h2c) -F: 8 МиБ multipart потоком" ok || check "curl Upgrade multipart" bad "$out"
+# заключительные поля HTTP/1.1 после chunked-тела доходят до Handler.Chunk пустым вызовом (ADR 0165); внешний клиент — python
+out=$(python3 - "$P" <<'PYEOF'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(b"POST /raw HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\nConnection: close\r\n\r\n"
+	b"3\r\nabc\r\n0\r\nX-Sum: 294\r\n\r\n")
+r = b""
+while True:
+	d = s.recv(65536)
+	if not d: break
+	r += d
+print(r.split(b"\r\n\r\n", 1)[-1].decode())
+PYEOF
+)
+[ "$out" = "bytes=3 sum=294 tail=294" ] && check "python: заключительное поле HTTP/1.1 дошло до Chunk" ok || check "заключительное поле HTTP/1.1 в Chunk" bad "$out"
 head -c 1048576 /dev/urandom > "$TMP/up1m.bin"
 if [ -x "$NG/bin/h2load" ]; then
 	out=$("$NG/bin/h2load" -n 20 -c 2 -m 4 -d "$TMP/up1m.bin" "$C/raw" 2>&1)

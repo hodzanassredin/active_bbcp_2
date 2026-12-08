@@ -68,6 +68,7 @@ MODULE WebServer;
 		mutEarlyAny* = 3;	(** политика ранних данных не действует: небезопасный метод из 0-RTT обслуживается *)
 		mutShortKeep* = 8;	(** источник кончился раньше Content-Length, а соединение остаётся живым: клиент ждёт недостающее *)
 		mutTlsAbrupt* = 9;	(** после ответа-ошибки под TLS — закрытие сразу (без close_notify и дочитывания): RST стирает ответ *)
+		mutNoTrailerChunk* = 10;	(** заключительные поля потокового тела не доходят до Chunk (нет пустого последнего вызова) *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -211,7 +212,10 @@ MODULE WebServer;
 	END BodyLimit;
 
 	PROCEDURE (h: Handler) Chunk* (c: Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER), NEW, EXTENSIBLE;
-	(** Очередной кусок потокового тела x[beg, end); срез живёт до возврата. Отказать — c.Abort(статус). *)
+	(** Очередной кусок потокового тела x[beg, end); срез живёт до возврата. Отказать — c.Abort(статус).
+		Пришли заключительные поля (HTTP/1.1 — после нулевого куска chunked, HTTP/2 — заключительный HEADERS) — ещё один,
+		последний вызов с пустым срезом (beg = end), поля читаются через c.RequestTrailer; без полей этого вызова нет.
+		ADR 0133, 0168. *)
 	BEGIN
 	END Chunk;
 
@@ -855,7 +859,7 @@ MODULE WebServer;
 	PROCEDURE (c: Conn) RequestTrailer* (IN name: ARRAY OF SHORTCHAR; OUT value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
 		(** Значение заключительного поля запроса (имя без учёта регистра; при повторе — первое; значение обрезается по LEN).
 			Поля идут после тела: у HTTP/1.1 — после нулевого куска chunked (обработчик видит их в Serve, когда тело
-			принято целиком или отдано потоком), у HTTP/2 — заключительный HEADERS. Поля, которым нельзя быть заключительными
+			принято целиком или отдано потоком, а при потоковом теле — и в последнем пустом Chunk), у HTTP/2 — заключительный HEADERS. Поля, которым нельзя быть заключительными
 			(длина, адрес, учётные данные, условия, управление кэшем и запросом: RFC 9110, 6.5.1), отброшены. FALSE — поля нет. *)
 	BEGIN
 		value := "";
@@ -1198,6 +1202,12 @@ MODULE WebServer;
 			END;
 			IF res = WebHttp.more THEN RETURN (used > 0) OR (w.outLen > w.outSent) END;
 			IF res = WebHttp.error THEN c.Fail(w.body.status); RETURN TRUE END;
+			IF c.streaming & ((w.body.trLen > 0) OR (c.rtr # NIL)) & ~(mutNoTrailerChunk IN mutations) THEN
+				(* заключительные поля (HTTP/1.1 — Body.tr, HTTP/2 — SetRequestTrailers до Feed) — обработчику последним
+				   вызовом Chunk с пустым срезом; без полей вызова нет *)
+				c.inHandler := TRUE; c.hh.Chunk(c, w.in^, w.bodyBeg, w.bodyBeg); c.inHandler := FALSE;
+				IF c.state # sBody THEN RETURN TRUE END
+			END;
 			w.bodyLen := w.bodyOut - w.bodyBeg;
 			(* запрос целый. Ранние данные TLS 1.3 переиграть можно: небезопасный метод из них — 425 Too Early (RFC 8470), клиент
 			   повторит запрос после рукопожатия; безопасные (GET, HEAD) идут к обработчику, который видит c.EarlyData *)
