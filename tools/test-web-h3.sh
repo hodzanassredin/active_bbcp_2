@@ -82,6 +82,23 @@ if "$CURL" --version | grep -qi http3; then
 	out=$($C -D - "https://localhost:$P/hdr" "https://localhost:$P/hdr" 2>&1 | grep -ci '^x-trace: abcdefgh')
 	[ "$out" = "2" ] && check "curl --http3 /hdr дважды (QPACK)" ok || check "curl /hdr" bad "$out"
 	stop
+	# Alt-Svc (ADR 0171): HTTPS по TCP и h3 по UDP на одном порту. curl с HTTP/3 собран без nghttp2, по TCP идёт HTTP/1.1:
+	# видит Alt-Svc, запоминает в файле --alt-svc, второй запрос сам ведёт по HTTP/3. Поле в HTTP/2 — системным curl --http2.
+	# Только мир 64 (Web_devH3Alt собирается здесь же).
+	if [ "$WORLD" = 64 ]; then
+		BB_KERNEL=active "$BB/tools/go64.sh" WebTls WebH2 Web_devH2Client WebH2Client Web_devH2Tls Web_devH3Alt >>/tmp/web-h3-build.log 2>&1 || { tail -20 /tmp/web-h3-build.log >&2; exit 2; }
+		start Web_devH3Alt.Serve
+		A="$CURL -k -s --alt-svc $TMP/altsvc.txt --resolve localhost:$P:127.0.0.1"
+		out=$($A -D - -o /dev/null -w 'v%{http_version}' "https://localhost:$P/hello" 2>&1 | tr -d '\r' | grep -i '^alt-svc:\|^v')
+		[ "$(echo $out)" = "Alt-Svc: h3=\":$P\"; ma=86400 v1.1" ] && check "Alt-Svc в ответе HTTP/1.1" ok || check "Alt-Svc HTTP/1.1" bad "$out"
+		out=$($A -w '%{http_version}' -o /dev/null "https://localhost:$P/hello" 2>&1)
+		[ "$out" = "3" ] && check "curl --alt-svc: второй запрос сам по HTTP/3" ok || check "переход на h3 по Alt-Svc" bad "$out"
+		if curl --version | grep -q HTTP2; then
+			out=$(curl -k -s --http2 --resolve localhost:$P:127.0.0.1 -D - -o /dev/null -w 'v%{http_version}' "https://localhost:$P/hello" 2>&1 | tr -d '\r' | grep -i '^alt-svc:\|^v')
+			[ "$(echo $out)" = "alt-svc: h3=\":$P\"; ma=86400 v2" ] && check "Alt-Svc в ответе HTTP/2 (системный curl)" ok || check "Alt-Svc HTTP/2" bad "$out"
+		fi
+		stop
+	fi
 else
 	echo "SKIP curl --http3: curl без HTTP/3 (системный Ubuntu); внешняя сверка — aioquic выше"
 fi

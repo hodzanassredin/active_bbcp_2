@@ -35,7 +35,7 @@ MODULE WebH2;
 	CONST
 		(* типы кадров *)
 		tData = 0; tHeaders = 1; tPriority = 2; tRst = 3; tSettings = 4; tPush = 5; tPing = 6; tGoaway = 7;
-		tWindow = 8; tCont = 9;
+		tWindow = 8; tCont = 9; tAltSvc = 10;	(* ALTSVC (RFC 7838, 4) *)
 		(* флаги *)
 		flEnd = 1; flAck = 1; flEndHdr = 4; flPadded = 8; flPrio = 32;
 		(* коды ошибок *)
@@ -99,6 +99,7 @@ MODULE WebH2;
 			upOn: BOOLEAN;						(* тело ещё идёт: байты до приглашения — его *)
 			upSent: BOOLEAN;					(* 101 и SETTINGS уже в выводе (Switched) *)
 			inData: BOOLEAN;					(* разбирается пачка кадров клиента (Data): вывод копится до Flushed *)
+			altSent: BOOLEAN;					(* кадр ALTSVC уже послан (один на соединение) *)
 			waking: BOOLEAN;					(* идёт Wake: потоки пишут своим кругом *)
 			yield: BOOLEAN;						(* инкрементальный поток, писавший сразу, уступил после куска: Flushed зовёт Wake *)
 			starter: Starter;
@@ -302,6 +303,19 @@ MODULE WebH2;
 		END;
 		s.Send(tSettings, 0, 0, n)
 	END SendSettings;
+
+	PROCEDURE (s: Session) SendAltSvc (sid: INTEGER), NEW;
+		(* кадр ALTSVC на потоке запроса с пустым origin (RFC 7838, 4: относится к origin этого потока), один на соединение;
+		   значение — строка сервера, собранная при настройке (WebServer.AdvertiseH3) *)
+		VAR i, n: INTEGER;
+	BEGIN
+		s.altSent := TRUE;
+		IF WebServer.mutNoAltFrame IN WebServer.mutations THEN RETURN END;
+		n := s.srv.altLen;
+		s.ob[9] := 0; s.ob[10] := 0;
+		FOR i := 0 TO n - 1 DO s.ob[11 + i] := S.VAL(BYTE, s.srv.altSvc[i]) END;
+		s.Send(tAltSvc, 0, sid, 2 + n)
+	END SendAltSvc;
 
 	PROCEDURE (s: Session) QuickReply (sid, status: INTEGER), NEW;
 		(* ответ без тела одним HEADERS: 413, 431, 501 *)
@@ -549,6 +563,7 @@ MODULE WebH2;
 		ELSIF chunked THEN p.phase := pChunk; p.cs := 0; p.csz := 0
 		ELSIF cl > 0 THEN p.phase := pLen; p.left := cl
 		ELSE p.phase := pClose END;
+		IF ~interim & ~s.altSent & (s.srv.altLen > 0) THEN s.SendAltSvc(p.id) END;
 		s.SendBlock(p.id, hl, p.phase = pDone);
 		IF p.phase = pDone THEN s.Release(p) END;
 		RETURN TRUE

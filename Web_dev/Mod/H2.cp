@@ -516,4 +516,126 @@ MODULE Web_devH2;
 		UnitAssert.True((rx1[0] = 72) & (rx1[5] = 49) & (rx1[9] = 50) & (rx1[10] = 48) & (rx1[11] = 48), "HTTP/1.1 200")
 	END TestFallbackHttp1;
 
+	PROCEDURE Head1 (VAR h: ARRAY OF CHAR);
+		(* новое соединение HTTP/1.1: GET /hello, заголовок ответа (до пустой строки) в h *)
+		VAR b: ARRAY 400 OF BYTE; s: ARRAY 100 OF SHORTCHAR; n, i, w, t: INTEGER; t0: LONGINT;
+	BEGIN
+		IF cli # NIL THEN cli.Close; cli := NIL; Pump(5) END;
+		useH2 := FALSE; h := "";
+		UnitAssert.True(Connect(), "клиент");
+		s := "GET /hello HTTP/1.1" + 0DX + 0AX + "Host: t" + 0DX + 0AX + 0DX + 0AX;
+		n := 0; WHILE s[n] # 0X DO b[n] := S.VAL(BYTE, ORD(s[n])); INC(n) END;
+		cli.WriteBytes(b, 0, n, w);
+		t0 := Kernel.Time(); rx1Len := 0; i := -1;
+		WHILE (i < 0) & (Kernel.Time() - t0 < 2000) DO
+			Pump(2); cli.ReadBytes(rx1, rx1Len, 4000 - rx1Len, t); IF t > 0 THEN INC(rx1Len, t) END;
+			i := 0; WHILE (i + 3 < rx1Len) & ~((rx1[i] = 13) & (rx1[i + 1] = 10) & (rx1[i + 2] = 13) & (rx1[i + 3] = 10)) DO INC(i) END;
+			IF i + 3 >= rx1Len THEN i := -1 END
+		END;
+		UnitAssert.True(i > 0, "заголовок ответа HTTP/1.1");
+		IF i > LEN(h) - 1 THEN i := LEN(h) - 1 END;
+		FOR n := 0 TO i - 1 DO h[n] := CHR(rx1[n] MOD 256) END;
+		IF i >= 0 THEN h[i] := 0X END
+	END Head1;
+
+	PROCEDURE Has (IN h, sub: ARRAY OF CHAR): BOOLEAN;
+		VAR i, j, m, n: INTEGER;
+	BEGIN
+		m := LEN(sub$); n := LEN(h$);
+		FOR i := 0 TO n - m DO
+			j := 0; WHILE (j < m) & (h[i + j] = sub[j]) DO INC(j) END;
+			IF j = m THEN RETURN TRUE END
+		END;
+		RETURN FALSE
+	END Has;
+
+	PROCEDURE TestAltSvcHttp1*;
+		(* Alt-Svc на h3 (RFC 7838) в ответе HTTP/1.1 — только пока слушатель h3 поднят и настройка не выключена (ADR 0171) *)
+		VAR h: ARRAY 1024 OF CHAR;
+	BEGIN
+		Head1(h); UnitAssert.True(~Has(h, "Alt-Svc"), "h3 не поднят — Alt-Svc нет");
+		srv.AdvertiseH3(4433);
+		Head1(h); UnitAssert.True(Has(h, 0DX + 0AX + 'Alt-Svc: h3=":4433"; ma=86400'), "Alt-Svc с портом и ma по умолчанию");
+		srv.SetAltSvc(TRUE, 3600);
+		Head1(h); UnitAssert.True(Has(h, 0AX + 'Alt-Svc: h3=":4433"; ma=3600'), "ma из настройки");
+		srv.SetAltSvc(FALSE, 3600);
+		Head1(h); UnitAssert.True(~Has(h, "Alt-Svc"), "настройка выключена — Alt-Svc нет");
+		srv.SetAltSvc(TRUE, 86400);
+		Head1(h); UnitAssert.True(Has(h, "Alt-Svc: "), "снова включена");
+		srv.AdvertiseH3(0);
+		Head1(h); UnitAssert.True(~Has(h, "Alt-Svc"), "h3 остановлен — Alt-Svc нет")
+	END TestAltSvcHttp1;
+
+	PROCEDURE TestAltSvcH2*;
+		(* в HTTP/2 — поле alt-svc в каждом ответе и один кадр ALTSVC на соединение (на потоке первого ответа, origin пуст) *)
+		VAR b: ARRAY 100 OF CHAR;
+	BEGIN
+		srv.AdvertiseH3(4433);
+		UnitAssert.True(Start(), "h2");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ 1");
+		H.Body(1, b); UnitAssert.EqualStr("Hello h2", b, "тело");
+		UnitAssert.True(Hdr(1, 'alt-svc: h3=":4433"; ma=86400'), "поле alt-svc");
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "ответ 2");
+		UnitAssert.True(Hdr(3, 'alt-svc: h3=":4433"; ma=86400'), "поле alt-svc во втором ответе");
+		Pump(20); H.Poll;
+		UnitAssert.EqualInt(1, H.altsvcN, "кадр ALTSVC один на соединение");
+		UnitAssert.EqualInt(1, H.altsvcSid, "на потоке первого ответа");
+		UnitAssert.EqualStr('|h3=":4433"; ma=86400', H.altsvc, "origin пуст, значение");
+		srv.AdvertiseH3(0)
+	END TestAltSvcH2;
+
+	PROCEDURE TestAltSvcH2Off*;
+		(* h3 не поднят: ни поля, ни кадра *)
+	BEGIN
+		UnitAssert.True(Start(), "h2");
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		Pump(20); H.Poll;
+		UnitAssert.True(~Hdr(1, "alt-svc"), "поля нет");
+		UnitAssert.EqualInt(0, H.altsvcN, "кадра нет")
+	END TestAltSvcH2Off;
+
+	PROCEDURE TestMutAltSvc*;
+		(* порчи: без Alt-Svc в HTTP/1.1, Alt-Svc остаётся после остановки h3 — проверки краснеют *)
+		VAR st: UnitAssert.State; red1, red2: BOOLEAN; h: ARRAY 1024 OF CHAR;
+	BEGIN
+		srv.AdvertiseH3(4433);
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutNoAltSvc};
+		Head1(h); UnitAssert.True(Has(h, "Alt-Svc: "), "Alt-Svc");
+		WebServer.mutations := {};
+		red1 := UnitAssert.Failures() > 0;
+		UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutAltKeep};
+		srv.AdvertiseH3(0);
+		Head1(h); UnitAssert.True(~Has(h, "Alt-Svc"), "после остановки h3");
+		WebServer.mutations := {};
+		red2 := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		srv.AdvertiseH3(0);
+		UnitAssert.True(red1, "порча «без Alt-Svc» ловится");
+		UnitAssert.True(red2, "порча «Alt-Svc после остановки h3» ловится")
+	END TestMutAltSvc;
+
+	PROCEDURE TestMutAltFrame*;
+		(* порча: кадр ALTSVC не шлётся — проверка кадра краснеет *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		srv.AdvertiseH3(4433);
+		UnitAssert.True(Start(), "h2");
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutNoAltFrame};
+		H.Request(1, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(1, 3000), "ответ");
+		Pump(20); H.Poll;
+		UnitAssert.EqualInt(1, H.altsvcN, "кадр ALTSVC");
+		WebServer.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		srv.AdvertiseH3(0);
+		UnitAssert.True(red, "порча «без кадра ALTSVC» ловится")
+	END TestMutAltFrame;
+
 END Web_devH2.

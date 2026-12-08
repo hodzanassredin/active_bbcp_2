@@ -16,6 +16,7 @@ MODULE WebQuicServer;
 	TYPE
 		Server* = POINTER TO RECORD
 			ep: Q.Endpoint;
+			srv: WebServer.Server;
 			acc: H3.Acceptor;
 			fd: INTEGER;
 			w: Waiter; tick: Tick;
@@ -122,13 +123,14 @@ MODULE WebQuicServer;
 		NEW(s);
 		s.fd := Os.hook.UdpOpen(ip, port, bound);
 		IF s.fd < 0 THEN s := NIL; RETURN FALSE END;
-		s.port := bound;
+		s.port := bound; s.srv := srv;
 		Q.DefaultConfig(cfg);
 		IF dgram > 0 THEN cfg.dgram := dgram END;
 		s.acc := H3.NewAcceptor(srv);
 		IF ext # NIL THEN s.acc.SetExt(ext) END;
 		s.ep := Q.NewEndpoint(cfg, ctx, s.acc);
 		s.running := TRUE;
+		srv.AdvertiseH3(bound);	(* ответы HTTP/1.1 и HTTP/2 этого сервера зовут на h3 (Alt-Svc, ADR 0171) *)
 		NEW(w); w.s := s; s.w := w;
 		Poller.Add(s.fd, Poller.In, w);
 		NEW(t); t.s := s; s.tick := t;
@@ -154,11 +156,12 @@ MODULE WebQuicServer;
 		RETURN s.ep.Count()
 	END Count;
 
-	(** Остановить: соединения закрываются, сокет закрывается. *)
+	(** Остановить: соединения закрываются, сокет закрывается, Alt-Svc на h3 снимается. *)
 	PROCEDURE (s: Server) Stop* (), NEW;
 	BEGIN
 		IF ~s.running THEN RETURN END;
 		s.running := FALSE;
+		s.srv.AdvertiseH3(0);
 		Poller.Remove(s.w);
 		s.ep.Close;
 		s.acc.Close;	(* сторож выгрузки WebH3 больше не держит слушателей приёмщика *)

@@ -33,6 +33,8 @@ MODULE Web_devH2Client;
 		dataFrames*: ARRAY maxS OF INTEGER;
 		bodies*: POINTER TO ARRAY OF BYTE;
 		goaway*, goawayLast*: INTEGER;			(* -1 — не было *)
+		altsvc*: ARRAY 128 OF CHAR;				(* последний кадр ALTSVC (RFC 7838): origin, «|», значение *)
+		altsvcN*, altsvcSid*: INTEGER;			(* сколько кадров ALTSVC и поток последнего *)
 		settingsSeen*, settingsAcks*, pings*: INTEGER;
 		srvStreams*: INTEGER;
 		headersEndStream*: ARRAY maxS OF BOOLEAN;	(* END_STREAM на самом HEADERS *)
@@ -75,7 +77,7 @@ MODULE Web_devH2Client;
 		FOR i := 0 TO 63 DO dataOrder[i] := 0 END;
 		FOR i := 0 TO 3 DO goLast[i] := -1 END;
 		nOrder := 0; connWinUpd := 0; nGoaway := 0; autoPing := TRUE; serverPings := 0; noPrio := -1;
-		connectProto := 0; head101 := ""; skipHead := FALSE;
+		connectProto := 0; head101 := ""; skipHead := FALSE; altsvc := ""; altsvcN := 0; altsvcSid := -1;
 		FOR i := 0 TO 7 DO wtSet[i] := 0 END;
 		goaway := -1; goawayLast := -1; settingsSeen := 0; settingsAcks := 0; pings := 0; srvStreams := 0;
 		sendWin := 65535; peerInit := 65535; auto := TRUE; recvConn := 0; hdrsDone := 0
@@ -282,6 +284,13 @@ MODULE Web_devH2Client;
 					INC(nGoaway);
 					goawayLast := U32(p0);
 					goaway := U32(p0 + 4)
+			| 10:	(* ALTSVC: длина origin (2 байта), origin, значение *)
+					INC(altsvcN); altsvcSid := sid;
+					k := (rx[p0] MOD 256) * 256 + rx[p0 + 1] MOD 256; i := 0;
+					WHILE (i < k) & (i < LEN(altsvc) - 2) DO altsvc[i] := CHR(rx[p0 + 2 + i] MOD 256); INC(i) END;
+					altsvc[i] := "|"; INC(i); k := p0 + 2 + k;
+					WHILE (k < e) & (i < LEN(altsvc) - 1) DO altsvc[i] := CHR(rx[k] MOD 256); INC(i); INC(k) END;
+					altsvc[i] := 0X
 			| tWindow:
 					v := U32(p0);
 					IF sid = 0 THEN INC(sendWin, v); INC(connWinUpd) ELSE INC(sWin[idx], v); INC(winUpd[idx]) END

@@ -808,6 +808,7 @@ MODULE WebH3;
 		r.hdPos := 0; r.clPos := 0; r.bodyPos := 0;
 		NEW(r.pipe); r.pipe.r := r; r.pipe.s := s;
 		r.vc := s.srv.NewVirtual(r.pipe);
+		r.vc.NoAltSvc;		(* клиент уже на h3: Alt-Svc ему не нужен *)
 		INC(s.requests)
 	END StartVc;
 
