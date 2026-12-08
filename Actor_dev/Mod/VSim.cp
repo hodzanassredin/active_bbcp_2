@@ -6,9 +6,10 @@ MODULE Actor_devVSim;
 	постановке, 2 — потери нет, 3 — часы таймеров ActorV не ведутся). Таймеры ActorV (After, Request, перезапуск после
 	задержки) под Begin идут по модельному времени (ADR 0130). Процессы и машины модельной сети: падение процесса целиком,
 	подъём, сеть между процессами; сторож Receive по модельным часам (ADR 0151). Порчи 4 (кадр старому воплощению), 5 (акторы
-	упавшего процесса живут), 6 (смерть в Hazard не обрывает обработчик, ADR 0158); SIM_MUT >= 32 — в ActorV.mutations2 (37 — сторож Receive молчит). *)
+	упавшего процесса живут), 6 (смерть в Hazard не обрывает обработчик, ADR 0158); 7 (Crash при SetKill — Stop, ADR 0161); SIM_MUT >= 32 — в ActorV.mutations2 (37 — сторож Receive молчит; 48 — Kill не глушит
+	Stopping, 49 — сторож нитей по реальным часам, 50 — окно мёртвой почты по реальным часам; ADR 0161). *)
 
-	IMPORT Os, ActorV, Sim := ActorVSim, UnitAssert;
+	IMPORT Os, Services, ActorV, Sim := ActorVSim, UnitAssert;
 
 	CONST ring = 4;
 
@@ -21,6 +22,8 @@ MODULE Actor_devVSim;
 		Beat = RECORD (ActorV.Msg) ms: INTEGER END;
 		Slow = RECORD (ActorV.Msg) ms: INTEGER END;	(* обработчик тратит ms модельных мс *)
 		Risky = RECORD (ActorV.Msg) p: INTEGER END;	(* обработчик: шаг, точка смерти Hazard(p), шаг *)
+		Peek = RECORD (ActorV.Msg) ms: INTEGER END;	(* обработчик тратит ms модельных мс и смотрит Hung(self) *)
+		Hold = RECORD (ActorV.Msg) END;	(* обработчик ждёт release # 0 (режим нитей) *)
 		Node = RECORD (ActorV.State) n, last, inv, timeouts, beats, lastId: INTEGER END;	(* inv — письма, пришедшие позже большего номера *)
 		Get = RECORD (ActorV.Visitor) n, inv, timeouts, beats, lastId: INTEGER END;
 
@@ -30,6 +33,9 @@ MODULE Actor_devVSim;
 		prefs: ARRAY ring OF ActorV.Ref;	(* актор процесса p модельной сети (ADR 0151) *)
 		boots, rxN: ARRAY ring OF INTEGER;	(* подъёмов процесса; кадров, принятых процессом *)
 		before, after: INTEGER;	(* Risky: шагов до и после точки смерти *)
+		hungSeen: BOOLEAN;	(* Peek: Hung(self) внутри обработчика *)
+		entered, release: INTEGER;	(* Hold: обработчик вошёл; отпустить *)
+		stops, dls: INTEGER;	(* обработчиков Stopping выполнено; писем DeadLetter получено *)
 
 	PROCEDURE (VAR s: Node) Receive (IN self: ActorV.Ref; IN m: ActorV.Msg);
 		VAR t: Tok; p: Pkt; ok: BOOLEAN; none: ActorV.Ref; nxt, id: INTEGER; b: Beat;
@@ -42,6 +48,10 @@ MODULE Actor_devVSim;
 		| m: ActorV.Timeout DO INC(s.timeouts)
 		| m: Slow DO Sim.Spend(m.ms); INC(s.n)
 		| m: Risky DO INC(before); Sim.Hazard(m.p); INC(after)
+		| m: Peek DO Sim.Spend(m.ms); hungSeen := ActorV.Hung(self)
+		| m: Hold DO entered := 1; WHILE release = 0 DO ActorV.Yield END; entered := 0
+		| m: ActorV.Stopping DO INC(stops)
+		| m: ActorV.DeadLetter DO INC(dls)
 		| m: Beat DO
 			INC(s.beats); b.ms := m.ms; ok := ActorV.After(self, m.ms, b, id); s.lastId := id
 		| m: Pkt DO
@@ -112,9 +122,12 @@ MODULE Actor_devVSim;
 	END Setup;
 
 	PROCEDURE Teardown*;
-		VAR i, n: INTEGER; ok: BOOLEAN;
+		VAR i, n: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
-		Sim.Uninstall; Sim.mutations := {}; ActorV.mutations2 := {}; ActorV.SetReceiveLimit(0);
+		release := 1;
+		IF ActorV.Workers() > 0 THEN IF ActorV.Quiesce(5000) THEN END; ActorV.StopWorkers END;
+		Sim.Uninstall; ActorV.SimClockOff; Sim.mutations := {}; ActorV.mutations2 := {}; ActorV.SetReceiveLimit(0);
+		ActorV.Clear(none); ActorV.SetDeadLetters(none, 1000);
 		FOR i := 0 TO ring - 1 DO IF ActorV.Alive(prefs[i]) THEN ok := ActorV.Stop(prefs[i]) END END;
 		ActorV.SetRootBackoff(0, 0, 1, 0);
 		FOR i := 0 TO ring - 1 DO ok := ActorV.Stop(refs[i]) END;
@@ -698,5 +711,112 @@ MODULE Actor_devVSim;
 		UnitAssert.True(Sim.Up(1) & (Sim.dies = 0), "процесс жив");
 		Sim.Begin(7); x := Sim.Rand(1000); Sim.Begin(7); Sim.Hazard(0); UnitAssert.EqualInt(x, Sim.Rand(1000), "Hazard без частоты не трогает генератор")
 	END TestNoDieWhenOff;
+
+	(* --- Hung под симуляцией, сторож нитей по модельным часам, окно мёртвой почты (ADR 0161) ------------- *)
+
+	PROCEDURE TestHungOnModelClock*;
+	(* последовательный Run под Begin: внутри обработчика, потратившего больше срока, Hung(self) = TRUE *)
+		VAR p: Peek; ok: BOOLEAN;
+	BEGIN
+		ActorV.SetRootBackoff(0, 0, 1, 0);
+		ActorV.SetReceiveLimit(50); Sim.Begin(1);
+		hungSeen := TRUE; p.ms := 50; ok := ActorV.Tell(refs[2], p);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(~hungSeen, "ровно срок — не зависший");
+		p.ms := 51; ok := ActorV.Tell(refs[2], p);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(hungSeen, "срок превышен по модельным часам — Hung внутри обработчика");
+		UnitAssert.True(~ActorV.Hung(refs[2]), "вне обработчика — не зависший");
+		ActorV.SetReceiveLimit(0);
+		p.ms := 1000; ok := ActorV.Tell(refs[2], p);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.True(~hungSeen, "сторож выключен — Hung FALSE")
+	END TestHungOnModelClock;
+
+	PROCEDURE WaitEntered (): BOOLEAN;
+		VAR t: LONGINT;
+	BEGIN
+		t := Services.Ticks() + 5000;
+		WHILE (entered = 0) & (Services.Ticks() < t) DO ActorV.Yield END;
+		RETURN entered # 0
+	END WaitEntered;
+
+	PROCEDURE TestProcHungOnModelClock*;
+	(* режим нитей под SetSimClock: сторож меряет Receive модельными часами; скачок часов сам зовёт сторожа *)
+		VAR h: Hold; f0, h0: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ActorV.SetRootBackoff(0, 0, 1, 0);
+		UnitAssert.True(ActorV.StartWorkers(1), "нить запущена");
+		ActorV.SetReceiveLimit(50); ActorV.SetSimClock(0);
+		f0 := ActorV.Failures(refs[1]); h0 := ActorV.hungs;
+		entered := 0; release := 0; ok := ActorV.Tell(refs[1], h);
+		UnitAssert.True(WaitEntered(), "обработчик висит");
+		ActorV.SetSimClock(50);
+		UnitAssert.True(~ActorV.Hung(refs[1]), "ровно срок — не зависший");
+		ActorV.SetSimClock(51);
+		UnitAssert.True(ActorV.Hung(refs[1]), "срок превышен по модельным часам — помечен");
+		UnitAssert.EqualInt(h0 + 1, ActorV.hungs, "сторож заметил один раз");
+		release := 1;
+		UnitAssert.True(ActorV.Quiesce(5000), "отпущен");
+		UnitAssert.EqualInt(f0 + 1, ActorV.Failures(refs[1]), "отказ по надзору");
+		UnitAssert.True(~ActorV.Hung(refs[1]), "метка снята");
+		ActorV.StopWorkers; ActorV.SimClockOff; ActorV.SetReceiveLimit(0)
+	END TestProcHungOnModelClock;
+
+	PROCEDURE TestDeadLetterWindowOnModelClock*;
+	(* предел писем мёртвой почты в секунду — по модельным часам: окно сменяется скачком времени, а не реальной секундой *)
+		VAR x: ActorV.Ref; none: ActorV.Ref; t: Tok; ok: BOOLEAN; i: INTEGER;
+	BEGIN
+		Sim.Begin(1);
+		ActorV.Clear(none); ok := ActorV.Spawn(node, none, x); ok := ActorV.Stop(x);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		ActorV.SetDeadLetters(refs[0], 2); dls := 0;
+		FOR i := 1 TO 5 DO ok := ActorV.Tell(x, t) END;
+		UnitAssert.True(Sim.Drain(20), "разобрано");
+		UnitAssert.EqualInt(2, dls, "в окне — не больше 2");
+		Sim.Advance(999); ok := ActorV.Tell(x, t);
+		UnitAssert.True(Sim.Drain(20), "разобрано");
+		UnitAssert.EqualInt(2, dls, "окно ещё то же (999 модельных мс)");
+		Sim.Advance(1); FOR i := 1 TO 3 DO ok := ActorV.Tell(x, t) END;
+		UnitAssert.True(Sim.Drain(20), "разобрано");
+		UnitAssert.EqualInt(4, dls, "новая модельная секунда — новое окно");
+		ActorV.Clear(none); ActorV.SetDeadLetters(none, 1000)
+	END TestDeadLetterWindowOnModelClock;
+
+	(* --- падение без обработчика Stopping (ADR 0161) ----------------------------------------------------- *)
+
+	PROCEDURE TestKillSkipsStopping*;
+	(* Kill: актор и его дети кончаются без обработчика Stopping; Stop — с ним *)
+		VAR a, b, c, none: ActorV.Ref; ok: BOOLEAN;
+	BEGIN
+		Sim.Begin(1);
+		ActorV.Clear(none); ok := ActorV.Spawn(node, none, a); ok := ActorV.Spawn(node, a, b); ok := ActorV.Spawn(node, none, c);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		stops := 0;
+		UnitAssert.True(ActorV.Kill(a), "Kill живого");
+		UnitAssert.True(~ActorV.Alive(a) & ~ActorV.Alive(b), "актор и ребёнок останавливаются");
+		UnitAssert.True(Sim.Drain(20), "разобрано");
+		UnitAssert.EqualInt(0, stops, "обработчики Stopping не выполнены");
+		UnitAssert.True(~ActorV.Kill(a), "второй Kill — FALSE");
+		ok := ActorV.Stop(c);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(1, stops, "Stop — с обработчиком Stopping")
+	END TestKillSkipsStopping;
+
+	PROCEDURE TestCrashKillSkipsStopping*;
+	(* SetKill: падение процесса не выполняет Stopping его акторов; по умолчанию (Begin) — выполняет, как раньше *)
+	BEGIN
+		Procs(1); stops := 0;
+		Sim.Crash(2);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(1, stops, "без SetKill — Stopping выполняется (прежние прогоны)");
+		Sim.SetKill(TRUE); Sim.Crash(1);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(1, stops, "SetKill: Stopping упавшего процесса не выполнен");
+		UnitAssert.True(~ActorV.Alive(prefs[1]), "акторы процесса остановлены");
+		Procs(1); stops := 0; Sim.Crash(0);
+		UnitAssert.True(Sim.Drain(10), "разобрано");
+		UnitAssert.EqualInt(1, stops, "Begin сбрасывает SetKill")
+	END TestCrashKillSkipsStopping;
 
 END Actor_devVSim.

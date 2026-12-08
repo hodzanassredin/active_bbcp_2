@@ -26,7 +26,7 @@ Crypto_devOsRandom||passed 4||active
 Crypto_devPRF||passed 4||active
 Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|active
 Actor_devVPersist|proc|passed 42|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJournal ActorVPersist CasHash CasStore ActorFileJournal KvPages KvStore KvFault KvLin KvTree KvDb ActorKvJournal|active
-Actor_devVSim|proc|passed 35|ActorV ActorVSim|active
+Actor_devVSim|proc|passed 40|ActorV Os WinOs ActorVOs__Win ActorVSim|active
 Actor_devSwap|proc|passed 19|ActorV ActorRx Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3 Actor_devSwapArr1 Actor_devSwapArr2 Actor_devSwapArr3 ActorVGrain ActorSeq Actor_devSwapSeq1 Actor_devSwapSeq2 Actor_devSwapK1 Actor_devSwapK2 Actor_devSwapGrid1 Actor_devSwapGrid2 Actor_devSwapHold Actor_devSwapSame Actor_devSwapSameUse Actor_devSwapSameB=Actor_devSwapSame|active
 Web_devHttp||passed 17|WebHttp|active
 Web_devServer|proc|passed 21|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebStatic|active
