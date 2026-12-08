@@ -493,6 +493,59 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(0, SHORT(cb.ready), "клиент из будущего: сервер не принял клиента")
 	END TestProcNotYetValidClient;
 
+	PROCEDURE SkewTo (y, m: INTEGER): INTEGER;
+	(* сдвиг часов узла в днях, чтобы его часы показывали примерно 1-е число месяца m года y (ошибка — дни; окна
+	   сертификатов в тестах — год и больше) *)
+		VAR d: Dates.DateTime;
+	BEGIN
+		Dates.NowInto(d);
+		RETURN (y - d.year) * 365 + (y - d.year) DIV 4 + (m - d.month) * 30 + 1 - d.day
+	END SkewTo;
+
+	PROCEDURE PeerDated (ca, cb: ActorVTls.Config; x: ActorVTls.Config; skew: INTEGER; IN what: ARRAY OF CHAR);
+	(* сертификат узла x вне срока, но часы x сдвинуты внутрь срока: своя проверка срока (ADR 0118) x не останавливает, и
+	   отказ даёт только проверка срока второй стороны в рукопожатии CryptoTLS (её снимает порча mutNoExpiry, ADR 0176) *)
+		VAR v: ActorVTls.Config;
+	BEGIN
+		IF x = ca THEN v := cb ELSE v := ca END;
+		x.skewDays := skew;
+		Refused(ca, cb, "b", what);
+		UnitAssert.EqualInt(0, SHORT(x.ownExpired), what + ": свой срок узла в порядке по его часам");
+		UnitAssert.EqualInt(0, SHORT(v.ready), what + ": вторая сторона отвергла сертификат при рукопожатии")
+	END PeerDated;
+
+	PROCEDURE TestProcPeerExpiredServer*;
+	(* истёкший сертификат сервера b при часах b внутри срока: клиент a отвергает его в рукопожатии *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BExpiredCert, D.BExpiredKey, FALSE);
+		PeerDated(ca, cb, cb, SkewTo(2020, 7), "срок сервера истёк, часы b в 2020")
+	END TestProcPeerExpiredServer;
+
+	PROCEDURE TestProcPeerExpiredClient*;
+	(* истёкший сертификат клиента a при часах a внутри срока: сервер b отвергает его в рукопожатии *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.AExpiredCert, D.AExpiredKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		PeerDated(ca, cb, ca, SkewTo(2020, 7), "срок клиента истёк, часы a в 2020")
+	END TestProcPeerExpiredClient;
+
+	PROCEDURE TestProcPeerFutureServer*;
+	(* сертификат сервера b из будущего при часах b в 2099: клиент a отвергает его в рукопожатии *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.ACert, D.AKey, FALSE); cb := Cfg(D.Root, D.BFutureCert, D.BFutureKey, FALSE);
+		PeerDated(ca, cb, cb, SkewTo(2099, 7), "сервер из будущего, часы b в 2099")
+	END TestProcPeerFutureServer;
+
+	PROCEDURE TestProcPeerFutureClient*;
+	(* сертификат клиента a из будущего при часах a в 2099: сервер b отвергает его в рукопожатии *)
+		VAR ca, cb: ActorVTls.Config;
+	BEGIN
+		ca := Cfg(D.Root, D.AFutureCert, D.AFutureKey, FALSE); cb := Cfg(D.Root, D.BCert, D.BKey, FALSE);
+		PeerDated(ca, cb, ca, SkewTo(2099, 7), "клиент из будущего, часы a в 2099")
+	END TestProcPeerFutureClient;
+
 	PROCEDURE TestProcRotateExpired*;
 	(* смена на сертификат с истёкшим сроком не принимается: прежний контекст остаётся, узел работает *)
 		VAR ca, cb: ActorVTls.Config; res: INTEGER;

@@ -1591,3 +1591,10 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Команды `WebServer.SetLimits/SetCompression/SetAltSvc/SetTimeouts/SetH2c/AllowEarlyUnsafe/SetTicketKeys/RotateTicketKey`
   над `Main()`; параметры читает `NewServer`; неверное — `cfgError`, сервер не меняется. Тест `Web_devConfig` (7).
 - ADR 0169 дополнен: просроченный, «unknown» и ответ без записи о листе — «ответа нет», мягкий отказ.
+
+## ADR 0176: порча mutNoExpiry и QUIC/HTTP/3 на Windows (08.12.2026, ветка vtx)
+
+- `VTLS_MUT=5` не ловилась: узел с сертификатом вне срока не открывал канал по своему сроку (ADR 0118), проверка второй
+  стороны в рукопожатии не шла. Четыре теста `TestProcPeer*` (часы узла сдвинуты внутрь срока) — порча краснит все четыре.
+- `Web_devQuicWire/QuicCrypto/Quic/H3/H3Transport` в `tests-win.txt`; под wine всё зелёное, исключений нет.
+
