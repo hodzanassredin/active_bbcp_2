@@ -351,6 +351,26 @@ MODULE Web_devServer;
 		UnitAssert.True(WaitFor(2, "HTTP/1.1 400", 1, 2000), "расширение куска без конца")
 	END TestRequestTrailersBad;
 
+	PROCEDURE TestErrorLinger*;
+		(* ответ-ошибка при недочитанном запросе: сервер закрывает запись (FIN) и дочитывает вход, а не close с RST — клиент,
+		   который ещё шлёт тело, не получает сброса (на Windows и под wine сброс стирает уже принятый ответ, ADR 0152) *)
+		VAR b: ARRAY 512 OF BYTE; i, w, ok: INTEGER; s: ARRAY 1300 OF SHORTCHAR;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		s := "POST /rt HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "1;";
+		i := 0; WHILE s[i] # 0X DO INC(i) END;
+		WHILE i < 1200 DO s[i] := "e"; INC(i) END; s[i] := 0X;
+		Send(0, s);
+		UnitAssert.True(WaitFor(0, "HTTP/1.1 400", 1, 2000), "400");
+		FOR i := 0 TO LEN(b) - 1 DO b[i] := ORD("e") END;
+		ok := 0;
+		FOR i := 1 TO 5 DO
+			Pump(30);
+			IF cli[0].Handle() # -1 THEN cli[0].WriteBytes(b, 0, LEN(b), w); IF w = LEN(b) THEN INC(ok) END END
+		END;
+		UnitAssert.EqualInt(5, ok, "запись после ответа-ошибки не сброшена сервером")
+	END TestErrorLinger;
+
 	PROCEDURE TestLimits*;
 	BEGIN
 		srv.SetLimits(100, 64, 256, 100);

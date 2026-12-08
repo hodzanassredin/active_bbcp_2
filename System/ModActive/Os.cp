@@ -106,6 +106,8 @@ MODULE Os;
 
 	PROCEDURE (h: Hook) NoDelay* (fd: INTEGER), NEW, ABSTRACT;
 	(** Включить TCP_NODELAY на сокете fd; ошибка игнорируется. *)
+	PROCEDURE (h: Hook) ShutdownWr* (fd: INTEGER), NEW, ABSTRACT;
+	(** Закрыть сокет fd на запись (FIN), чтение остаётся; ошибка игнорируется. *)
 	PROCEDURE (h: Hook) NetListen* (ip, port, backlog: INTEGER): INTEGER, NEW, ABSTRACT;
 	(** Слушающий сокет (повторное использование адреса). Пост: дескриптор >= 0; -2 — сокет не создан; -3 — bind или listen. *)
 	PROCEDURE (h: Hook) NetConnect* (ip, port: INTEGER): INTEGER, NEW, ABSTRACT;

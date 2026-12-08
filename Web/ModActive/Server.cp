@@ -42,6 +42,7 @@ MODULE WebServer;
 		sStream = 5;	(* потоковый ответ идёт *)
 		sUpgraded = 6;	(* соединение передано сессии (WebSocket) *)
 		sClosed = 7;
+		sLinger = 8;	(* ответ-ошибка отправлен, запись закрыта (FIN): вход читается и выбрасывается до конца или срока *)
 
 		lstNone = 0; lstIdle = 1; lstBusy = 2;
 
@@ -51,6 +52,8 @@ MODULE WebServer;
 		maxOut = 64 * 1024 * 1024;	(* потолок буфера вывода *)
 		batch = 256;			(* принятий за один вызов *)
 		streamBuf = 65536;	(* входной буфер потокового тела *)
+		lingerMs = 2000;		(* плавное закрытие после ответа-ошибки: срок *)
+		lingerMax = 1048576;	(* и сколько входа выбросить *)
 
 		allMethods* = {0..7};
 
@@ -61,6 +64,7 @@ MODULE WebServer;
 		mutNoVary* = 4;		(** сжимаемый тип отдаётся без Vary: Accept-Encoding *)
 		mutIgnoreQ* = 5;		(** вес q=0 в Accept-Encoding не учитывается: «gzip;q=0» всё равно получает gzip *)
 		mutKeepLarger* = 6;	(** сжатое берётся, даже если оно не короче исходного *)
+		mutNoLinger* = 7;	(** после ответа-ошибки соединение закрывается сразу, без плавного закрытия *)
 		mutEarlyAny* = 3;	(** политика ранних данных не действует: небезопасный метод из 0-RTT обслуживается *)
 
 	TYPE
@@ -107,6 +111,8 @@ MODULE WebServer;
 			list: INTEGER;
 			deadline: LONGINT;
 			closeAfter: BOOLEAN;
+			linger: BOOLEAN;		(* после ответа-ошибки — плавное закрытие (Linger), а не сразу *)
+			drained: INTEGER;		(* байт выброшено в sLinger *)
 			replied: BOOLEAN;
 			inHandler: BOOLEAN;
 			virt: BOOLEAN;			(* поток HTTP/2: сокета нет, запрос и ответ идут через CommStreams.Stream сессии *)
@@ -398,6 +404,36 @@ MODULE WebServer;
 	(* --- запись ответа ---------------------------------------------------------------------- *)
 
 	PROCEDURE^ (c: Conn) Pump*, NEW;
+
+	PROCEDURE (c: Conn) Drain, NEW;
+		(* sLinger: прочитать и выбросить пришедшее; конец потока или предел — закрыть *)
+		VAR n: INTEGER;
+	BEGIN
+		REPEAT
+			c.s.ReadBytes(scratch, 0, LEN(scratch), n);
+			IF n > 0 THEN INC(c.drained, n) END
+		UNTIL (n <= 0) OR (c.drained > lingerMax);
+		IF (c.drained > lingerMax) OR ~c.s.IsConnected() THEN c.Close ELSE c.Arm(Poller.In) END
+	END Drain;
+
+	PROCEDURE (c: Conn) Linger, NEW;
+		(* Плавное закрытие после ответа-ошибки (RFC 9112, 9.6): клиент ещё шлёт тело, и close при непрочитанном входе
+		   ответил бы RST — клиент (Windows, wine) теряет уже принятый ответ. Запись закрывается (FIN), вход выбрасывается
+		   до конца потока, lingerMax байт или lingerMs. *)
+	BEGIN
+		Os.hook.ShutdownWr(c.fd);
+		c.state := sLinger; c.drained := 0;
+		IF c.w # NIL THEN c.srv.PutWork(c.w); c.w := NIL END;
+		c.srv.Touch(c, lstBusy);
+		IF c.deadline > c.srv.now + lingerMs THEN c.deadline := c.srv.now + lingerMs END;
+		c.Drain
+	END Linger;
+
+	PROCEDURE (c: Conn) CloseAfter, NEW;
+		(* ответ ушёл: закрыть; после ответа-ошибки на открытом TCP — плавно (под TLS — сразу: FIN под сеансом без close_notify) *)
+	BEGIN
+		IF c.linger & ~c.virt & (c.fd >= 0) & (c.s # NIL) & (c.srv.wrap = NIL) & ~(mutNoLinger IN mutations) THEN c.Linger ELSE c.Close END
+	END CloseAfter;
 
 	PROCEDURE (c: Conn) Reserve (n: INTEGER): BOOLEAN, NEW;
 		(* место в буфере вывода для ещё n байт; FALSE — предел, соединение закрыто *)
@@ -851,7 +887,7 @@ MODULE WebServer;
 	BEGIN
 		IF c.state = sClosed THEN RETURN END;
 		INC(c.srv.errors);
-		c.closeAfter := TRUE;
+		c.closeAfter := TRUE; c.linger := TRUE;
 		IF c.w = NIL THEN c.w := c.srv.GetWork() END;
 		w := c.w;
 		IF c.Reserve(512) THEN
@@ -1187,9 +1223,10 @@ MODULE WebServer;
 		loops := 0;
 		LOOP
 			IF c.state = sClosed THEN RETURN END;
+			IF c.state = sLinger THEN c.Drain; RETURN END;
 			IF ~c.Flush() THEN RETURN END;
 			IF c.state = sClosed THEN RETURN END;
-			IF c.closeAfter THEN c.Close; RETURN END;
+			IF c.closeAfter THEN c.CloseAfter; RETURN END;
 			IF c.state = sDeferred THEN
 				c.Arm(Poller.In); RETURN
 			END;

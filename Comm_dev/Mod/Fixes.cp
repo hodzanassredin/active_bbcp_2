@@ -10,7 +10,7 @@ MODULE Comm_devFixes;
 	IMPORT Kernel, CommStreams, UnitAssert;
 
 	CONST
-		adrWrite = "127.0.0.1:47821";
+		adrWrite = "127.0.0.1:0";	(* порт выбирает ОС: постоянный номер делили параллельные прогоны рабочих копий, ADR 0152 *)
 		maxWrites = 200;
 
 	PROCEDURE Pause (ms: INTEGER);
@@ -26,7 +26,7 @@ MODULE Comm_devFixes;
 	BEGIN
 		CommStreams.NewListener("CommTCP", adrWrite, l, res);
 		IF l = NIL THEN UnitAssert.Fail("cannot listen"); RETURN END;
-		CommStreams.NewStream("CommTCP", "", adrWrite, c, res);
+		CommStreams.NewStream("CommTCP", "", l.LocalAdr()^, c, res);
 		IF c = NIL THEN UnitAssert.Fail("cannot connect"); l.Close; RETURN END;
 		i := 0;
 		REPEAT Pause(10); l.Accept(s); INC(i) UNTIL (s # NIL) OR (i = 300);

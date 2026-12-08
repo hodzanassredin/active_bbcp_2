@@ -168,6 +168,8 @@ BEGIN
 		cell.item := NewNode(step, 0); Wipe;
 		IF ~Shuffle(cell, step, 0, 1000) THEN UnitAssert.Fail("main thread: Shuffle lost a live node"); big := NIL; RETURN END;
 		IF step MOD 2 = 0 THEN Kernel.Collect ELSE Kernel.FastCollect END; INC(collects);
+		W.Sleep(1);	(* сборки без передышки останавливали рабочих (SuspendThread) подряд: под нагрузкой рабочие почти не шли,
+			прогон упирался в тайм-аут (ADR 0152). Сборки по-прежнему идут, пока рабочие работают — это проверяет collects ниже *)
 		n := live; k := step;
 		WHILE n # NIL DO
 			IF ~Good(n, k, 0) THEN UnitAssert.Fail("main thread: live node corrupted"); big := NIL; RETURN END;
@@ -180,6 +182,7 @@ BEGIN
 	bad := 0; checks := 0; regd := 0;
 	FOR i := 0 TO nt - 1 DO INC(bad, ws[i].bad); INC(checks, ws[i].checks); INC(regd, ws[i].regd) END;
 	live := NIL; n := NIL; t := NIL; big := NIL; Kernel.Collect; Kernel.Collect;
+	UnitAssert.True(collects >= 10, "the main thread collected while the workers ran");
 	UnitAssert.EqualInt(0, bad, "live objects of the workers are intact");
 	UnitAssert.EqualInt(nt, regd, "every worker registered");
 	UnitAssert.True(checks > 0, "workers checked something");

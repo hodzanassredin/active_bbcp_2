@@ -8,7 +8,7 @@ MODULE Comm_devFixesLin;
 	IMPORT CommStreams, LinLibc, UnitAssert;
 
 	CONST
-		adrMany = "127.0.0.1:47822";
+		adrMany = "127.0.0.1:0";	(* порт выбирает ОС: постоянный номер делили параллельные прогоны, ADR 0152 *)
 		nofFds = 1100;
 
 	PROCEDURE TestProcSocketAbove1023*;

@@ -336,6 +336,12 @@ MODULE LinOs;
 		NoDelay(fd)
 	END NoDelay;
 
+	PROCEDURE (h: Impl) ShutdownWr (fd: INTEGER);
+		VAR r: INTEGER;
+	BEGIN
+		IF fd >= 0 THEN r := Net.shutdown(fd, Net.SHUT_WR) END
+	END ShutdownWr;
+
 	PROCEDURE (h: Impl) NetListen (ip, port, backlog: INTEGER): INTEGER;
 		VAR a: Net.sockaddr_in; one, r, ls: INTEGER;
 	BEGIN
