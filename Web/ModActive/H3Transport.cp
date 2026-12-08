@@ -18,7 +18,7 @@ MODULE WebH3Transport;
 	Пределы: сессий на соединение — Endpoint.maxPerConn (по умолчанию 1), всего — maxTotal; сверх — ответ 429 или 403. Одна нить
 	соединения QUIC. *)
 
-	IMPORT S := SYSTEM, Q := WebQuic, W := WebQuicWire, QP := WebQpack, H3 := WebH3, T := WebTransport;
+	IMPORT S := SYSTEM, Kernel, Q := WebQuic, W := WebQuicWire, QP := WebQpack, H3 := WebH3, T := WebTransport;
 
 	CONST
 		setEnableCP = 8; setH3Datagram = 51; setH3DatagramDraft = 16765559;
@@ -637,6 +637,12 @@ MODULE WebH3Transport;
 	END Drain;
 
 	(* --- вход --- *)
+
+	PROCEDURE (x: Ext) Delegates* (mod: Kernel.Module): BOOLEAN;
+		(* слушатель — код приложения: сторож выгрузки WebH3 держит его модуль (ADR 0163) *)
+	BEGIN
+		RETURN (x.ep # NIL) & (x.ep.l # NIL) & (Kernel.TypeOf(x.ep.l^).mod = mod)
+	END Delegates;
 
 	PROCEDURE NewExt* (ep: T.Endpoint): H3.Ext;
 		(** Прототип расширения для WebH3.Acceptor.SetExt: сервер WebTransport на ep. *)
