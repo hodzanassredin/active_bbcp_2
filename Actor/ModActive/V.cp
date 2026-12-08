@@ -464,8 +464,12 @@ MODULE ActorV;
 
 		runner: Runner; scheduled: BOOLEAN; schedAt: LONGINT;	(* действие заказано; срок заказа, Services.now = сейчас *)
 		savedQ: LONGINT;	(* Loop.quantum до Hurry *)
-		(* Последними в списке: раскладка прежних глобальных не сдвигается (замеры ADR 0130: ложное разделение строки кеша) *)
+		(* Компилятор кладёт глобальные от конца списка: объявленное последним — в начале блока данных, и каждое новое слово
+		   здесь сдвигает все прежние. Горячие группы выше стоят в строках кеша по сдвигу, при котором steals лежит на 40-м
+		   байте строки (замер ADR 0150: сдвиг на 16 — «звезда» N=8 −18 %). Новые глобальные — только сюда и вместе с padTail
+		   ровно 64 байта (или кратно); сторож — Actor_devVPar.TestGlobalsLayoutPinned. *)
 		simOn: BOOLEAN; simNow: LONGINT;	(* часы таймеров: модельные (SetSimClock, ADR 0130) или Services.Ticks *)
+		padTail: ARRAY 12 OF INTEGER;	(* 16 + 48 = 64 байта *)
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма; m лежит в блоке и действует до возврата. Из

@@ -19,7 +19,7 @@ MODULE Actor_devVPar;
 	  при переполнении не теряется.
 	Порчи (VPAR_MUT=n, ActorV.mutations n = 13..19, 23..33): тесты на них обязаны стать красными (tools/vpar-mut.sh). *)
 
-	IMPORT S := SYSTEM, VOs := ActorVOs, Os, Console, Strings, Services, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
+	IMPORT S := SYSTEM, VOs := ActorVOs, Os, Console, Strings, Services, Kernel, ActorV, Stress := Actor_devVStressUtil, UnitAssert;
 
 	CONST
 		maxSenders = 64;
@@ -557,6 +557,16 @@ MODULE Actor_devVPar;
 		StopAll(refs^, n); k := ActorV.Run(-1);
 		ActorV.Detach
 	END TestProcAttachedRunnerIdleOnThreads;
+
+	PROCEDURE TestGlobalsLayoutPinned*;
+	(* Раскладка глобальных ActorV по строкам кеша закреплена (ADR 0150): глобальная, дописанная без отбивки до 64 байт,
+		сдвигает все прежние (компилятор кладёт их от конца списка), и «звезда» на 8 нитях теряет 18 %. *)
+		VAR m: Kernel.Module; at: INTEGER;
+	BEGIN
+		m := Kernel.ThisMod("ActorV");
+		IF SIZE(S.ADDRESS) = 8 THEN at := 40 ELSE at := 4 END;	(* i386: раскладка закреплена как есть, не мерена *)
+		UnitAssert.EqualInt(at, SHORT((S.ADR(ActorV.steals) - m.data) MOD 64), "место steals в строке кеша")
+	END TestGlobalsLayoutPinned;
 
 	PROCEDURE TestProcModeSwitchKeepsLetters*;
 		VAR refs: POINTER TO ARRAY OF ActorV.Ref; n, total, hash, k, b0: INTEGER;
