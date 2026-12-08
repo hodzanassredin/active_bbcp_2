@@ -4,6 +4,7 @@ Short English note; the full guide is in Russian: `Web/Docu/ru/Web.md`. The inte
 may change (ADR 0092).
 
 - `WebServer` — HTTP/1.1 server, connection as an automaton record; `Handler.Serve`, `Handle(prefix, methods, exact, handler)`.
+- `WebServer` settings without code (ADR 0175): commands `WebServer.SetLimits/SetCompression/SetAltSvc/SetTimeouts/SetH2c/AllowEarlyUnsafe/SetTicketKeys/RotateTicketKey` act on `Main()` (run from DevCommanders or a startup text, e.g. `WebServer.SetLimits(1000, 8192, 65536, 1048576)`); process parameters `--WEB_MAXCONNS --WEB_MAXLINE --WEB_MAXHEADER --WEB_MAXBODY --WEB_CMPMIN --WEB_CMPLEVEL --WEB_ALTSVC --WEB_ALTMA --WEB_IDLEMS --WEB_IOMS --WEB_H2CUP --WEB_H2CPRIOR --WEB_EARLYUNSAFE --WEB_TICKETS --WEB_TICKETROT` are read by `NewServer`; a bad value goes to `cfgError` and the console, the server is unchanged.
 - `WebChain` — route table built at start (segment tree: literal, `{id:i}` integer, `{name}` string), chain of steps
   (`Step.Run` returns `next`/`done`/`skip`; `skip` only inside a route group), groups with a shared pipeline, `Branch`
   step, reverse printing of routes (`Table.Print`). `WebChain.Mount(srv, "/", table)` plugs the table into a server.

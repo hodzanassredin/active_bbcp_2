@@ -1584,3 +1584,10 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   Тест `Web_devTlsTickets` (5), порча `WebServer.mutNoTicketSettings`.
 - `tools/test-crypto-tls-resume.sh` после ADR 0165: 17 PASS. Прогоны: test 63/63 и 191/191, test32 57/57 и 153/153, win64 75/75.
 - Не сделано: настройка без кода (файл или параметры процесса) — у `WebServer` нет такого пути; вопрос владельцу.
+
+## ADR 0175: настройка WebServer без кода — команды и параметры запуска (08.12.2026, ветка wcfg)
+
+- Решение владельца: команды BlackBox + параметры `--WEB_…`; файла нет; сетевое управление отложено.
+- Команды `WebServer.SetLimits/SetCompression/SetAltSvc/SetTimeouts/SetH2c/AllowEarlyUnsafe/SetTicketKeys/RotateTicketKey`
+  над `Main()`; параметры читает `NewServer`; неверное — `cfgError`, сервер не меняется. Тест `Web_devConfig` (7).
+- ADR 0169 дополнен: просроченный, «unknown» и ответ без записи о листе — «ответа нет», мягкий отказ.

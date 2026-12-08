@@ -30,7 +30,7 @@ MODULE WebServer;
 	сторож считает такой обработчик, сессию или источник тела (Source.Delegates) кодом модуля приложения. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebDeflate, WebMultipart,
-		Os, Strings;
+		Os, Strings, Dialog, Console;
 
 	CONST
 		(* состояние соединения *)
@@ -74,6 +74,9 @@ MODULE WebServer;
 		mutAltKeep* = 13;	(** AdvertiseH3(0) не снимает Alt-Svc: после остановки h3 клиентов зовут на мёртвый порт *)
 		mutNoAltFrame* = 14;	(** HTTP/2 не шлёт кадр ALTSVC (WebH2) *)
 		mutNoTicketSettings* = 15;	(** SetTicketKeys не доходит до обёртки (TLS): настройка тикетов теряется *)
+		mutNoParams* = 16;	(** NewServer не читает параметры запуска --WEB_… *)
+		mutNoCheck* = 17;	(** команда настройки не проверяет значения: неверное доходит до сервера *)
+		mutCmdLost* = 18;	(** команда настройки не доходит до главного сервера *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -158,16 +161,16 @@ MODULE WebServer;
 			l: CommStreams.Listener;
 			lw: LWaiter;
 			wrap: StreamWrap;
-			tkSet, tkOn: BOOLEAN;	(* SetTicketKeys вызван; тикеты без хранения *)
-			tkRot: LONGINT;		(* период ротации ключа тикетов, с; 0 — без ротации *)
+			tkSet-, tkOn-: BOOLEAN;	(* SetTicketKeys вызван; тикеты без хранения *)
+			tkRot-: LONGINT;		(* период ротации ключа тикетов, с; 0 — без ротации *)
 			h2: H2Starter;
-			h2cUp, h2cPrior: BOOLEAN;	(* h2c без TLS: по Upgrade и по приглашению клиента *)
-			earlyUnsafe: BOOLEAN;	(* запросы небезопасными методами из ранних данных обслуживаются; по умолчанию — 425 *)
+			h2cUp-, h2cPrior-: BOOLEAN;	(* h2c без TLS: по Upgrade и по приглашению клиента *)
+			earlyUnsafe-: BOOLEAN;	(* запросы небезопасными методами из ранних данных обслуживаются; по умолчанию — 425 *)
 			lfd: INTEGER;
 			conns-: INTEGER;
-			maxConns, maxLine: INTEGER;
+			maxConns-, maxLine-: INTEGER;
 			maxHeader-, maxBody-: INTEGER;
-			idleMs, ioMs: LONGINT;
+			idleMs-, ioMs-: LONGINT;
 			routes: ARRAY maxRoutes OF Route;
 			nroutes: INTEGER;
 			fallback: Handler;
@@ -183,10 +186,10 @@ MODULE WebServer;
 			(* счётчики *)
 			accepted-, rejected-, requests-, timeouts-, errors-: INTEGER;
 			tick: TickAction;
-			cmpMin, cmpLevel: INTEGER;	(* сжатие ответов: наименьшая длина тела (0 — выключено) и уровень *)
+			cmpMin-, cmpLevel-: INTEGER;	(* сжатие ответов: наименьшая длина тела (0 — выключено) и уровень *)
 			held: Conn;		(* соединения, чей запрос обслуживает обработчик маршрута *)
-			altOn: BOOLEAN;	(* Alt-Svc на h3 разрешён (SetAltSvc), по умолчанию да *)
-			altMa: INTEGER;	(* ma Alt-Svc, секунд *)
+			altOn-: BOOLEAN;	(* Alt-Svc на h3 разрешён (SetAltSvc), по умолчанию да *)
+			altMa-: INTEGER;	(* ma Alt-Svc, секунд *)
 			h3Port: INTEGER;	(* порт слушателя HTTP/3 (AdvertiseH3), 0 — не поднят *)
 			altSvc-: ARRAY 48 OF SHORTCHAR;	(** значение Alt-Svc («h3=":порт"; ma=N»), собрано при настройке; пусто — не выставляется *)
 			altLen-: INTEGER;	(** его длина; 0 — Alt-Svc нет *)
@@ -201,6 +204,7 @@ MODULE WebServer;
 		scratch: ARRAY 16384 OF BYTE;	(* чтение сокета во временный буфер не нужно: читаем в in *)
 		h2pref: ARRAY 32 OF SHORTCHAR;	(* приглашение клиента HTTP/2, 24 байта *)
 		mutations*: SET;	(** порчи для тестов *)
+		cfgError-: ARRAY 160 OF CHAR;	(** ошибка последней команды настройки или параметров запуска; "" — нет *)
 		refused-: ARRAY 64 OF SHORTCHAR;	(** маршрут, из-за которого сторож отказал в выгрузке последним *)
 		servers: Server;	(* все серверы (сторож выгрузки) *)
 		mainSrv: Server;	(* сервер приложения (SetMain) *)
@@ -1526,7 +1530,10 @@ MODULE WebServer;
 
 	(* --- сервер ------------------------------------------------------------------------------- *)
 
+	PROCEDURE ^ ApplyParams (srv: Server);
+
 	PROCEDURE NewServer* (): Server;
+		(** Новый сервер; настройки по умолчанию, затем параметры запуска процесса --WEB_… (ApplyParams, ADR 0175). *)
 		VAR srv: Server;
 	BEGIN
 		NEW(srv);
@@ -1535,6 +1542,7 @@ MODULE WebServer;
 		srv.date := "Thu, 01 Jan 1970 00:00:00 GMT";
 		srv.altOn := TRUE; srv.altMa := 86400;
 		Prune; srv.nextSrv := servers; servers := srv;
+		IF ~(mutNoParams IN mutations) THEN ApplyParams(srv) END;
 		RETURN srv
 	END NewServer;
 
@@ -1800,6 +1808,186 @@ MODULE WebServer;
 		(** Значение заголовка запроса: смещение и длина в c.w.in. *)
 	BEGIN RETURN c.w.req.Header(c.w.in^, name, beg, len)
 	END HeaderValue;
+
+	(* --- настройка без кода: команды и параметры запуска (ADR 0175) ---------------------------------- *)
+	(* Команды — тонкие обёртки над методами Server для главного сервера (Main): их зовут из живого процесса
+		(DevCommanders, стартовый текст, Dialog.Call). Неверное значение — строка в cfgError и в консоль, сервер не
+		меняется. Параметры запуска --WEB_… читает NewServer тем же Dialog.GetPar, что и --THREADS/--CARS примеров. *)
+
+	PROCEDURE Fail (IN msg: ARRAY OF CHAR);
+	BEGIN
+		cfgError := "WebServer: " + msg; Console.WriteStr(cfgError); Console.WriteLn
+	END Fail;
+
+	PROCEDURE Target (): Server;
+	BEGIN
+		cfgError := "";
+		IF mainSrv = NIL THEN Fail("нет главного сервера (WebServer.SetMain)") END;
+		RETURN mainSrv
+	END Target;
+
+	PROCEDURE CheckLimits (maxConns, maxLine, maxHeader, maxBody: INTEGER): BOOLEAN;
+	BEGIN
+		IF mutNoCheck IN mutations THEN RETURN TRUE END;
+		IF (maxConns <= 0) OR (maxLine <= 0) OR (maxHeader <= 0) OR (maxBody <= 0) THEN
+			Fail("SetLimits: все пределы должны быть больше 0"); RETURN FALSE
+		END;
+		RETURN TRUE
+	END CheckLimits;
+
+	PROCEDURE CheckCompression (minLen, level: INTEGER): BOOLEAN;
+	BEGIN
+		IF mutNoCheck IN mutations THEN RETURN TRUE END;
+		IF minLen < 0 THEN Fail("SetCompression: minLen меньше 0"); RETURN FALSE END;
+		IF (level < 1) OR (level > 9) THEN Fail("SetCompression: level вне 1..9"); RETURN FALSE END;
+		RETURN TRUE
+	END CheckCompression;
+
+	PROCEDURE CheckNonNeg (IN what: ARRAY OF CHAR; x: LONGINT): BOOLEAN;
+	BEGIN
+		IF ~(mutNoCheck IN mutations) & (x < 0) THEN Fail(what + ": значение меньше 0"); RETURN FALSE END;
+		RETURN TRUE
+	END CheckNonNeg;
+
+	PROCEDURE CheckTimeouts (idleMs, ioMs: INTEGER): BOOLEAN;
+	BEGIN
+		IF mutNoCheck IN mutations THEN RETURN TRUE END;
+		IF (idleMs <= 0) OR (ioMs <= 0) THEN Fail("SetTimeouts: сроки должны быть больше 0"); RETURN FALSE END;
+		RETURN TRUE
+	END CheckTimeouts;
+
+	PROCEDURE Ready (): Server;
+		VAR srv: Server;
+	BEGIN
+		srv := Target();
+		IF mutCmdLost IN mutations THEN srv := NIL END;
+		RETURN srv
+	END Ready;
+
+	PROCEDURE SetLimits* (maxConns, maxLine, maxHeader, maxBody: INTEGER);
+		(** Команда: Main().SetLimits. Пример: WebServer.SetLimits(1000, 8192, 65536, 1048576) *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF (srv # NIL) & CheckLimits(maxConns, maxLine, maxHeader, maxBody) THEN srv.SetLimits(maxConns, maxLine, maxHeader, maxBody) END
+	END SetLimits;
+
+	PROCEDURE SetCompression* (minLen, level: INTEGER);
+		(** Команда: Main().SetCompression; minLen >= 0 (0 — выключено), level 1..9. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF (srv # NIL) & CheckCompression(minLen, level) THEN srv.SetCompression(minLen, level) END
+	END SetCompression;
+
+	PROCEDURE SetAltSvc* (on: BOOLEAN; maSec: INTEGER);
+		(** Команда: Main().SetAltSvc; maSec >= 0. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF (srv # NIL) & CheckNonNeg("SetAltSvc", maSec) THEN srv.SetAltSvc(on, maSec) END
+	END SetAltSvc;
+
+	PROCEDURE SetTimeouts* (idleMs, ioMs: INTEGER);
+		(** Команда: Main().SetTimeouts; оба срока больше 0, мс. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF (srv # NIL) & CheckTimeouts(idleMs, ioMs) THEN srv.SetTimeouts(idleMs, ioMs) END
+	END SetTimeouts;
+
+	PROCEDURE SetH2c* (upgrade, prior: BOOLEAN);
+		(** Команда: Main().SetH2c. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF srv # NIL THEN srv.SetH2c(upgrade, prior) END
+	END SetH2c;
+
+	PROCEDURE AllowEarlyUnsafe* (on: BOOLEAN);
+		(** Команда: Main().AllowEarlyUnsafe. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF srv # NIL THEN srv.AllowEarlyUnsafe(on) END
+	END AllowEarlyUnsafe;
+
+	PROCEDURE SetTicketKeys* (stateless: BOOLEAN; rotationSec: INTEGER);
+		(** Команда: Main().SetTicketKeys; rotationSec >= 0 (0 — без ротации). *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF (srv # NIL) & CheckNonNeg("SetTicketKeys", rotationSec) THEN srv.SetTicketKeys(stateless, rotationSec) END
+	END SetTicketKeys;
+
+	PROCEDURE RotateTicketKey*;
+		(** Команда: Main().RotateTicketKey. *)
+		VAR srv: Server;
+	BEGIN
+		srv := Ready();
+		IF srv # NIL THEN srv.RotateTicketKey END
+	END RotateTicketKey;
+
+	(* параметры запуска *)
+
+	PROCEDURE Par (IN key: ARRAY OF CHAR; VAR x: INTEGER; VAR seen, bad: BOOLEAN);
+		(* --key=число: seen — задан; bad — не число (x не меняется) *)
+		VAR s: ARRAY 32 OF CHAR; v, res: INTEGER;
+	BEGIN
+		Dialog.GetPar(key, s, res);
+		IF (res # 0) OR (s = "") THEN RETURN END;
+		Strings.StringToInt(s, v, res);
+		IF res # 0 THEN Fail("--" + key + "=" + s + ": не целое число"); bad := TRUE
+		ELSE x := v; seen := TRUE END
+	END Par;
+
+	PROCEDURE ParBool (IN key: ARRAY OF CHAR; VAR b: BOOLEAN; VAR seen, bad: BOOLEAN);
+		(* --key=0|1 *)
+		VAR x: INTEGER; s0, b0: BOOLEAN;
+	BEGIN
+		s0 := FALSE; b0 := FALSE; x := 0;
+		Par(key, x, s0, b0);
+		IF b0 THEN bad := TRUE
+		ELSIF s0 THEN
+			IF (x = 0) OR (x = 1) THEN b := x = 1; seen := TRUE
+			ELSE Fail("--" + key + ": ожидается 0 или 1"); bad := TRUE END
+		END
+	END ParBool;
+
+	PROCEDURE ApplyParams (srv: Server);
+		(* Группа параметров (как один метод Set…) применяется целиком или не применяется: неверное значение — cfgError *)
+		VAR a, b, c, d: INTEGER; p, q: BOOLEAN; seen, bad: BOOLEAN;
+	BEGIN
+		cfgError := "";
+		a := srv.maxConns; b := srv.maxLine; c := srv.maxHeader; d := srv.maxBody; seen := FALSE; bad := FALSE;
+		Par("WEB_MAXCONNS", a, seen, bad); Par("WEB_MAXLINE", b, seen, bad);
+		Par("WEB_MAXHEADER", c, seen, bad); Par("WEB_MAXBODY", d, seen, bad);
+		IF seen & ~bad & CheckLimits(a, b, c, d) THEN srv.SetLimits(a, b, c, d) END;
+
+		a := srv.cmpMin; b := srv.cmpLevel; IF b = 0 THEN b := 6 END; seen := FALSE; bad := FALSE;
+		Par("WEB_CMPMIN", a, seen, bad); Par("WEB_CMPLEVEL", b, seen, bad);
+		IF seen & ~bad & CheckCompression(a, b) THEN srv.SetCompression(a, b) END;
+
+		p := srv.altOn; a := srv.altMa; seen := FALSE; bad := FALSE;
+		ParBool("WEB_ALTSVC", p, seen, bad); Par("WEB_ALTMA", a, seen, bad);
+		IF seen & ~bad & CheckNonNeg("--WEB_ALTMA", a) THEN srv.SetAltSvc(p, a) END;
+
+		a := SHORT(srv.idleMs); b := SHORT(srv.ioMs); seen := FALSE; bad := FALSE;
+		Par("WEB_IDLEMS", a, seen, bad); Par("WEB_IOMS", b, seen, bad);
+		IF seen & ~bad & CheckTimeouts(a, b) THEN srv.SetTimeouts(a, b) END;
+
+		p := srv.h2cUp; q := srv.h2cPrior; seen := FALSE; bad := FALSE;
+		ParBool("WEB_H2CUP", p, seen, bad); ParBool("WEB_H2CPRIOR", q, seen, bad);
+		IF seen & ~bad THEN srv.SetH2c(p, q) END;
+
+		p := srv.earlyUnsafe; seen := FALSE; bad := FALSE;
+		ParBool("WEB_EARLYUNSAFE", p, seen, bad);
+		IF seen & ~bad THEN srv.AllowEarlyUnsafe(p) END;
+
+		p := srv.tkOn; a := SHORT(srv.tkRot); seen := FALSE; bad := FALSE;
+		ParBool("WEB_TICKETS", p, seen, bad); Par("WEB_TICKETROT", a, seen, bad);
+		IF seen & ~bad & CheckNonNeg("--WEB_TICKETROT", a) THEN srv.SetTicketKeys(p, a) END
+	END ApplyParams;
 
 BEGIN
 	Kernel.AddUnloadGuard(Guard);
