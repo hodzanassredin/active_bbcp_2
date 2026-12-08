@@ -28,6 +28,7 @@
 #   rsa-ca/rsa-ica (.pem, .key) — корень и центр с RSA-2048 (подписи RSA), только P-256; rsa-<узел>.pem/.key — лист
 #                                 ECDSA от rsa-ica (в файле лист и rsa-ica); crl-rsa-<узел>.pem — CRL rsa-ica (подпись RSA);
 #                                 crl-rsa-ica.pem — CRL rsa-корня с центром rsa-ica.
+#   crl-l1-l2.pem, crl-l1-empty.pem — CRL центра ica-l1 с ica-l2 и без отозванных (ADR 0134).
 # Серийный номер сертификата для списка отозванных: openssl x509 -in <узел>.pem -noout -serial
 # Ключи — ECDSA P-256 (SHA-256); с --cnsa — P-384 (SHA-384), как требует режим CNSA; с --slhdsa — SLH-DSA-SHA2-128s
 # (FIPS 205, RFC 9909; подпись чистая, без хеша: рукопожатие ActorVTls с ней подписывает схема slhdsa_sha2_128s, ADR 0109).
@@ -186,6 +187,7 @@ if [ "$ALG" = ec ]; then
 	crl "$DIR/crl-l2-empty.pem" "$DIR/ica-l2.pem" "$DIR/ica-l2.key" "$NOW" 21261101000000Z
 	crl "$DIR/crl-root-l1.pem" "$DIR/ca.pem" "$DIR/ca.key" "$NOW" 21261101000000Z "$DIR/ica-l1.pem"	# отзыв ica-l1 корнем
 	crl "$DIR/crl-l1-l2.pem" "$DIR/ica-l1.pem" "$DIR/ica-l1.key" "$NOW" 21261101000000Z "$DIR/ica-l2.pem"	# отзыв ica-l2 центром ica-l1
+	crl "$DIR/crl-l1-empty.pem" "$DIR/ica-l1.pem" "$DIR/ica-l1.key" "$NOW" 21261101000000Z	# CRL ica-l1 без ica-l2: возврат нижнего центра
 	# pathlen: ica-pl0 (pathlen 0) -> ica-pl0-sub (CA) -> лист pl-<узел>: между листом и ica-pl0 стоит центр, pathlen 0 нарушен
 	inter2 "$DIR/ica-pl0.key" "$DIR/ica-pl0.pem" "ActorV cluster PL0" "$DIR/ca.pem" "$DIR/ca.key" 0
 	inter2 "$DIR/ica-pl0-sub.key" "$DIR/ica-pl0-sub.pem" "ActorV cluster PL0 sub" "$DIR/ica-pl0.pem" "$DIR/ica-pl0.key" ""

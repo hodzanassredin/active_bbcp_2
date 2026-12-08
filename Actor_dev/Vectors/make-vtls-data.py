@@ -25,11 +25,11 @@ FILES = [("Root", "ca.pem"), ("ACert", "a.pem"), ("AKey", "a.key"), ("BCert", "b
          # центр на 10 лет и узел b от него: срок цепочки кончается раньше срока листа
          ("ISBCert", "is-b.pem"), ("ISBKey", "is-b.key"),
          # CRL корня с самим центром ica (отзыв центра); цепочка глубже двух уровней корень -> IcaL1 -> IcaL2 -> лист J (в файле лист, IcaL2,
-         # IcaL1), CRL корня с IcaL1, CRL IcaL1 с IcaL2, CRL IcaL2 (с листом b и пустой); PL — нарушен pathlen, JF — звено подписано чужим
+         # IcaL1), CRL корня с IcaL1, CRL IcaL1 с IcaL2 и без отозванных, CRL IcaL2 (с листом b и пустой); PL — нарушен pathlen, JF — звено подписано чужим
          # ключом, JS — центр на 10 лет, JE — центр с истёкшим сроком (ADR 0118)
          ("CrlRootIca", "crl-root-ica.pem"), ("IcaL1", "ica-l1.pem"), ("IcaL2", "ica-l2.pem"),
          ("JACert", "j-a.pem"), ("JAKey", "j-a.key"), ("JBCert", "j-b.pem"), ("JBKey", "j-b.key"),
-         ("CrlRootL1", "crl-root-l1.pem"), ("CrlL1L2", "crl-l1-l2.pem"), ("CrlL2B", "crl-l2-b.pem"), ("CrlL2Empty", "crl-l2-empty.pem"),
+         ("CrlRootL1", "crl-root-l1.pem"), ("CrlL1L2", "crl-l1-l2.pem"), ("CrlL1Empty", "crl-l1-empty.pem"), ("CrlL2B", "crl-l2-b.pem"), ("CrlL2Empty", "crl-l2-empty.pem"),
          ("PLBCert", "pl-b.pem"), ("PLBKey", "pl-b.key"), ("JFBCert", "jf-b.pem"), ("JFBKey", "jf-b.key"),
          ("JSBCert", "js-b.pem"), ("JSBKey", "js-b.key"), ("JEBCert", "je-b.pem"), ("JEBKey", "je-b.key")]
 

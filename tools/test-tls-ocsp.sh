@@ -105,6 +105,33 @@ P=$(port); serve_aia "$TMP/a2.log" 1
 out=$(sc); echo "$out" | grep -q "no response sent" && check "сервер AIA: без ответа рукопожатие идёт" ok || check "сервер AIA без ответа" bad "$out"
 wait $SPID 2>/dev/null
 grep -q "ocsp aia FAILED res=" "$TMP/a2.log" && check "сервер AIA: ответчик недоступен — отказ" ok || check "сервер AIA недоступен" bad "$(cat $TMP/a2.log)"
+# ответчик подменяет nonce (ADR 0146, «Не сделано»): отдаёт на любой запрос заранее подписанный ответ openssl о том же листе,
+# но с nonce чужого запроса. Подпись и статус верны, nonce не тот — Refresh отказывает в обоих режимах (порча mutNoNonceCheck — «ok»)
+FAKE=$(port)
+sed "s/127.0.0.1:$RP/127.0.0.1:$FAKE/" e3.cnf > e5.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e5.cnf -out c5.pem 2>/dev/null
+cat c5.pem ca.pem > c3chain.pem
+$O ocsp -issuer ca.pem -cert c5.pem -reqout rqn.der >/dev/null 2>&1
+$O ocsp -index idx_good -CA ca.pem -rsigner ca.pem -rkey ca.key -reqin rqn.der -respout stale.der -ndays 1 >/dev/null 2>&1
+$O ocsp -respin stale.der -resp_text -noverify 2>/dev/null | grep -q "OCSP Nonce" && check "ответ с чужим nonce подписан" ok || check "ответ с чужим nonce" bad "нет nonce в stale.der"
+python3 -I -c '
+import sys, http.server
+body = open(sys.argv[2], "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(200); self.send_header("Content-Type", "application/ocsp-response")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+' "$FAKE" "$TMP/stale.der" &
+PIDS="$PIDS $!"; sleep 1
+for m in 2 1; do
+	P=$(port); serve_aia "$TMP/n$m.log" $m
+	out=$(sc); echo "$out" | grep -q "no response sent" && check "сервер AIA (режим $m): ответ с чужим nonce не степлится" ok || check "сервер AIA чужой nonce $m" bad "$out"
+	wait $SPID 2>/dev/null
+	grep -q "ocsp aia FAILED res= *113" "$TMP/n$m.log" && check "сервер AIA (режим $m): чужой nonce — отказ ErrNonce" ok || check "сервер AIA чужой nonce $m" bad "$(cat $TMP/n$m.log)"
+done
 cp c3keep.pem c3chain.pem
 
 # 2. наш клиент против openssl s_server -status_file

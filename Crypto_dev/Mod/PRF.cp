@@ -44,7 +44,12 @@ MODULE Crypto_devPRF;
 			IF U.EqualBytesCT(a, b, 0, 0, 32) THEN allDiff := FALSE END;
 			b[i] := SHORT(CHR(i))
 		END;
-		UnitAssert.True(allDiff, "CT detects a difference at every position")
+		UnitAssert.True(allDiff, "CT detects a difference at every position");
+		(* две разницы, взаимно гасящиеся по XOR (1 xor 1 = 0): сумма разниц по XOR пропускала подделку подписи RSA,
+		   тега GCM и т. п. с вероятностью 1/256 (ADR 0162) *)
+		FOR i := 0 TO 31 DO a[i] := 0X; b[i] := 0X END;
+		b[3] := 1X; b[7] := 1X;
+		UnitAssert.True(~U.EqualBytesCT(a, b, 0, 0, 32), "CT: differences cancelling by XOR are still a difference")
 	END TestConstantTime;
 
 	PROCEDURE TestDefaults*;

@@ -1001,8 +1001,10 @@ MODULE Actor_devVTls;
 	END TestProcCrlDeepLeaf;
 
 	PROCEDURE TestProcCrlDeepMiddle*;
-	(* CRL верхнего центра (IcaL1) отзывает нижний (IcaL2): узел b отвергается, при рукопожатии и на живом соединении *)
-		VAR ca, cb: ActorVTls.Config; res: INTEGER;
+	(* CRL верхнего центра (IcaL1) отзывает нижний (IcaL2): узел b отвергается, при рукопожатии и на живом соединении;
+	   новый CRL IcaL1 без IcaL2 возвращает ему доверие — и в одном тексте со списком самого IcaL2: прежний список IcaL1
+	   заменён новым того же издателя, а не добавлен к нему (ADR 0134) *)
+		VAR ca, cb: ActorVTls.Config; res: INTEGER; two: ARRAY 8192 OF SHORTCHAR; before: LONGINT;
 	BEGIN
 		Deep(ca, cb, "средний центр");
 		ActorVTls.RevokeCrl(ca, D.CrlL1L2, res);
@@ -1012,10 +1014,14 @@ MODULE Actor_devVTls;
 		UnitAssert.EqualInt(1, SHORT(ca.revoked), "средний центр: отказ учтён как отзыв");
 		ActorVTls.RevokeCrl(ca, D.CrlL2Empty, res);
 		UnitAssert.EqualInt(ActorVTls.crlUntrusted, res, "средний центр: список отозванного IcaL2 не возвращает ему доверие (ADR 0134)");
-		ActorVTls.RevokeCrl(ca, D.CrlEmpty, res);
-		UnitAssert.EqualInt(ActorVTls.ok, res, "средний центр: пустой список корня принят");
+		before := ca.crlDropped;
+		two := D.CrlL1Empty + D.CrlL2Empty;
+		ActorVTls.RevokeCrl(ca, two, res);
+		UnitAssert.EqualInt(ActorVTls.ok, res, "средний центр: CRL IcaL1 без IcaL2 вместе со списком IcaL2 принят");
+		UnitAssert.EqualInt(SHORT(before), SHORT(ca.crlDropped), "средний центр: список IcaL2 не отброшен — прежний CRL IcaL1 заменён");
+		UnitAssert.EqualInt(2, ca.issuerCount, "средний центр: IcaL2 снова в наборе");
 		Reopen(ca, cb, "b");
-		UnitAssert.EqualInt(2, Deliver("b", 2), "средний центр: после замены списка узел принят");
+		UnitAssert.EqualInt(2, Deliver("b", 2), "средний центр: после CRL IcaL1 без IcaL2 узел принят");
 		ActorVTls.RevokeCrl(ca, D.CrlL1L2, res);
 		PollBoth(20);
 		UnitAssert.EqualInt(2, SHORT(ca.revoked), "средний центр: живое соединение отозвано (второй отзыв)")
