@@ -53,6 +53,7 @@ MODULE CryptoX509;
 		ErrStatusUnknown* = 10;	(* OCSP: статус «неизвестен» *)
 		ErrNoMatch* = 11;	(* OCSP: в ответе нет записи об этом сертификате *)
 		ErrOcspStatus* = 12;	(* OCSP: сервер ответил отказом (responseStatus # 0) *)
+		ErrNonce* = 13;	(* OCSP: nonce ответа не тот, что в запросе, или его нет при строгой проверке (ADR 0146) *)
 
 		(* Статус записи OCSP. *)
 		StGood* = 0;
@@ -91,6 +92,10 @@ MODULE CryptoX509;
 		OidExtKeyUsage = "551D25";
 		OidOcspSigning = "2B06010505070309";	(* id-kp-OCSPSigning, 8 байт *)
 		OidOcspBasic = "2B0601050507300101";	(* id-pkix-ocsp-basic, 9 байт *)
+		OidOcspNonce = "2B0601050507300102";	(* id-pkix-ocsp-nonce, 9 байт *)
+		OidAia = "2B06010505070101";	(* id-pe-authorityInfoAccess, 8 байт *)
+		OidAdOcsp = "2B06010505073001";	(* id-ad-ocsp, 8 байт *)
+		OidTlsFeature = "2B06010505070118";	(* id-pe-tlsfeature (RFC 7633), 8 байт *)
 		OidSha1Alg = "2B0E03021A";	(* 5 байт *)
 		OidCrlNumber = "551D14";
 		OidAuthorityKeyId = "551D23";
@@ -117,6 +122,7 @@ MODULE CryptoX509;
 			respName-, respKey-: POINTER TO ARRAY OF SHORTCHAR;	(* ResponderID: byName (DER Name) или byKey (хеш SHA-1) *)
 			respNameLen-: AO.SIGNED32;
 			certs-: Certificate;	(* вложенные сертификаты, цепочка по next *)
+			nonce-: POINTER TO ARRAY OF SHORTCHAR;	(* responseExtensions: значение id-pkix-ocsp-nonce (DER OCTET STRING), NIL — нет *)
 			sig: Certificate	(* подписанная часть и подпись в том виде, что понимает CheckSignature *)
 		END;
 
@@ -177,6 +183,8 @@ MODULE CryptoX509;
 			pathLen* : AO.SIGNED32;
 			keyUsagePresent* : BOOLEAN;
 			ocspSigning* : BOOLEAN;	(* extKeyUsage содержит id-kp-OCSPSigning *)
+			ocspUrl* : POINTER TO ARRAY OF SHORTCHAR;	(* AIA: первый URI id-ad-ocsp, строка с 0X; NIL — нет (ADR 0146) *)
+			mustStaple* : BOOLEAN;	(* tls_feature (RFC 7633) содержит status_request (5) *)
 			serialRaw* : POINTER TO ARRAY OF SHORTCHAR;	(* серийный номер: содержимое DER-INTEGER *)
 			spkiBits* : POINTER TO ARRAY OF SHORTCHAR;	(* subjectPublicKey (BIT STRING без байта неиспользованных битов) *)
 			keyCertSign* : BOOLEAN;
@@ -931,7 +939,7 @@ MODULE CryptoX509;
 
 	PROCEDURE ParseExtensions (ext : ASN1.Triplet; cert : Certificate; VAR res : AO.SIGNED32);
 		VAR exts, e, oid, critT, val, gns, gn : ASN1.Triplet; r : Streams.StringReader;
-			len0 : AO.SIZE; crit : BOOLEAN;
+			len0 : AO.SIZE; crit : BOOLEAN; n, i : AO.SIZE;
 	BEGIN
 		IF (ext = NIL) OR (ext.child = NIL) THEN
 			res := ErrMalformed;
@@ -1046,6 +1054,44 @@ MODULE CryptoX509;
 					IF OidIs(gn, OidOcspSigning, 8) THEN cert.ocspSigning := TRUE END;
 					gn := gn.next
 				END
+			ELSIF OidIs(oid, OidAia, 8) THEN
+				(* AuthorityInfoAccessSyntax ::= SEQUENCE OF AccessDescription { accessMethod OID, accessLocation GeneralName };
+				   нужен первый uniformResourceIdentifier [6] у id-ad-ocsp (RFC 5280, 4.2.2.1) *)
+				NEW(r);
+				r.InitStringReader(LEN(val.svalue^));
+				r.SetRaw(val.svalue^, 0, LEN(val.svalue^));
+				gns := ASN1.Decode(r, 0, len0);
+				IF (gns = NIL) OR ~gns.ok OR (gns.class # ASN1.ASN1Universal) OR (gns.tag # ASN1.Sequence) THEN
+					res := ErrMalformed;
+					RETURN
+				END;
+				gn := gns.child;
+				WHILE gn # NIL DO
+					IF (gn.tag = ASN1.Sequence) & (gn.child # NIL) & (gn.child.next # NIL) & (cert.ocspUrl = NIL)
+						& OidIs(gn.child, OidAdOcsp, 8) & (gn.child.next.class = ASN1.ASN1Context)
+						& (gn.child.next.tag MOD 32 = 6) & ~gn.child.next.constructed & (gn.child.next.svalue # NIL) THEN
+						n := LEN(gn.child.next.svalue^);
+						NEW(cert.ocspUrl, n + 1);
+						FOR i := 0 TO n - 1 DO cert.ocspUrl[i] := gn.child.next.svalue[i] END;
+						cert.ocspUrl[n] := 0X
+					END;
+					gn := gn.next
+				END
+			ELSIF OidIs(oid, OidTlsFeature, 8) THEN
+				(* Features ::= SEQUENCE OF INTEGER; status_request = 5 — must-staple (RFC 7633, 4) *)
+				NEW(r);
+				r.InitStringReader(LEN(val.svalue^));
+				r.SetRaw(val.svalue^, 0, LEN(val.svalue^));
+				gns := ASN1.Decode(r, 0, len0);
+				IF (gns = NIL) OR ~gns.ok OR (gns.class # ASN1.ASN1Universal) OR (gns.tag # ASN1.Sequence) THEN
+					res := ErrMalformed;
+					RETURN
+				END;
+				gn := gns.child;
+				WHILE gn # NIL DO
+					IF (gn.class = ASN1.ASN1Universal) & (gn.tag = ASN1.Integer) & (gn.ivalue = 5) THEN cert.mustStaple := TRUE END;
+					gn := gn.next
+				END
 			ELSIF crit THEN
 				(* RFC 5280, 4.2: неизвестное критичное расширение
 				   делает сертификат непригодным. *)
@@ -1091,6 +1137,8 @@ MODULE CryptoX509;
 		c.pathLen := 0;
 		c.keyUsagePresent := FALSE;
 		c.ocspSigning := FALSE;
+		c.ocspUrl := NIL;
+		c.mustStaple := FALSE;
 		c.keyCertSign := FALSE;
 		c.crlSign := FALSE;
 		c.critUnsupported := FALSE;
@@ -1798,6 +1846,20 @@ MODULE CryptoX509;
 			INC(i);
 			sr := sr.next
 		END;
+		(* responseExtensions [1] EXPLICIT Extensions — необязательно; берётся nonce (RFC 6960, 4.4.1; RFC 8954). *)
+		c := d.next;
+		IF (c # NIL) & (c.class = ASN1.ASN1Context) & (c.tag MOD 32 = 1) & c.constructed & (c.child # NIL) THEN
+			e := c.child.child;
+			WHILE e # NIL DO
+				IF (e.tag = ASN1.Sequence) & (e.child # NIL) & OidIs(e.child, OidOcspNonce, 9) THEN
+					c := e.child.next;
+					IF (c # NIL) & (c.class = ASN1.ASN1Universal) & (c.tag = ASN1.Boolean) THEN c := c.next END;
+					IF (c = NIL) OR (c.tag # ASN1.String) OR (c.svalue = NIL) THEN RETURN NIL END;
+					o.nonce := c.svalue
+				END;
+				e := e.next
+			END
+		END;
 		(* certs [0] EXPLICIT SEQUENCE OF Certificate — необязательно. *)
 		e := sigVal.next;
 		IF (e # NIL) & (e.class = ASN1.ASN1Context) & (e.tag MOD 32 = 0) & e.constructed & (e.child # NIL) THEN
@@ -1879,6 +1941,83 @@ MODULE CryptoX509;
 		ELSIF o.singles[sg].status = StUnknown THEN RETURN ErrStatusUnknown END;
 		RETURN Ok
 	END CheckOcsp;
+
+	PROCEDURE Tlv (VAR out : ARRAY OF SHORTCHAR; VAR p : AO.SIZE; tag : SHORTCHAR; IN body : ARRAY OF SHORTCHAR; bl : AO.SIZE);
+	(* DER: тег, длина (до 65535), содержимое body[0 .. bl-1] *)
+		VAR i : AO.SIZE;
+	BEGIN
+		out[p] := tag; INC(p);
+		IF bl < 128 THEN out[p] := SHORT(CHR(bl)); INC(p)
+		ELSIF bl < 256 THEN out[p] := 81X; out[p + 1] := SHORT(CHR(bl)); INC(p, 2)
+		ELSE out[p] := 82X; out[p + 1] := SHORT(CHR(bl DIV 256)); out[p + 2] := SHORT(CHR(bl MOD 256)); INC(p, 3)
+		END;
+		FOR i := 0 TO bl - 1 DO out[p + i] := body[i] END;
+		INC(p, bl)
+	END Tlv;
+
+	PROCEDURE NonceValue (IN nonce : ARRAY OF SHORTCHAR; nlen : AO.SIZE; VAR v : ARRAY OF SHORTCHAR): AO.SIZE;
+	(* значение расширения nonce: DER OCTET STRING с nonce (как пишет openssl, RFC 8954, 2.1) *)
+		VAR p : AO.SIZE;
+	BEGIN
+		p := 0; Tlv(v, p, 04X, nonce, nlen);
+		RETURN p
+	END NonceValue;
+
+	PROCEDURE MakeOcspRequest* (leaf, issuer : Certificate; IN nonce : ARRAY OF SHORTCHAR; nlen : AO.SIZE;
+			VAR out : ARRAY OF SHORTCHAR; OUT len : AO.SIZE): BOOLEAN;
+	(** OCSPRequest (RFC 6960, 4.1.1) о leaf, выданном issuer: один CertID на SHA-1 (как у openssl и в профиле RFC 5019) и,
+		если nlen > 0, расширение id-pkix-ocsp-nonce (1..32 байта, RFC 8954). Без выделений: out — не меньше 512 байтов.
+		Пост: TRUE — запрос в out[0 .. len-1]; FALSE — нет серийного номера, ключа издателя или nlen вне 0..32. *)
+		VAR cid, a, b, t : ARRAY 256 OF SHORTCHAR; h : ARRAY 64 OF SHORTCHAR; p, q, n : AO.SIZE; alg, oid : ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		len := 0;
+		IF (leaf = NIL) OR (issuer = NIL) OR (leaf.serialRaw = NIL) OR (issuer.subjectRaw = NIL) OR (issuer.spkiBits = NIL)
+			OR (nlen < 0) OR (nlen > 32) OR (LEN(leaf.serialRaw^) > 64) OR (LEN(out) < 512) THEN
+			RETURN FALSE
+		END;
+		(* AlgorithmIdentifier sha1 с NULL *)
+		U.Hex2Bin(OidSha1Alg, 0, oid, 0, 5);
+		p := 0; Tlv(a, p, 06X, oid, 5); a[p] := 05X; a[p + 1] := 0X; INC(p, 2);
+		q := 0; Tlv(cid, q, 30X, a, p);
+		n := DigestOf("CryptoSHA1", issuer.subjectRaw^, issuer.subjectLen, h);
+		IF n # 20 THEN RETURN FALSE END;
+		Tlv(cid, q, 04X, h, n);
+		n := DigestOf("CryptoSHA1", issuer.spkiBits^, LEN(issuer.spkiBits^), h);
+		Tlv(cid, q, 04X, h, n);
+		Tlv(cid, q, 02X, leaf.serialRaw^, LEN(leaf.serialRaw^));
+		p := 0; Tlv(a, p, 30X, cid, q);	(* CertID *)
+		q := 0; Tlv(b, q, 30X, a, p);	(* Request *)
+		p := 0; Tlv(a, p, 30X, b, q);	(* requestList *)
+		IF nlen > 0 THEN
+			(* requestExtensions [2] EXPLICIT Extensions { Extension { id-pkix-ocsp-nonce, OCTET STRING { OCTET STRING nonce } } } *)
+			n := NonceValue(nonce, nlen, h);
+			U.Hex2Bin(OidOcspNonce, 0, alg, 0, 9);
+			q := 0; Tlv(t, q, 06X, alg, 9); Tlv(t, q, 04X, h, n);
+			n := 0; Tlv(cid, n, 30X, t, q);	(* Extension *)
+			q := 0; Tlv(t, q, 30X, cid, n);	(* Extensions *)
+			Tlv(a, p, 0A2X, t, q)
+		END;
+		q := 0; Tlv(b, q, 30X, a, p);	(* TBSRequest *)
+		len := 0; Tlv(out, len, 30X, b, q);	(* OCSPRequest *)
+		RETURN TRUE
+	END MakeOcspRequest;
+
+	PROCEDURE CheckOcspNonce* (o : Ocsp; IN nonce : ARRAY OF SHORTCHAR; nlen : AO.SIZE; strict : BOOLEAN): AO.SIGNED32;
+	(** Nonce ответа o против nonce[0 .. nlen-1] запроса. Ответ без nonce принимается, если ~strict: ответчики, отдающие
+		заранее подписанные ответы, nonce не возвращают (RFC 5019, 4; RFC 8954, 2.1). Пост: Ok; ErrNonce — nonce другой или
+		его нет при strict. *)
+		VAR v : ARRAY 64 OF SHORTCHAR; n : AO.SIZE;
+	BEGIN
+		IF o = NIL THEN RETURN ErrMalformed END;
+		IF o.nonce = NIL THEN
+			IF strict THEN RETURN ErrNonce END;
+			RETURN Ok
+		END;
+		IF (nlen <= 0) OR (nlen > 32) THEN RETURN ErrNonce END;
+		n := NonceValue(nonce, nlen, v);
+		IF (LEN(o.nonce^) # n) OR ~SameBytes(o.nonce^, v, n, n) THEN RETURN ErrNonce END;
+		RETURN Ok
+	END CheckOcspNonce;
 
 	PROCEDURE AddTrusted* (certificate : Certificate);
 	BEGIN

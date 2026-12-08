@@ -3,7 +3,7 @@ MODULE Crypto_devTlsResume;
 	Клиент и сервер — CryptoTLSPush на общей памяти. Порча каждой защиты (binder, срок тикета, одноразовость ранних данных,
 	окно возраста, выключенные по умолчанию ранние данные) выключается через CryptoTLS.mutations и должна быть поймана. *)
 
-	IMPORT CryptoTLS, CryptoTLSPush, UnitAssert;
+	IMPORT Kernel, CryptoTLS, CryptoTLSPush, UnitAssert;
 
 	CONST big = 3000;
 
@@ -403,6 +403,21 @@ MODULE Crypto_devTlsResume;
 		END;
 		UnitAssert.EqualInt(4, sctx.TicketsIssued(), "по тикету на соединение")
 	END TestStatelessResumption;
+
+	PROCEDURE TestStatelessHighIssued*;
+		(* младшее слово времени выдачи >= 2^31: разбор тикета не должен давать отрицательное число (r4 в INTEGER) *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; skew: LONGINT;
+	BEGIN
+		stateless := TRUE; Fresh(TRUE, 0, sctx, cctx); stateless := FALSE;
+		skew := 3 * 1073741824 - Kernel.Time() MOD 4294967296;
+		CryptoTLS.clockSkew := skew;
+		Full(sctx, cctx, s, c);
+		UnitAssert.True(s.Established() & c.Established() & ~s.Resumed(), "полное рукопожатие");
+		sctx.ForgetTickets;
+		Full(sctx, cctx, s, c);
+		CryptoTLS.clockSkew := 0;
+		UnitAssert.True(s.Established() & c.Established() & s.Resumed() & c.Resumed(), "возобновлено при старшем бите времени")
+	END TestStatelessHighIssued;
 
 	PROCEDURE Shared (same: BOOLEAN): BOOLEAN;
 		(* тикет сервера A предъявлен серверу B; same — общий ключ; итог — возобновлено *)

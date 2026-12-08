@@ -64,7 +64,7 @@ MODULE ActorVTls;
 	каналы читают только списки: рукопожатие, начатое во время смены, сверяется по списку, чьё поколение прочитано до
 	сверки (Check). Порчи mutNoIssuerDrop (12), mutNoCarry (13). *)
 
-	IMPORT S := SYSTEM, Os, Dates := CryptoAosDates, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoEC, ActorVSec;
+	IMPORT S := SYSTEM, Os, VOs := ActorVOs, Dates := CryptoAosDates, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoEC, ActorVSec;
 
 	CONST
 		ioCap = 32768;
@@ -100,6 +100,7 @@ MODULE ActorVTls;
 		mutNoOwnExpiry* = 11;	(** срок собственного сертификата узла не сверяется (ни при открытии, ни на живом соединении) *)
 		mutNoIssuerDrop* = 12;	(** отозванный центр остаётся в наборе: его CRL принимается (ADR 0134) *)
 		mutNoCarry* = 13;	(** при проверке центров прежние CRL других издателей не учитываются (ADR 0134) *)
+		mutNoAdminLock* = 14;	(** вызовы администратора из разных потоков не сериализуются (ADR 0146) *)
 
 	TYPE
 		Serial = RECORD n: INTEGER; b: ARRAY maxSerial OF SHORTCHAR END;
@@ -133,7 +134,8 @@ MODULE ActorVTls;
 			pq, pqSet: BOOLEAN;
 			files: BOOLEAN; root, cert, key, revFile: ARRAY pathLen OF CHAR;
 			rev: List; gen: INTEGER;	(* список и его поколение; живое соединение сверяется, когда поколение сменилось *)
-			sigSeen: ARRAY 32 OF SHORTCHAR; sigAt: LONGINT
+			sigSeen: ARRAY 32 OF SHORTCHAR; sigAt: LONGINT;
+			adm: VOs.Mutex; admOk: BOOLEAN	(* замок вызовов администратора (ADR 0146); admOk = FALSE — платформа без нитей *)
 		END;
 
 		Link = POINTER TO RECORD (ActorVSec.Link)
@@ -152,6 +154,7 @@ MODULE ActorVTls;
 	VAR
 		mutations*: SET;
 		clockSkewDays*: INTEGER;	(** только для тестов: сдвиг часов хоста в днях при проверке срока живого соединения *)
+		testPause*: PROCEDURE;	(** только для тестов: зовётся в AddIssuers между поиском известного центра и вставкой *)
 
 	(* --- настройка --------------------------------------------------------------------- *)
 
@@ -170,6 +173,7 @@ MODULE ActorVTls;
 		VAR c: Config;
 	BEGIN
 		NEW(c); c.cnsa := cnsa; c.handshakeMs := 10000; c.maxDepth := defDepth; c.ctx := NewCtx(c);
+		c.admOk := (VOs.hook # NIL) & VOs.hook.MutexInit(c.adm);
 		RETURN c
 	END Fresh;
 
@@ -227,7 +231,7 @@ MODULE ActorVTls;
 
 	PROCEDURE ^ Refresh (c: Config);
 
-	PROCEDURE AddIssuers* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	PROCEDURE DoAddIssuers (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
 	(** Верить промежуточным центрам из текста PEM как издателям CRL: каждый сертификат центра (basicConstraints CA) должен
 		вести к корню Config по цепочке из того же текста (подписи, сроки, pathLen — CryptoX509.VerifyChain); прочие
 		сертификаты текста (лист узла) пропускаются. Центр, которому Config уже верит, не удваивается. Выделяет память.
@@ -247,6 +251,7 @@ MODULE ActorVTls;
 			END;
 			x := x.next
 		END;
+		IF testPause # NIL THEN testPause END;
 		FOR i := 0 TO n - 1 DO
 			IF c.issuerTotal < maxIssuers THEN
 				add[i].next := c.issuers; c.issuers := add[i]; INC(c.issuerTotal); took := TRUE
@@ -254,13 +259,13 @@ MODULE ActorVTls;
 		END;
 		Refresh(c);
 		IF took THEN res := ok END
-	END AddIssuers;
+	END DoAddIssuers;
 
 	PROCEDURE Learn (c: Config; IN certPem: ARRAY OF SHORTCHAR);
 	(* промежуточные центры из цепочки собственного сертификата узла; неудача не ошибка: центров может не быть *)
 		VAR res: INTEGER;
 	BEGIN
-		AddIssuers(c, certPem, res)
+		DoAddIssuers(c, certPem, res)
 	END Learn;
 
 	PROCEDURE RootsOf (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
@@ -335,7 +340,7 @@ MODULE ActorVTls;
 		END
 	END Install;
 
-	PROCEDURE Rotate* (c: Config; OUT res: INTEGER);
+	PROCEDURE DoRotate (c: Config; OUT res: INTEGER);
 	(** Сменить сертификат и ключ без перезапуска: корень, сертификат и ключ перечитываются из файлов Load.
 		Новые соединения идут с новыми, открытые доживают со старыми. Новый сертификат обязан быть в сроке (иначе
 		badCertificate: узел, сменивший сертификат на просроченный, не открыл бы ни одного соединения), ключ — от него.
@@ -349,9 +354,9 @@ MODULE ActorVTls;
 		IF (res = ok) & ~Current(cert^) THEN res := badCertificate END;
 		IF (res = ok) & (~Slurp(c.key, key) OR ~Match(cert^, key^)) THEN res := badKey END;
 		IF cert = NIL THEN Install(c, ctx, RootsOfFile(c.root), "", res) ELSE Install(c, ctx, RootsOfFile(c.root), cert^, res) END
-	END Rotate;
+	END DoRotate;
 
-	PROCEDURE RotatePem* (c: Config; IN root, cert, key: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	PROCEDURE DoRotatePem (c: Config; IN root, cert, key: ARRAY OF SHORTCHAR; OUT res: INTEGER);
 	(** Как Rotate, но корень, сертификат и ключ — текст PEM. Пост: как у Rotate. *)
 		VAR ctx: CryptoTLS.Context;
 	BEGIN
@@ -359,9 +364,9 @@ MODULE ActorVTls;
 		IF (res = ok) & ~Current(cert) THEN res := badCertificate END;
 		IF (res = ok) & ~Match(cert, key) THEN res := badKey END;
 		Install(c, ctx, RootsOf(root), cert, res)
-	END RotatePem;
+	END DoRotatePem;
 
-	PROCEDURE SetMaxDepth* (c: Config; n: INTEGER);
+	PROCEDURE DoSetMaxDepth (c: Config; n: INTEGER);
 	(** Предел глубины цепочки второй стороны: не больше n промежуточных центров между листом и корнем Config (0 — только
 		сертификаты, выданные корнем). По умолчанию 8 — предел CryptoX509; больше 8 не задать (n ограничивается 0..8).
 		Цепочка глубже отвергается после рукопожатия (tooDeep, failed). Действует на соединения, у которых рукопожатие ещё не
@@ -369,7 +374,7 @@ MODULE ActorVTls;
 	BEGIN
 		IF n < 0 THEN n := 0 ELSIF n > defDepth THEN n := defDepth END;
 		c.maxDepth := n
-	END SetMaxDepth;
+	END DoSetMaxDepth;
 
 	PROCEDURE SetPqHybrid* (c: Config; on: BOOLEAN);
 	(** Гибрид X25519MLKEM768 вне режима CNSA: по умолчанию включён; выключенный — X25519. До первого соединения. *)
@@ -565,7 +570,7 @@ MODULE ActorVTls;
 		l[n] := s; INC(n)
 	END Append;
 
-	PROCEDURE Revoke* (c: Config; IN serial: ARRAY OF CHAR): BOOLEAN;
+	PROCEDURE DoRevoke (c: Config; IN serial: ARRAY OF CHAR): BOOLEAN;
 	(** Добавить в список отозванных номер serial (шестнадцатеричный; как строка файла). Выделяет память.
 		Пост: TRUE — добавлен; FALSE — не номер. Живые соединения с этим номером порвутся при следующем обращении. *)
 		VAR t: ARRAY 2 * maxSerial + 16 OF SHORTCHAR; s: Serial; got: BOOLEAN; n: INTEGER; l: List;
@@ -576,7 +581,7 @@ MODULE ActorVTls;
 		n := c.listed; l := c.rev; Append(l, n, s);
 		c.rev := l; c.listed := n; INC(c.gen); Refresh(c);
 		RETURN TRUE
-	END Revoke;
+	END DoRevoke;
 
 	PROCEDURE ReadList (IN path: ARRAY OF CHAR; OUT l: List; OUT n: INTEGER): BOOLEAN;
 	(* список из файла; нет файла — пустой; FALSE — не читается как список *)
@@ -706,7 +711,7 @@ MODULE ActorVTls;
 		RETURN ok
 	END ParseCrl;
 
-	PROCEDURE RevokeCrl* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	PROCEDURE DoRevokeCrl (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
 	(** Принять CRL (PEM): его номера заменяют номера прежних CRL (список RevokeFile и Revoke не меняется). В тексте
 		может быть несколько CRL подряд (по одному на издателя: корень и промежуточные центры); принимаются все или
 		ни одного. Выделяет память. Пост: res = ok — принят (crlUpdates + 1, поколение сменилось: живые соединения
@@ -716,9 +721,9 @@ MODULE ActorVTls;
 	BEGIN
 		res := ParseCrl(c, pem, sets, n);
 		IF res = ok THEN c.crls := sets; c.crlListed := n; INC(c.gen); INC(c.crlUpdates); Refresh(c) ELSE INC(c.crlFailed) END
-	END RevokeCrl;
+	END DoRevokeCrl;
 
-	PROCEDURE RevokeCrlFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
+	PROCEDURE DoRevokeCrlFile (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Как RevokeCrl, но CRL — файл path (PEM); путь запоминается для Rescan. Пост: как у RevokeCrl; badCrl — и когда
 		файл не читается (путь запоминается и тогда: файл может появиться к Rescan). *)
 		VAR b: POINTER TO ARRAY OF SHORTCHAR; fd: INTEGER; len: LONGINT; n: INTEGER;
@@ -731,14 +736,14 @@ MODULE ActorVTls;
 			IF (len > 0) & (len <= maxList) THEN
 				n := SHORT(len); NEW(b, n + 1);
 				n := Os.hook.FReadAt(fd, 0, S.ADR(b[0]), n);
-				IF n >= 0 THEN b[n] := 0X; Os.hook.FClose(fd); RevokeCrl(c, b^, res); RETURN END
+				IF n >= 0 THEN b[n] := 0X; Os.hook.FClose(fd); DoRevokeCrl(c, b^, res); RETURN END
 			END;
 			Os.hook.FClose(fd)
 		END;
 		INC(c.crlFailed)
-	END RevokeCrlFile;
+	END DoRevokeCrlFile;
 
-	PROCEDURE Rescan* (c: Config; OUT res: INTEGER);
+	PROCEDURE DoRescan (c: Config; OUT res: INTEGER);
 	(** Перечитать файл списка отозванных (RevokeFile) и файл CRL (RevokeCrlFile), какие заданы. Выделяет память.
 		Пост: res = ok — списки заменены (поколение сменилось: живые соединения сверятся при следующем обращении);
 		badList — файл списка не прочитан, список прежний; badCrl, crlUntrusted, crlStale — как у RevokeCrl, CRL
@@ -750,16 +755,16 @@ MODULE ActorVTls;
 		IF c.revFile # "" THEN
 			IF ReadList(c.revFile, l, n) THEN c.rev := l; c.listed := n; INC(c.gen); Refresh(c) ELSE res := badList END
 		END;
-		IF (c.crlFile # "") & (res = ok) THEN RevokeCrlFile(c, c.crlFile, res) END
-	END Rescan;
+		IF (c.crlFile # "") & (res = ok) THEN DoRevokeCrlFile(c, c.crlFile, res) END
+	END DoRescan;
 
-	PROCEDURE RevokeFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
+	PROCEDURE DoRevokeFile (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
 	(** Список отозванных — файл path (по номеру в строке; нет файла — список пуст); запоминается для Rescan.
 		Пост: res = ok — список прочитан; badList — в файле не номер (прежний список на месте). *)
 	BEGIN
 		IF LEN(path$) >= pathLen THEN res := badList; RETURN END;
-		c.revFile := path$; Rescan(c, res)
-	END RevokeFile;
+		c.revFile := path$; DoRescan(c, res)
+	END DoRevokeFile;
 
 	(* --- канал --------------------------------------------------------------------------- *)
 
@@ -1031,7 +1036,7 @@ MODULE ActorVTls;
 		RETURN ok
 	END SerialOfFile;
 
-	PROCEDURE Signal* (c: Config; IN path: ARRAY OF CHAR; OUT acted: BOOLEAN);
+	PROCEDURE DoSignal (c: Config; IN path: ARRAY OF CHAR; OUT acted: BOOLEAN);
 	(** Сигнал — файл path: когда его содержимое (до 31 знака) стало другим, сделать Rotate (если Config из файлов) и
 		Rescan (если задан файл списка или CRL). Смотрит файл не чаще раза в 100 мс; без перемен не выделяет память.
 		Пост: acted — сигнал принят (итоги — rotations, rotateFailed, revoked, listed). *)
@@ -1047,10 +1052,96 @@ MODULE ActorVTls;
 		t[n] := 0X;
 		IF t = c.sigSeen THEN RETURN END;
 		FOR n := 0 TO LEN(t) - 1 DO c.sigSeen[n] := t[n] END;
-		IF c.files THEN Rotate(c, res) END;
-		IF (c.revFile # "") OR (c.crlFile # "") THEN Rescan(c, res) END;
+		IF c.files THEN DoRotate(c, res) END;
+		IF (c.revFile # "") OR (c.crlFile # "") THEN DoRescan(c, res) END;
 		acted := TRUE
+	END DoSignal;
+
+	(* --- вызовы администратора: по одному на Config (ADR 0146) ------------------------------- *)
+
+	PROCEDURE Enter (c: Config): BOOLEAN;
+	(* взять замок администратора; FALSE — замка нет (платформа без нитей) или порча mutNoAdminLock *)
+	BEGIN
+		IF ~c.admOk OR (mutNoAdminLock IN mutations) THEN RETURN FALSE END;
+		VOs.hook.Lock(c.adm);
+		RETURN TRUE
+	END Enter;
+
+	PROCEDURE Leave (c: Config; held: BOOLEAN);
+	BEGIN
+		IF held THEN VOs.hook.Unlock(c.adm) END
+	END Leave;
+
+	PROCEDURE AddIssuers* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	(** Как DoAddIssuers, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoAddIssuers(c, pem, res); Leave(c, held)
+	END AddIssuers;
+
+	PROCEDURE Rotate* (c: Config; OUT res: INTEGER);
+	(** Как DoRotate, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRotate(c, res); Leave(c, held)
+	END Rotate;
+
+	PROCEDURE RotatePem* (c: Config; IN root, cert, key: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	(** Как DoRotatePem, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRotatePem(c, root, cert, key, res); Leave(c, held)
+	END RotatePem;
+
+	PROCEDURE Revoke* (c: Config; IN serial: ARRAY OF CHAR): BOOLEAN;
+	(** Как DoRevoke, под замком администратора Config. *)
+		VAR held, r: BOOLEAN;
+	BEGIN
+		held := Enter(c); r := DoRevoke(c, serial); Leave(c, held);
+		RETURN r
+	END Revoke;
+
+	PROCEDURE RevokeCrl* (c: Config; IN pem: ARRAY OF SHORTCHAR; OUT res: INTEGER);
+	(** Как DoRevokeCrl, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRevokeCrl(c, pem, res); Leave(c, held)
+	END RevokeCrl;
+
+	PROCEDURE RevokeCrlFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
+	(** Как DoRevokeCrlFile, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRevokeCrlFile(c, path, res); Leave(c, held)
+	END RevokeCrlFile;
+
+	PROCEDURE Rescan* (c: Config; OUT res: INTEGER);
+	(** Как DoRescan, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRescan(c, res); Leave(c, held)
+	END Rescan;
+
+	PROCEDURE RevokeFile* (c: Config; IN path: ARRAY OF CHAR; OUT res: INTEGER);
+	(** Как DoRevokeFile, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoRevokeFile(c, path, res); Leave(c, held)
+	END RevokeFile;
+
+	PROCEDURE Signal* (c: Config; IN path: ARRAY OF CHAR; OUT acted: BOOLEAN);
+	(** Как DoSignal, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoSignal(c, path, acted); Leave(c, held)
 	END Signal;
+
+	PROCEDURE SetMaxDepth* (c: Config; n: INTEGER);
+	(** Как DoSetMaxDepth, под замком администратора Config. *)
+		VAR held: BOOLEAN;
+	BEGIN
+		held := Enter(c); DoSetMaxDepth(c, n); Leave(c, held)
+	END SetMaxDepth;
 
 	PROCEDURE Negotiated* (l: ActorVSec.Link; OUT suite, group: INTEGER);
 	(** Набор шифров и группа обмена ключами канала l (коды RFC); 0 — рукопожатие не завершено. *)

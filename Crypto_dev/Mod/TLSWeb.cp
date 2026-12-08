@@ -11,7 +11,8 @@ MODULE Crypto_devTLSWeb;
 	печатает "client alpn=<протокол>". Запуск: tools/test-crypto-tls-web.sh.
 
 	OCSP-степлинг (tools/test-tls-ocsp.sh, ADR 0131): Serve с CRYPTO_TLS_OCSP=<файл DER> вкладывает ответ клиенту, просившему
-	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp.
+	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp. Serve с CRYPTO_TLS_OCSP_AIA=1 (2 — nonce строго) сам берёт
+	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146).
 
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
 	CRYPTO_TLS_EARLY=<байт> принимает ранние данные; в ответе добавляются "resumed=" и "early=". Client с CRYPTO_TLS_REPEAT=<n>
@@ -20,7 +21,7 @@ MODULE Crypto_devTLSWeb;
 	Тикеты без хранения (ADR 0140): CRYPTO_TLS_STATELESS=1 — случайный ключ процесса, CRYPTO_TLS_TICKETKEY=<64 шестнадцатеричные
 	цифры> — общий ключ (тикет одного процесса годен другому). *)
 
-	IMPORT Dialog, CryptoTLS, TCP := CryptoAosTCP, Services, StdLog;
+	IMPORT Dialog, CryptoTLS, TCP := CryptoAosTCP, Services, StdLog, Fetch := CryptoOcspFetch, Dates := CryptoAosDates;
 
 	PROCEDURE GetPar (IN name: ARRAY OF CHAR; VAR value: ARRAY OF CHAR);
 		VAR res: INTEGER;
@@ -87,8 +88,8 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW: ARRAY 256 OF CHAR;
-			tkey: ARRAY 32 OF SHORTCHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW, aiaW: ARRAY 256 OF CHAR;
+			tkey: ARRAY 32 OF SHORTCHAR; r: INTEGER; next: Dates.DateTime; hasNext: BOOLEAN;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
 			srv, tls: CryptoTLS.Connection;
@@ -117,6 +118,12 @@ MODULE Crypto_devTLSWeb;
 		GetPar("CRYPTO_TLS_OCSP", ocspW);
 		IF ocspW[0] # 0X THEN
 			IF ctx.LoadOcspFile(ocspW) THEN StdLog.String("ocsp loaded") ELSE StdLog.String("ocsp REJECTED") END;
+			StdLog.Ln
+		END;
+		GetPar("CRYPTO_TLS_OCSP_AIA", aiaW);
+		IF aiaW[0] # 0X THEN
+			r := Fetch.Refresh(ctx, NIL, aiaW[0] = "2", 5000, next, hasNext);
+			IF r = Fetch.ok THEN StdLog.String("ocsp aia ok") ELSE StdLog.String("ocsp aia FAILED res="); StdLog.Int(r) END;
 			StdLog.Ln
 		END;
 		IF hs[0] # 0X THEN ctx.SetHandshakeTimeout(Num(hs, 10000)) END;

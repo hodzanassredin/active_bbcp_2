@@ -14,7 +14,7 @@ set -u
 OPENSSL="${OPENSSL35:-$HOME/.local/bin/openssl35}"
 [ -x "$OPENSSL" ] || { echo "SKIP test-tls-ocsp: нет $OPENSSL"; exit 0; }
 [ -x "$INTERP" ] || { echo "test-tls-ocsp: нет $INTERP" >&2; exit 2; }
-"$BB/tools/go64.sh" CryptoAosCommStreams CryptoAosTCP CryptoX509 CryptoTLS Crypto_devTLSWeb >/tmp/tls-ocsp-build.log 2>&1 || { tail -20 /tmp/tls-ocsp-build.log >&2; exit 2; }
+"$BB/tools/go64.sh" CryptoAosCommStreams CryptoAosTCP CryptoX509 CryptoTLS CryptoOcspFetch Crypto_devTLSWeb >/tmp/tls-ocsp-build.log 2>&1 || { tail -20 /tmp/tls-ocsp-build.log >&2; exit 2; }
 TMP=$(mktemp -d); PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null; done; [ -n "${KEEP:-}" ] || rm -rf "$TMP"' EXIT
 FAILS=0
@@ -32,7 +32,7 @@ $O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4097 -days 30 -extfi
 $O ecparam -name prime256v1 -genkey -noout -out k2.key
 $O req -new -key k2.key -subj "/CN=other" -out k2.csr
 $O x509 -req -in k2.csr -CA ca.pem -CAkey ca.key -set_serial 4098 -days 30 -extfile e.cnf -out c2.pem 2>/dev/null
-printf 'V\t99991231235959Z\t\t1001\tunknown\t/CN=localhost\nV\t99991231235959Z\t\t1002\tunknown\t/CN=other\n' > idx_good
+printf 'V\t99991231235959Z\t\t1001\tunknown\t/CN=localhost\nV\t99991231235959Z\t\t1002\tunknown\t/CN=other\nV\t99991231235959Z\t\t1003\tunknown\t/CN=aia\n' > idx_good
 printf 'R\t99991231235959Z\t260101000000Z\t1001\tunknown\t/CN=localhost\nV\t99991231235959Z\t\t1002\tunknown\t/CN=other\n' > idx_rev
 
 # настоящий ответчик по HTTP: good, revoked, ответ о другом сертификате
@@ -43,6 +43,10 @@ $O ocsp -issuer ca.pem -cert c.pem -url http://127.0.0.1:$RP -respout good.der -
 $O ocsp -issuer ca.pem -cert c2.pem -url http://127.0.0.1:$RP -respout other.der -noverify >/dev/null 2>&1
 $O ocsp -issuer ca.pem -cert c.pem -reqout rq.der >/dev/null 2>&1
 $O ocsp -index idx_rev -CA ca.pem -rsigner ca.pem -rkey ca.key -reqin rq.der -respout revoked.der -ndays 1 -resp_no_certs >/dev/null 2>&1
+# лист с AIA (URL этого ответчика) и must-staple (tls_feature status_request), ADR 0146; цепочка с корнем — издатель для Refresh
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nauthorityInfoAccess=OCSP;URI:http://127.0.0.1:%s/\ntlsfeature=status_request\n' $RP > e3.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e3.cnf -out c3.pem 2>/dev/null
+cat c3.pem ca.pem > c3chain.pem
 [ -s good.der ] && [ -s revoked.der ] && [ -s other.der ] && check "ответчик openssl ocsp выдал ответы" ok || check "ответчик" bad "$(cat resp.log)"
 
 serve() { # $1 — лог; OCSPF — файл ответа или пусто; N — число соединений
@@ -79,6 +83,30 @@ P=$(port); OCSPF=junk.der; N=0; serve "$TMP/s5.log"
 wait $SPID 2>/dev/null
 grep -q "ocsp REJECTED" "$TMP/s5.log" && check "сервер не принимает негодный файл ответа" ok || check "негодный файл" bad "$(cat $TMP/s5.log)"
 
+# 3. OCSP по AIA: наш сервер сам берёт ответ у openssl ocsp (запрос с nonce), s_client видит good и nonce ответчика (ADR 0146)
+serve_aia() { # $1 — лог; $2 — CRYPTO_TLS_OCSP_AIA
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Serve\n' | LD_LIBRARY_PATH="$INSTALL" timeout 60 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CERT="$TMP/c3chain.pem" --CRYPTO_TLS_KEY="$TMP/k.pem" \
+		--CRYPTO_TLS_ALPN="http/1.1" --CRYPTO_TLS_N=1 --CRYPTO_TLS_SECS=40 --CRYPTO_TLS_OCSP_AIA="$2" ) >"$1" 2>&1 &
+	PIDS="$PIDS $!"; SPID=$!
+	i=0; while ! grep -q ready "$1" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+}
+P=$(port); serve_aia "$TMP/a1.log" 2
+out=$(sc)
+echo "$out" | grep -q "Cert Status: good" && echo "$out" | grep -q "OCSP Nonce" && check "сервер AIA: s_client получил good с nonce" ok || check "сервер AIA good" bad "$out"
+wait $SPID 2>/dev/null
+grep -q "ocsp aia ok" "$TMP/a1.log" && check "сервер: ответ взят у ответчика из AIA, nonce строго" ok || check "сервер AIA" bad "$(cat $TMP/a1.log)"
+# ответчик молчит (порт без слушателя): Refresh отвечает отказом, сервер работает без ответа
+DEAD=$(port)
+sed "s/127.0.0.1:$RP/127.0.0.1:$DEAD/" e3.cnf > e4.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e4.cnf -out c4.pem 2>/dev/null
+cp c3chain.pem c3keep.pem; cat c4.pem ca.pem > c3chain.pem
+P=$(port); serve_aia "$TMP/a2.log" 1
+out=$(sc); echo "$out" | grep -q "no response sent" && check "сервер AIA: без ответа рукопожатие идёт" ok || check "сервер AIA без ответа" bad "$out"
+wait $SPID 2>/dev/null
+grep -q "ocsp aia FAILED res=" "$TMP/a2.log" && check "сервер AIA: ответчик недоступен — отказ" ok || check "сервер AIA недоступен" bad "$(cat $TMP/a2.log)"
+cp c3keep.pem c3chain.pem
+
 # 2. наш клиент против openssl s_server -status_file
 cli() { # $1 — режим; $2 — файл ответа или пусто; печатает вывод клиента
 	P=$(port)
@@ -95,6 +123,19 @@ out=$(cli 2 revoked.der); echo "$out" | grep -q "client FAILED" && check "кли
 out=$(cli 2 other.der);   echo "$out" | grep -q "client FAILED" && check "клиент: ответ о другом сертификате — отказ" ok || check "клиент чужой ответ" bad "$out"
 out=$(cli 2 "");          echo "$out" | grep -q "client FAILED" && check "клиент: режим 2, ответа нет — отказ" ok || check "клиент режим 2 без ответа" bad "$out"
 out=$(cli 1 "");          echo "$out" | grep -q "client alpn=" && check "клиент: режим 1, ответа нет — рукопожатие" ok || check "клиент режим 1 без ответа" bad "$out"
+# must-staple: s_server с листом c3 (tls_feature), без ответа — наш клиент в режиме 1 отказывает; с ответом — нет
+mcli() { # $1 — файл ответа или пусто
+	P=$(port)
+	if [ -n "$1" ]; then SF="-status_file $1"; else SF=""; fi
+	$O s_server -accept 127.0.0.1:$P -tls1_3 -cert c3.pem -key k.pem -www $SF >"$TMP/ss.log" 2>&1 &
+	SSPID=$!; PIDS="$PIDS $SSPID"; sleep 1
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Client\n' | LD_LIBRARY_PATH="$INSTALL" timeout 30 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CA="$TMP/ca.pem" --CRYPTO_TLS_NAME=localhost --CRYPTO_TLS_OCSP=1 2>&1 )
+	kill $SSPID 2>/dev/null; wait $SSPID 2>/dev/null
+}
+$O ocsp -issuer ca.pem -cert c3.pem -url http://127.0.0.1:$RP -respout good3.der -noverify >/dev/null 2>&1
+out=$(mcli "");        echo "$out" | grep -q "client FAILED" && check "клиент: must-staple без ответа, режим 1 — отказ" ok || check "клиент must-staple без ответа" bad "$out"
+out=$(mcli good3.der); echo "$out" | grep -q "client alpn=" && check "клиент: must-staple с ответом — рукопожатие" ok || check "клиент must-staple с ответом" bad "$out"
 out=$(cli 0 revoked.der); echo "$out" | grep -q "client alpn=" && check "клиент: режим 0 не просит — рукопожатие даже при revoked у сервера" ok || check "клиент режим 0" bad "$out"
 
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }
