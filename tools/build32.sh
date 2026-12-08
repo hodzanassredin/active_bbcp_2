@@ -29,7 +29,7 @@ for a in "$@"; do
 	esac
 done
 
-SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft Web"
+SUBS="Lin System Std Cons Text Fig Form Dev Comm Cas Iface Obx Xhtml Sql Paket Unit Crypto Async Kv Actor Raft Web"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
 MOD64_PORTABLE="AsyncWork AsyncWorkLin AsyncComputon RobustParallel"
 
