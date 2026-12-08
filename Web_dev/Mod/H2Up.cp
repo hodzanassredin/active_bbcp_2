@@ -24,6 +24,7 @@ MODULE Web_devH2Up;
 		Cnt = POINTER TO RECORD (WebServer.Handler)
 			limit: INTEGER;
 			chunks, bytes, served: INTEGER;
+			empties: INTEGER; tail: ARRAY 32 OF SHORTCHAR;	(* пустые вызовы Chunk и поле, увиденное в них *)
 			abortAt: INTEGER;
 			streamed: BOOLEAN;
 			sum: LONGINT;
@@ -71,6 +72,7 @@ MODULE Web_devH2Up;
 		VAR i: INTEGER;
 	BEGIN
 		INC(h.chunks); INC(h.bytes, end - beg); h.last := c;
+		IF beg = end THEN INC(h.empties); IF c.RequestTrailer("x-checksum", h.tail) THEN END END;
 		FOR i := beg TO end - 1 DO INC(h.sum, x[i] MOD 256) END;
 		IF (h.abortAt > 0) & (h.bytes >= h.abortAt) THEN c.Abort(422) END
 	END Chunk;
@@ -230,7 +232,7 @@ MODULE Web_devH2Up;
 	BEGIN
 		rcv.parts := 0; rcv.ends := 0; rcv.dones := 0; rcv.fileBytes := 0; rcv.fieldBytes := 0; rcv.bad := 0;
 		rcv.cur := FALSE; rcv.pos := 0; rcv.inLen := 0; rcv.streamed := FALSE;
-		cnt.chunks := 0; cnt.bytes := 0; cnt.served := 0; cnt.abortAt := 0; cnt.streamed := FALSE; cnt.sum := 0; cnt.last := NIL; cnt.same := FALSE
+		cnt.chunks := 0; cnt.empties := 0; cnt.tail := ""; cnt.bytes := 0; cnt.served := 0; cnt.abortAt := 0; cnt.streamed := FALSE; cnt.sum := 0; cnt.last := NIL; cnt.same := FALSE
 	END Reset;
 
 	PROCEDURE BodyIs (sid: INTEGER; IN want: ARRAY OF CHAR): BOOLEAN;
@@ -430,7 +432,7 @@ MODULE Web_devH2Up;
 		UnitAssert.EqualInt(0, rcv.dones, "Done не звали")
 	END TestIncomplete;
 
-	PROCEDURE TestRequestTrailers*;
+	PROCEDURE TrailersScenario;
 		(* заключительные поля запроса после потокового тела видны обработчику в Serve *)
 		VAR n: INTEGER;
 	BEGIN
@@ -444,7 +446,13 @@ MODULE Web_devH2Up;
 		UnitAssert.EqualInt(200, H.status[0], "200");
 		UnitAssert.True(BodyIs(1, "ok abc"), "заключительное поле X-Checksum передано; content-length отброшено");
 		UnitAssert.EqualInt(1000, cnt.bytes, "тело целиком");
-		UnitAssert.True(cnt.streamed, "потоком")
+		UnitAssert.True(cnt.streamed, "потоком");
+		UnitAssert.EqualInt(1, cnt.empties, "заключительные поля — один пустой вызов Chunk");
+		UnitAssert.True(cnt.tail = "abc", "поле видно в Chunk (тот же путь, что HTTP/1.1)")
+	END TrailersScenario;
+
+	PROCEDURE TestRequestTrailers*;
+	BEGIN TrailersScenario
 	END TestRequestTrailers;
 
 	PROCEDURE TestClientReset*;
@@ -676,6 +684,19 @@ MODULE Web_devH2Up;
 	BEGIN
 		UnitAssert.True(Red(WebUpload.mutNoStream, LargeScenario), "тело, копящееся целиком, ловится")
 	END TestMutNoStream;
+
+	PROCEDURE TestMutNoTrailerChunk*;
+		(* порча WebServer.mutNoTrailerChunk: заключительные поля по h2 не доходят до Chunk — ловится *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutNoTrailerChunk};
+		TrailersScenario;
+		WebServer.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча ловится")
+	END TestMutNoTrailerChunk;
 
 BEGIN
 	tmp := pre; preLen := LEN(tmp$);

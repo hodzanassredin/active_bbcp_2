@@ -14,6 +14,10 @@ MODULE Web_devServer;
 		Echo = POINTER TO RECORD (WebServer.Handler) END;
 		Later = POINTER TO RECORD (WebServer.Handler) END;
 		Trl = POINTER TO RECORD (WebServer.Handler) END;
+		Trs = POINTER TO RECORD (WebServer.Handler)	(* потоковое тело: заключительные поля в Chunk (ADR 0133, п. 18) *)
+			chunks, empties: INTEGER;
+			tail: ARRAY 16 OF SHORTCHAR	(* X-Sum, прочитанное в Chunk; «-» — не видно *)
+		END;
 		Stream = POINTER TO RECORD (WebServer.Handler) END;
 		Sess = POINTER TO RECORD (WebServer.Session) END;
 		Short = POINTER TO RECORD (WebServer.Handler) END;
@@ -29,6 +33,7 @@ MODULE Web_devServer;
 		streamConn: WebServer.Conn;
 		sessClosed: INTEGER;
 		logLines: INTEGER;
+		trs: Trs;
 
 	PROCEDURE (h: Hello) Serve (c: WebServer.Conn);
 	BEGIN
@@ -42,6 +47,30 @@ MODULE Web_devServer;
 		w := c.w;
 		IF w.bodyLen = 0 THEN c.ReplyStr(200, "text/plain", "empty")
 		ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
+	END Serve;
+
+	PROCEDURE (h: Trs) BodyLimit (c: WebServer.Conn): INTEGER;
+	BEGIN
+		h.chunks := 0; h.empties := 0; h.tail := "-";
+		RETURN 1000000
+	END BodyLimit;
+
+	PROCEDURE (h: Trs) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
+		VAR t: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		IF beg = end THEN INC(h.empties) ELSE INC(h.chunks) END;
+		IF c.RequestTrailer("x-sum", t) THEN h.tail := t$ END
+	END Chunk;
+
+	PROCEDURE (h: Trs) Serve (c: WebServer.Conn);
+		(* ответ: «e=<пустых вызовов Chunk> t=<X-Sum, увиденное в Chunk>» *)
+		VAR v: ARRAY 64 OF SHORTCHAR;
+	BEGIN
+		v := "e=0 t=";
+		v[2] := SHORT(CHR(48 + h.empties MOD 10));
+		v := v + h.tail;
+		IF h.chunks = 0 THEN v := v + " nodata" END;
+		c.ReplyStr(200, "text/plain", v)
 	END Serve;
 
 	PROCEDURE (h: Trl) Serve (c: WebServer.Conn);
@@ -146,11 +175,12 @@ MODULE Web_devServer;
 	END RemoveFiles;
 
 	PROCEDURE Setup*;
-		VAR h: Hello; e: Echo; l: Later; st: Stream; tr: Trl; sh: Short;
+		VAR h: Hello; e: Echo; l: Later; st: Stream; tr: Trl; ts: Trs; sh: Short;
 	BEGIN
 		srv := WebServer.NewServer();
 		NEW(h); NEW(e); NEW(l); NEW(st); NEW(tr); NEW(sh);
 		srv.Handle("/rt", {WebHttp.mPost}, TRUE, tr);
+		NEW(ts); trs := ts; srv.Handle("/rts", {WebHttp.mPost}, TRUE, ts);
 		srv.Handle("/hello", WebServer.allMethods, TRUE, h);
 		srv.Handle("/p/", WebServer.allMethods, FALSE, h);
 		srv.Handle("/p/long/", WebServer.allMethods, FALSE, e);
@@ -383,6 +413,55 @@ MODULE Web_devServer;
 		FOR i := 1 TO 40 DO SendRep(2, "e", 30) END;
 		UnitAssert.True(WaitFor(2, "HTTP/1.1 400", 1, 2000), "расширение куска без конца")
 	END TestRequestTrailersBad;
+
+	PROCEDURE TrailersInChunkScenario;
+		(* потоковое chunked-тело HTTP/1.1: заключительные поля доходят до Handler.Chunk — последний вызов с пустым срезом,
+		   поля читаются через RequestTrailer (тот же путь, что у HTTP/2); без полей пустого вызова нет; слишком большой хвост —
+		   431, до Chunk поля не доходят *)
+		VAR i: INTEGER;
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Send(0, "POST /rts HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "3" + crlf + "abc" + crlf + "0" + crlf + "X-Sum: 7" + crlf + "Content-Length: 9" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "e=1 t=7", 1, 2000), "поле дошло до Chunk одним пустым вызовом");
+		rxLen := 0;
+		Send(0, "POST /rts HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "3" + crlf + "abc" + crlf + "0" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "e=0 t=-", 1, 2000), "без полей — прежние вызовы Chunk, пустого нет");
+		rxLen := 0;
+		Send(0, "POST /rts HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "3" + crlf + "abc" + crlf);
+		Pump(20);
+		Send(0, "0" + crlf + "X-Sum: 5" + crlf + crlf);
+		UnitAssert.True(WaitFor(0, "e=1 t=5", 1, 2000), "поля отдельным приёмом после данных");
+		rxLen := 0;
+		UnitAssert.True(Connect(1), "клиент 2");
+		Send(1, "POST /rts HTTP/1.1" + crlf + "Host: t" + crlf + "Transfer-Encoding: chunked" + crlf + crlf
+			+ "3" + crlf + "abc" + crlf + "0" + crlf + "X-Sum: 1" + crlf);
+		FOR i := 1 TO 15 DO
+			Send(1, "X-Big: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + crlf)
+		END;
+		UnitAssert.True(WaitFor(1, "HTTP/1.1 431", 1, 2000), "слишком большие поля — 431");
+		UnitAssert.True(Closed(1, 2000), "закрыто");
+		UnitAssert.True(trs.tail = "-", "поля отвергнутого хвоста до Chunk не дошли")
+	END TrailersInChunkScenario;
+
+	PROCEDURE TestTrailersInChunk*;
+	BEGIN TrailersInChunkScenario
+	END TestTrailersInChunk;
+
+	PROCEDURE TestMutNoTrailerChunk*;
+		(* порча WebServer.mutNoTrailerChunk: нет пустого последнего вызова Chunk — сценарий краснеет *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutNoTrailerChunk};
+		rxLen := 0; TrailersInChunkScenario;
+		WebServer.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча ловится")
+	END TestMutNoTrailerChunk;
 
 	PROCEDURE TestErrorLinger*;
 		(* ответ-ошибка при недочитанном запросе: сервер закрывает запись (FIN) и дочитывает вход, а не close с RST — клиент,

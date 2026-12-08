@@ -17,6 +17,7 @@ MODULE Web_devH2Serve;
 		sum: LONGINT;
 		parts: INTEGER;
 		inFile: BOOLEAN;
+		tail: ARRAY 32 OF SHORTCHAR;	(* X-Sum из заключительных полей, увиденное в Chunk *)
 
 	PROCEDURE (h: Hello) Serve (c: WebServer.Conn);
 	BEGIN
@@ -35,16 +36,17 @@ MODULE Web_devH2Serve;
 
 	PROCEDURE Reply (c: WebServer.Conn);
 		(* «bytes=N sum=S»: S — сумма байт по модулю 1000000007 *)
-		VAR r: ARRAY 80 OF SHORTCHAR;
+		VAR r: ARRAY 128 OF SHORTCHAR;
 	BEGIN
 		r := "bytes="; Add(r, bytes MOD 2000000000);
 		r := r + " sum="; Add(r, sum MOD 1000000007);
+		IF tail # "" THEN r := r + " tail=" + tail END;
 		c.ReplyStr(200, "text/plain", r)
 	END Reply;
 
 	PROCEDURE (h: Raw) BodyLimit (c: WebServer.Conn): INTEGER;
 	BEGIN
-		bytes := 0; sum := 0; parts := 0;
+		bytes := 0; sum := 0; parts := 0; tail := "";
 		RETURN 1000000000
 	END BodyLimit;
 
@@ -52,7 +54,8 @@ MODULE Web_devH2Serve;
 		VAR i: INTEGER;
 	BEGIN
 		INC(bytes, end - beg);
-		FOR i := beg TO end - 1 DO INC(sum, x[i] MOD 256) END
+		FOR i := beg TO end - 1 DO INC(sum, x[i] MOD 256) END;
+		IF (beg = end) & c.RequestTrailer("x-sum", tail) THEN END	(* заключительные поля — пустым вызовом (ADR 0168) *)
 	END Chunk;
 
 	PROCEDURE (h: Raw) Serve (c: WebServer.Conn);
