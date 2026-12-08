@@ -237,7 +237,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
 		TkVersion = 2X;
 		EctxLen = 16;	(* отпечаток контекста ранних данных QUIC: начало SHA-256 *)
-		TkNameLen = 8;
+		TkNameLen* = 8;	(* длина имени ключа тикетов без хранения *)
 		TkHead = 1 + TkNameLen + 12;
 		TkOverhead = TkHead + 16;
 		TkMaxState = 2 + 8 + 4 + 4 + 1 + 1 + 31 + 1 + MaxTLS13Secret + EctxLen;
@@ -392,9 +392,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			srvTickets : ServerTickets; srvNext, issued : INTEGER;
 			cliTickets : ClientTickets; cliNext : INTEGER;
 			stateless : BOOLEAN;	(* тикеты без хранения: состояние зашифровано в самом тикете (ADR 0140) *)
-			tkKeys : ARRAY 2 OF TicketKey;	(* 0 — текущий (им шифруются новые), 1 — прежний (только расшифровка) *)
-			tkPeriod : LONGINT;	(* автоматическая ротация ключа, секунды; 0 — нет *)
-			strikes : Strikes;	(* защита от повтора ранних данных тикетов без хранения *)
+			tkStore : TicketStore;	(* хранилище ключей тикетов и реестра повторов 0-RTT (ADR 0165); NIL — тикетов без хранения нет *)
+			tkMem : MemTicketStore;	(* реализация по умолчанию: в памяти процесса *)
 			ocspMode : INTEGER;	(* клиент: 0 — не просить OCSP-ответ, 1 — просить и проверять, если пришёл, 2 — требовать *)
 			ocspResp : POINTER TO ARRAY OF SHORTCHAR;	(* сервер: готовый OCSPResponse для вложения в сертификат (степлинг) *)
 			noPqHybrid : BOOLEAN	(* политика: гибрид X25519MLKEM768 выключен (по умолчанию включён и предпочитается) *)
@@ -415,18 +414,27 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		ServerTickets = POINTER TO ARRAY OF ServerTicket;
 		(* Ключ тикетов без хранения: имя (по нему сервер узнаёт ключ) и ключ шифрования выводятся из исходных 32 байтов, поэтому
 		   процессы с одним исходным ключом понимают тикеты друг друга. *)
-		TicketKey = RECORD
-			on : BOOLEAN;
-			name : ARRAY TkNameLen OF SHORTCHAR;
-			enc : ARRAY 32 OF SHORTCHAR;
-			born : LONGINT
+		TicketKey* = RECORD
+			on- : BOOLEAN;
+			name- : ARRAY TkNameLen OF SHORTCHAR;
+			enc- : ARRAY 32 OF SHORTCHAR;
+			born- : LONGINT	(* время вывода, мс (NowMs) *)
 		END;
+		(** Хранилище тикетов без хранения (ADR 0165): ключи тикетов и реестр повторов ранних данных. По умолчанию — в памяти
+			процесса (MemTicketStore, Context.SetStatelessTickets / SetTicketKey); другая реализация (например, общая для
+			процессов) ставится Context.SetTicketStore. Методы зовутся из рукопожатия сервера, по одному на тикет. *)
+		TicketStore* = POINTER TO ABSTRACT RECORD END;
 		Strike = RECORD
 			on : BOOLEAN;
 			fp : ARRAY 16 OF SHORTCHAR;
 			at : LONGINT
 		END;
 		Strikes = POINTER TO ARRAY OF Strike;
+		MemTicketStore = POINTER TO RECORD (TicketStore)
+			keys : ARRAY 2 OF TicketKey;	(* 0 — текущий (им шифруются новые), 1 — прежний (только расшифровка) *)
+			period : LONGINT;	(* автоматическая ротация ключа, секунды; 0 — нет *)
+			strikes : Strikes	(* реестр повторов ранних данных; выделяется при первом 0-RTT *)
+		END;
 		ClientTicket = RECORD
 			used : BOOLEAN;
 			name : ARRAY 128 OF SHORTCHAR;
@@ -2065,7 +2073,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.ticketsOn := FALSE; SELF.ticketLifetime := 7200; SELF.earlyMax := 0;
 		SELF.srvTickets := NIL; SELF.srvNext := 0; SELF.issued := 0;
 		SELF.cliTickets := NIL; SELF.cliNext := 0;
-		SELF.stateless := FALSE; SELF.tkKeys[0].on := FALSE; SELF.tkKeys[1].on := FALSE; SELF.tkPeriod := 0; SELF.strikes := NIL;
+		SELF.stateless := FALSE; SELF.tkStore := NIL; SELF.tkMem := NIL;
 				NEW(SELF.sessionCacheCleaner);SELF.sessionCacheCleaner.ctx := SELF;
 				Services.DoLater(SELF.sessionCacheCleaner,Services.now + Services.resolution * SessionCleanUpInterval)
 	END Init;
@@ -2889,71 +2897,163 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	(* ------------------- Тикеты без хранения (ADR 0140) ------------------- *)
 
-	PROCEDURE (SELF: Context) InstallTicketKey (IN raw : ARRAY OF SHORTCHAR), NEW;
-	(* исходные 32 байта -> имя и ключ шифрования; текущий ключ становится прежним *)
+	PROCEDURE (s : TicketStore) SealKey* (OUT k : TicketKey): BOOLEAN, NEW, ABSTRACT;
+	(** Ключ, которым шифруется новый тикет. FALSE — ключа нет: сервер выдаёт тикет кольца (с состоянием). *)
+
+	PROCEDURE (s : TicketStore) OpenKey* (IN name : ARRAY OF SHORTCHAR; OUT k : TicketKey): BOOLEAN, NEW, ABSTRACT;
+	(** Ключ по имени из тикета (TkNameLen байт). FALSE — ключ неизвестен: тикет пропускается, рукопожатие полное. *)
+
+	PROCEDURE (s : TicketStore) Fresh* (IN fp : ARRAY OF SHORTCHAR): BOOLEAN, NEW, ABSTRACT;
+	(** Реестр повторов ранних данных (RFC 8446, 8.2): fp — отпечаток ClientHello, 16 байт. TRUE — впервые за 2 окна возраста
+		(StrikeKeepMs), отпечаток записан; FALSE — повтор или реестр полон: ранние данные отвергаются, рукопожатие идёт. *)
+
+	PROCEDURE DeriveTicketKey* (IN raw : ARRAY OF SHORTCHAR; OUT k : TicketKey);
+	(** Исходные 32 байта -> имя и ключ шифрования (HKDF): процессы с одними исходными байтами понимают тикеты друг друга. *)
 		VAR hn : ARRAY 16 OF SHORTCHAR; lab : ARRAY 32 OF SHORTCHAR; out : ARRAY 64 OF SHORTCHAR; i : INTEGER;
 	BEGIN
-		SELF.tkKeys[1] := SELF.tkKeys[0];
+		ASSERT(LEN(raw) >= 32, 20);
 		hn := "CryptoSHA256";
 		lab := "tls13 ticket name";
 		HKDF.Extract(hn, lab, 17, raw, 32, out);
-		FOR i := 0 TO TkNameLen - 1 DO SELF.tkKeys[0].name[i] := out[i] END;
+		FOR i := 0 TO TkNameLen - 1 DO k.name[i] := out[i] END;
 		lab := "tls13 ticket enc";
 		HKDF.Extract(hn, lab, 16, raw, 32, out);
-		FOR i := 0 TO 31 DO SELF.tkKeys[0].enc[i] := out[i]; out[i] := 0X END;
-		SELF.tkKeys[0].born := NowMs(); SELF.tkKeys[0].on := TRUE
-	END InstallTicketKey;
+		FOR i := 0 TO 31 DO k.enc[i] := out[i]; out[i] := 0X END;
+		k.born := NowMs(); k.on := TRUE
+	END DeriveTicketKey;
 
-	PROCEDURE (SELF: Context) RotateTicketKey* , NEW;
-	(** Новый случайный ключ тикетов без хранения; прежний остаётся для расшифровки, позапрошлый забывается (тикеты под ним
-		дают полное рукопожатие). *)
+	PROCEDURE (s : MemTicketStore) Install (IN raw : ARRAY OF SHORTCHAR), NEW;
+	(* текущий ключ становится прежним *)
+	BEGIN
+		s.keys[1] := s.keys[0];
+		DeriveTicketKey(raw, s.keys[0])
+	END Install;
+
+	PROCEDURE (s : MemTicketStore) Rotate, NEW;
 		VAR raw : ARRAY 32 OF SHORTCHAR; i : INTEGER;
 	BEGIN
 		Rng.Generate(raw, 0, 32);
-		SELF.InstallTicketKey(raw);
+		s.Install(raw);
 		FOR i := 0 TO 31 DO raw[i] := 0X END
+	END Rotate;
+
+	PROCEDURE (s : MemTicketStore) Tick, NEW;
+		VAR age : LONGINT;
+	BEGIN
+		IF (s.period > 0) & s.keys[0].on THEN
+			age := NowMs() - s.keys[0].born;
+			IF age > 2 * s.period * 1000 THEN s.keys[0].on := FALSE; s.Rotate; s.keys[1].on := FALSE
+			ELSIF age > s.period * 1000 THEN s.Rotate
+			END
+		END
+	END Tick;
+
+	PROCEDURE (s : MemTicketStore) SealKey* (OUT k : TicketKey): BOOLEAN;
+	BEGIN
+		s.Tick;
+		k := s.keys[0];
+		RETURN k.on
+	END SealKey;
+
+	PROCEDURE (s : MemTicketStore) OpenKey* (IN name : ARRAY OF SHORTCHAR; OUT k : TicketKey): BOOLEAN;
+		VAR i, p : INTEGER; same : BOOLEAN;
+	BEGIN
+		s.Tick;
+		FOR i := 0 TO 1 DO
+			IF s.keys[i].on & ((i = 0) OR ~(mutNoPrevKey IN mutations)) THEN
+				same := TRUE; p := 0;
+				WHILE same & (p < TkNameLen) DO same := s.keys[i].name[p] = name[p]; INC(p) END;
+				IF same THEN k := s.keys[i]; RETURN TRUE END
+			END
+		END;
+		k.on := FALSE;
+		RETURN FALSE
+	END OpenKey;
+
+	PROCEDURE (s : MemTicketStore) Fresh* (IN fp : ARRAY OF SHORTCHAR): BOOLEAN;
+	(* открытая адресация: StrikeSlots слотов, StrikeProbe проб *)
+		VAR h, j, k, free, i : INTEGER; now : LONGINT; same : BOOLEAN;
+	BEGIN
+		IF s.strikes = NIL THEN NEW(s.strikes, StrikeSlots) END;
+		now := NowMs();
+		h := (ORD(fp[0]) + 256 * ORD(fp[1]) + 65536 * ORD(fp[2])) MOD StrikeSlots;
+		free := -1;
+		FOR k := 0 TO StrikeProbe - 1 DO
+			j := (h + k) MOD StrikeSlots;
+			IF s.strikes[j].on & (now - s.strikes[j].at <= StrikeKeepMs) THEN
+				same := TRUE; i := 0;
+				WHILE same & (i < 16) DO same := s.strikes[j].fp[i] = fp[i]; INC(i) END;
+				IF same THEN RETURN FALSE END
+			ELSIF free < 0 THEN free := j
+			END
+		END;
+		IF free < 0 THEN RETURN FALSE END;
+		s.strikes[free].on := TRUE; s.strikes[free].at := now;
+		FOR i := 0 TO 15 DO s.strikes[free].fp[i] := fp[i] END;
+		RETURN TRUE
+	END Fresh;
+
+	PROCEDURE (SELF: Context) Mem (): MemTicketStore, NEW;
+	(* хранилище по умолчанию; настройка ключей делает его текущим *)
+	BEGIN
+		IF SELF.tkMem = NIL THEN NEW(SELF.tkMem) END;
+		SELF.tkStore := SELF.tkMem;
+		RETURN SELF.tkMem
+	END Mem;
+
+	PROCEDURE (SELF: Context) RotateTicketKey* , NEW;
+	(** Новый случайный ключ тикетов без хранения; прежний остаётся для расшифровки, позапрошлый забывается (тикеты под ним
+		дают полное рукопожатие). Делает текущим хранилище по умолчанию. *)
+	BEGIN
+		SELF.Mem().Rotate
 	END RotateTicketKey;
 
 	PROCEDURE (SELF: Context) SetStatelessTickets* (on : BOOLEAN), NEW;
 	(** Тикеты без хранения: сервер не помнит тикетов, состояние сеанса (PSK, набор, время выдачи, срок, ageAdd, ALPN, допуск
 		ранних данных) шифруется ключом сервера в сам тикет (ADR 0140). Ключ — случайный, если не задан SetTicketKey. Выдача
-		тикетов по-прежнему включается SetTickets. Ранние данные защищает от повтора реестр отпечатков ClientHello в окне возраста. *)
+		тикетов по-прежнему включается SetTickets. Ранние данные защищает от повтора реестр отпечатков ClientHello в окне возраста.
+		Хранилище — заданное SetTicketStore, иначе в памяти процесса. *)
+		VAR m : MemTicketStore;
 	BEGIN
 		SELF.stateless := on;
-		IF on & ~SELF.tkKeys[0].on THEN SELF.RotateTicketKey END
+		IF on & ((SELF.tkStore = NIL) OR (SELF.tkStore = SELF.tkMem)) THEN
+			m := SELF.Mem();
+			IF ~m.keys[0].on THEN m.Rotate END
+		END
 	END SetStatelessTickets;
 
 	PROCEDURE (SELF: Context) SetTicketKey* (IN key : ARRAY OF SHORTCHAR; len : AO.SIZE): BOOLEAN, NEW;
 	(** Общий ключ тикетов без хранения (32 байта), например для нескольких процессов за одним адресом: тикет одного годен
-		другому. Текущий ключ становится прежним (ротация извне). Включает тикеты без хранения. *)
+		другому. Текущий ключ становится прежним (ротация извне). Включает тикеты без хранения с хранилищем по умолчанию. *)
 	BEGIN
 		IF (len # 32) OR (LEN(key) < 32) THEN RETURN FALSE END;
-		SELF.InstallTicketKey(key);
+		SELF.Mem().Install(key);
 		SELF.stateless := TRUE;
 		RETURN TRUE
 	END SetTicketKey;
 
 	PROCEDURE (SELF: Context) SetTicketKeyRotation* (seconds : LONGINT), NEW;
 	(** Автоматическая ротация ключа тикетов без хранения: ключ старше seconds сменяется при выдаче или проверке тикета;
-		старше двух периодов — забываются оба. 0 — без ротации (по умолчанию). Срок тикета разумно держать не длиннее периода. *)
+		старше двух периодов — забываются оба. 0 — без ротации (по умолчанию). Срок тикета разумно держать не длиннее периода.
+		Касается хранилища по умолчанию. *)
+		VAR m : MemTicketStore;
 	BEGIN
 		IF seconds < 0 THEN seconds := 0 END;
-		SELF.tkPeriod := seconds
+		IF SELF.tkMem = NIL THEN NEW(SELF.tkMem) END;
+		m := SELF.tkMem; m.period := seconds
 	END SetTicketKeyRotation;
 
-	PROCEDURE (SELF: Context) TicketKeysTick, NEW;
-		VAR age : LONGINT;
+	PROCEDURE (SELF: Context) SetTicketStore* (s : TicketStore), NEW;
+	(** Своё хранилище ключей тикетов и реестра повторов (ADR 0165), например общее для процессов за одним адресом; включает
+		тикеты без хранения. NIL — назад к хранилищу по умолчанию (в памяти процесса). *)
 	BEGIN
-		IF (SELF.tkPeriod > 0) & SELF.tkKeys[0].on THEN
-			age := NowMs() - SELF.tkKeys[0].born;
-			IF age > 2 * SELF.tkPeriod * 1000 THEN SELF.tkKeys[0].on := FALSE; SELF.RotateTicketKey; SELF.tkKeys[1].on := FALSE
-			ELSIF age > SELF.tkPeriod * 1000 THEN SELF.RotateTicketKey
-			END
+		IF s = NIL THEN SELF.tkStore := NIL; SELF.SetStatelessTickets(SELF.stateless)
+		ELSE SELF.tkStore := s; SELF.stateless := TRUE
 		END
-	END TicketKeysTick;
+	END SetTicketStore;
 
-	PROCEDURE (SELF: Context) SealTicket (IN st : ServerTicket; VAR out : ARRAY OF SHORTCHAR; ofs : AO.SIZE): AO.SIZE, NEW;
-	(* состояние -> тикет в out[ofs..]; итог — длина *)
+	PROCEDURE SealTicket (IN key : TicketKey; IN st : ServerTicket; VAR out : ARRAY OF SHORTCHAR; ofs : AO.SIZE): AO.SIZE;
+	(* состояние -> тикет под ключом key в out[ofs..]; итог — длина *)
 		VAR plain, ct : ARRAY TkMaxState OF SHORTCHAR; nonce : ARRAY 12 OF SHORTCHAR; tag : ARRAY 16 OF SHORTCHAR;
 			aad : ARRAY TkHead OF SHORTCHAR; n, i, al : AO.SIZE;
 	BEGIN
@@ -2970,9 +3070,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		INC(n, EctxLen);
 		Rng.Generate(nonce, 0, 12);
 		aad[0] := TkVersion;
-		FOR i := 0 TO TkNameLen - 1 DO aad[1 + i] := SELF.tkKeys[0].name[i] END;
+		FOR i := 0 TO TkNameLen - 1 DO aad[1 + i] := key.name[i] END;
 		FOR i := 0 TO 11 DO aad[1 + TkNameLen + i] := nonce[i] END;
-		ChaCha20.Encrypt(SELF.tkKeys[0].enc, nonce, aad, TkHead, plain, n, ct, tag);
+		ChaCha20.Encrypt(key.enc, nonce, aad, TkHead, plain, n, ct, tag);
 		FOR i := 0 TO TkHead - 1 DO out[ofs + i] := aad[i] END;
 		FOR i := 0 TO n - 1 DO out[ofs + TkHead + i] := ct[i]; plain[i] := 0X END;
 		FOR i := 0 TO 15 DO out[ofs + TkHead + n + i] := tag[i] END;
@@ -2982,27 +3082,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Context) OpenTicket (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; VAR st : ServerTicket): BOOLEAN, NEW;
 	(* тикет без хранения -> состояние; FALSE — чужой ключ, подделка или битый формат (тогда полное рукопожатие) *)
 		VAR plain, ct : ARRAY TkMaxState OF SHORTCHAR; nonce : ARRAY 12 OF SHORTCHAR; tag : ARRAY 16 OF SHORTCHAR;
-			aad : ARRAY TkHead OF SHORTCHAR; n, i, k, al, p : AO.SIZE; same, ok : BOOLEAN;
+			aad : ARRAY TkHead OF SHORTCHAR; n, i, al : AO.SIZE; ok : BOOLEAN; name : ARRAY TkNameLen OF SHORTCHAR; key : TicketKey;
 	BEGIN
 		n := len - TkOverhead;
 		IF (n < 21) OR (n > TkMaxState) OR (data[ofs] # TkVersion) THEN RETURN FALSE END;
-		SELF.TicketKeysTick;
-		k := -1; i := 0;
-		WHILE (k < 0) & (i < 2) DO
-			IF SELF.tkKeys[i].on & ((i = 0) OR ~(mutNoPrevKey IN mutations)) THEN
-				same := TRUE; p := 0;
-				WHILE same & (p < TkNameLen) DO same := SELF.tkKeys[i].name[p] = data[ofs + 1 + p]; INC(p) END;
-				IF same THEN k := i END
-			END;
-			INC(i)
-		END;
-		IF k < 0 THEN RETURN FALSE END;
+		FOR i := 0 TO TkNameLen - 1 DO name[i] := data[ofs + 1 + i] END;
+		IF ~SELF.tkStore.OpenKey(name, key) THEN RETURN FALSE END;
 		FOR i := 0 TO TkHead - 1 DO aad[i] := data[ofs + i] END;
 		FOR i := 0 TO 11 DO nonce[i] := data[ofs + 1 + TkNameLen + i] END;
 		FOR i := 0 TO n - 1 DO ct[i] := data[ofs + TkHead + i] END;
 		FOR i := 0 TO 15 DO tag[i] := data[ofs + TkHead + n + i] END;
-		ok := ChaCha20.Decrypt(SELF.tkKeys[k].enc, nonce, aad, TkHead, ct, n, tag, plain);
-		IF ~ok & (mutTicketNoAuth IN mutations) THEN ChaCha20.StreamXor(SELF.tkKeys[k].enc, nonce, 1, ct, n, plain); ok := TRUE END;
+		ok := ChaCha20.Decrypt(key.enc, nonce, aad, TkHead, ct, n, tag, plain);
+		IF ~ok & (mutTicketNoAuth IN mutations) THEN ChaCha20.StreamXor(key.enc, nonce, 1, ct, n, plain); ok := TRUE END;
 		IF ~ok THEN RETURN FALSE END;
 		st.suite := ORD(plain[0]) * 256 + ORD(plain[1]);
 		st.issued := U32(plain, 2) * 4294967296 + U32(plain, 6);	(* r4 в INTEGER давал отрицательное при бите 31 (ADR 0146) *)
@@ -3019,31 +3110,6 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		st.used := TRUE; st.earlyUsed := FALSE;
 		RETURN TRUE
 	END OpenTicket;
-
-	PROCEDURE (SELF: Context) StrikeFresh (IN fp : ARRAY OF SHORTCHAR): BOOLEAN, NEW;
-	(* реестр повторов (RFC 8446, 8.2): отпечаток ClientHello с ранними данными. TRUE — впервые в окне (записан); FALSE — повтор
-	   или реестр полон (ранние данные отвергаются, рукопожатие идёт) *)
-		VAR h, j, k, free, i : INTEGER; now : LONGINT; same : BOOLEAN;
-	BEGIN
-		IF mutNoStrike IN mutations THEN RETURN TRUE END;
-		IF SELF.strikes = NIL THEN NEW(SELF.strikes, StrikeSlots) END;
-		now := NowMs();
-		h := (ORD(fp[0]) + 256 * ORD(fp[1]) + 65536 * ORD(fp[2])) MOD StrikeSlots;
-		free := -1;
-		FOR k := 0 TO StrikeProbe - 1 DO
-			j := (h + k) MOD StrikeSlots;
-			IF SELF.strikes[j].on & (now - SELF.strikes[j].at <= StrikeKeepMs) THEN
-				same := TRUE; i := 0;
-				WHILE same & (i < 16) DO same := SELF.strikes[j].fp[i] = fp[i]; INC(i) END;
-				IF same THEN RETURN FALSE END
-			ELSIF free < 0 THEN free := j
-			END
-		END;
-		IF free < 0 THEN RETURN FALSE END;
-		SELF.strikes[free].on := TRUE; SELF.strikes[free].at := now;
-		FOR i := 0 TO 15 DO SELF.strikes[free].fp[i] := fp[i] END;
-		RETURN TRUE
-	END StrikeFresh;
 
 	PROCEDURE (SELF: Connection) AppendTranscript (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE), NEW;
 		VAR buf : POINTER TO ARRAY OF SHORTCHAR; cap, i : AO.SIZE;
@@ -4752,7 +4818,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				IF d < 0 THEN d := -d END;
 				ok := d <= AgeWindowMs
 			END;
-			IF ok & (t < 0) THEN ok := c.StrikeFresh(SELF.hs.tk.id) END;	(* без хранения: повтор ловит реестр отпечатков *)
+			IF ok & (t < 0) & ~(mutNoStrike IN mutations) THEN ok := c.tkStore.Fresh(SELF.hs.tk.id) END;	(* без хранения: повтор ловит реестр отпечатков *)
 			IF ok THEN
 				SELF.hs.earlyAccepted := TRUE; SELF.earlyAcc := TRUE; SELF.earlySkip := 0;
 				SELF.earlyLimit := c.earlyMax; IF SELF.earlyLimit = 0 THEN SELF.earlyLimit := 16384 END;
@@ -4769,7 +4835,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) SendNewSessionTicket , NEW;
 	(* Сервер, после клиентского Finished: один тикет; PSK выводится из resumption_master_secret и nonce (RFC 8446, 4.6.1). *)
 		VAR id, psk, nonce, ab : ARRAY 64 OF SHORTCHAR; ageAdd, maxE : LONGINT; pos, i, hl, tl : AO.SIZE; data : POINTER TO ARRAY OF SHORTCHAR;
-			st : ServerTicket; c : Context;
+			st : ServerTicket; c : Context; key : TicketKey;
 	BEGIN
 		c := SELF.context;
 		hl := SELF.HashLen13();
@@ -4783,15 +4849,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		d4(data, pos, c.ticketLifetime); INC(pos, 4);
 		d4(data, pos, ageAdd); INC(pos, 4);
 		data[pos] := 1X; data[pos + 1] := 0X; INC(pos, 2);	(* nonce: один байт 0 *)
-		IF c.stateless THEN	(* состояние — в тикет, сервер ничего не хранит *)
-			c.TicketKeysTick;
+		IF c.stateless & c.tkStore.SealKey(key) THEN	(* состояние — в тикет, сервер ничего не хранит *)
 			st.suite := SELF.pendingSecurityParameters.cipherSuite; st.issued := NowMs(); st.lifetime := c.ticketLifetime;
 			st.ageAdd := ageAdd; st.earlyOk := c.earlyMax > 0; st.pskLen := hl;
 			FOR i := 0 TO EctxLen - 1 DO st.ectx[i] := SELF.quicEctx[i] END;
 			FOR i := 0 TO hl - 1 DO st.psk[i] := psk[i] END;
 			i := 0; WHILE (i < 31) & (i < LEN(SELF.alpnChosen)) & (SELF.alpnChosen[i] # 0X) DO st.alpn[i] := SELF.alpnChosen[i]; INC(i) END;
 			st.alpn[i] := 0X;
-			tl := c.SealTicket(st, data, pos + 2);
+			tl := SealTicket(key, st, data, pos + 2);
 			FOR i := 0 TO hl - 1 DO st.psk[i] := 0X END;
 			INC(c.issued)
 		ELSE

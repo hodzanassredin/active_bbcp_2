@@ -7,6 +7,13 @@ MODULE Crypto_devTlsResume;
 
 	CONST big = 3000;
 
+	TYPE
+		Shelf = POINTER TO RECORD (CryptoTLS.TicketStore)	(* один ключ и список отпечатков — как общее хранилище процессов *)
+			key: CryptoTLS.TicketKey;
+			fps: ARRAY 64 OF ARRAY 16 OF SHORTCHAR;
+			n, seals, opens: INTEGER
+		END;
+
 	VAR cert, key: ARRAY 2048 OF SHORTCHAR;
 		stateless: BOOLEAN;	(* Fresh: сервер выдаёт тикеты без хранения (ADR 0140) *)
 
@@ -570,6 +577,102 @@ MODULE Crypto_devTlsResume;
 		stateless := TRUE; Aged({}, early, got); stateless := FALSE;
 		UnitAssert.True(~early & (got = 0), "устаревший первый полёт отвергнут")
 	END TestStatelessStaleAge;
+
+
+	(* --- своё хранилище тикетов (ADR 0165): подставная реализация, общая для двух серверов ------------------------ *)
+
+	PROCEDURE (s: Shelf) SealKey (OUT k: CryptoTLS.TicketKey): BOOLEAN;
+	BEGIN
+		INC(s.seals); k := s.key; RETURN TRUE
+	END SealKey;
+
+	PROCEDURE (s: Shelf) OpenKey (IN name: ARRAY OF SHORTCHAR; OUT k: CryptoTLS.TicketKey): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		INC(s.opens);
+		i := 0; WHILE (i < CryptoTLS.TkNameLen) & (name[i] = s.key.name[i]) DO INC(i) END;
+		k := s.key;
+		RETURN i = CryptoTLS.TkNameLen
+	END OpenKey;
+
+	PROCEDURE (s: Shelf) Fresh (IN fp: ARRAY OF SHORTCHAR): BOOLEAN;
+		VAR i, j: INTEGER;
+	BEGIN
+		FOR j := 0 TO s.n - 1 DO
+			i := 0; WHILE (i < 16) & (s.fps[j, i] = fp[i]) DO INC(i) END;
+			IF i = 16 THEN RETURN FALSE END
+		END;
+		IF s.n = LEN(s.fps) THEN RETURN FALSE END;
+		FOR i := 0 TO 15 DO s.fps[s.n, i] := fp[i] END;
+		INC(s.n);
+		RETURN TRUE
+	END Fresh;
+
+	PROCEDURE NewShelf (seed: INTEGER): Shelf;
+		VAR s: Shelf; k: ARRAY 32 OF SHORTCHAR;
+	BEGIN
+		NEW(s); Key(k, seed); CryptoTLS.DeriveTicketKey(k, s.key); s.n := 0; s.seals := 0; s.opens := 0;
+		RETURN s
+	END NewShelf;
+
+	PROCEDURE Shelved (mut: SET; shared: BOOLEAN; OUT shelf: Shelf; OUT resumed, first, second, deliver: BOOLEAN);
+		(* серверы A и B со своим хранилищем (shared — одним на двоих): тикет A предъявлен B; первый полёт с ранними данными
+		   принят A и переигран на B *)
+		VAR a, b, cctx, x: CryptoTLS.Context; s, c, s2, c2, s3: CryptoTLSPush.Session; msg, fl, dst: ARRAY big OF BYTE;
+			n, got: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Fresh(TRUE, 16384, a, cctx); Fresh(TRUE, 16384, b, x);
+		shelf := NewShelf(3); a.SetTicketStore(shelf);
+		IF shared THEN b.SetTicketStore(shelf) ELSE b.SetTicketStore(NewShelf(3)) END;
+		Full(a, cctx, s, c);
+		s := CryptoTLSPush.NewServer(b); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		Settle(s, c);
+		resumed := s.Established() & c.Established() & s.Resumed() & c.Resumed();
+		CryptoTLS.mutations := mut;
+		Msg(msg, 80, 7);
+		c2 := CryptoTLSPush.NewClientEarly(cctx, "localhost", msg, 0, 80);
+		c2.Output(fl, 0, big, n);	(* копия первого полёта *)
+		s2 := CryptoTLSPush.NewServer(a);
+		ok := Pump(c2, s2);
+		Settle(s2, c2);
+		first := s2.EarlyAccepted();
+		s3 := CryptoTLSPush.NewServer(b);
+		s3.Feed(fl, 0, n); s3.Step;
+		second := s3.EarlyAccepted();
+		s3.ReadPlain(dst, 0, big, got); deliver := got > 0;
+		CryptoTLS.mutations := {}
+	END Shelved;
+
+	PROCEDURE TestTicketStoreShared*;
+		(* общее хранилище: тикет A годен B, переигранный на B полёт отвергнут; хранилище вызывалось *)
+		VAR shelf: Shelf; resumed, first, second, deliver: BOOLEAN;
+	BEGIN
+		Shelved({}, TRUE, shelf, resumed, first, second, deliver);
+		UnitAssert.True(resumed, "тикет сервера A возобновил сеанс на B");
+		UnitAssert.True(first, "ранние данные на A приняты");
+		UnitAssert.True(~second & ~deliver, "повтор на B не принят и не доставлен");
+		UnitAssert.True((shelf.seals > 0) & (shelf.opens > 0) & (shelf.n = 1), "ключи и реестр — из хранилища")
+	END TestTicketStoreShared;
+
+	PROCEDURE TestTicketStoreSeparate*;
+		(* у B своё хранилище с тем же ключом: тикет годен, но повтор B не видит — реестр живёт в хранилище *)
+		VAR shelf: Shelf; resumed, first, second, deliver: BOOLEAN;
+	BEGIN
+		Shelved({}, FALSE, shelf, resumed, first, second, deliver);
+		UnitAssert.True(resumed & first, "тикет годен, ранние данные на A приняты");
+		UnitAssert.True(second, "без общего реестра повтор на B принят")
+	END TestTicketStoreSeparate;
+
+	PROCEDURE TestMutNoStrikeStore*;
+		VAR shelf: Shelf; resumed, first, second, deliver: BOOLEAN; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Shelved({CryptoTLS.mutNoStrike}, TRUE, shelf, resumed, first, second, deliver);
+		UnitAssert.True(~second & ~deliver, "повтор на B не принят и не доставлен");
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «реестр повторов выключен» ловится и для своего хранилища")
+	END TestMutNoStrikeStore;
 
 BEGIN
 	cert[0] := 0X; key[0] := 0X; stateless := FALSE
