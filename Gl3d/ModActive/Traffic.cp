@@ -1111,7 +1111,11 @@ MODULE Gl3dTraffic;
 		IF allowStep & (debt >= StepSec) & T.Idle() THEN
 			T.SetFocus(SHORT(ENTIER(cx)), SHORT(ENTIER(-cz)));
 			IF T.driver # NIL THEN
-				IF ~T.driver() THEN RETURN FALSE END	(* граница часа жителей идёт письмами: шаг позже, долг не списан *)
+				IF ~T.driver() THEN RETURN FALSE END;	(* граница часа жителей идёт письмами: шаг позже, долг не списан *)
+				IF (threads > 0) & (T.Threads() = 0) THEN	(* нити не запустились снова после паузы границы (ADR 0160) *)
+					threads := 0;
+					Log.String("Gl3dTraffic: рабочие нити не запустились снова после границы минуты или часа (ObxTraffic.ResumeThreads, ActorV.StartWorkers = FALSE), шаг мира последовательный"); Log.Ln
+				END
 			ELSE T.Launch
 			END;
 			debt := debt - StepSec; INC(stepsN);
@@ -1125,7 +1129,8 @@ MODULE Gl3dTraffic;
 		шага: Sim заказывает шаг (T.Launch), когда мир затих (T.Idle доделывает вторую половину шага по номерам на этой нити),
 		а Draw рисует мир, пока нити его пишут (каждое поле машины читается один раз). Хеш мира не зависит от n. С жителями
 		(T.driver # NIL, ObxTrafficCity) граница минуты и часа идёт на паузе нитей последовательно (ADR 0148): на кадре границы
-		часа шаг ждёт итога часа. Пред: мир создан, письма в пути нет (дирижёр города не работает). **)
+		часа шаг ждёт итога часа. Нити не запустились снова после паузы границы — Sim ставит threads := 0 и пишет отказ в Log: шаг
+		дальше последовательный, исполнитель письмами (ADR 0160). Пред: мир создан, письма в пути нет (дирижёр города не работает). **)
 	BEGIN
 		IF ~T.StartThreads(n) THEN threads := 0; RETURN FALSE END;
 		threads := n; RETURN TRUE

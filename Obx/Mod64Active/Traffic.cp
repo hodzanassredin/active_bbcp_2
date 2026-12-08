@@ -48,6 +48,7 @@ MODULE ObxTraffic;
 		mutNoBrake* = 0;	(** машина не тормозит: только свободная дорога *)
 		mutNoAdmit* = 1;	(** вход на участок без проверки места *)
 		mutNoLight* = 2;	(** красный сигнал не видят *)
+		mutNoResume* = 3;	(** ResumeThreads не запускает нити (как отказ ActorV.StartWorkers): мир последовательный (ADR 0160) *)
 
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -1177,7 +1178,7 @@ MODULE ObxTraffic;
 	BEGIN
 		ASSERT(parSteps, 20);
 		IF ActorV.Workers() > 0 THEN RETURN TRUE END;
-		IF ActorV.StartWorkers(nThreads) THEN RETURN TRUE END;
+		IF ~(mutNoResume IN mutations) & ActorV.StartWorkers(nThreads) THEN RETURN TRUE END;
 		parSteps := FALSE; parPlans := FALSE; RETURN FALSE
 	END ResumeThreads;
 

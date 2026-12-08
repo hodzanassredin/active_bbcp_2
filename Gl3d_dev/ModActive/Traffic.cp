@@ -8,7 +8,7 @@ MODULE Gl3d_devTraffic;
 
 	IMPORT Kernel, ActorV, UnitAssert, T := ObxTraffic, View := Gl3dTraffic, City := ObxCity, TC := ObxTrafficCity;
 
-	CONST cars = 600; steps = 120; rsteps = 1440;
+	CONST cars = 600; steps = 120; rsteps = 1440; wsteps = 14400 + 1440;	(* окно: от 7:00 через границу 8:00 и утренние поездки *)
 
 	PROCEDURE Teardown*;
 	BEGIN
@@ -135,5 +135,69 @@ MODULE Gl3d_devTraffic;
 		UnitAssert.EqualInt(SHORT(h1), SHORT(h8), "хеш жителей при 8 нитях тот же, что при одной");
 		UnitAssert.EqualInt(ar, ar2, "приездов столько же")
 	END TestResidentsSameHashAnyThreads;
+
+	PROCEDURE StepsExec (k: INTEGER);
+	(* Как StepsBySim, но без нитей письма разбирает исполнитель (в окне — Attach): ActorV.Run после каждого вызова Sim. Вызовов
+		Sim не больше k * 100: мир встал — выход, а не зависание теста (проверку делает вызывающий по T.tick). *)
+		VAR r, calls: INTEGER;
+	BEGIN
+		calls := k * 100;
+		WHILE (k > 0) & (calls > 0) DO
+			IF View.Sim(0.25, TRUE) THEN DEC(k) END;
+			DEC(calls);
+			IF ActorV.Workers() = 0 THEN r := ActorV.Run(-1) END
+		END;
+		calls := 1000000;
+		WHILE ~T.Idle() & (calls > 0) DO DEC(calls); IF ActorV.Workers() = 0 THEN r := ActorV.Run(-1) END END
+	END StepsExec;
+
+	PROCEDURE ByWindow (n: INTEGER; OUT ordered: INTEGER): LONGINT;
+	(* Путь окна Gl3dTrafficGui.Residents (ADR 0160): автобусы и пешеходы включены, Prepare(START = 7, 0) — мир ровно на границе
+		часа 7:00, затем нити и шаги, заказанные Sim (как из кадра), через границу часа 8:00 и минуты с прибытиями. *)
+		VAR res: INTEGER; h: LONGINT;
+	BEGIN
+		TC.SetPopScale(100); TC.Transit(TRUE); TC.SetShares(600, 300, 500, 1200);
+		TC.Open(7, 5, 1500, 2, 3, 400, res); UnitAssert.EqualInt(0, res, "мир жителей создан");
+		TC.Prepare(7, 0);
+		UnitAssert.EqualInt(0, ActorV.InFlight(), "после Prepare писем в пути нет (Пред StartThreads)");
+		IF ~View.StartThreads(n) THEN UnitAssert.True(FALSE, "нити в пути окна запущены"); TC.Close; City.Close({}); RETURN -1 END;
+		UnitAssert.EqualInt(n, ActorV.Workers(), "нитей в пути окна столько, сколько заказано");
+		View.SetSpeed(3); StepsBySim(wsteps);
+		UnitAssert.EqualInt(n, ActorV.Workers(), "нити окна работают после границы часа и минут");
+		UnitAssert.EqualInt(n, View.threads, "вид окна знает число нитей");
+		UnitAssert.True(View.StartThreads(0), "нити остановлены");
+		h := TC.Hash(); ordered := TC.ordered;
+		TC.Close; City.Close({}); TC.Transit(FALSE);
+		RETURN h
+	END ByWindow;
+
+	PROCEDURE TestWindowResidentsThreads*;
+	(* Нити в пути окна с жителями: при 1 и 8 нитях рабочих нитей столько, сколько заказано, и хеш мира один. *)
+		VAR h1, h8: LONGINT; o1, o8: INTEGER;
+	BEGIN
+		h1 := ByWindow(1, o1); IF h1 < 0 THEN RETURN END;
+		UnitAssert.True(o1 > 0, "поездки заказаны");
+		h8 := ByWindow(8, o8);
+		UnitAssert.EqualInt(SHORT(h1), SHORT(h8), "хеш окна при 8 нитях тот же, что при одной");
+		UnitAssert.EqualInt(o1, o8, "заказов столько же")
+	END TestWindowResidentsThreads;
+
+	PROCEDURE TestWindowResumeRefused*;
+	(* Нити не запустились снова после паузы границы часа (порча T.mutNoResume — как отказ ActorV.StartWorkers): вид знает, что
+		нитей нет (threads = 0, отказ в Log), и мир идёт дальше последовательно: границы минут с прибытиями (ADR 0160). *)
+		VAR res, t0: INTEGER;
+	BEGIN
+		TC.SetPopScale(100); TC.Transit(TRUE); TC.SetShares(600, 300, 500, 1200);
+		TC.Open(7, 5, 1500, 2, 3, 400, res); UnitAssert.EqualInt(0, res, "мир жителей создан");
+		TC.Prepare(7, 0);
+		UnitAssert.True(View.StartThreads(8), "нити запущены");
+		T.mutations := {T.mutNoResume}; t0 := T.tick;
+		View.SetSpeed(3); StepsExec(rsteps);
+		T.mutations := {};
+		UnitAssert.EqualInt(0, ActorV.Workers(), "нитей нет после отказа");
+		UnitAssert.EqualInt(0, View.threads, "вид знает, что нитей нет");
+		UnitAssert.True(T.tick >= t0 + rsteps, "мир идёт дальше последовательно");
+		TC.Close; City.Close({}); TC.Transit(FALSE)
+	END TestWindowResumeRefused;
 
 END Gl3d_devTraffic.

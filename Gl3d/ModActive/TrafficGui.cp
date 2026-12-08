@@ -18,7 +18,7 @@ MODULE Gl3dTrafficGui;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
-	IMPORT Kernel, Services, Console, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
+	IMPORT Kernel, Services, Console, Log, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
 
 	CONST
 		FrameMs = 16;
@@ -60,7 +60,7 @@ MODULE Gl3dTrafficGui;
 			s := s + ", кадров "; Num(frames, s); s := s + ", кадр/с "; Tenths(frames * 1000 / total, s);
 			s := s + ", средний кадр "; Tenths(total / frames, s); s := s + " мс, наибольший "; Tenths(Win.Ms(worst), s);
 			s := s + " мс, кадров дольше 25 мс "; Num(slow, s);
-			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s); s := s + ", нитей "; Num(View.threads, s);
+			s := s + ", шагов мира/с "; Tenths((T.tick - tick0) * 1000 / total, s); s := s + ", нитей "; Num(View.threads, s); s := s + " (рабочих "; Num(ActorV.Workers(), s); s := s + ")";
 			s := s + ", наездов "; Num(T.collisions, s);
 			s := s + ", выделений куча/кадр "; Tenths(a / frames, s); s := s + ", до первого кадра "; Num(allocsStart, s);
 			s := s + ", окно "; Num(Win.winWidth, s); s := s + "x"; Num(Win.winHeight, s);
@@ -97,7 +97,7 @@ MODULE Gl3dTrafficGui;
 			s := s + ", кадр до "; Tenths(Win.Ms(stepMax), s); s := s + " мс, опрос до "; Tenths(Win.Ms(pulseMax), s);
 			s := s + " мс, событий SDL "; Num(Win.events, s); s := s + ", Bind "; Num(Win.binds, s); s := s + ", шаг мира "; Num(T.tick, s);
 			s := s + ", idle "; IF T.Idle() THEN s := s + "1" ELSE s := s + "0" END;
-			s := s + ", машин "; Num(T.nc, s);
+			s := s + ", машин "; Num(T.nc, s); s := s + ", нитей "; Num(ActorV.Workers(), s);
 			Console.WriteStr(s); Console.WriteLn;
 			diagT := now; pulses := 0; dFrames := frames; pulseMax := 0; stepMax := 0
 		END
@@ -147,12 +147,18 @@ MODULE Gl3dTrafficGui;
 	END Receive;
 
 	PROCEDURE (p: Poller) Do;
-	(* Шаг мира на нитях (THREADS): ActorV.Run и Attach в этом режиме нельзя, кадр опрашивает главный цикл (ActorV.Poll). *)
-		VAR wait: INTEGER;
+	(* Шаг мира на нитях (THREADS): ActorV.Run и Attach в этом режиме нельзя, кадр опрашивает главный цикл (ActorV.Poll). Нити
+		не запустились снова после границы (View.threads = 0, ADR 0160) — опрос кончен, кадр снова письмами исполнителя (Attach). *)
+		VAR wait, id: INTEGER; f: Frame; ok: BOOLEAN;
 	BEGIN
 		IF p.chain = chain THEN
 			wait := Pulse();
-			IF wait >= 0 THEN ActorV.Poll(p, wait) ELSE ActorV.PollEnd END
+			IF wait < 0 THEN ActorV.PollEnd
+			ELSIF View.threads > 0 THEN ActorV.Poll(p, wait)
+			ELSE
+				ActorV.PollEnd; INC(chain); ActorV.Attach;
+				f.pad := 0; ok := ActorV.After(me, wait, f, id)
+			END
 		END
 	END Do;
 
@@ -163,6 +169,23 @@ MODULE Gl3dTrafficGui;
 		Strings.StringToInt(s, x, res); IF res # 0 THEN RETURN def END;
 		RETURN x
 	END GetInt;
+
+	PROCEDURE Started (VAR threads: INTEGER);
+	(* THREADS: нити шага мира. Итог — в Log (окно Log в GUI-процессе, ADR 0160) и в консоль: сколько рабочих нитей или отказ
+		с причиной; отказ — threads := 0, шаг последовательный. *)
+		VAR s: ARRAY 200 OF CHAR;
+	BEGIN
+		IF View.StartThreads(threads) THEN
+			s := "Gl3dTrafficGui: рабочих нитей "; Num(ActorV.Workers(), s)
+		ELSE
+			s := "Gl3dTrafficGui: THREADS не включены, шаг последовательный: ";
+			IF Kernel.ThisThread() = 0 THEN s := s + "проверка нити выключена (платформа без нитей)"
+			ELSE s := s + "ActorV.StartWorkers = FALSE (Kernel.AllowThreads или запуск нити ОС)"
+			END;
+			threads := 0
+		END;
+		Log.String(s); Log.Ln; Console.WriteStr(s); Console.WriteLn
+	END Started;
 
 	PROCEDURE Start (meas, residents, transit: BOOLEAN; level: INTEGER);
 		VAR f: Frame; s: Painter; res, id, cars, threads: INTEGER; s0: ARRAY 80 OF CHAR; ok: BOOLEAN; none: ActorV.Ref;
@@ -192,9 +215,7 @@ MODULE Gl3dTrafficGui;
 		END;
 		IF ~ActorV.Alive(me) THEN ActorV.Clear(none); ok := ActorV.Spawn(kind, none, me); ASSERT(ok, 102) END;
 		threads := GetInt("THREADS", 0);
-		IF (threads > 0) & ~View.StartThreads(threads) THEN
-			Console.WriteStr("Gl3dTrafficGui: THREADS не включены (нити не запустились)"); Console.WriteLn; threads := 0
-		END;
+		IF threads > 0 THEN Started(threads) END;
 		diag := GetInt("DIAG", 0) # 0; pulses := 0; dFrames := 0; pulseMax := 0; stepMax := 0;
 		IF diag THEN s0 := "Gl3dTrafficGui: diag, старт, нитей "; Num(threads, s0); Console.WriteStr(s0); Console.WriteLn END;
 		allocs0 := Kernel.AllocCount();
