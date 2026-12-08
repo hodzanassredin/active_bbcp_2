@@ -210,4 +210,32 @@ out=$(acli c7.pem 3000 -tls1_3); echo "$out" | grep -q "client FAILED .*cert= 39
 : > hits
 out=$(acli c7.pem "" -tls1_3); echo "$out" | grep -q "client alpn=.* aia= -2" && [ ! -s hits ] && check "клиент AIA: выключено — запроса нет" ok || check "клиент AIA выключено" bad "$out hits=$(wc -l < hits)"
 
+# 5. автообновление степлинга сервером (ADR 0174): ответчик с nextUpdate через минуту (-nmin 1), доля 500 — обновление
+# на 30-й секунде; ответчик гаснет — прежний годный ответ отдаётся, после nextUpdate степлинга нет
+RN=$(port)
+$O ocsp -index idx_good -port $RN -rsigner ca.pem -rkey ca.key -CA ca.pem -nmin 1 >"$TMP/resp-n.log" 2>&1 &
+RNPID=$!; PIDS="$PIDS $RNPID"; sleep 1
+sed "s/127.0.0.1:$RP/127.0.0.1:$RN/" e3.cnf > e8.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e8.cnf -out c8.pem 2>/dev/null
+cat c8.pem ca.pem > c8chain.pem
+P=$(port)
+( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Serve\n' | LD_LIBRARY_PATH="$INSTALL" timeout 150 "$INTERP" \
+	--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CERT="$TMP/c8chain.pem" --CRYPTO_TLS_KEY="$TMP/k.pem" \
+	--CRYPTO_TLS_ALPN="http/1.1" --CRYPTO_TLS_N=4 --CRYPTO_TLS_SECS=130 --CRYPTO_TLS_OCSP_AIA=2 --CRYPTO_TLS_OCSP_AUTO=500 ) >"$TMP/u.log" 2>&1 &
+PIDS="$PIDS $!"; SPID=$!
+i=0; while ! grep -q ready "$TMP/u.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+T0=$(date +%s)
+out=$(sc); echo "$out" | grep -q "Cert Status: good" && check "автообновление: первый ответ отдан" ok || check "автообновление первый" bad "$out $(cat $TMP/u.log)"
+u1=$(echo "$out" | grep -m1 "This Update" | sed 's/.*Update: //')
+sleep $((T0 + 36 - $(date +%s)))
+kill $RNPID 2>/dev/null; wait $RNPID 2>/dev/null
+out=$(sc); u2=$(echo "$out" | grep -m1 "This Update" | sed 's/.*Update: //')
+echo "$out" | grep -q "Cert Status: good" && [ -n "$u1" ] && [ "$u1" != "$u2" ] && check "автообновление: ответ обновлён до nextUpdate (thisUpdate $u1 -> $u2)" ok || check "автообновление до срока" bad "u1=$u1 u2=$u2 $out"
+sleep $((T0 + 50 - $(date +%s)))
+out=$(sc); echo "$out" | grep -q "Cert Status: good" && check "автообновление: ответчик погас — прежний годный ответ отдаётся" ok || check "автообновление прежний" bad "$out"
+sleep $((T0 + 100 - $(date +%s)))
+out=$(sc); echo "$out" | grep -q "no response sent" && check "автообновление: после nextUpdate просроченный ответ не отдаётся" ok || check "автообновление просрочен" bad "$out"
+wait $SPID 2>/dev/null
+grep -q "ocsp auto refreshes= 2 fails= [1-9]" "$TMP/u.log" && check "автообновление: два обновления, повторы после отказа, Stop в конце" ok || check "автообновление журнал" bad "$(cat $TMP/u.log)"
+
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

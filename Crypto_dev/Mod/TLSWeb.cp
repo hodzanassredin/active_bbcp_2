@@ -12,7 +12,9 @@ MODULE Crypto_devTLSWeb;
 
 	OCSP-степлинг (tools/test-tls-ocsp.sh, ADR 0131): Serve с CRYPTO_TLS_OCSP=<файл DER> вкладывает ответ клиенту, просившему
 	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp. Serve с CRYPTO_TLS_OCSP_AIA=1 (2 — nonce строго) сам берёт
-	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146). Client с CRYPTO_TLS_OCSP_AIA=<мс> сам
+	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146); с CRYPTO_TLS_OCSP_AUTO=<промилле> —
+	автообновление (CryptoOcspFetch.Start, доля share, ADR 0174): цикл приёма шагает Services, в конце Stop, в журнал —
+	«ocsp auto refreshes=». Client с CRYPTO_TLS_OCSP_AIA=<мс> сам
 	спрашивает ответчика из AIA листа сервера (Context.SetOcspAia, ADR 0169) и печатает итог «aia=» (-2 — запроса не было).
 
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
@@ -89,7 +91,7 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW, aiaW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW, aiaW, autoW: ARRAY 256 OF CHAR;
 			tkey: ARRAY 32 OF SHORTCHAR; r: INTEGER; next: Dates.DateTime; hasNext: BOOLEAN;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
@@ -97,7 +99,7 @@ MODULE Crypto_devTLSWeb;
 			cl: TCP.Connection;
 			buf: ARRAY 2048 OF SHORTCHAR;
 			res, got, read, written, ok, failed, n, i, bl: INTEGER;
-			deadline: LONGINT; done: BOOLEAN;
+			deadline: LONGINT; done: BOOLEAN; st: Fetch.Stapler;
 	BEGIN
 		GetPar("CRYPTO_TLS_ADDR", addr); GetPar("CRYPTO_TLS_CERT", cert); GetPar("CRYPTO_TLS_KEY", key);
 		GetPar("CRYPTO_TLS_CERT2", cert2); GetPar("CRYPTO_TLS_KEY2", key2); GetPar("CRYPTO_TLS_NAME2", name2);
@@ -122,7 +124,14 @@ MODULE Crypto_devTLSWeb;
 			StdLog.Ln
 		END;
 		GetPar("CRYPTO_TLS_OCSP_AIA", aiaW);
-		IF aiaW[0] # 0X THEN
+		GetPar("CRYPTO_TLS_OCSP_AUTO", autoW); st := NIL;
+		IF autoW[0] # 0X THEN
+			st := Fetch.New(ctx, NIL, aiaW[0] = "2", 5000);
+			st.share := SHORT(Num(autoW, 500)); st.retryMin := 1; st.retryMax := 4;
+			st.Start;
+			IF st.lastRes = Fetch.ok THEN StdLog.String("ocsp auto ok") ELSE StdLog.String("ocsp auto FAILED res="); StdLog.Int(st.lastRes) END;
+			StdLog.Ln
+		ELSIF aiaW[0] # 0X THEN
 			r := Fetch.Refresh(ctx, NIL, aiaW[0] = "2", 5000, next, hasNext);
 			IF r = Fetch.ok THEN StdLog.String("ocsp aia ok") ELSE StdLog.String("ocsp aia FAILED res="); StdLog.Int(r) END;
 			StdLog.Ln
@@ -174,8 +183,13 @@ MODULE Crypto_devTLSWeb;
 				INC(ok)
 			ELSIF res = -2 THEN INC(failed)
 			ELSE
+				IF st # NIL THEN Services.actionHook.Step END;
 				Wait(10)
 			END
+		END;
+		IF st # NIL THEN
+			st.Stop;
+			StdLog.String("ocsp auto refreshes="); StdLog.Int(st.refreshes); StdLog.String(" fails="); StdLog.Int(st.fails); StdLog.Ln
 		END;
 		srv.Close;
 		StdLog.String("served ok="); StdLog.Int(ok); StdLog.String(" failed="); StdLog.Int(failed); StdLog.Ln
