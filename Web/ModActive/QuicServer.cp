@@ -161,6 +161,7 @@ MODULE WebQuicServer;
 		s.running := FALSE;
 		Poller.Remove(s.w);
 		s.ep.Close;
+		s.acc.Close;	(* сторож выгрузки WebH3 больше не держит слушателей приёмщика *)
 		s.Flush;
 		Os.hook.NetClose(s.fd); s.fd := -1
 	END Stop;

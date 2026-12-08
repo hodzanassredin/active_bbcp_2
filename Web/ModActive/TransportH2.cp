@@ -628,6 +628,13 @@ MODULE WebTransportH2;
 		RETURN ep
 	END NewEndpoint;
 
+	PROCEDURE (ep: Endpoint) Delegates* (mod: Kernel.Module): BOOLEAN;
+		(* слушатель маршрута — код приложения: сторож выгрузки WebServer держит его модуль, пока маршрут в таблице
+		   (ADR 0163; раньше — только пока шла сессия, Link.Delegates) *)
+	BEGIN
+		RETURN (ep.ep # NIL) & (ep.ep.l # NIL) & (Kernel.TypeOf(ep.ep.l^).mod = mod)
+	END Delegates;
+
 	PROCEDURE (ep: Endpoint) Core* (): T.Endpoint, NEW;
 		(** Общая часть (число сессий, пределы Endpoint, счётчики). *)
 	BEGIN

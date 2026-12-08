@@ -13,7 +13,7 @@ MODULE WebH3;
 	типов, потоки с признаком 0x41, датаграммы QUIC; без Ext поведение прежнее.
 	Одна нить: все вызовы идут из цикла событий соединения QUIC. *)
 
-	IMPORT S := SYSTEM, Q := WebQuic, W := WebQuicWire, QP := WebQpack, WebHpack, WebHttp, WebServer, CommStreams;
+	IMPORT S := SYSTEM, Kernel, Q := WebQuic, W := WebQuicWire, QP := WebQpack, WebHpack, WebHttp, WebServer, CommStreams;
 
 	CONST
 		(* типы кадров *)
@@ -25,6 +25,9 @@ MODULE WebH3;
 		eMissingSettings* = 10AH; eRejected* = 10BH; eCancelled* = 10CH; eMessage* = 10EH; eQpack* = 200H;
 
 		maxBody* = 8388608;
+
+		(** порчи, mutations *)
+		mutNoGuard* = 0;	(** сторож выгрузки молчит: слушатель приложения на приёмщике не держит модуль (ADR 0163) *)
 		maxHeaderBlock = 65536;
 		frameChunk = 16384;
 		obMax = 32768 + 64;				(* кадр ответа: HEADERS (заголовок до 16 КБ) или DATA *)
@@ -105,10 +108,13 @@ MODULE WebH3;
 		Acceptor* = POINTER TO RECORD (Q.Acceptor)
 			srv: WebServer.Server;
 			proto: Ext;
-			sess: POINTER TO ARRAY OF Session; n: INTEGER
+			sess: POINTER TO ARRAY OF Session; n: INTEGER;
+			nextAcc: Acceptor; open: BOOLEAN	(* список открытых приёмщиков для сторожа выгрузки *)
 		END;
 
 	VAR
+		mutations*: SET;
+		accs: Acceptor;	(* открытые приёмщики: сторож выгрузки (ADR 0163) *)
 		fld: WebHpack.Fields;				(* поля декодированного блока: один блок за раз *)
 		rd: ARRAY 65536 OF BYTE;				(* чтение потока *)
 		blk: ARRAY maxHeaderBlock OF BYTE;		(* блок заголовков ответа на кодирование *)
@@ -164,6 +170,14 @@ MODULE WebH3;
 	PROCEDURE (e: Ext) Datagram* (s: Session; IN b: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
 	PROCEDURE (e: Ext) Writable* (s: Session), NEW, EMPTY;
 	PROCEDURE (e: Ext) Closed* (s: Session), NEW, EMPTY;
+
+	PROCEDURE (e: Ext) Delegates* (mod: Kernel.Module): BOOLEAN, NEW, EXTENSIBLE;
+	(** Расширение зовёт код модуля mod через свой объект (слушатель приложения): сторож выгрузки WebH3 держит mod, пока
+		расширение стоит на открытом приёмщике или ведёт сессию (ADR 0163). По умолчанию — нет; тип самого расширения
+		сторож видит сам. *)
+	BEGIN
+		RETURN FALSE
+	END Delegates;
 		(** Соединение закрыто. *)
 
 
@@ -1199,8 +1213,46 @@ MODULE WebH3;
 		VAR a: Acceptor;
 	BEGIN
 		NEW(a); a.srv := srv; NEW(a.sess, 8);
+		a.open := TRUE; a.nextAcc := accs; accs := a;
 		RETURN a
 	END NewAcceptor;
+
+	(** Приёмщик больше не принимает соединений (WebQuicServer.Server.Stop): сторож выгрузки его не смотрит. *)
+	PROCEDURE (a: Acceptor) Close*, NEW;
+		VAR p: Acceptor;
+	BEGIN
+		IF ~a.open THEN RETURN END;
+		a.open := FALSE;
+		IF accs = a THEN accs := a.nextAcc
+		ELSE
+			p := accs; WHILE (p # NIL) & (p.nextAcc # a) DO p := p.nextAcc END;
+			IF p # NIL THEN p.nextAcc := a.nextAcc END
+		END;
+		a.nextAcc := NIL
+	END Close;
+
+	PROCEDURE OwnsE (e: Ext; mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN (e # NIL) & ((Kernel.TypeOf(e^).mod = mod) OR e.Delegates(mod))
+	END OwnsE;
+
+	PROCEDURE Guard (mod: Kernel.Module; desc: BOOLEAN): BOOLEAN;
+		(* Kernel.UnloadMod: TRUE — модуль нельзя выгрузить (ADR 0163). Расширение сессии, которое ведёт код модуля, —
+		   всегда; прототип на открытом приёмщике — когда CLOSE уже отработал или его нет (mod.term = NIL): до CLOSE
+		   его снимет сам CLOSE, после — следующее соединение позвало бы выгруженный код. Как сторож WebServer. *)
+		VAR a: Acceptor; i: INTEGER;
+	BEGIN
+		IF desc OR (mutNoGuard IN mutations) THEN RETURN FALSE END;
+		a := accs;
+		WHILE a # NIL DO
+			FOR i := 0 TO a.n - 1 DO
+				IF (a.sess[i] # NIL) & OwnsE(a.sess[i].ext, mod) THEN RETURN TRUE END
+			END;
+			IF (mod.term = NIL) & OwnsE(a.proto, mod) THEN RETURN TRUE END;
+			a := a.nextAcc
+		END;
+		RETURN FALSE
+	END Guard;
 
 	(** Расширение для всех новых сессий приёмщика (каждая получает свой экземпляр от proto.Fork). *)
 	PROCEDURE (a: Acceptor) SetExt* (proto: Ext), NEW;
@@ -1354,5 +1406,8 @@ MODULE WebH3;
 	END PeerInserted;
 
 BEGIN
-	fld.Init(maxHeaderBlock)
+	fld.Init(maxHeaderBlock);
+	Kernel.AddUnloadGuard(Guard)
+CLOSE
+	Kernel.RemoveUnloadGuard(Guard)
 END WebH3.
