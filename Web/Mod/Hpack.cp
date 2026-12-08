@@ -20,6 +20,8 @@ MODULE WebHpack;
 		ringCap = tableMax;
 		maxEnt = tableMax DIV 32 + 2;
 		eos = 256;
+		mutNoNeed* = 0;		(** порча (для тестов): декодер не требует обновления размера после уменьшения предела *)
+		mutNoRearm* = 1;	(** порча (для тестов): Poison не повторяет обновление размера со следующим блоком *)
 
 	TYPE
 		(** Результат декодирования блока: поля подряд в buf. *)
@@ -45,6 +47,7 @@ MODULE WebHpack;
 
 		Decoder* = RECORD
 			limit: INTEGER;		(* наибольший размер таблицы, который разрешил декодер (наши SETTINGS) *)
+			need: BOOLEAN;		(* предел упал ниже текущего размера: следующий блок обязан начаться с обновления *)
 			cap: INTEGER;		(* текущий предел размера *)
 			size: INTEGER;		(* размер таблицы по RFC 7541, 4.1: 32 + имя + значение на запись *)
 			count: INTEGER;
@@ -55,6 +58,7 @@ MODULE WebHpack;
 		END;
 
 	VAR
+		mutations*: SET;	(** порчи для тестов *)
 		sName, sVal: ARRAY 62 OF ARRAY 32 OF SHORTCHAR;
 		sNL, sVL: ARRAY 62 OF INTEGER;
 		hCode, hLen: ARRAY 257 OF INTEGER;
@@ -640,9 +644,13 @@ MODULE WebHpack;
 
 	PROCEDURE (VAR e: Encoder) Poison*, NEW;
 		(** Блок, в который уже попали поля, не будет отправлен: таблица собеседника отстала от нашей. Динамическая таблица
-			больше не используется (поля идут литералами), остаток соединения живёт. *)
+			больше не используется (поля идут литералами), остаток соединения живёт. Обновление размера из потерянного
+			блока тоже не дошло: следующий блок начнётся с обновлений 0 и текущего размера (RFC 7541, 4.2: после
+			уменьшения SETTINGS_HEADER_TABLE_SIZE строгий декодер ждёт обновления; 0 лишь очищает таблицу, которой мы
+			больше не пользуемся). *)
 	BEGIN
-		e.dead := TRUE
+		e.dead := TRUE;
+		IF ~(mutNoRearm IN mutations) THEN e.pend := TRUE; e.pendMin := 0 END
 	END Poison;
 
 	PROCEDURE (VAR e: Encoder) Match (ent, from: INTEGER; IN x: ARRAY OF BYTE; xb, xl: INTEGER): BOOLEAN, NEW;
@@ -793,7 +801,7 @@ MODULE WebHpack;
 		(** Декодер; limit — наибольший размер таблицы (не больше tableMax), он же начальный. *)
 	BEGIN
 		IF limit > tableMax THEN limit := tableMax END;
-		d.limit := limit; d.cap := limit; d.size := 0; d.count := 0; d.head := 0; d.wpos := 0
+		d.limit := limit; d.cap := limit; d.need := FALSE; d.size := 0; d.count := 0; d.head := 0; d.wpos := 0
 	END Init;
 
 	PROCEDURE (VAR d: Decoder) Size* (): INTEGER, NEW;
@@ -831,6 +839,16 @@ MODULE WebHpack;
 		d.wpos := (d.wpos + nl + vl) MOD ringCap;
 		INC(d.size, sz); INC(d.count)
 	END Add;
+
+	PROCEDURE (VAR d: Decoder) SetLimit* (n: INTEGER), NEW;
+		(** Новый предел таблицы (наш SETTINGS_HEADER_TABLE_SIZE), звать, когда собеседник подтвердил SETTINGS (ACK).
+			Предел ниже текущего размера: первый следующий блок обязан начаться с обновления размера не больше предела
+			(RFC 7541, 4.2), иначе Decode вернёт malformed. Больше tableMax — tableMax. *)
+	BEGIN
+		IF (n < 0) OR (n > tableMax) THEN n := tableMax END;
+		d.limit := n;
+		IF (n < d.cap) & ~(mutNoNeed IN mutations) THEN d.need := TRUE END
+	END SetLimit;
 
 	PROCEDURE (VAR d: Decoder) Entry* (i: INTEGER; OUT name, val: ARRAY OF SHORTCHAR), NEW;
 		(** Запись динамической таблицы i (1 — самая новая) строками, для тестов. *)
@@ -911,6 +929,7 @@ MODULE WebHpack;
 		pos := beg; end := beg + len; started := FALSE;
 		WHILE pos < end DO
 			first := b[pos] MOD 256;
+			IF d.need & ((first < 32) OR (first >= 64)) THEN RETURN malformed END;
 			IF first >= 128 THEN
 				started := TRUE;
 				IF ~GetInt(b, pos, end, 7, idx) OR (idx = 0) OR (idx > 61 + d.count) THEN RETURN malformed END;
@@ -925,7 +944,7 @@ MODULE WebHpack;
 				(* обновление размера таблицы: только в начале блока *)
 				IF started THEN RETURN malformed END;
 				IF ~GetInt(b, pos, end, 5, v) OR (v > d.limit) THEN RETURN malformed END;
-				d.SetCap(v)
+				d.SetCap(v); d.need := FALSE
 			ELSE
 				started := TRUE;
 				index := first >= 64;

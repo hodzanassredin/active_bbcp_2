@@ -2,7 +2,9 @@ MODULE Web_devCompressServe;
 (** Внешняя проверка сжатия (ADR 0128) для tools/test-web-compress.sh. Serve — сервер HTTP/1.1 и h2c на порту WEB_PORT со
 	сжатием ответов (/text 60 КБ разметки, /json, /small, /bin, /rand); Fetch — клиент WebClient и WebH2Client: берёт
 	адрес из FETCH_URL (http://хост:порт/путь), печатает «len=… crc=…» тела после распаковки (CRC-32 сверяется с python).
-	Только Linux. *)
+	Таблица HPACK (ADR 0179, tools/test-web-hpack.sh): WEB_HTAB — SETTINGS_HEADER_TABLE_SIZE сервера; FetchH2N — FETCH_N одинаковых
+	запросов одним соединением WebH2Client, печать «h2n ok=… bytes=…» (сумма блоков заголовков); FETCH_MUT=1 — порча
+	WebH2Client.mutNoPeerLimit. Только Linux. *)
 
 	IMPORT S := SYSTEM, Strings, Kernel, Services, Tasks, Poller, Os, WebServer, WebH2, WebDeflate, WebClient, WebH2Client, Libc := LinLibc,
 		Console;
@@ -11,7 +13,7 @@ MODULE Web_devCompressServe;
 
 	TYPE
 		H = POINTER TO RECORD (WebServer.Handler) END;
-		Job = POINTER TO RECORD (Tasks.Task) h2: BOOLEAN END;
+		Job = POINTER TO RECORD (Tasks.Task) h2: BOOLEAN; n: INTEGER END;
 
 	VAR
 		srv: WebServer.Server;
@@ -86,7 +88,7 @@ MODULE Web_devCompressServe;
 	END Fill;
 
 	PROCEDURE Serve*;
-		VAR h: H; addr: ARRAY 32 OF CHAR;
+		VAR h: H; addr: ARRAY 32 OF CHAR; n, res: INTEGER;
 	BEGIN
 		Fill; LoadFiles;
 		srv := WebServer.NewServer(); NEW(h);
@@ -94,6 +96,7 @@ MODULE Web_devCompressServe;
 		srv.SetCompression(256, 6);
 		WebH2.Install(srv);
 		WebH2.EnableH2c(srv, TRUE, TRUE);
+		Env("WEB_HTAB", addr); IF addr # "" THEN Strings.StringToInt(addr, n, res); WebH2.SetHeaderTable(n) END;
 		Env("WEB_PORT", addr); IF addr = "" THEN addr := "18080" END;
 		IF srv.Listen(addr) THEN Console.WriteStr("Web_devCompressServe: ready"); Console.WriteLn
 		ELSE Console.WriteStr("Web_devCompressServe: нет listener"); Console.WriteLn END
@@ -118,7 +121,7 @@ MODULE Web_devCompressServe;
 	PROCEDURE (t: Job) Run;
 		VAR url: ARRAY 256 OF CHAR; u: ARRAY 256 OF SHORTCHAR; cl: WebClient.Client; r: WebClient.Response;
 			c: WebH2Client.Conn; r2: WebH2Client.Response; e, i, k: INTEGER; path: ARRAY 128 OF SHORTCHAR; none: ARRAY 1 OF BYTE;
-			base: ARRAY 128 OF SHORTCHAR;
+			base: ARRAY 128 OF SHORTCHAR; sum: INTEGER;
 	BEGIN
 		Env("FETCH_URL", url); u := SHORT(url$);
 		IF ~t.h2 THEN
@@ -132,6 +135,15 @@ MODULE Web_devCompressServe;
 			k := 0; WHILE u[i + k] # 0X DO path[k] := u[i + k]; INC(k) END; path[k] := 0X;
 			e := WebH2Client.Open(base, 3000, NIL, c);
 			IF e # WebH2Client.ok THEN Console.WriteStr("h2 open err="); Int(e); Console.WriteLn
+			ELSIF t.n > 0 THEN
+				k := 0; sum := 0; e := 0;
+				FOR i := 1 TO t.n DO
+					r2 := c.Do("GET", path, "", none, 0);
+					IF (r2.err = WebH2Client.ok) & (r2.status = 200) THEN INC(k); INC(sum, c.headBlock) ELSIF e = 0 THEN e := r2.err END
+				END;
+				Console.WriteStr("h2n ok="); Int(k); Console.WriteStr(" bytes="); Int(sum); Console.WriteStr(" err="); Int(e);
+				Console.WriteStr(" table="); Int(c.EncodedFields()); Console.WriteLn;
+				c.Close
 			ELSE
 				r2 := c.Do("GET", path, "", none, 0);
 				Report("h2", r2.err, r2.status, r2.bodyLen, r2.decoded, r2.body^)
@@ -147,10 +159,10 @@ MODULE Web_devCompressServe;
 		REPEAT Services.actionHook.Step; IF Poller.Wait(1) THEN END UNTIL Kernel.Time() - t0 >= ms
 	END Pump;
 
-	PROCEDURE Run (h2: BOOLEAN);
+	PROCEDURE Run (h2: BOOLEAN; n: INTEGER);
 		VAR j: Job; t0: LONGINT;
 	BEGIN
-		NEW(j); j.h2 := h2; done := FALSE; Tasks.Start(j);
+		NEW(j); j.h2 := h2; j.n := n; done := FALSE; Tasks.Start(j);
 		t0 := Kernel.Time();
 		WHILE ~done & (Kernel.Time() - t0 < 10000) DO Pump(2) END;
 		IF ~done THEN Console.WriteStr("timeout"); Console.WriteLn END
@@ -158,12 +170,21 @@ MODULE Web_devCompressServe;
 
 	PROCEDURE Fetch*;
 		(** WebClient (HTTP/1.1). *)
-	BEGIN Run(FALSE)
+	BEGIN Run(FALSE, 0)
 	END Fetch;
 
 	PROCEDURE FetchH2*;
 		(** WebH2Client (h2c по приглашению). *)
-	BEGIN Run(TRUE)
+	BEGIN Run(TRUE, 0)
 	END FetchH2;
+
+	PROCEDURE FetchH2N*;
+		(** WebH2Client: FETCH_N (по умолчанию 100) одинаковых запросов FETCH_URL одним соединением; FETCH_MUT=1 — порча. *)
+		VAR s: ARRAY 16 OF CHAR; n, res: INTEGER;
+	BEGIN
+		Env("FETCH_N", s); n := 100; IF s # "" THEN Strings.StringToInt(s, n, res) END;
+		Env("FETCH_MUT", s); IF s = "1" THEN WebH2Client.mutations := {WebH2Client.mutNoPeerLimit} END;
+		Run(TRUE, n)
+	END FetchH2N;
 
 END Web_devCompressServe.

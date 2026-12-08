@@ -34,6 +34,8 @@ MODULE WebH2Client;
 		(* состояние потока *)
 		stOpen = 0; stEnded = 1; stReset = 2;
 
+		mutNoPeerLimit* = 0;		(** порча (для тестов): SETTINGS_HEADER_TABLE_SIZE сервера не доходит до кодировщика *)
+
 	TYPE
 		Bytes* = POINTER TO ARRAY OF BYTE;
 
@@ -91,6 +93,9 @@ MODULE WebH2Client;
 			enc: Bytes;
 			out: ARRAY 9 + 16384 OF BYTE
 		END;
+
+	VAR
+		mutations*: SET;	(** порчи для тестов *)
 
 	PROCEDURE B (x: INTEGER): BYTE;
 	BEGIN RETURN S.VAL(BYTE, x)
@@ -317,7 +322,7 @@ MODULE WebH2Client;
 			id := (c.rx[k] MOD 256) * 256 + c.rx[k + 1] MOD 256;
 			v := (((c.rx[k + 2] MOD 256) * 256 + c.rx[k + 3] MOD 256) * 256 + c.rx[k + 4] MOD 256) * 256 + c.rx[k + 5] MOD 256;
 			IF id = 1 THEN
-				c.he.SetPeerLimit(v)		(* SETTINGS_HEADER_TABLE_SIZE сервера: размер таблицы кодировщика (больше 2^31-1 — не больше tableMax) *)
+				IF ~(mutNoPeerLimit IN mutations) THEN c.he.SetPeerLimit(v) END		(* SETTINGS_HEADER_TABLE_SIZE сервера: размер таблицы кодировщика (больше 2^31-1 — не больше tableMax) *)
 			ELSIF id = 4 THEN
 				IF v < 0 THEN RETURN errProto END;
 				delta := v - c.peerInit; c.peerInit := v;
