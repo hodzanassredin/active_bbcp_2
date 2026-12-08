@@ -37,7 +37,10 @@ MODULE ActorVSim;
 	отправленные прежнему воплощению, новое не получает — соединение порвано (счётчик deadDropped). CrashMachine и
 	StartMachine — все процессы машины. Падение и подъём — вызовы водителя, в хеш сети входят.
 	Сторож Receive под Begin (ActorV.SetReceiveLimit) меряет Receive модельными часами: время внутри обработчика идёт
-	только через Spend, отказ по сроку повторяется по зерну.
+	только через Spend, отказ по сроку повторяется по зерну; Hung(self) внутри такого обработчика — TRUE (ADR 0161).
+	SetKill(TRUE): Crash останавливает акторы ActorV.Kill — обработчик Stopping упавшего процесса не выполняется
+	(по умолчанию выключено: прежние прогоны по зерну те же; ADR 0161). Окно предела мёртвой почты (ActorV.SetDeadLetters)
+	под Begin — по модельным часам.
 	Падение посреди обработчика (ADR 0158): SetDie задаёт частоту, Hazard(p) — точка в коде обработчика, где процесс p
 	может умереть (между записями на носитель, между отправками). Выпало по зерну — Receive обрывается трапом dieTrap
 	(остаток обработчика не выполняется), а после шага (Step) процесс p падает целиком, как Crash.
@@ -63,6 +66,7 @@ MODULE ActorVSim;
 		mutNoEpoch* = 4;	(** письмо или кадр прежнему воплощению процесса доходит до нового *)
 		mutCrashKeeps* = 5;	(** Crash не останавливает акторы процесса *)
 		mutDieLate* = 6;	(** Hazard не обрывает обработчик: процесс падает только после шага, между письмами *)
+		mutCrashStops* = 7;	(** Crash при SetKill останавливает акторы Stop: обработчик Stopping упавшего выполняется *)
 		dieTrap* = 125;	(** трап Receive: процесс умер посреди обработчика (Hazard) *)
 		maxOwned* = 256;	(** акторов, отмеченных Own, во всех процессах вместе *)
 		kCrash = 7; kStart = 8; kDead = 9; kDie = 10;
@@ -120,6 +124,7 @@ MODULE ActorVSim;
 		dieRate: INTEGER;	(* из 10000 на точку Hazard; 0 — не умирают *)
 		dying: INTEGER;	(* процесс, умерший в текущем шаге; -1 — нет *)
 		dies-: LONGINT;	(** смертей посреди обработчика с Begin *)
+		kill: BOOLEAN;	(* Crash — ActorV.Kill (без Stopping), а не Stop; Begin сбрасывает (ADR 0161) *)
 
 	PROCEDURE Hook (ev: INTEGER; IN to, from: ActorV.Ref; mtype, x: INTEGER);
 	BEGIN
@@ -216,7 +221,7 @@ MODULE ActorVSim;
 		minDelay := 0; maxDelay := 0; loss := 0; dup := 0;
 		FOR i := 0 TO maxNodes - 1 DO up[i] := TRUE; epoch[i] := 0; machine[i] := i; boot[i] := NIL END;
 		nOwn := 0; crashes := 0; starts := 0; deadDropped := 0;
-		dieRate := 0; dying := -1; dies := 0
+		dieRate := 0; dying := -1; dies := 0; kill := FALSE
 	END NetReset;
 
 	PROCEDURE Begin* (seed: LONGINT);
@@ -449,13 +454,23 @@ MODULE ActorVSim;
 		i := 0; j := 0;
 		WHILE i < nOwn DO
 			IF own[i].p = p THEN
-				IF ~(mutCrashKeeps IN mutations) & ActorV.Alive(own[i].r) THEN ok := ActorV.Stop(own[i].r) END
+				IF ~(mutCrashKeeps IN mutations) & ActorV.Alive(own[i].r) THEN
+					IF kill & ~(mutCrashStops IN mutations) THEN ok := ActorV.Kill(own[i].r) ELSE ok := ActorV.Stop(own[i].r) END
+				END
 			ELSE own[j] := own[i]; INC(j)
 			END;
 			INC(i)
 		END;
 		nOwn := j
 	END Crash;
+
+	PROCEDURE SetKill* (on: BOOLEAN);
+	(** on: Crash останавливает акторы процесса ActorV.Kill — их обработчики Stopping не выполняются (процесс умер, его
+		код больше не идёт); off (по умолчанию, Begin сбрасывает) — ActorV.Stop, как раньше: прежние прогоны по зерну не
+		меняются (ADR 0161). *)
+	BEGIN
+		kill := on
+	END SetKill;
 
 	PROCEDURE SetDie* (per10k: INTEGER);
 	(** Частота смерти процесса в точке Hazard: per10k из 10000 (0 — не умирают). Begin сбрасывает в 0.

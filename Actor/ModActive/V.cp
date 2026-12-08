@@ -139,6 +139,9 @@ MODULE ActorV;
 		mut2SwapDeadlinePerKind* = 13;	(** 45: срок тихой точки SwapKinds — на каждый вид заново, а не общий (ADR 0142) *)
 		mut2SwapArrLinear* = 14;	(** 46: элемент многомерного массива в состоянии переносится по линейному номеру, а не по индексам измерений (ADR 0154) *)
 		mut2SwapHoldersSkip* = 15;	(** 47: SwapKindsWith не пересвязывает адреса в состояниях видов-держателей другого модуля (ADR 0154) *)
+		mut2KillDelivers* = 16;	(** 48: Kill не глушит Stopping — обработчик убитого актора выполняется (ADR 0161) *)
+		mut2HungRealClock* = 17;	(** 49: сторож нитей под SetSimClock меряет Receive реальными часами (ADR 0161) *)
+		mut2DeadRealClock* = 18;	(** 50: окно предела мёртвой почты под SetSimClock — по реальным часам (ADR 0161) *)
 		swapDims = 4;	(* измерений массива в схеме замены; глубже — один ряд по линейному номеру (ADR 0154) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -192,6 +195,7 @@ MODULE ActorV;
 		fReady = 0; fRunning = 1; fStopping = 2;
 		fWaitKids = 3;	(* остановлен, ждёт Stopping детей: свои письма не разбирает *)
 		fBackoff = 4;	(* ждёт перезапуска (задержка): писем не разбирает *)
+		fKilled = 5;	(* остановлен Kill: обработчик Stopping не выполняется (ADR 0161) *)
 		ms30 = 40000000H;	(* мс по модулю 2^30: разность верна в окне до 12 суток *)
 
 		(* виды слотов таймера *)
@@ -475,7 +479,8 @@ MODULE ActorV;
 		simOn, simWatch: BOOLEAN; simNow: LONGINT;	(* часы таймеров: модельные (SetSimClock, ADR 0130) или Services.Ticks;
 		   simWatch = simOn & (recvLimit > 0) — сторож Receive последовательного Run по модельным часам (ADR 0151); байт simWatch
 		   лежит в выравнивании рядом с simOn — раскладка прежних не сдвигается (сторож TestGlobalsLayoutPinned) *)
-		padTail: ARRAY 12 OF INTEGER;	(* 16 + 48 = 64 байта *)
+		simT0: LONGINT;	(* модельное время начала текущего Receive последовательного Run: Hung под симуляцией (ADR 0161) *)
+		padTail: ARRAY 10 OF INTEGER;	(* 16 + 8 + 40 = 64 байта *)
 
 	PROCEDURE (VAR s: State) Receive* (IN self: Ref; IN m: Msg), NEW, ABSTRACT;
 	(** Обработчик письма; m лежит в блоке и действует до возврата. Из
@@ -1816,6 +1821,9 @@ MODULE ActorV;
 
 	(* --- мёртвая почта письмом --------------------------------------------------- *)
 
+	PROCEDURE ^ DeadNow (): INTEGER;
+	PROCEDURE ^ HungNow (): INTEGER;
+
 	PROCEDURE Report0 (mtype, reason: INTEGER; IN to, from: Ref);
 	(* Письмо DeadLetter наблюдателю мёртвой почты: без выделений (блок из
 	   пула), не чаще dlPerSec в секунду; письмо, не ушедшее самому
@@ -1824,7 +1832,7 @@ MODULE ActorV;
 	BEGIN
 		IF (dlWatcher.kind = 0) OR (mutNoDeadLetter IN mutations) OR Same(to, dlWatcher) THEN RETURN END;
 		IF ~Occupied(dlWatcher, k, c) OR (fStopping IN BITS(c.flags)) THEN RETURN END;
-		now := SHORT(Services.Ticks() MOD ms30);
+		now := DeadNow();
 		IF (now - dlStart) MOD ms30 >= 1000 THEN dlStart := now; dlN := 0 END;
 		IF (dlN >= dlPerSec) & ~(mutNoDeadLimit IN mutations) THEN INC(deadDropped); RETURN END;
 		IF c.ext # 0 THEN
@@ -1859,7 +1867,7 @@ MODULE ActorV;
 		писем нет. Пред: perSec > 0 — 20. *)
 	BEGIN
 		ASSERT(perSec > 0, 20);
-		dlWatcher := watcher; dlPerSec := perSec; dlN := 0; dlStart := SHORT(Services.Ticks() MOD ms30)
+		dlWatcher := watcher; dlPerSec := perSec; dlN := 0; dlStart := DeadNow()
 	END SetDeadLetters;
 
 	PROCEDURE Undelivered* (IN to: Ref; IN m: Msg; reason: INTEGER);
@@ -2210,6 +2218,33 @@ MODULE ActorV;
 		SlowLock; res0 := StopX(r); SlowUnlock;
 		RETURN res0
 	END Stop;
+
+	PROCEDURE KillX (IN r: Ref): BOOLEAN;
+	(* Метка fKilled актору и его детям (рекурсивно), затем остановка, как StopX. *)
+		VAR k: Kind; c: Cell; e: Ext; f, n, nx: INTEGER; ln: Link; x: BOOLEAN;
+	BEGIN
+		IF ~Occupied(r, k, c) THEN RETURN FALSE END;
+		REPEAT f := c.flags UNTIL (fKilled IN BITS(f)) OR (Cas(S.ADR(c.flags), f, ORD(BITS(f) + {fKilled})) = f);
+		e := ExtOf(c, FALSE);
+		IF e # NIL THEN
+			n := e.ch;
+			WHILE n # 0 DO ln := S.VAL(Link, BlockAdr(n)); nx := ln.next; x := KillX(ln.r); n := nx END
+		END;
+		IF ~SetStopping(c) THEN RETURN FALSE END;
+		DoStop(r, k, c);
+		RETURN TRUE
+	END KillX;
+
+	PROCEDURE Kill* (IN r: Ref): BOOLEAN;
+	(** Как Stop, но актор и его дети кончаются без обработчика Stopping: падение процесса «без кода» (ActorVSim.SetKill,
+		ADR 0161). Письма в ящиках — в мёртвую почту, наблюдатели получают Terminated, как после Stop. Актор, который уже
+		останавливается, тоже не получит Stopping.
+		Пост: TRUE — актор был жив и останавливается; FALSE — уже нет. *)
+		VAR res0: BOOLEAN;
+	BEGIN
+		SlowLock; res0 := KillX(r); SlowUnlock;
+		RETURN res0
+	END Kill;
 
 	PROCEDURE KidsDone (k: Kind; i: INTEGER; c: Cell; e: Ext);
 	(* Дети остановленного актора кончились (или срок вышел): ему Stopping. *)
@@ -2948,7 +2983,7 @@ MODULE ActorV;
 	END Done;
 
 	PROCEDURE Process (k: Kind; i: INTEGER; budget: INTEGER);
-		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl, ts: LONGINT;
+		VAR c: Cell; n, q, qlen: INTEGER; b: BH; sa: S.ADDRESS; stopping, prof: BOOLEAN; obj: ANYPTR; t0, dl: LONGINT;
 	BEGIN
 		c := CellOf(k, i);
 		c.flags := ORD(BITS(c.flags) - {fReady} + {fRunning});
@@ -2972,10 +3007,12 @@ MODULE ActorV;
 				IF dbg # NIL THEN dbg(evRecv, curRef, b.from, b.mtype, 0) END;
 				prof := profOn;
 				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
-				ts := simNow;
-				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
-					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
-				IF simWatch & (simNow - ts > recvLimit) & ~(mut2NoHungWatch IN mutations2) THEN INC(hungs); HALT(hungTrap) END;	(* ADR 0151 *)
+				simT0 := simNow;
+				IF ~stopping OR ~(fKilled IN BITS(c.flags)) OR (mut2KillDelivers IN mutations2) THEN	(* Kill: Stopping без обработчика *)
+					Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), curRef,
+						S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)))
+				END;
+				IF simWatch & (simNow - simT0 > recvLimit) & ~(mut2NoHungWatch IN mutations2) THEN INC(hungs); HALT(hungTrap) END;	(* ADR 0151 *)
 				IF prof THEN Account(0, k.id, NowNs() - t0, dl, qlen) END;
 				INC(k.delivered); INC(runN); INC(q);
 				Done(stopping);
@@ -3222,9 +3259,11 @@ MODULE ActorV;
 				IF dbg # NIL THEN dbg(evRecv, w.curRef, b.from, b.mtype, 0) END;
 				prof := profOn;
 				IF prof THEN t0 := NowNs(); dl := Delay(n, t0) END;
-				IF recvLimit > 0 THEN w.hung := 0; w.rt0 := SHORT(Services.Ticks() MOD ms30); w.inRecv := 1 END;
-				Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
-					S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)));
+				IF recvLimit > 0 THEN w.hung := 0; w.rt0 := HungNow(); w.inRecv := 1 END;
+				IF ~stopping OR ~(fKilled IN BITS(c.flags)) OR (mut2KillDelivers IN mutations2) THEN	(* Kill: Stopping без обработчика *)
+					Deliver(S.THISRECORD(sa, S.VAL(S.ADDRESS, k.typ)), w.curRef,
+						S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)))
+				END;
 				w.inRecv := 0;
 				IF w.hung # 0 THEN w.hung := 0; HALT(hungTrap) END;	(* превысил срок: отказ по надзору, как трап в Receive *)
 				IF prof THEN Account(w.idx + 1, k.id, NowNs() - t0, dl, qlen) END;
@@ -3354,7 +3393,7 @@ MODULE ActorV;
 	BEGIN
 		n := 0;
 		IF ~par OR (recvLimit <= 0) OR (mut2NoHungWatch IN mutations2) THEN RETURN 0 END;
-		now := SHORT(Services.Ticks() MOD ms30);
+		now := HungNow();
 		i := 0;
 		WHILE i < nw DO
 			w := wrk[i];
@@ -3381,10 +3420,14 @@ MODULE ActorV;
 	END SetReceiveLimit;
 
 	PROCEDURE Hung* (IN r: Ref): BOOLEAN;
-	(** Пост: Receive актора r идёт дольше срока и замечен сторожем (WatchHung); актор откажет, когда обработчик вернётся. *)
+	(** Пост: Receive актора r идёт дольше срока и замечен сторожем (WatchHung); актор откажет, когда обработчик вернётся.
+		В последовательном Run под SetSimClock — Receive актора r идёт сейчас и модельное время с его начала ушло дальше
+		срока (зов из самого обработчика; ADR 0161); иначе вне режима нитей — FALSE. *)
 		VAR i: INTEGER; w: W;
 	BEGIN
-		IF ~par THEN RETURN FALSE END;
+		IF ~par THEN
+			RETURN simWatch & (curK # NIL) & Same(curRef, r) & (simNow - simT0 > recvLimit) & ~(mut2NoHungWatch IN mutations2)
+		END;
 		FOR i := 0 TO nw - 1 DO
 			w := wrk[i];
 			IF (w # NIL) & (w.hung # 0) & (w.inRecv # 0) & Same(w.curRef, r) THEN RETURN TRUE END
@@ -4744,23 +4787,46 @@ MODULE ActorV;
 		PubDl
 	END Rebase;
 
+	PROCEDURE DeadNow (): INTEGER;
+	(* Часы окна предела мёртвой почты (SetDeadLetters): модельные под SetSimClock, иначе реальные (ADR 0161). *)
+	BEGIN
+		IF simOn & ~(mut2DeadRealClock IN mutations2) THEN RETURN SHORT(simNow MOD ms30) END;
+		RETURN SHORT(Services.Ticks() MOD ms30)
+	END DeadNow;
+
+	PROCEDURE DeadRebase;
+	(* Смена часов: окно мёртвой почты начинается заново по новым часам. *)
+	BEGIN
+		dlN := 0; dlStart := DeadNow()
+	END DeadRebase;
+
+	PROCEDURE HungNow (): INTEGER;
+	(* Часы сторожа нитей (WatchHung): модельные под SetSimClock, иначе реальные (ADR 0161). *)
+	BEGIN
+		IF simOn & ~(mut2HungRealClock IN mutations2) THEN RETURN SHORT(simNow MOD ms30) END;
+		RETURN SHORT(Services.Ticks() MOD ms30)
+	END HungNow;
+
 	PROCEDURE SetSimClock* (t: LONGINT);
 	(** Модельные часы таймеров ActorV (ADR 0130): After, Request, перезапуск после задержки и окно перезапусков идут по t
 		условных мс, а не по Services.Ticks; время меняется только этим вызовом. Первый вызов включает режим: уже заведённые
 		таймеры сохраняют остаток до срока. Таймеры, срок которых наступил, срабатывают при следующем Run или FireDueTimers.
-		Пост: SimClockOn. *)
+		Под нитями скачок зовёт сторожа WatchHung: Receive, за который модельное время ушло дальше срока, помечается
+		(ADR 0161). Пост: SimClockOn. *)
+		VAR x: INTEGER;
 	BEGIN
 		SlowLock;
-		IF ~simOn THEN Rebase(Services.Ticks(), t); simNow := t; simOn := TRUE; simWatch := recvLimit > 0
+		IF ~simOn THEN Rebase(Services.Ticks(), t); simNow := t; simOn := TRUE; simWatch := recvLimit > 0; DeadRebase
 		ELSE simNow := t END;
-		SlowUnlock
+		SlowUnlock;
+		IF par & (recvLimit > 0) THEN x := WatchHung() END	(* скачок часов — сторож нитей смотрит по ним (ADR 0161) *)
 	END SetSimClock;
 
 	PROCEDURE SimClockOff*;
 	(** Часы таймеров снова реальные; оставшиеся таймеры сохраняют остаток до срока. Пост: ~SimClockOn. *)
 	BEGIN
 		SlowLock;
-		IF simOn THEN simOn := FALSE; simWatch := FALSE; Rebase(simNow, Services.Ticks()) END;
+		IF simOn THEN simOn := FALSE; simWatch := FALSE; Rebase(simNow, Services.Ticks()); DeadRebase END;
 		SlowUnlock
 	END SimClockOff;
 
