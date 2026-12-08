@@ -1075,7 +1075,7 @@ implementation,zero-alloc-actors,zero-alloc-examples,measurements}.md`, `AGENTS.
    жителями; регресс «звезды» −18 % на N=8 (ADR 0130) — гипотеза ложного разделения `steals` (ADR 0138), проверить в тишине.
 4. Хвосты по пользе: ~~потоковые ответы HTTP/3 и динамическая QPACK (0132)~~ — сделано (0139); ~~тикеты TLS без хранения (0128)~~ — сделано (0140);
    Raft и несколько процессов на модельной сети, сторож Receive на модельных часах (0130).
-5. Прочие хвосты: QUIC миграция/0-RTT/key update, UDP-сервер Windows и 32 бит (0132); ~~h2c Upgrade потоком, круг для
+5. Прочие хвосты: ~~QUIC миграция/0-RTT/key update~~ (0145), ~~UDP-сервер Windows и 32 бит~~ (0147); ~~h2c Upgrade потоком, круг для
    сразу пишущихся ответов (0133)~~ — сделано (0144); ~~OCSP по AIA, nonce, must-staple (0131); администратор TLS из двух потоков (0134)~~ — сделано (0146);
    «Не сделано» 0117 (частично — 0142: общий срок SwapKinds, тест ссылки между видами); Windows — проверка на настоящей машине, Gl3dTest/Bench, i386 (0127); WebForm вложенные записи (0126).
 6. macOS — В ПЛАНЕ, НЕ ДЕЛАЕМ (владелец 07.12): подсистема Mac x86-64 по разведке ADR 0129 — подпись (LC_CODE_SIGNATURE
@@ -1203,7 +1203,7 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 
 **Решения (решил сам):**
 - Транспорт без ввода-вывода (`WebQuic.Conn`/`Endpoint`, явные часы в мс): потери и время в тестах детерминированы; сокеты — только
-  `LinQuicUdp`/`LinQuicServer` (Linux).
+  `LinQuicUdp`/`LinQuicServer` (Linux; с ADR 0146 — `WebQuicServer` на `Os`, все платформы).
 - Рукопожатие — режим QUIC в том же `CryptoTLS` (`NewQuic`, `QuicFeed`, `QuicTake`, `QuicSecret`), отдельного TLS нет.
 - HTTP/3 через `WebServer.Server.NewVirtual`: запрос переписывается в HTTP/1.1, прежние обработчики не менялись. QPACK — статическая таблица.
 - Проверено: векторы RFC 9001 (приложение A), 16 тестов `Web_devQuic`, 8 `Web_devH3`, 9 `Web_devQpack`; aioquic (в том числе с Retry) и
@@ -1342,3 +1342,18 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Проверено: openssl 3.5 `ocsp`-ответчик и `s_client -status` / `s_server -status_file` (`tools/test-tls-ocsp.sh`, 21 проверка).
 - Не сделано: автообновление по таймеру, степлинг центров, https/GET, клиентский запрос по AIA.
 
+## 08.12.2026 — сервер QUIC/HTTP/3 на Windows и i386 (ветка udpwin, ADR 0146)
+
+**Решения (решил сам):**
+- UDP — в общем `Os` рядом с TCP: `UdpOpen`/`UdpSend`/`UdpRecv` в `LinOs` (amd64, i386) и `WinOs`; на WinSock
+  `WSAECONNRESET` (ICMP на прежнюю отправку) пропускается, `WSAEMSGSIZE` — обрезка, как на Linux.
+- Один `WebQuicServer` (Web/ModActive) вместо `LinQuicServer`/`LinQuicUdp` (удалены); `Step` — шаг без Poller для тестов.
+  `Web_devH3Serve`/`Web_devWtServe` берут порт через `Os.hook.EnvInt`.
+- Сверка под wine нашла дефект `WebQuic.Stream`: `Put` сдвигал `rhigh` до `GrowRecv`, а рост и сдвиг после чтения
+  переносили `rhigh - rbase` байт — чтение за концом буфера (на Linux тихо, на Windows — нарушение доступа и падение
+  сервера на загрузке 2 МБ); пустой FIN за буфером давал ещё и запись за концом в `Take`. Исправлено (перенос не больше
+  буфера), `Copy` проверяет границы (ASSERT 20); тесты `Web_devQuic.TestEmptyFinBeforeData`/`TestEmptyFinBeyondBuffer`.
+- Проверено: `System_devOs.TestProcUdpLoopback` и `Web_devQuicServer` (3 теста, настоящий UDP) — amd64, i386, wine;
+  `tools/test-web-h3.sh --world 64|32|win64`: aioquic (h3-check с Retry и без, quic-check: обновление ключей, миграция,
+  0-RTT) и curl --http3 против сервера в каждом мире — 64/64 PASS.
+- Не сделано: IPv6, IP_PKTINFO, sendmmsg/GSO; настоящая машина Windows.

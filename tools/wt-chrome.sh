@@ -8,7 +8,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 CHROME="${CHROME:-$(command -v google-chrome || command -v chromium)}"
 [ -n "$CHROME" ] || { echo "SKIP wt-chrome: нет google-chrome"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport LinQuicUdp LinQuicServer Web_devWtServe >/tmp/wt-chrome-build.log 2>&1 || { tail -20 /tmp/wt-chrome-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport Os LinOs WebQuicServer Web_devWtServe >/tmp/wt-chrome-build.log 2>&1 || { tail -20 /tmp/wt-chrome-build.log >&2; exit 2; }
 TMP=$(mktemp -d); PIDS=""; trap 'kill $PIDS 2>/dev/null; rm -rf "$TMP"' EXIT
 free_port() { python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 P=$(free_port); PP=$(free_port)

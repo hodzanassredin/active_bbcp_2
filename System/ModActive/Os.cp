@@ -1,5 +1,5 @@
 MODULE Os;
-(** Общая платформа ядра active (ADR 0093): часы, окружение, процессы, файлы, TCP. Ниже всех подсистем: им пользуются
+(** Общая платформа ядра active (ADR 0093): часы, окружение, процессы, файлы, TCP и UDP. Ниже всех подсистем: им пользуются
 	Web, акторы (ActorV и надстройки), Kv, Obx, Async. Память вне кучи, нити ОС, замки и откат после трапа — в ActorVOs.
 
 	Фасад без платформенного кода: делегат (LinOs, WinOs) подгружается телом модуля по Dialog.platform и ставит
@@ -119,6 +119,17 @@ MODULE Os;
 	PROCEDURE (h: Hook) NetClose* (fd: INTEGER), NEW, ABSTRACT;
 	PROCEDURE (h: Hook) NetPoll* (VAR items: ARRAY OF PollItem; n, ms: INTEGER): INTEGER, NEW, ABSTRACT;
 	(** Ждать до ms мс события на первых n элементах. Пост: число элементов с событием; 0 — тишина или ошибка. *)
+
+	(* --- UDP (ADR 0146): IPv4, адрес — как у TCP; сокет без ожидания, закрывается NetClose, ждётся NetPoll или Poller --- *)
+
+	PROCEDURE (h: Hook) UdpOpen* (ip, port: INTEGER; OUT bound: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Привязать UDP-сокет к ip:port (0 — любой адрес, порт 0 — любой свободный). Пост: дескриптор >= 0 и bound — порт,
+		к которому сокет привязан; -2 — сокет не создан; -3 — bind. *)
+	PROCEDURE (h: Hook) UdpSend* (fd: INTEGER; a: S.ADDRESS; n, ip, port: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Одна датаграмма n байт на ip:port. Пост: n — ушла; 0 — сейчас нельзя; -1 — ошибка. *)
+	PROCEDURE (h: Hook) UdpRecv* (fd: INTEGER; a: S.ADDRESS; n: INTEGER; OUT ip, port: INTEGER): INTEGER, NEW, ABSTRACT;
+	(** Одна датаграмма не длиннее n байт. Пост: длина (> 0) и адрес отправителя; -1 — сейчас нечего; -2 — ошибка.
+		Длинная датаграмма обрезается до n. *)
 
 	PROCEDURE Set* (h: Hook);
 	BEGIN

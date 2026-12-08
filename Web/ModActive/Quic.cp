@@ -274,7 +274,10 @@ MODULE WebQuic;
 
 	PROCEDURE Copy (IN src: ARRAY OF BYTE; sp: INTEGER; VAR dst: ARRAY OF BYTE; dp, n: INTEGER);
 	BEGIN
-		IF n > 0 THEN S.MOVE(S.ADR(src[sp]), S.ADR(dst[dp]), n) END
+		IF n > 0 THEN
+			ASSERT((sp >= 0) & (n <= LEN(src) - sp) & (dp >= 0) & (n <= LEN(dst) - dp), 20);	(* S.MOVE границ не проверяет *)
+			S.MOVE(S.ADR(src[sp]), S.ADR(dst[dp]), n)
+		END
 	END Copy;
 
 	PROCEDURE Rand (VAR b: ARRAY OF BYTE; n: INTEGER);
@@ -353,7 +356,8 @@ MODULE WebQuic;
 			n := LEN(f.rb^);
 			WHILE n < need DO n := n * 2 END;
 			NEW(nb, n);
-			Copy(f.rb^, 0, nb^, 0, SHORT(f.rhigh - f.rbase));
+			(* rhigh может уйти дальше буфера пустым FIN — переносится не больше старого буфера *)
+			Copy(f.rb^, 0, nb^, 0, SHORT(Min(f.rhigh - f.rbase, LEN(f.rb^))));
 			f.rb := nb
 		END
 	END GrowRecv;
@@ -368,14 +372,14 @@ MODULE WebQuic;
 			f.rfin := e
 		ELSIF (f.rfin >= 0) & (e > f.rfin) THEN err := TRUE; RETURN
 		END;
-		IF e > f.rhigh THEN f.rhigh := e END;
 		IF (n > 0) & (e > f.rbase) THEN
 			skip := 0;
 			IF off < f.rbase THEN skip := f.rbase - off END;
-			f.GrowRecv(e - f.rbase);
+			f.GrowRecv(e - f.rbase);	(* до сдвига rhigh: переносится то, что уже лежит в буфере (ADR 0146) *)
 			Copy(b, pos + SHORT(skip), f.rb^, SHORT(off + skip - f.rbase), SHORT(n - skip));
 			f.rrecv.Add(off + skip, e - 1)
-		END
+		END;
+		IF e > f.rhigh THEN f.rhigh := e END
 	END Put;
 
 	PROCEDURE (f: Stream) Take (VAR b: ARRAY OF BYTE; pos, max: INTEGER; OUT n: INTEGER), NEW;
@@ -386,8 +390,8 @@ MODULE WebQuic;
 		IF n > max THEN n := max END;
 		IF n <= 0 THEN n := 0; RETURN END;
 		Copy(f.rb^, 0, b, pos, n);
-		k := SHORT(f.rhigh - f.rbase) - n;
-		IF k > 0 THEN S.MOVE(S.ADR(f.rb[n]), S.ADR(f.rb[0]), k) END;
+		k := SHORT(Min(f.rhigh - f.rbase, LEN(f.rb^))) - n;	(* rhigh за буфером (пустой FIN) — сдвигается только буфер *)
+		Copy(f.rb^, n, f.rb^, 0, k);	(* сдвиг влево: S.MOVE переносит и перекрывающиеся участки *)
 		INC(f.rbase, n);
 		f.rrecv.DropBelow(f.rbase)
 	END Take;

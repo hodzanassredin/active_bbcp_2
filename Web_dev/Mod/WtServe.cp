@@ -2,9 +2,9 @@ MODULE Web_devWtServe;
 (** Сервер WebTransport по HTTP/3 для внешних клиентов (aioquic: tools/wt-check.py; tools/test-web-wt.sh): UDP-порт WEB_PORT
 	(по умолчанию 18444). Путь /wt/echo: сессия принимается, сервер сразу открывает односторонний поток с текстом и двусторонний
 	поток с текстом; двусторонний поток клиента — эхо; односторонний поток клиента — эхо в новом односторонним потоке сервера;
-	датаграммы — эхо; другой путь — отказ. Сертификат и ключ тестовые (localhost). Только Linux. *)
+	датаграммы — эхо; другой путь — отказ. Сертификат и ключ тестовые (localhost). Linux и Windows. *)
 
-	IMPORT S := SYSTEM, WebServer, LinQuicServer, LinQuicUdp, CryptoTLS, T := WebTransport, X := WebH3Transport, Libc := LinLibc, Console;
+	IMPORT S := SYSTEM, WebServer, Os, QS := WebQuicServer, CryptoTLS, T := WebTransport, X := WebH3Transport, Console;
 
 	CONST
 		slots = 8; cap = 70000;
@@ -20,7 +20,7 @@ MODULE Web_devWtServe;
 
 	VAR
 		srv: WebServer.Server;
-		qs: LinQuicServer.Server;
+		qs: QS.Server;
 		cert, key: ARRAY 2048 OF SHORTCHAR;
 		sl: ARRAY slots OF Slot;
 
@@ -138,16 +138,11 @@ MODULE Web_devWtServe;
 	END Closed;
 
 	PROCEDURE Port (): INTEGER;
-		VAR name: ARRAY 16 OF SHORTCHAR; p: Libc.PtrSTR; v, i: INTEGER;
+		VAR v: LONGINT;
 	BEGIN
-		name := "WEB_PORT";
-		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
-		v := 0;
-		IF p # NIL THEN
-			i := 0; WHILE (p[i] >= "0") & (p[i] <= "9") DO v := v * 10 + ORD(p[i]) - 48; INC(i) END
-		END;
-		IF v = 0 THEN v := 18444 END;
-		RETURN v
+		v := Os.hook.EnvInt("WEB_PORT");
+		IF (v <= 0) OR (v > 65535) THEN v := 18444 END;
+		RETURN SHORT(v)
 	END Port;
 
 	PROCEDURE Serve*;
@@ -164,7 +159,7 @@ MODULE Web_devWtServe;
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		NEW(lst); ep := T.NewEndpoint(lst); ep.maxPerConn := 4;
 		port := Port();
-		IF LinQuicServer.StartExt(srv, ctx, LinQuicUdp.Peer(127, 0, 0, 1, 0) DIV 65536, port, 1200, X.NewExt(ep), qs) THEN
+		IF QS.StartExt(srv, ctx, QS.Ip(127, 0, 0, 1), port, 1200, X.NewExt(ep), qs) THEN
 			Console.WriteStr("Web_devWtServe: ready"); Console.WriteLn
 		ELSE
 			Console.WriteStr("Web_devWtServe: нет сокета"); Console.WriteLn

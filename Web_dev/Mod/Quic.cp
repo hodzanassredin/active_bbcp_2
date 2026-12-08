@@ -299,6 +299,41 @@ MODULE Web_devQuic;
 		UnitAssert.True(SameData(1000), "содержимое эха")
 	END TestEcho;
 
+	PROCEDURE EmptyFin (len: INTEGER);
+		(* ADR 0146: данные потока len байт, затем пустой FIN. Все датаграммы с данными, кроме первой, теряются; пустой FIN
+			приходит первым, за ним первая датаграмма — конец потока (rhigh) уходит за буфер приёма. Рост буфера и сдвиг после
+			чтения переносят только то, что лежит в буфере (раньше — rhigh - rbase байт: чтение и запись за концом буфера,
+			на Windows — нарушение доступа). Остальное приходит повтором *)
+		VAR c: Q.Config; n, first: INTEGER; keep: ARRAY 2048 OF BYTE;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(len);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		cstream := cl.OpenStream(TRUE);
+		UnitAssert.EqualInt(len, cl.Write(cstream, src^, 0, len, FALSE), "данные в очереди");
+		cw := len;
+		first := cl.Send(keep, now);
+		UnitAssert.True(first > 0, "первая датаграмма с данными");
+		REPEAT n := cl.Send(dg, now) UNTIL n = 0;	(* остальные теряются *)
+		UnitAssert.EqualInt(0, cl.Write(cstream, src^, 0, 0, TRUE), "пустой FIN");
+		n := cl.Send(dg, now);
+		UnitAssert.True(n > 0, "датаграмма с пустым FIN");
+		ep.Datagram(dg, 0, n, cAddr, now);
+		ep.Datagram(keep, 0, first, cAddr, now);
+		UnitAssert.True(Run(3, 60000), "эхо после повтора данных");
+		UnitAssert.EqualInt(len, cn, "длина эха");
+		UnitAssert.True(SameData(len), "содержимое эха")
+	END EmptyFin;
+
+	PROCEDURE TestEmptyFinBeforeData*;
+	BEGIN
+		EmptyFin(1000)
+	END TestEmptyFinBeforeData;
+
+	PROCEDURE TestEmptyFinBeyondBuffer*;
+	BEGIN
+		EmptyFin(6000)
+	END TestEmptyFinBeyondBuffer;
+
 	PROCEDURE Bulk (loss, dropAt0: INTEGER; limit: LONGINT);
 		VAR c: Q.Config;
 	BEGIN

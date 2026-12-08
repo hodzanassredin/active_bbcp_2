@@ -1,7 +1,7 @@
 MODULE WinOs;
 (** Windows-делегат Os (ADR 0093): часы — GetSystemTimeAsFileTime и QueryPerformanceCounter; файлы — CreateFileW,
 	ReadFile, WriteFile, SetFilePointerEx, GetFileAttributesExW, FlushFileBuffers (синхронно, без порта завершения);
-	процессы — CreateProcessW; TCP — WinSock 2 (WSAPoll). Путь UTF-8 (Stat, Open, Create) переводится в UTF-16;
+	процессы — CreateProcessW; TCP и UDP — WinSock 2 (WSAPoll). Путь UTF-8 (Stat, Open, Create) переводится в UTF-16;
 	дескриптор — значение HANDLE или SOCKET (32 значащих бита). *)
 
 	IMPORT S := SYSTEM, A := WinApi, W := WinNative, K := WinSock, Os;
@@ -456,6 +456,53 @@ MODULE WinOs;
 		END;
 		RETURN c
 	END NetPoll;
+
+	PROCEDURE (h: Impl) UdpOpen (ip, port: INTEGER; OUT bound: INTEGER): INTEGER;
+		VAR a: K.SockAddrIn; one, r, al: INTEGER; s: S.ADDRESS;
+	BEGIN
+		bound := 0;
+		IF ~Startup() THEN RETURN -2 END;
+		s := K.socket(K.afInet, K.sockDgram, K.IPPROTO_UDP);
+		IF s = K.invalidSocket THEN RETURN -2 END;
+		Addr(ip, port, a);
+		one := 1; r := K.setsockopt(s, K.SOL_SOCKET, K.SO_REUSEADDR, S.ADR(one), 4);
+		IF K.bind(s, S.ADR(a), 16) # 0 THEN r := K.closesocket(s); RETURN -3 END;
+		NonBlocking(s);
+		al := 16; r := K.getsockname(s, S.ADR(a), al);
+		bound := (a.port MOD 256) * 256 + (a.port DIV 256) MOD 256;
+		RETURN ToFd(s)
+	END UdpOpen;
+
+	PROCEDURE (h: Impl) UdpSend (fd: INTEGER; a: S.ADDRESS; n, ip, port: INTEGER): INTEGER;
+		VAR to: K.SockAddrIn; k: INTEGER;
+	BEGIN
+		Addr(ip, port, to);
+		k := K.sendto(fd, a, n, 0, S.ADR(to), 16);
+		IF k = n THEN RETURN n END;
+		IF (k < 0) & (K.WSAGetLastError() = K.WSAEWOULDBLOCK) THEN RETURN 0 END;
+		RETURN -1
+	END UdpSend;
+
+	PROCEDURE (h: Impl) UdpRecv (fd: INTEGER; a: S.ADDRESS; n: INTEGER; OUT ip, port: INTEGER): INTEGER;
+		(* WSAECONNRESET — отказ ICMP на прежнюю отправку (особенность WinSock для UDP): не ошибка сокета, берём следующую;
+			WSAEMSGSIZE — датаграмма обрезана до n, как на Linux *)
+		VAR from: K.SockAddrIn; al, k, e, tries: INTEGER;
+	BEGIN
+		ip := 0; port := 0; tries := 0;
+		LOOP
+			al := 16;
+			k := K.recvfrom(fd, a, n, 0, S.ADR(from), al);
+			IF k < 0 THEN e := K.WSAGetLastError() ELSE e := 0 END;
+			IF (k >= 0) OR (e = K.WSAEMSGSIZE) THEN
+				ip := from.addr; port := (from.port MOD 256) * 256 + (from.port DIV 256) MOD 256;
+				IF k < 0 THEN k := n END;
+				RETURN k
+			END;
+			IF e = K.WSAEWOULDBLOCK THEN RETURN -1 END;
+			IF (e # K.WSAECONNRESET) OR (tries >= 16) THEN RETURN -2 END;
+			INC(tries)
+		END
+	END UdpRecv;
 
 	PROCEDURE Init;
 		VAR h: Impl;
