@@ -16,6 +16,8 @@ MODULE Web_devServer;
 		Trl = POINTER TO RECORD (WebServer.Handler) END;
 		Stream = POINTER TO RECORD (WebServer.Handler) END;
 		Sess = POINTER TO RECORD (WebServer.Session) END;
+		Short = POINTER TO RECORD (WebServer.Handler) END;
+		ShortSrc = POINTER TO RECORD (WebServer.Source) left: INTEGER END;	(* отдаёт left байт и кончается *)
 
 	VAR
 		root: ARRAY 300 OF SHORTCHAR;
@@ -73,6 +75,22 @@ MODULE Web_devServer;
 		c.BeginStream(200, "text/event-stream", ses)
 	END Serve;
 
+	PROCEDURE (s: ShortSrc) Fill (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; OUT eof: BOOLEAN);
+	BEGIN
+		n := s.left; IF n > max THEN n := max END;
+		DEC(s.left, n);
+		WHILE max > 0 DO DEC(max); x[beg + max] := ORD("x") END;
+		eof := s.left = 0
+	END Fill;
+
+	PROCEDURE (h: Short) Serve (c: WebServer.Conn);
+		(* обещает 100 байт, источник даёт 40: файл укоротили во время отдачи *)
+		VAR src: ShortSrc;
+	BEGIN
+		NEW(src); src.left := 40;
+		c.ReplySource(200, "application/octet-stream", 100, src)
+	END Serve;
+
 	PROCEDURE Log (IN line: ARRAY OF CHAR);
 	BEGIN INC(logLines)
 	END Log;
@@ -103,10 +121,15 @@ MODULE Web_devServer;
 	END WriteFile;
 
 	PROCEDURE MakeFiles;
-		VAR d: ARRAY 256 OF CHAR; sub: ARRAY 300 OF SHORTCHAR;
+		(* каталог свой у каждого процесса: суффикс — порт слушателя (занят только этим процессом). Общий «webstatic» под
+		   одним префиксом wine (одновременные прогоны модуля) переписывался чужим MakeFiles посреди отдачи: укороченный
+		   big.bin, чужие ETag и длины — флейк TestStatic/TestStaticBig (ADR 0157) *)
+		VAR d: ARRAY 256 OF CHAR; sub: ARRAY 300 OF SHORTCHAR; p, i: INTEGER; t: ARRAY 8 OF SHORTCHAR;
 	BEGIN
 		Os.hook.TempDir(d);
-		root := SHORT(d$) + "/webstatic";
+		p := srv.Port();
+		FOR i := 4 TO 0 BY -1 DO t[i] := SHORT(CHR(48 + p MOD 10)); p := p DIV 10 END; t[5] := 0X;
+		root := SHORT(d$) + "/webstatic-" + t;
 		Os.hook.MakeDir(d); Os.hook.MakeDir(LONG(root$));
 		sub := root + "/sub"; Os.hook.MakeDir(LONG(sub$));
 		sub := root + "/a.txt"; WriteFile(sub, 10, 0);
@@ -114,11 +137,19 @@ MODULE Web_devServer;
 		sub := root + "/sub/index.html"; WriteFile(sub, 5, 0)
 	END MakeFiles;
 
+	PROCEDURE RemoveFiles;
+		VAR f: ARRAY 300 OF SHORTCHAR;
+	BEGIN
+		f := root + "/a.txt"; Os.hook.FRemove(LONG(f$));
+		f := root + "/big.bin"; Os.hook.FRemove(LONG(f$));
+		f := root + "/sub/index.html"; Os.hook.FRemove(LONG(f$))
+	END RemoveFiles;
+
 	PROCEDURE Setup*;
-		VAR h: Hello; e: Echo; l: Later; st: Stream; tr: Trl;
+		VAR h: Hello; e: Echo; l: Later; st: Stream; tr: Trl; sh: Short;
 	BEGIN
 		srv := WebServer.NewServer();
-		NEW(h); NEW(e); NEW(l); NEW(st); NEW(tr);
+		NEW(h); NEW(e); NEW(l); NEW(st); NEW(tr); NEW(sh);
 		srv.Handle("/rt", {WebHttp.mPost}, TRUE, tr);
 		srv.Handle("/hello", WebServer.allMethods, TRUE, h);
 		srv.Handle("/p/", WebServer.allMethods, FALSE, h);
@@ -126,9 +157,10 @@ MODULE Web_devServer;
 		srv.Handle("/echo", {WebHttp.mPost, WebHttp.mPut}, TRUE, e);
 		srv.Handle("/later", WebServer.allMethods, TRUE, l);
 		srv.Handle("/stream", WebServer.allMethods, TRUE, st);
+		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		MakeFiles;
 		srv.Handle("/s/", {WebHttp.mGet, WebHttp.mHead, WebHttp.mPost}, FALSE, WebStatic.New(root, "/s"));
-		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
+		srv.Handle("/short", WebServer.allMethods, TRUE, sh);
 		rxLen := 0; deferred := NIL; sessClosed := 0; logLines := 0
 	END Setup;
 
@@ -138,6 +170,7 @@ MODULE Web_devServer;
 		FOR i := 0 TO LEN(cli) - 1 DO IF cli[i] # NIL THEN cli[i].Close; cli[i] := NIL END END;
 		srv.CloseAll;
 		Pump(20);
+		RemoveFiles;
 		srv := NIL
 	END Teardown;
 
@@ -608,6 +641,17 @@ MODULE Web_devServer;
 		Get(0, "/s/a.txt", "");
 		UnitAssert.True(WaitFor(0, "0123456789", 1, 2000), "после большого файла keep-alive работает")
 	END TestStaticBig;
+
+	PROCEDURE TestShortSource*;
+		(* источник кончился раньше Content-Length: сервер отдаёт, что есть, и закрывает соединение, а не держит его
+		   живым — клиент иначе ждёт недостающее до своего срока (так стоял TestStaticBig под wine, ADR 0157) *)
+	BEGIN
+		UnitAssert.True(Connect(0), "клиент");
+		Get(0, "/short", "");
+		UnitAssert.True(WaitFor(0, "Content-Length: 100", 1, 2000), "заголовок");
+		UnitAssert.True(Closed(0, 1000), "неполное тело — соединение закрыто");
+		UnitAssert.EqualInt(40, Count("x"), "отдано, что было")
+	END TestShortSource;
 
 	PROCEDURE TestClose10*;
 	BEGIN

@@ -38,6 +38,12 @@ MODULE WebTls;
 		RETURN TRUE
 	END Flush;
 
+	PROCEDURE (s: Stream) PeerClosed* (): BOOLEAN, NEW;
+		(** Собеседник закрыл сеанс close_notify (конец данных честный, а не обрыв соединения). *)
+	BEGIN
+		RETURN s.ses.PeerClosed()
+	END PeerClosed;
+
 	PROCEDURE (s: Stream) RemoteAdr* (): CommStreams.Adr;
 	BEGIN
 		RETURN s.raw.RemoteAdr()
@@ -109,6 +115,17 @@ MODULE WebTls;
 		NEW(s); s.raw := raw; s.ses := CryptoTLSPush.NewServer(w.ctx);
 		RETURN s
 	END Wrap;
+
+	PROCEDURE (w: Wrapper) CloseNotify* (s: CommStreams.Stream): BOOLEAN;
+		(* плавное закрытие после ответа-ошибки (ADR 0157): close_notify в очередь и очередь в сокет *)
+	BEGIN
+		WITH s: Stream DO
+			s.ses.CloseNotify;
+			RETURN s.Flush()
+		ELSE
+			RETURN TRUE
+		END
+	END CloseNotify;
 
 	PROCEDURE (w: Wrapper) Early* (s: CommStreams.Stream): BOOLEAN;
 		(* последнее чтение вернуло байты ранних данных TLS 1.3 (ADR 0128) *)

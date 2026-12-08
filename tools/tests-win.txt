@@ -29,7 +29,7 @@ Actor_devVPersist|proc|passed 42|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJou
 Actor_devVSim|proc|passed 33|ActorV ActorVSim|active
 Actor_devSwap|proc|passed 19|ActorV ActorRx Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3 Actor_devSwapArr1 Actor_devSwapArr2 Actor_devSwapArr3 ActorVGrain ActorSeq Actor_devSwapSeq1 Actor_devSwapSeq2 Actor_devSwapK1 Actor_devSwapK2 Actor_devSwapGrid1 Actor_devSwapGrid2 Actor_devSwapHold Actor_devSwapSame Actor_devSwapSameUse Actor_devSwapSameB=Actor_devSwapSame|active
 Web_devHttp||passed 17|WebHttp|active
-Web_devServer|proc|passed 20|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebStatic|active
+Web_devServer|proc|passed 21|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebStatic|active
 Web_devSse|proc|passed 4|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebSse|active
 Web_devReply|proc|passed 17|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply|active
 Web_devChain|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebChain|active
@@ -40,7 +40,7 @@ Web_devWs||passed 9|WebWs|active
 Web_devWsServer|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
 Web_devWsDeflate|proc|passed 32|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
 Web_devWsClient|proc|passed 12|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
-Web_devWsTls|proc|passed 3|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
+Web_devWsTls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
 Web_devHpack||passed 15|WebHpack|active
 Web_devH2|proc|passed 21|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 Web_devH2Client|active
 Web_devH2Tls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 Web_devH2Client WebH2Client|active
