@@ -179,10 +179,6 @@ MODULE Kernel;
 			obj-: ANYPTR
 		END;
 
-		(** Хук выгрузки (ADR 0163): UnloadMod зовёт его с модулем, CLOSE которого отработал, до освобождения памяти модуля:
-			очереди (Services) снимают записи с кодом и объектами модуля. *)
-		UnloadHook* = PROCEDURE (mod: Module);
-
 		TrapCleaner* = POINTER TO ABSTRACT RECORD
 			next: TrapCleaner
 		END;
@@ -350,7 +346,6 @@ MODULE Kernel;
 		root: Cluster;	(* cluster list *)
 		modList-: Module;	(* root of module list *)
 		pinMod: ARRAY 64 OF Utf8Name; pinWhy: ARRAY 64 OF ARRAY 120 OF CHAR; nPins: INTEGER;	(* модули, которые нельзя выгрузить (ADR 0119) *)
-		unloadHooks: ARRAY 8 OF UnloadHook; nUnloadHooks: INTEGER;	(* хуки выгрузки (ADR 0163) *)
 		trapCount-: INTEGER;
 		err-: INTEGER;
 		pc-, sp-, fp-, val-: S.ADDRESS;	(* 64-бит: адреса ловушки не влезают в INTEGER (стек 0x7FFF...) *)
@@ -1633,27 +1628,6 @@ MODULE Kernel;
 		RETURN i < nPins
 	END PinReason;
 
-	PROCEDURE AddUnloadHook* (h: UnloadHook);
-	(** Хук выгрузки: UnloadMod зовёт h(mod) после CLOSE модуля mod, пока его код и описатели на месте. Пред: мест 8 — 20.
-		Снимать в CLOSE модуля хука (RemoveUnloadHook). ADR 0163. *)
-		VAR i: INTEGER;
-	BEGIN
-		ASSERT(h # NIL, 21);
-		i := 0; WHILE (i < nUnloadHooks) & (unloadHooks[i] # h) DO INC(i) END;
-		IF i = nUnloadHooks THEN ASSERT(nUnloadHooks < LEN(unloadHooks), 20); unloadHooks[i] := h; INC(nUnloadHooks) END
-	END AddUnloadHook;
-
-	PROCEDURE RemoveUnloadHook* (h: UnloadHook);
-		VAR i: INTEGER;
-	BEGIN
-		i := 0; WHILE (i < nUnloadHooks) & (unloadHooks[i] # h) DO INC(i) END;
-		IF i < nUnloadHooks THEN
-			DEC(nUnloadHooks);
-			WHILE i < nUnloadHooks DO unloadHooks[i] := unloadHooks[i + 1]; INC(i) END;
-			unloadHooks[nUnloadHooks] := NIL
-		END
-	END RemoveUnloadHook;
-
 	PROCEDURE UnloadMod* (mod: Module);
 		VAR why: ARRAY 160 OF CHAR; i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
 	BEGIN
@@ -1668,8 +1642,6 @@ MODULE Kernel;
 			END;
 			t := mod.term; mod.term := NIL;
 			IF t # NIL THEN t() END;	(* terminate module *)
-			(* Очереди снимают записи модуля (ADR 0163): отложенное действие или работа не вызовут освобождённый код. *)
-			i := 0; WHILE i < nUnloadHooks DO unloadHooks[i](mod); INC(i) END;
 			i := 0;
 			WHILE i < mod.nofptrs DO	(* release global pointers *)
 				ap := S.VAL(AnyRef, mod.varBase + mod.ptrs[i]); ap.p := NIL; INC(i)

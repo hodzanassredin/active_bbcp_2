@@ -1173,4 +1173,6 @@ MODULE ObxCity;
 
 BEGIN
 	now := -1; gen := 0; closed := {}
+CLOSE
+	Services.RemovePosted(FireWork); Services.RemovePosted(EndWork)	(* свои работы Post снимает сам (ADR 0167) *)
 END ObxCity.

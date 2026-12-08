@@ -20,10 +20,6 @@ MODULE Services;
 		corr = resolution MOD Kernel.timeResolution;
 		onlyInsistentActions = TRUE;
 
-		(** порчи хука выгрузки (ADR 0163), mutations *)
-		mutKeepActions* = 0;	(** действия выгружаемого модуля остаются в очереди *)
-		mutKeepWorks* = 1;	(** работы Post выгружаемого модуля остаются в очереди *)
-
 	TYPE
 		Action* = POINTER TO ABSTRACT RECORD
 			notBefore: LONGINT;
@@ -68,7 +64,6 @@ MODULE Services;
 		executingAction-: BOOLEAN;		(* идёт Do действия: задача не должна ждать *)
 		wakeHook: PROCEDURE;			(* платформенный «разбудить цикл» *)
 		guardCleaner: GuardCleaner;	(* снять флаг при трапе внутри Do *)
-		mutations*: SET;	(** порчи для тестов: mutKeepActions, mutKeepWorks *)
 
 	PROCEDURE Ticks* (): LONGINT;
 		VAR t: LONGINT;
@@ -171,29 +166,6 @@ MODULE Services;
 		END
 	END RemoveAction;
 
-	PROCEDURE DropMod (VAR l: Action; mod: Kernel.Module);
-	(* убрать из списка l действия типов модуля mod *)
-		VAR p, q: Action;
-	BEGIN
-		WHILE (l # NIL) & (Kernel.TypeOf(l).mod = mod) DO p := l; l := p.next; p.next := NIL END;
-		q := l;
-		WHILE q # NIL DO
-			p := q.next;
-			IF (p # NIL) & (Kernel.TypeOf(p).mod = mod) THEN q.next := p.next; p.next := NIL ELSE q := p END
-		END
-	END DropMod;
-
-	PROCEDURE^ DropWorks (mod: Kernel.Module);
-
-	PROCEDURE Forget (mod: Kernel.Module);
-	(* Хук выгрузки ядра (Kernel.AddUnloadHook, ADR 0163): действия типов модуля mod и его работы Post уходят из очередей,
-	   пока код и описатели модуля на месте. Раньше действие выгруженного модуля ждало срока (Exec его пропускал), держа
-	   надгробие, а работа Post звала освобождённый код. Цена — только при выгрузке; шаг цикла не меняется. *)
-	BEGIN
-		IF ~(mutKeepActions IN mutations) THEN DropMod(actions, mod); DropMod(candidates, mod) END;
-		IF ~(mutKeepWorks IN mutations) THEN DropWorks(mod) END
-	END Forget;
-
 	(** --- очередь в главный цикл для работ из другой нити --- **)
 
 	PROCEDURE Post* (w: Work);
@@ -209,22 +181,53 @@ MODULE Services;
 		END
 	END Post;
 
-	PROCEDURE DropWorks (mod: Kernel.Module);
-	(* убрать из очереди работ процедуры из кода модуля mod *)
-		VAR i, p: WorkItem; a: SYSTEM.ADDRESS;
+	PROCEDURE RemovePosted* (w: Work);
+	(** Снять из очереди работ все ещё не исполненные вхождения w. Если их нет, ничего не происходит.
+		Правило (ADR 0167): модуль, поставивший работу Post, снимает её в своём CLOSE, как действие — RemoveAction.
+		Шаг цикла (RunPosted) не меняется. **)
+		VAR i, p: WorkItem;
 	BEGIN
-		p := NIL; i := workHead;
-		WHILE i # NIL DO
-			a := SYSTEM.VAL(SYSTEM.ADDRESS, i.work);
-			IF (a >= mod.code) & (a < mod.code + mod.csize) THEN
-				IF p = NIL THEN workHead := i.next ELSE p.next := i.next END;
-				IF workTail = i THEN workTail := p END;
-				i.work := NIL; i := i.next
-			ELSE
-				p := i; i := i.next
+		IF w # NIL THEN
+			p := NIL; i := workHead;
+			WHILE i # NIL DO
+				IF i.work = w THEN
+					IF p = NIL THEN workHead := i.next ELSE p.next := i.next END;
+					IF workTail = i THEN workTail := p END;
+					i.work := NIL; i := i.next
+				ELSE
+					p := i; i := i.next
+				END
 			END
 		END
-	END DropWorks;
+	END RemovePosted;
+
+	PROCEDURE Actions* (mod: Kernel.Module): INTEGER;
+	(** Число действий в очереди, чей тип из модуля mod (годится и для выгруженного: описатели держит надгробие).
+		Только чтение, для тестов правила «поставил — снимает в CLOSE» (ADR 0167); ни ядро, ни Services выгрузку
+		не следят и очереди не чистят. **)
+		VAR p: Action; n: INTEGER;
+	BEGIN
+		n := 0;
+		IF mod # NIL THEN
+			p := actions; WHILE p # NIL DO IF Kernel.TypeOf(p).mod = mod THEN INC(n) END; p := p.next END;
+			p := candidates; WHILE p # NIL DO IF Kernel.TypeOf(p).mod = mod THEN INC(n) END; p := p.next END
+		END;
+		RETURN n
+	END Actions;
+
+	PROCEDURE Posted* (code: SYSTEM.ADDRESS; size: INTEGER): INTEGER;
+	(** Число работ Post в очереди, чья процедура лежит в [code, code + size) — коде модуля (mod.code, mod.csize,
+		запомненных до выгрузки: UnloadMod их обнуляет). Только чтение, для тестов (ADR 0167). **)
+		VAR i: WorkItem; a: SYSTEM.ADDRESS; n: INTEGER;
+	BEGIN
+		n := 0; i := workHead;
+		WHILE i # NIL DO
+			a := SYSTEM.VAL(SYSTEM.ADDRESS, i.work);
+			IF (a >= code) & (a < code + size) THEN INC(n) END;
+			i := i.next
+		END;
+		RETURN n
+	END Posted;
 
 	PROCEDURE RunPosted;
 	(** Исполнить всё, что накопилось в очереди. Вызывается со дна цикла. **)
@@ -462,12 +465,9 @@ MODULE Services;
 	BEGIN
 		actionsInTheQueue := 0;
 		NEW(h); actionHook := h;
-		NEW(guardCleaner);
-		Kernel.AddUnloadHook(Forget)
+		NEW(guardCleaner)
 	END Init;
 
 BEGIN
 	Init
-CLOSE
-	Kernel.RemoveUnloadHook(Forget)
 END Services.

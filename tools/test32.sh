@@ -163,7 +163,7 @@ compile_dev32() {
 			System_devUnloadGuardCode System_devUnloadGuard \
 			System_devTombHold System_devTombCode System_devTomb \
 			System_devHooks System_devPinHold System_devPinCode System_devPinFree System_devPins \
-			System_devLaterHold System_devLaterCode System_devLater \
+			System_devLaterHold System_devLaterCode System_devLaterBad System_devLater \
 			AsyncProto AsyncSelect AsyncChan Async_devStm \
 			Cas_devHash Cas_devStore Cas_devChunk Cas_devTree Cas_devChange \
 			Kv_devModel Kv_devBasic Kv_devTree Kv_devCrash Kv_devTasks \

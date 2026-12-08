@@ -298,6 +298,7 @@ MODULE WinAsyncWork;
 
 BEGIN
 CLOSE
+	Services.RemoveAction(action);	(* своё действие снимает сам (ADR 0167) *)
 	IF started THEN
 		A.EnterCriticalSection(sync.cs);
 		stopping := TRUE;
