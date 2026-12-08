@@ -76,6 +76,8 @@ MODULE ActorV;
 		swapOldKept* = 12;	(** замена сделана, но прежний модуль не выгружен (Kernel.UnloadMod отказал) *)
 		swapDesc* = 13;	(** в состоянии ссылка на прежний модуль или прежнее место состояния, которую нельзя пересвязать
 			(где и что — swapRefOffs, swapRefKind; ADR 0113) *)
+		swapShape* = 14;	(** массив в состоянии сменил число измерений (2 × 3 -> 6): элемент нельзя перенести по индексам
+			(какое поле — swapShapeField; ADR 0166) *)
 		(** swapRefKind: что за ссылка не пересвязалась *)
 		refOldState* = 1;	(** адрес в прежнем месте состояния: поле удалено или сменило раскладку *)
 		refOldType* = 2;	(** описатель типа прежнего модуля: тип безымянный, в новом модуле типа с тем же именем нет или раскладка другая *)
@@ -142,7 +144,8 @@ MODULE ActorV;
 		mut2KillDelivers* = 16;	(** 48: Kill не глушит Stopping — обработчик убитого актора выполняется (ADR 0161) *)
 		mut2HungRealClock* = 17;	(** 49: сторож нитей под SetSimClock меряет Receive реальными часами (ADR 0161) *)
 		mut2DeadRealClock* = 18;	(** 50: окно предела мёртвой почты под SetSimClock — по реальным часам (ADR 0161) *)
-		swapDims = 4;	(* измерений массива в схеме замены; глубже — один ряд по линейному номеру (ADR 0154) *)
+		mut2SwapShapeSkip* = 19;	(** 51: смена числа измерений массива в состоянии не отказывает — элементы по линейному номеру (ADR 0166) *)
+		nameDims = 8;	(* измерений в имени элемента для Migrate (поле[i][j]...); глубже — внутренние без индекса (ADR 0166) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -267,7 +270,7 @@ MODULE ActorV;
 			sub: OldField;	(* поля вложенной записи или элемента массива записей (миграция по полям, ADR 0113, 0117) *)
 			len, es: INTEGER;	(* len > 0 — массив записей: элементов (все измерения), es — размер элемента; 0 — нет (ADR 0117) *)
 			words: BOOLEAN;	(* массив слов: указатели [untagged], процедуры (ADR 0117) *)
-			nd: INTEGER; dim: ARRAY swapDims OF INTEGER	(* форма массива: измерения от внешнего к внутреннему (ADR 0154) *)
+			nd: INTEGER; dim: POINTER TO ARRAY OF INTEGER	(* форма массива: измерения от внешнего к внутреннему, все (ADR 0154, 0166) *)
 		END;
 		(* вид в замене SwapKinds (ADR 0117): схемы, тихая точка, новые куски состояний *)
 		SwapPrep = RECORD
@@ -399,6 +402,7 @@ MODULE ActorV;
 		mutations2*: SET;	(** порчи для тестов с номерами 32 и выше (mut2...) *)
 		swapRefOffs-: INTEGER;	(** последний отказ Swap с swapDesc: смещение слова в состоянии (-1 — Swap не отказывал по ссылке) *)
 		swapRefKind-: INTEGER;	(** и вид ссылки: refOldState, refOldType, refOldCode *)
+		swapShapeField-: Kernel.Name;	(** последний отказ Swap с swapShape: имя поля-массива (вложенное — без пути) *)
 		testDelayUs*: INTEGER;	(** тест: пауза отправителя между проверкой поколения и записью письма (расширяет окно гонки); 0 — нет *)
 		testRequeueUs*: INTEGER;	(** тест: пауза Requeue после выхода из hold (расширяет окно, в котором другая нить останавливает актор); 0 — нет *)
 		blocksUsed-: INTEGER;	(** блоков занято *)
@@ -4037,15 +4041,14 @@ MODULE ActorV;
 	PROCEDURE ArrayShape (t: Kernel.Type; f: OldField);
 	(* Поле f — массив t (ADR 0117): элементы — записи — len, es, sub (перенос по элементам и полям); элементы — слова
 	   (указатели [untagged], процедуры; StructSize = -1) — size = число слов * SIZE(S.ADDRESS), слова переносятся, Relink их
-	   проверит. Многомерный массив — элементы подряд, форма измерений в nd, dim (ADR 0154); глубже swapDims — один ряд. *)
+	   проверит. Многомерный массив — элементы подряд, форма измерений в nd, dim — все измерения (ADR 0154, 0166). *)
 		VAR e: Kernel.Type; n, d: INTEGER;
 	BEGIN
+		e := t; d := 0;
+		WHILE (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 2) DO INC(d); e := e.base[0] END;
+		f.nd := d; NEW(f.dim, d);
 		e := t; n := 1; d := 0;
-		WHILE (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 2) DO
-			IF d < swapDims THEN f.dim[d] := e.size END;
-			INC(d); n := n * e.size; e := e.base[0]
-		END;
-		IF d <= swapDims THEN f.nd := d ELSE f.nd := 1; f.dim[0] := n END;
+		WHILE d < f.nd DO f.dim[d] := e.size; n := n * e.size; INC(d); e := e.base[0] END;
 		IF (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 1) THEN
 			f.len := n; f.es := e.size; f.sub := Schema(e)
 		ELSIF f.size < 0 THEN f.size := n * SIZE(S.ADDRESS); f.words := TRUE
@@ -4117,7 +4120,8 @@ MODULE ActorV;
 
 	PROCEDURE ElemIndex (g, f: OldField; i: INTEGER; OUT j: INTEGER): BOOLEAN;
 	(* Элемент i прежнего массива (поле g) — элемент j нового (поле f): та же размерность — по индексам измерений (ADR
-	   0154), иначе по линейному номеру. FALSE — элемента в новой форме нет. *)
+	   0154, любая глубина — 0166), одномерный — по номеру. Разную размерность отвергает ShapeOk до переноса (ADR 0166);
+	   под порчей — линейный номер. FALSE — элемента в новой форме нет. *)
 		VAR d, k, m: INTEGER;
 	BEGIN
 		IF (g.nd = f.nd) & (g.nd > 1) & ~(mut2SwapArrLinear IN mutations2) THEN
@@ -4135,13 +4139,34 @@ MODULE ActorV;
 
 	PROCEDURE ElemName (IN path: ARRAY OF CHAR; f: OldField; j: INTEGER; OUT full: Kernel.Name);
 	(* full = path[j] (один ряд) или path[i0][i1]... по форме f (ADR 0154). *)
-		VAR d: INTEGER; idx: ARRAY swapDims OF INTEGER; t: Kernel.Name;
+		VAR d, m: INTEGER; t: Kernel.Name;
 	BEGIN
 		IF (f.nd <= 1) OR (mut2SwapArrLinear IN mutations2) THEN IndexName(path, j, full); RETURN END;
-		FOR d := f.nd - 1 TO 0 BY -1 DO idx[d] := j MOD f.dim[d]; j := j DIV f.dim[d] END;
+		m := 1; FOR d := 0 TO f.nd - 1 DO m := m * f.dim[d] END;
 		full := path$;
-		FOR d := 0 TO f.nd - 1 DO t := full$; IndexName(t, idx[d], full) END
+		FOR d := 0 TO MIN(f.nd, nameDims) - 1 DO m := m DIV f.dim[d]; t := full$; IndexName(t, j DIV m, full); j := j MOD m END
 	END ElemName;
+
+	PROCEDURE ShapeOk (old, new: OldField): BOOLEAN;
+	(* Каждый массив, переносимый по элементам (записей или слов; и вложенный), сохранил число измерений: иначе индекс
+	   элемента в новой форме не определён, а линейный номер тихо переставит элементы (ADR 0166). FALSE —
+	   swapShapeField = имя поля. Только при замене, не на пути письма. *)
+		VAR f, g: OldField;
+	BEGIN
+		IF mut2SwapShapeSkip IN mutations2 THEN RETURN TRUE END;
+		f := new;
+		WHILE f # NIL DO
+			g := FindField(old, f.name);
+			IF (g # NIL) & ~SameLayout(g, f) THEN
+				IF ((g.len > 0) & (f.len > 0) OR g.words & f.words) & (g.nd # f.nd) THEN
+					swapShapeField := f.name$; RETURN FALSE
+				END;
+				IF (g.sub # NIL) & (f.sub # NIL) & ~ShapeOk(g.sub, f.sub) THEN RETURN FALSE END
+			END;
+			f := f.next
+		END;
+		RETURN TRUE
+	END ShapeOk;
 
 	PROCEDURE MigrateFields (old, new: OldField; from, to, root: S.ADDRESS; t: Kernel.Type; IN path: ARRAY OF CHAR);
 	(* Поля new записи по адресу to из полей old записи по адресу from: то же имя и раскладка — байты; обе вложенные
@@ -4502,7 +4527,8 @@ MODULE ActorV;
 		после проверки всех.
 		Пост: TRUE — замена сделана, res = ok или swapOldKept; FALSE — ничего не изменилось, res: swapBusy, swapModule
 		(в т. ч. newMod — имя прежнего модуля, виды из разных модулей), swapInUse, hasPointers (указатели в прежнем или
-		новом типе), noMemory, swapDesc (swapRefOffs, swapRefKind). *)
+		новом типе), swapShape (массив сменил число измерений — swapShapeField), noMemory, swapDesc (swapRefOffs,
+		swapRefKind). *)
 		VAR oldM: Kernel.Module; on, tn: Kernel.Name; p: SwapPreps; k: Kind;
 			q, n, i, j, nch: INTEGER; c: Cell; x: SwapCtx; a: S.ADDRESS; deadline: LONGINT;
 	BEGIN
@@ -4533,6 +4559,7 @@ MODULE ActorV;
 			IF p[q].newT = NIL THEN res := swapModule; RETURN FALSE END;
 			IF (p[q].newT.ptroffs[0] >= 0) OR (p[q].newT.ptroffs[1] >= 0) THEN res := hasPointers; RETURN FALSE END;
 			p[q].old := Schema(p[q].oldT); p[q].new := Schema(p[q].newT);
+			IF ~ShapeOk(p[q].old, p[q].new) THEN res := swapShape; RETURN FALSE END;
 			p[q].stride := (p[q].newT.size + 7) DIV 8 * 8; IF p[q].stride = 0 THEN p[q].stride := 8 END
 		END;
 		deadline := Services.Ticks() + timeoutMs;

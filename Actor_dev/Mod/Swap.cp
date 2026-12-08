@@ -17,7 +17,10 @@ MODULE Actor_devSwap;
 	ссылок молчит (ADR 0113), 8 — замена тем же именем не передаёт имя, 9 — отказ замены тем же именем не выгружает
 	новую версию (ADR 0115), 10 — SwapKinds заменяет только первый вид, 11 — массивы не по элементам (ADR 0117),
 	12 — пересвязка видит только свой вид, 13 — срок тихой точки на каждый вид (ADR 0142), 14 — многомерный массив по
-	линейному номеру, 15 — держатели SwapKindsWith не пересвязаны (ADR 0154).
+	линейному номеру, 15 — держатели SwapKindsWith не пересвязаны (ADR 0154), 19 — смена числа измерений не отказывает
+	(ADR 0166).
+	Массив сменил число измерений (Grid1 2 × 3 -> Grid3 6, ADR 0166) — отказ swapShape, всё как было; пятимерный
+	массив (Grid4 -> Grid5) — по индексам всех измерений.
 	Многомерный массив записей другой формы (Actor_devSwapGrid1 -> Grid2, ADR 0154): элемент g[i, j] — в g[i, j], адрес
 	элемента — по индексам. Вид другого модуля (Actor_devSwapHold) держит адрес в состояние B (K1 -> K2):
 	SwapKindsWith переводит его.
@@ -38,7 +41,8 @@ MODULE Actor_devSwap;
 		arr1 = "Actor_devSwapArr1"; arr2 = "Actor_devSwapArr2"; arr3 = "Actor_devSwapArr3";
 		seq1 = "Actor_devSwapSeq1"; seq2 = "Actor_devSwapSeq2";
 		k1 = "Actor_devSwapK1"; k2 = "Actor_devSwapK2";
-		grid1 = "Actor_devSwapGrid1"; grid2 = "Actor_devSwapGrid2"; hold = "Actor_devSwapHold";
+		grid1 = "Actor_devSwapGrid1"; grid2 = "Actor_devSwapGrid2"; grid3 = "Actor_devSwapGrid3";
+		grid4 = "Actor_devSwapGrid4"; grid5 = "Actor_devSwapGrid5"; hold = "Actor_devSwapHold";
 		same = "Actor_devSwapSame"; sameFile = "Actor_devSwapSameB"; sameTmp = "Actor_devSwapSame~2"; sameUse = "Actor_devSwapSameUse";
 
 	VAR refs, refs2: ARRAY cells OF ActorV.Ref;
@@ -437,6 +441,39 @@ MODULE Actor_devSwap;
 		UnitAssert.True(M.count = 1 + 2 + 3 + 11 + 12 + 13, "новые элементы — ноль");
 		UnitAssert.True(M.addr = M.width, "адрес элемента пересвязан по индексам")
 	END TestGridByIndices;
+
+	PROCEDURE TestGridShapeRefused*;
+	(** Grid1 -> Grid3 (ADR 0166): двумерный массив стал одномерным — отказ swapShape с именем поля до любых изменений,
+		Grid1 работает прежним состоянием (по линейному номеру g[1, 2] тихо стал бы g[5], g[0, 2] — g[2]). *)
+		VAR k: ActorV.Kind; res: INTEGER; done: BOOLEAN;
+	BEGIN
+		NewRxKind(grid1, k); SpawnAll(k);
+		Inc(refs[0], 7); Drain;
+		done := ActorV.Swap(k, grid3, 1000, res);
+		UnitAssert.True(~done & (res = ActorV.swapShape), "отказ: массив сменил число измерений");
+		IF done THEN RETURN END;
+		UnitAssert.True(ActorV.swapShapeField = "g", "причина — поле g");
+		UnitAssert.True(Loaded(grid1), "Grid1 на месте");
+		Get(refs[0]);
+		UnitAssert.True((M.version = 21) & (M.ny = 13) & (M.nx = 3), "состояние прежнее")
+	END TestGridShapeRefused;
+
+	PROCEDURE TestGrid5DimsByIndices*;
+	(** Grid4 -> Grid5 (ADR 0166): пятимерный массив (глубже прежнего предела 4) вырос — элемент g[i, 0, 0, 0, j]
+		переносится по индексам, а не одним рядом по линейному номеру. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewRxKind(grid4, k); SpawnAll(k);
+		Inc(refs[0], 7); Drain;
+		Get(refs[0]);
+		UnitAssert.True((M.version = 24) & (M.ny = 13) & (M.nx = 3), "Grid4 считает");
+		UnitAssert.True(ActorV.Swap(k, grid5, 1000, res) & (res = ActorV.ok), "замена сделана");
+		Get(refs[0]);
+		UnitAssert.True(M.version = 25, "отвечает Grid5");
+		UnitAssert.True(M.ny = 13, "g[1, 0, 0, 0, 2].y на своём месте");
+		UnitAssert.True(M.nx = 3, "g[0, 0, 0, 0, 2].y на своём месте");
+		UnitAssert.True(M.count = 1 + 2 + 3 + 11 + 12 + 13, "новые элементы — ноль")
+	END TestGrid5DimsByIndices;
 
 	PROCEDURE TestSeqChainOverGrownArray*;
 	(** Цепочка ActorSeq в состоянии (ADR 0117): Seq1 прочла 1 и 3 (×10); Seq1 -> Seq2 (поля переставлены, items
