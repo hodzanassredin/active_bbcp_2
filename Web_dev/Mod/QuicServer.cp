@@ -53,6 +53,8 @@ MODULE Web_devQuicServer;
 	BEGIN
 		w := c.w;
 		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h3")
+		ELSIF c.PathIs("/alt") THEN
+			IF c.AltSvc() THEN c.ReplyStr(200, "text/plain", "1") ELSE c.ReplyStr(200, "text/plain", "0") END
 		ELSIF c.PathIs("/echo") THEN c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen)
 		ELSE c.ReplyStr(404, "text/plain", "none") END
 	END Serve;
@@ -182,5 +184,45 @@ MODULE Web_devQuicServer;
 		UnitAssert.EqualInt(200, st, "a: 200");
 		Close(a); Close(b); qs.Stop
 	END TestProcTwoClients;
+
+	PROCEDURE Port (p: INTEGER; VAR s: ARRAY OF SHORTCHAR);
+		VAR d: ARRAY 8 OF SHORTCHAR; k, n: INTEGER;
+	BEGIN
+		k := 0; REPEAT d[k] := SHORT(CHR(48 + p MOD 10)); p := p DIV 10; INC(k) UNTIL p = 0;
+		n := 0; WHILE k > 0 DO DEC(k); s[n] := d[k]; INC(n) END; s[n] := 0X
+	END Port;
+
+	PROCEDURE AltGet (VAR c: Cli): INTEGER;
+		(* GET /alt по h3: 1 — ответ понёс бы Alt-Svc, 0 — нет *)
+		VAR id: LONGINT; st, n: INTEGER; none: ARRAY 1 OF BYTE;
+	BEGIN
+		UnitAssert.True(c.hs.Request("GET", "/alt", "localhost", none, 0, id), "запрос /alt");
+		UnitAssert.True(Wait(c, id, st, n), "ответ /alt");
+		UnitAssert.EqualInt(1, n, "тело /alt");
+		RETURN resp[0] - ORD("0")
+	END AltGet;
+
+	PROCEDURE TestProcAltSvc*;
+		(* слушатель h3 поднят — сервер зовёт на него (Alt-Svc с назначенным портом); ответ по самому h3 без Alt-Svc;
+		   Stop снимает Alt-Svc (ADR 0171) *)
+		VAR c: Cli; want, p: ARRAY 48 OF SHORTCHAR; st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		Setup;
+		Port(qs.port, p); want := 'h3=":' + p$ + '"; ma=86400';
+		UnitAssert.True(srv.altSvc = want, "Alt-Svc сервера: порт слушателя h3");
+		UnitAssert.EqualInt(LEN(want$), srv.altLen, "длина");
+		Open(c);
+		UnitAssert.True(Ready(c), "сессия");
+		UnitAssert.EqualInt(0, AltGet(c), "ответ HTTP/3 без Alt-Svc");
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutAltOnH3};
+		UnitAssert.EqualInt(0, AltGet(c), "ответ HTTP/3 без Alt-Svc");
+		WebServer.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «Alt-Svc и по h3» ловится");
+		Close(c); qs.Stop;
+		UnitAssert.EqualInt(0, srv.altLen, "h3 остановлен — Alt-Svc снят")
+	END TestProcAltSvc;
 
 END Web_devQuicServer.

@@ -69,6 +69,10 @@ MODULE WebServer;
 		mutShortKeep* = 8;	(** источник кончился раньше Content-Length, а соединение остаётся живым: клиент ждёт недостающее *)
 		mutTlsAbrupt* = 9;	(** после ответа-ошибки под TLS — закрытие сразу (без close_notify и дочитывания): RST стирает ответ *)
 		mutNoTrailerChunk* = 10;	(** заключительные поля потокового тела не доходят до Chunk (нет пустого последнего вызова) *)
+		mutNoAltSvc* = 11;	(** ответ HTTP/1.1 и HTTP/2 без Alt-Svc, хотя h3 поднят *)
+		mutAltOnH3* = 12;	(** Alt-Svc и в ответе HTTP/3 (NoAltSvc виртуального соединения не действует) *)
+		mutAltKeep* = 13;	(** AdvertiseH3(0) не снимает Alt-Svc: после остановки h3 клиентов зовут на мёртвый порт *)
+		mutNoAltFrame* = 14;	(** HTTP/2 не шлёт кадр ALTSVC (WebH2) *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -132,7 +136,8 @@ MODULE WebServer;
 			rtr: Buf; rtrLen: INTEGER;	(* заключительные поля запроса HTTP/2: строки «имя: значение» с CRLF *)
 			hh: Handler;			(* обработчик маршрута текущего запроса (сторож выгрузки) *)
 			hprev, hnext: Conn;		(* список запросов с обработчиком (Server.held) *)
-			held: BOOLEAN
+			held: BOOLEAN;
+			noAlt: BOOLEAN		(* ответ без Alt-Svc: виртуальное соединение HTTP/3 (NoAltSvc) *)
 		END;
 
 		Route = RECORD
@@ -177,6 +182,11 @@ MODULE WebServer;
 			tick: TickAction;
 			cmpMin, cmpLevel: INTEGER;	(* сжатие ответов: наименьшая длина тела (0 — выключено) и уровень *)
 			held: Conn;		(* соединения, чей запрос обслуживает обработчик маршрута *)
+			altOn: BOOLEAN;	(* Alt-Svc на h3 разрешён (SetAltSvc), по умолчанию да *)
+			altMa: INTEGER;	(* ma Alt-Svc, секунд *)
+			h3Port: INTEGER;	(* порт слушателя HTTP/3 (AdvertiseH3), 0 — не поднят *)
+			altSvc-: ARRAY 48 OF SHORTCHAR;	(** значение Alt-Svc («h3=":порт"; ma=N»), собрано при настройке; пусто — не выставляется *)
+			altLen-: INTEGER;	(** его длина; 0 — Alt-Svc нет *)
 			nextSrv: Server	(* список серверов для сторожа выгрузки *)
 		END;
 
@@ -555,6 +565,11 @@ MODULE WebServer;
 			ok := WebHttp.Put(w.out^, w.outLen, "Connection: close") & WebHttp.PutCrlf(w.out^, w.outLen)
 		ELSIF w.req.minor = 0 THEN
 			ok := WebHttp.Put(w.out^, w.outLen, "Connection: keep-alive") & WebHttp.PutCrlf(w.out^, w.outLen)
+		END;
+		IF (srv.altLen > 0) & (~c.noAlt OR (mutAltOnH3 IN mutations)) & ~(mutNoAltSvc IN mutations) THEN
+			(* строка собрана при настройке (AdvertiseH3): здесь только копия байтов *)
+			ok := WebHttp.Put(w.out^, w.outLen, "Alt-Svc: ") & WebHttp.Put(w.out^, w.outLen, srv.altSvc)
+				& WebHttp.PutCrlf(w.out^, w.outLen)
 		END;
 		IF w.extraLen > 0 THEN
 			ok := WebHttp.PutBytes(w.out^, w.outLen, w.extra, 0, w.extraLen); w.extraLen := 0
@@ -1509,6 +1524,7 @@ MODULE WebServer;
 		srv.maxConns := 100000; srv.maxLine := WebHttp.defMaxLine; srv.maxHeader := WebHttp.defMaxHeader;
 		srv.maxBody := 1024 * 1024; srv.idleMs := 60000; srv.ioMs := 10000;
 		srv.date := "Thu, 01 Jan 1970 00:00:00 GMT";
+		srv.altOn := TRUE; srv.altMa := 86400;
 		Prune; srv.nextSrv := servers; servers := srv;
 		RETURN srv
 	END NewServer;
@@ -1540,6 +1556,63 @@ MODULE WebServer;
 		IF level < 1 THEN level := 1 ELSIF level > 9 THEN level := 9 END;
 		srv.cmpMin := minLen; srv.cmpLevel := level
 	END SetCompression;
+
+	PROCEDURE AltNum (VAR b: ARRAY OF SHORTCHAR; VAR n: INTEGER; v: INTEGER);
+		VAR d: ARRAY 12 OF SHORTCHAR; k: INTEGER;
+	BEGIN
+		k := 0; REPEAT d[k] := SHORT(CHR(48 + v MOD 10)); v := v DIV 10; INC(k) UNTIL v = 0;
+		WHILE k > 0 DO DEC(k); b[n] := d[k]; INC(n) END
+	END AltNum;
+
+	PROCEDURE AltStr (VAR b: ARRAY OF SHORTCHAR; VAR n: INTEGER; IN t: ARRAY OF SHORTCHAR);
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE t[i] # 0X DO b[n] := t[i]; INC(n); INC(i) END
+	END AltStr;
+
+	PROCEDURE (srv: Server) BuildAlt, NEW;
+		(* значение Alt-Svc из порта h3 и ma: один раз при настройке, а не на каждый ответ (48 байт хватает: порт 5 цифр,
+		   ma до 10) *)
+		VAR n: INTEGER;
+	BEGIN
+		IF (mutAltKeep IN mutations) & (srv.h3Port = 0) & (srv.altLen > 0) THEN RETURN END;
+		n := 0;
+		IF srv.altOn & (srv.h3Port > 0) THEN
+			AltStr(srv.altSvc, n, 'h3=":'); AltNum(srv.altSvc, n, srv.h3Port);
+			AltStr(srv.altSvc, n, '"; ma='); AltNum(srv.altSvc, n, srv.altMa)
+		END;
+		srv.altSvc[n] := 0X; srv.altLen := n
+	END BuildAlt;
+
+	PROCEDURE (srv: Server) SetAltSvc* (on: BOOLEAN; maSec: INTEGER), NEW;
+		(** Alt-Svc на HTTP/3 (RFC 7838) в ответах HTTP/1.1 и HTTP/2, пока поднят слушатель h3 (AdvertiseH3): on — выставлять
+			(по умолчанию да), maSec — срок «ma» в секундах (по умолчанию 86400; меньше 0 — 0). *)
+	BEGIN
+		IF maSec < 0 THEN maSec := 0 END;
+		srv.altOn := on; srv.altMa := maSec;
+		srv.BuildAlt
+	END SetAltSvc;
+
+	PROCEDURE (srv: Server) AdvertiseH3* (port: INTEGER), NEW;
+		(** Слушатель HTTP/3 этого сервера поднят на UDP-порту port (0 — остановлен): ответы HTTP/1.1 и HTTP/2 несут
+			«Alt-Svc: h3=":port"; ma=…» (WebQuicServer зовёт сам при Start и Stop). *)
+	BEGIN
+		IF (port < 0) OR (port > 65535) THEN port := 0 END;
+		srv.h3Port := port;
+		srv.BuildAlt
+	END AdvertiseH3;
+
+	PROCEDURE (c: Conn) NoAltSvc*, NEW;
+		(** Ответы этого соединения без Alt-Svc: виртуальное соединение HTTP/3 (клиент уже на h3). *)
+	BEGIN
+		c.noAlt := TRUE
+	END NoAltSvc;
+
+	PROCEDURE (c: Conn) AltSvc* (): BOOLEAN, NEW;
+		(** Понесёт ли ответ этого соединения Alt-Svc. *)
+	BEGIN
+		RETURN (c.srv.altLen > 0) & (~c.noAlt OR (mutAltOnH3 IN mutations)) & ~(mutNoAltSvc IN mutations)
+	END AltSvc;
 
 	PROCEDURE (srv: Server) SetTimeouts* (idleMs, ioMs: INTEGER), NEW;
 		(** Простой keep-alive и ожидание запроса/записи, мс. *)
