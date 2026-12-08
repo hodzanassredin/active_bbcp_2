@@ -1,5 +1,5 @@
 MODULE WebQuicServer;
-(** Сервер HTTP/3 на UDP-сокете Os (ADR 0132, 0146): Os.UdpOpen + WebQuic.Endpoint + приёмщик WebH3. Один исходник для Linux
+(** Сервер HTTP/3 на UDP-сокете Os (ADR 0132, 0147): Os.UdpOpen + WebQuic.Endpoint + приёмщик WebH3. Один исходник для Linux
 	(amd64, i386) и Windows: сокет ждёт Poller (хук консоли: poll или WSAPoll), сроки QUIC и продвижение запросов идут по
 	таймеру Services (каждые 10 мс). Одна нить. Контекст TLS обязан быть с ALPN "h3".
 

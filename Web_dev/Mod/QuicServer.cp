@@ -1,5 +1,5 @@
 MODULE Web_devQuicServer;
-(** WebQuicServer на настоящем UDP (ADR 0146): клиент WebQuic + WebH3 шлёт датаграммы через Os.UdpSend на 127.0.0.1, сервер
+(** WebQuicServer на настоящем UDP (ADR 0147): клиент WebQuic + WebH3 шлёт датаграммы через Os.UdpSend на 127.0.0.1, сервер
 	принимает их своим сокетом; шаг сервера — Step (Poller и таймер Services в тесте не крутятся). Рукопожатие, GET /hello,
 	POST с телом больше датаграммы, два соединения. Одни и те же проверки на Linux amd64, i386 и Windows (wine). Сертификат и
 	ключ тестовые (как у Web_devH3). *)

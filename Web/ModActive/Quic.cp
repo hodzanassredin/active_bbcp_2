@@ -375,7 +375,7 @@ MODULE WebQuic;
 		IF (n > 0) & (e > f.rbase) THEN
 			skip := 0;
 			IF off < f.rbase THEN skip := f.rbase - off END;
-			f.GrowRecv(e - f.rbase);	(* до сдвига rhigh: переносится то, что уже лежит в буфере (ADR 0146) *)
+			f.GrowRecv(e - f.rbase);	(* до сдвига rhigh: переносится то, что уже лежит в буфере (ADR 0147) *)
 			Copy(b, pos + SHORT(skip), f.rb^, SHORT(off + skip - f.rbase), SHORT(n - skip));
 			f.rrecv.Add(off + skip, e - 1)
 		END;

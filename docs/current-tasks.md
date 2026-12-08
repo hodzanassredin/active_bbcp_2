@@ -1203,7 +1203,7 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 
 **Решения (решил сам):**
 - Транспорт без ввода-вывода (`WebQuic.Conn`/`Endpoint`, явные часы в мс): потери и время в тестах детерминированы; сокеты — только
-  `LinQuicUdp`/`LinQuicServer` (Linux; с ADR 0146 — `WebQuicServer` на `Os`, все платформы).
+  `LinQuicUdp`/`LinQuicServer` (Linux; с ADR 0147 — `WebQuicServer` на `Os`, все платформы).
 - Рукопожатие — режим QUIC в том же `CryptoTLS` (`NewQuic`, `QuicFeed`, `QuicTake`, `QuicSecret`), отдельного TLS нет.
 - HTTP/3 через `WebServer.Server.NewVirtual`: запрос переписывается в HTTP/1.1, прежние обработчики не менялись. QPACK — статическая таблица.
 - Проверено: векторы RFC 9001 (приложение A), 16 тестов `Web_devQuic`, 8 `Web_devH3`, 9 `Web_devQpack`; aioquic (в том числе с Retry) и
@@ -1342,7 +1342,7 @@ System_devWinThreadHeap (таймаут под нагрузкой), Comm_devFixe
 - Проверено: openssl 3.5 `ocsp`-ответчик и `s_client -status` / `s_server -status_file` (`tools/test-tls-ocsp.sh`, 21 проверка).
 - Не сделано: автообновление по таймеру, степлинг центров, https/GET, клиентский запрос по AIA.
 
-## 08.12.2026 — сервер QUIC/HTTP/3 на Windows и i386 (ветка udpwin, ADR 0146)
+## 08.12.2026 — сервер QUIC/HTTP/3 на Windows и i386 (ветка udpwin, ADR 0147)
 
 **Решения (решил сам):**
 - UDP — в общем `Os` рядом с TCP: `UdpOpen`/`UdpSend`/`UdpRecv` в `LinOs` (amd64, i386) и `WinOs`; на WinSock
