@@ -18,7 +18,7 @@ MODULE Gl3dTrafficGui;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
 
-	IMPORT Kernel, Services, Console, Log, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed, Dialog;
+	IMPORT Kernel, Services, Console, Log, Strings, ActorV, Win := Gl3dWin, View := Gl3dTraffic, City := ObxCity, T := ObxTraffic, TC := ObxTrafficCity, Ped := ObxTrafficPed;
 
 	CONST
 		FrameMs = 16;
@@ -163,11 +163,8 @@ MODULE Gl3dTrafficGui;
 	END Do;
 
 	PROCEDURE GetInt (IN key: ARRAY OF CHAR; def: INTEGER): INTEGER;
-		VAR s: ARRAY 32 OF CHAR; x, res: INTEGER;
 	BEGIN
-		Dialog.GetPar(key, s, res); IF res # 0 THEN RETURN def END;
-		Strings.StringToInt(s, x, res); IF res # 0 THEN RETURN def END;
-		RETURN x
+		RETURN View.Par(key, def)
 	END GetInt;
 
 	PROCEDURE Started (VAR threads: INTEGER);
