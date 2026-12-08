@@ -25,7 +25,7 @@ MODULE WebChain;
 	Выделений кучи на запрос нет: Ctx, Reply и Probe — на стеке, тело ответа — буфер таблицы (WebReply.Body).
 	Один процесс, одна нить: таблицу строят до Listen и читает главная нить. *)
 
-	IMPORT WebHttp, WebServer, WebReply;
+	IMPORT Kernel, WebHttp, WebServer, WebReply;
 
 	CONST
 		(** исход звена *)
@@ -694,6 +694,45 @@ MODULE WebChain;
 	PROCEDURE (h: Handler) Serve* (c: WebServer.Conn);
 	BEGIN h.tab.Dispatch(c)
 	END Serve;
+
+	PROCEDURE ^ ChainOwned (IN ch: Chain; mod: Kernel.Module): BOOLEAN;
+
+	PROCEDURE StepOwned (s: Step; mod: Kernel.Module): BOOLEAN;
+	(* звено — код модуля mod: его тип или (развилка) условие и звенья её цепочек *)
+	BEGIN
+		IF s = NIL THEN RETURN FALSE END;
+		IF Kernel.TypeOf(s^).mod = mod THEN RETURN TRUE END;
+		WITH s: Branch DO
+			RETURN (s.cond # NIL) & (Kernel.TypeOf(s.cond^).mod = mod) OR ChainOwned(s.yes, mod) OR ChainOwned(s.no, mod)
+		ELSE RETURN FALSE
+		END
+	END StepOwned;
+
+	PROCEDURE ChainOwned (IN ch: Chain; mod: Kernel.Module): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO ch.n - 1 DO IF StepOwned(ch.s[i], mod) THEN RETURN TRUE END END;
+		RETURN FALSE
+	END ChainOwned;
+
+	PROCEDURE (h: Handler) Delegates* (mod: Kernel.Module): BOOLEAN;
+		(* звенья и условия таблицы — код приложения: сторож выгрузки WebServer держит его модуль, пока таблица на
+		   маршруте или ведёт соединение (ADR 0154) *)
+		VAR t: Table; i, j: INTEGER;
+	BEGIN
+		t := h.tab;
+		IF t = NIL THEN RETURN FALSE END;
+		IF StepOwned(t.notFound, mod) THEN RETURN TRUE END;
+		FOR i := 0 TO maxGroups - 1 DO
+			IF t.groups[i].used & ChainOwned(t.groups[i].pipe, mod) THEN RETURN TRUE END
+		END;
+		FOR i := 0 TO maxRoutes - 1 DO
+			IF t.routes[i].used THEN
+				FOR j := 0 TO t.routes[i].nSteps - 1 DO IF StepOwned(t.routes[i].steps[j], mod) THEN RETURN TRUE END END
+			END
+		END;
+		RETURN FALSE
+	END Delegates;
 
 	PROCEDURE NewHandler* (t: Table): Handler;
 		VAR h: Handler;

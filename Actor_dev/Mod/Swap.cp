@@ -16,7 +16,11 @@ MODULE Actor_devSwap;
 	4 — сторож выгрузки молчит, 5 — сторож времени Receive молчит (ADR 0112), 6 — нет пересвязки ссылок, 7 — сторож
 	ссылок молчит (ADR 0113), 8 — замена тем же именем не передаёт имя, 9 — отказ замены тем же именем не выгружает
 	новую версию (ADR 0115), 10 — SwapKinds заменяет только первый вид, 11 — массивы не по элементам (ADR 0117),
-	12 — пересвязка видит только свой вид, 13 — срок тихой точки на каждый вид (ADR 0142).
+	12 — пересвязка видит только свой вид, 13 — срок тихой точки на каждый вид (ADR 0142), 14 — многомерный массив по
+	линейному номеру, 15 — держатели SwapKindsWith не пересвязаны (ADR 0154).
+	Многомерный массив записей другой формы (Actor_devSwapGrid1 -> Grid2, ADR 0154): элемент g[i, j] — в g[i, j], адрес
+	элемента — по индексам. Вид другого модуля (Actor_devSwapHold) держит адрес в состояние B (K1 -> K2):
+	SwapKindsWith переводит его.
 	Два вида одного модуля (Actor_devSwapK1 -> K2, ADR 0142): адрес из состояния вида A в состояние вида B переводится
 	по карте полей B; срок тихой точки SwapKinds общий на все виды.
 	Массивы в состоянии (ADR 0117): массив записей другой раскладки — по элементам и полям (Migrate("pts[i].x")), массив
@@ -34,6 +38,7 @@ MODULE Actor_devSwap;
 		arr1 = "Actor_devSwapArr1"; arr2 = "Actor_devSwapArr2"; arr3 = "Actor_devSwapArr3";
 		seq1 = "Actor_devSwapSeq1"; seq2 = "Actor_devSwapSeq2";
 		k1 = "Actor_devSwapK1"; k2 = "Actor_devSwapK2";
+		grid1 = "Actor_devSwapGrid1"; grid2 = "Actor_devSwapGrid2"; hold = "Actor_devSwapHold";
 		same = "Actor_devSwapSame"; sameFile = "Actor_devSwapSameB"; sameTmp = "Actor_devSwapSame~2"; sameUse = "Actor_devSwapSameUse";
 
 	VAR refs, refs2: ARRAY cells OF ActorV.Ref;
@@ -415,6 +420,24 @@ MODULE Actor_devSwap;
 		UnitAssert.True((M.version = 13) & (M.width = 4), "вид работает прежним кодом")
 	END TestArrayOldCodeRefused;
 
+	PROCEDURE TestGridByIndices*;
+	(** Grid1 -> Grid2 (ADR 0154): двумерный массив записей вырос по обоим измерениям (2 × 3 -> 3 × 4) — элемент g[i, j]
+		переносится в g[i, j], а не по линейному номеру; адрес g[1, 2].y в состоянии — в новый адрес того же элемента. *)
+		VAR k: ActorV.Kind; res: INTEGER;
+	BEGIN
+		NewRxKind(grid1, k); SpawnAll(k);
+		Inc(refs[0], 7); Drain;
+		Get(refs[0]);
+		UnitAssert.True((M.version = 21) & (M.ny = 13) & (M.nx = 3), "Grid1 считает");
+		UnitAssert.True(ActorV.Swap(k, grid2, 1000, res) & (res = ActorV.ok), "замена сделана");
+		Get(refs[0]);
+		UnitAssert.True(M.version = 22, "отвечает Grid2");
+		UnitAssert.True(M.ny = 13, "g[1, 2].y на своём месте");
+		UnitAssert.True(M.nx = 3, "g[0, 2].y на своём месте");
+		UnitAssert.True(M.count = 1 + 2 + 3 + 11 + 12 + 13, "новые элементы — ноль");
+		UnitAssert.True(M.addr = M.width, "адрес элемента пересвязан по индексам")
+	END TestGridByIndices;
+
 	PROCEDURE TestSeqChainOverGrownArray*;
 	(** Цепочка ActorSeq в состоянии (ADR 0117): Seq1 прочла 1 и 3 (×10); Seq1 -> Seq2 (поля переставлены, items
 		вырос до 10 — по элементам): адрес источника в items, буферы и описатели пересвязаны, цепочка дочитывает 5 и 7
@@ -479,6 +502,28 @@ MODULE Actor_devSwap;
 		UnitAssert.True(M.version = 2, "A — новый код");
 		UnitAssert.True(M.addr = want, "адрес в A переведён в новое место x")
 	END TestSwapKindsCrossRef;
+
+	PROCEDURE TestSwapKindsWithHolder*;
+	(** Вид A модуля Hold держит адрес поля x ячейки вида B модуля K1 (ADR 0154): SwapKindsWith(B, держатель A) K1 -> K2
+		переводит адрес в A в новое место x; код A не меняется. *)
+		VAR ka, kb: ActorV.Kind; ks, hs: ARRAY 1 OF ActorV.Kind; res: INTEGER; e: M.Expose; l: M.Link; pk: M.Peek;
+			old, want: S.ADDRESS; none: ActorV.Ref;
+	BEGIN
+		ActorV.RegisterKindByName(hold, "A", ka, res); ASSERT(res = ActorV.ok, 100);
+		ActorV.RegisterKindByName(k1, "B", kb, res); ASSERT(res = ActorV.ok, 100);
+		ActorV.Clear(none);
+		ASSERT(ActorV.Spawn(ka, none, refs[0]), 101); ASSERT(ActorV.Spawn(kb, none, refs2[0]), 101);
+		ASSERT(ActorV.Tell(refs2[0], e), 102); Drain; old := M.addr;
+		ASSERT(ActorV.Tell(refs[0], l), 102); Drain;
+		ks[0] := kb; hs[0] := ka;
+		UnitAssert.True(ActorV.SwapKindsWith(ks, 1, hs, 1, k2, 1000, res) & (res = ActorV.ok), "B заменён, K1 выгружен");
+		M.addr := 0; ASSERT(ActorV.Tell(refs2[0], e), 102); Drain;
+		UnitAssert.True(M.version = 2, "B — новый код"); want := M.addr;
+		UnitAssert.True(want # old, "x в новом месте");
+		M.addr := 0; ASSERT(ActorV.Tell(refs[0], pk), 102); Drain;
+		UnitAssert.True(M.version = 7, "A — свой код");
+		UnitAssert.True(M.addr = want, "адрес в A другого модуля переведён в новое место x")
+	END TestSwapKindsWithHolder;
 
 	PROCEDURE TestProcSwapKindsDeadline*;
 	(** Срок тихой точки SwapKinds общий на все виды (ADR 0142): ячейка A занята 500 мс, ячейка B — 1300 мс, срок

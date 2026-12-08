@@ -137,6 +137,9 @@ MODULE ActorV;
 		mut2SwapArrWhole* = 11;	(** 43: массив записей другой раскладки и массив слов (указатели, процедуры) не переносятся по элементам — ноль (ADR 0117) *)
 		mut2SwapRelinkOwnKind* = 12;	(** 44: пересвязка адреса видит только куски своего вида, не других видов SwapKinds (ADR 0142) *)
 		mut2SwapDeadlinePerKind* = 13;	(** 45: срок тихой точки SwapKinds — на каждый вид заново, а не общий (ADR 0142) *)
+		mut2SwapArrLinear* = 14;	(** 46: элемент многомерного массива в состоянии переносится по линейному номеру, а не по индексам измерений (ADR 0154) *)
+		mut2SwapHoldersSkip* = 15;	(** 47: SwapKindsWith не пересвязывает адреса в состояниях видов-держателей другого модуля (ADR 0154) *)
+		swapDims = 4;	(* измерений массива в схеме замены; глубже — один ряд по линейному номеру (ADR 0154) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
 		maxW* = 32;	(** наибольшее число рабочих нитей *)
@@ -259,7 +262,8 @@ MODULE ActorV;
 			offs, size, fp, form: INTEGER;	(* size — на этой платформе; fp — отпечаток раскладки поля (CalcStruct) *)
 			sub: OldField;	(* поля вложенной записи или элемента массива записей (миграция по полям, ADR 0113, 0117) *)
 			len, es: INTEGER;	(* len > 0 — массив записей: элементов (все измерения), es — размер элемента; 0 — нет (ADR 0117) *)
-			words: BOOLEAN	(* массив слов: указатели [untagged], процедуры (ADR 0117) *)
+			words: BOOLEAN;	(* массив слов: указатели [untagged], процедуры (ADR 0117) *)
+			nd: INTEGER; dim: ARRAY swapDims OF INTEGER	(* форма массива: измерения от внешнего к внутреннему (ADR 0154) *)
 		END;
 		(* вид в замене SwapKinds (ADR 0117): схемы, тихая точка, новые куски состояний *)
 		SwapPrep = RECORD
@@ -3990,11 +3994,15 @@ MODULE ActorV;
 	PROCEDURE ArrayShape (t: Kernel.Type; f: OldField);
 	(* Поле f — массив t (ADR 0117): элементы — записи — len, es, sub (перенос по элементам и полям); элементы — слова
 	   (указатели [untagged], процедуры; StructSize = -1) — size = число слов * SIZE(S.ADDRESS), слова переносятся, Relink их
-	   проверит. Многомерный массив — одним рядом элементов. *)
-		VAR e: Kernel.Type; n: INTEGER;
+	   проверит. Многомерный массив — элементы подряд, форма измерений в nd, dim (ADR 0154); глубже swapDims — один ряд. *)
+		VAR e: Kernel.Type; n, d: INTEGER;
 	BEGIN
-		e := t; n := 1;
-		WHILE (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 2) DO n := n * e.size; e := e.base[0] END;
+		e := t; n := 1; d := 0;
+		WHILE (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 2) DO
+			IF d < swapDims THEN f.dim[d] := e.size END;
+			INC(d); n := n * e.size; e := e.base[0]
+		END;
+		IF d <= swapDims THEN f.nd := d ELSE f.nd := 1; f.dim[0] := n END;
 		IF (S.VAL(S.ADDRESS, e) DIV 256 # 0) & (e.id MOD 4 = 1) THEN
 			f.len := n; f.es := e.size; f.sub := Schema(e)
 		ELSIF f.size < 0 THEN f.size := n * SIZE(S.ADDRESS); f.words := TRUE
@@ -4059,10 +4067,43 @@ MODULE ActorV;
 		full[i] := 0X
 	END IndexName;
 
+	PROCEDURE ElemCount (f: OldField): INTEGER;
+	BEGIN
+		IF f.len > 0 THEN RETURN f.len ELSE RETURN f.size DIV SIZE(S.ADDRESS) END
+	END ElemCount;
+
+	PROCEDURE ElemIndex (g, f: OldField; i: INTEGER; OUT j: INTEGER): BOOLEAN;
+	(* Элемент i прежнего массива (поле g) — элемент j нового (поле f): та же размерность — по индексам измерений (ADR
+	   0154), иначе по линейному номеру. FALSE — элемента в новой форме нет. *)
+		VAR d, k, m: INTEGER;
+	BEGIN
+		IF (g.nd = f.nd) & (g.nd > 1) & ~(mut2SwapArrLinear IN mutations2) THEN
+			j := 0; m := 1;
+			FOR d := g.nd - 1 TO 0 BY -1 DO
+				k := i MOD g.dim[d]; i := i DIV g.dim[d];
+				IF k >= f.dim[d] THEN RETURN FALSE END;
+				INC(j, k * m); m := m * f.dim[d]
+			END;
+			RETURN TRUE
+		END;
+		j := i;
+		RETURN i < ElemCount(f)
+	END ElemIndex;
+
+	PROCEDURE ElemName (IN path: ARRAY OF CHAR; f: OldField; j: INTEGER; OUT full: Kernel.Name);
+	(* full = path[j] (один ряд) или path[i0][i1]... по форме f (ADR 0154). *)
+		VAR d: INTEGER; idx: ARRAY swapDims OF INTEGER; t: Kernel.Name;
+	BEGIN
+		IF (f.nd <= 1) OR (mut2SwapArrLinear IN mutations2) THEN IndexName(path, j, full); RETURN END;
+		FOR d := f.nd - 1 TO 0 BY -1 DO idx[d] := j MOD f.dim[d]; j := j DIV f.dim[d] END;
+		full := path$;
+		FOR d := 0 TO f.nd - 1 DO t := full$; IndexName(t, idx[d], full) END
+	END ElemName;
+
 	PROCEDURE MigrateFields (old, new: OldField; from, to, root: S.ADDRESS; t: Kernel.Type; IN path: ARRAY OF CHAR);
 	(* Поля new записи по адресу to из полей old записи по адресу from: то же имя и раскладка — байты; обе вложенные
 	   записи с разной раскладкой — по полям (ADR 0113); иначе — Migrate состояния root (тип t) с именем path.поле. *)
-		VAR f, g: OldField; o: Old; full, el: Kernel.Name; i: INTEGER;
+		VAR f, g: OldField; o: Old; full, el: Kernel.Name; i, j: INTEGER;
 	BEGIN
 		f := new;
 		WHILE f # NIL DO
@@ -4074,13 +4115,19 @@ MODULE ActorV;
 				JoinName(path, f.name, full);
 				IF (g.sub # NIL) & (f.sub # NIL) & (g.len = 0) & (f.len = 0) THEN
 					MigrateFields(g.sub, f.sub, from + g.offs, to + f.offs, root, t, full)
-				ELSIF (g.len > 0) & (f.len > 0) THEN	(* массивы записей: по элементам, «поле[i].внутреннее» (ADR 0117) *)
-					FOR i := 0 TO MIN(g.len, f.len) - 1 DO
-						IndexName(full, i, el);
-						MigrateFields(g.sub, f.sub, from + g.offs + i * g.es, to + f.offs + i * f.es, root, t, el)
+				ELSIF (g.len > 0) & (f.len > 0) THEN	(* массивы записей: по элементам, «поле[i].внутреннее» (ADR 0117, 0154) *)
+					FOR i := 0 TO g.len - 1 DO
+						IF ElemIndex(g, f, i, j) THEN
+							ElemName(full, f, j, el);
+							MigrateFields(g.sub, f.sub, from + g.offs + i * g.es, to + f.offs + j * f.es, root, t, el)
+						END
 					END
-				ELSIF g.words & f.words THEN
-					S.MOVE(from + g.offs, to + f.offs, MIN(g.size, f.size))	(* массивы слов разной длины: общая часть *)
+				ELSIF g.words & f.words THEN	(* массивы слов другой формы: общие элементы *)
+					FOR i := 0 TO ElemCount(g) - 1 DO
+						IF ElemIndex(g, f, i, j) THEN
+							S.MOVE(from + g.offs + i * SIZE(S.ADDRESS), to + f.offs + j * SIZE(S.ADDRESS), SIZE(S.ADDRESS))
+						END
+					END
 				ELSE ReadOld(g, from + g.offs, o); CallMigrate(S.THISRECORD(root, S.VAL(S.ADDRESS, t)), full, o)
 				END
 			END;
@@ -4102,7 +4149,7 @@ MODULE ActorV;
 	(* Смещение o в прежней записи (поля old) — в смещение n в новой (поля new): поле перенесено байтами, вложенная
 	   запись или элемент массива записей по полям, слово общей части массива слов. FALSE — поле удалено, сменило тип,
 	   элемента нет или o в выравнивании. *)
-		VAR f, g: OldField; i: INTEGER;
+		VAR f, g: OldField; i, j: INTEGER;
 	BEGIN
 		g := old; WHILE (g # NIL) & ~((o >= g.offs) & (o < g.offs + g.size)) DO g := g.next END;
 		IF g = NIL THEN RETURN FALSE END;
@@ -4114,9 +4161,11 @@ MODULE ActorV;
 		END;
 		IF (g.len > 0) & (f.len > 0) & (g.sub # NIL) & (f.sub # NIL) THEN	(* элемент i массива записей (ADR 0117) *)
 			i := (o - g.offs) DIV g.es;
-			IF (i < f.len) & MapOffs(g.sub, f.sub, (o - g.offs) MOD g.es, n) THEN INC(n, f.offs + i * f.es); RETURN TRUE END
+			IF ElemIndex(g, f, i, j) & MapOffs(g.sub, f.sub, (o - g.offs) MOD g.es, n) THEN INC(n, f.offs + j * f.es); RETURN TRUE END
 		END;
-		IF g.words & f.words & (o - g.offs < f.size) THEN n := f.offs + o - g.offs; RETURN TRUE END;
+		IF g.words & f.words & ElemIndex(g, f, (o - g.offs) DIV SIZE(S.ADDRESS), j) THEN
+			n := f.offs + j * SIZE(S.ADDRESS) + (o - g.offs) MOD SIZE(S.ADDRESS); RETURN TRUE
+		END;
 		RETURN FALSE
 	END MapOffs;
 
@@ -4153,12 +4202,13 @@ MODULE ActorV;
 			OR (v >= m.refs) & (v < m.refs + m.rsize)
 	END InOldModule;
 
-	PROCEDURE Relink (VAR x: SwapCtx; to: S.ADDRESS; size: INTEGER): BOOLEAN;
+	PROCEDURE Relink (VAR x: SwapCtx; to: S.ADDRESS; size: INTEGER; write: BOOLEAN): BOOLEAN;
 	(* Каждое слово нового состояния по адресу to (size байт), которое указывает в прежние куски состояний заменяемых
 	   видов или в прежний модуль, пересвязано: адрес в прежнем состоянии ячейки j вида r — в новое состояние j того же
 	   вида по его карте полей (MapOffs; ADR 0117 — и в состояние другого вида того же модуля), описатель типа — в тип
 	   нового модуля по имени (RelinkType). Сторож: слово, которое пересвязать нельзя, — FALSE, swapRefOffs и swapRefKind
-	   заданы (ADR 0113). Без выделений. *)
+	   заданы (ADR 0113). write = FALSE — только проверка, слова не меняются (держатели SwapKindsWith, ADR 0154).
+	   Без выделений. *)
 		VAR p, c, o, n, kind, r: INTEGER; v, w: S.ADDRESS; done: BOOLEAN; kr: Kind;
 	BEGIN
 		p := 0;
@@ -4176,12 +4226,13 @@ MODULE ActorV;
 				IF ~(mut2SwapNoRelink IN mutations2) & ((v - kr.sts[c]) MOD kr.sstride < x.all[r].oldT.size) THEN
 					o := Lo((v - kr.sts[c]) MOD kr.sstride);
 					IF MapOffs(x.all[r].old, x.all[r].new, o, n) THEN
-						S.PUT(to + p, x.all[r].nsts[c] + (v - kr.sts[c]) DIV kr.sstride * x.all[r].stride + n); done := TRUE
+						IF write THEN S.PUT(to + p, x.all[r].nsts[c] + (v - kr.sts[c]) DIV kr.sstride * x.all[r].stride + n) END;
+						done := TRUE
 					END
 				END
 			ELSIF (x.dSize > 0) & (v >= x.dAdr) & (v < x.dAdr + x.dSize) THEN
 				kind := refOldType;
-				IF ~(mut2SwapNoRelink IN mutations2) & RelinkType(x, v, w) THEN S.PUT(to + p, w); done := TRUE END
+				IF ~(mut2SwapNoRelink IN mutations2) & RelinkType(x, v, w) THEN IF write THEN S.PUT(to + p, w) END; done := TRUE END
 			ELSIF InOldModule(x, v) THEN kind := refOldCode
 			END;
 			IF (kind # 0) & ~done & ~(mut2SwapNoRefGuard IN mutations2) THEN
@@ -4302,8 +4353,27 @@ MODULE ActorV;
 		IF (m # NIL) & (m.refcnt = 0) THEN Kernel.UnloadMod(m) END
 	END DropTemp;
 
-	PROCEDURE ^ SwapIn (IN ks: ARRAY OF Kind; nk: INTEGER; IN newMod: ARRAY OF CHAR; same: BOOLEAN; timeoutMs: INTEGER;
-		OUT res: INTEGER): BOOLEAN;
+	PROCEDURE ^ SwapIn (IN ks: ARRAY OF Kind; nk: INTEGER; IN hs: ARRAY OF Kind; nh: INTEGER; IN newMod: ARRAY OF CHAR;
+		same: BOOLEAN; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+
+	PROCEDURE SwapKindsWith* (IN ks: ARRAY OF Kind; nk: INTEGER; IN hs: ARRAY OF Kind; nh: INTEGER; IN newMod: ARRAY OF CHAR;
+		timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
+	(** SwapKinds с держателями (ADR 0154): hs[0 .. nh-1] — виды других модулей, чьи состояния могут держать адреса в
+		состояния ks (ссылка между видами разных модулей). Держатели тихие вместе с ks (тот же срок), их код не меняется;
+		каждое слово их состояний, которое указывает в прежнее состояние ks, переводится по карте полей, описатель типа
+		прежнего модуля — в тип нового. Слово, которое перевести нельзя (удалённое поле, код прежнего модуля), — отказ
+		swapDesc до любых изменений. Пред: как SwapKinds; hs[i] # NIL, не из ks и не из модуля ks — 20.
+		Пост: как SwapKinds; hasPointers — и у держателя с указателями. *)
+		VAR on: Kernel.Name; same, done: BOOLEAN; n: INTEGER;
+	BEGIN
+		ASSERT((nk > 0) & (nk <= LEN(ks)) & (ks[0] # NIL) & (nh >= 0) & (nh <= LEN(hs)), 20);
+		n := nk; IF mut2SwapKindsFirst IN mutations2 THEN n := 1 END;
+		Kernel.GetModName(ks[0].typ.mod, on);
+		same := SameNameTemp(on, newMod);
+		done := SwapIn(ks, n, hs, nh, newMod, same, timeoutMs, res);
+		IF ~done & same & ~(mut2SwapSameNoRollback IN mutations2) THEN DropTemp(newMod) END;
+		RETURN done
+	END SwapKindsWith;
 
 	PROCEDURE SwapKinds* (IN ks: ARRAY OF Kind; nk: INTEGER; IN newMod: ARRAY OF CHAR; timeoutMs: INTEGER;
 		OUT res: INTEGER): BOOLEAN;
@@ -4313,13 +4383,13 @@ MODULE ActorV;
 		модуль. Отказ любого вида — ничего не изменилось ни у одного; одноимённая новая версия выгружается.
 		Пред: nk > 0, ks[i] # NIL, виды различны — 20; не из Receive и не с рабочей нити — 22. Срок тихой точки
 		timeoutMs — общий на все виды (ADR 0142). Пост: как Swap; swapModule — и виды из разных модулей. *)
-		VAR on: Kernel.Name; same, done: BOOLEAN; n: INTEGER;
+		VAR on: Kernel.Name; same, done: BOOLEAN; n: INTEGER; hs: ARRAY 1 OF Kind;
 	BEGIN
 		ASSERT((nk > 0) & (nk <= LEN(ks)) & (ks[0] # NIL), 20);
 		n := nk; IF mut2SwapKindsFirst IN mutations2 THEN n := 1 END;
 		Kernel.GetModName(ks[0].typ.mod, on);
 		same := SameNameTemp(on, newMod);
-		done := SwapIn(ks, n, newMod, same, timeoutMs, res);
+		done := SwapIn(ks, n, hs, 0, newMod, same, timeoutMs, res);
 		IF ~done & same & ~(mut2SwapSameNoRollback IN mutations2) THEN DropTemp(newMod) END;
 		RETURN done
 	END SwapKinds;
@@ -4331,13 +4401,13 @@ MODULE ActorV;
 		загружаемые после, видят его), прежний — временное имя и выгружается (надгробие); отказ — новый модуль под
 		временным именем выгружается (если его никто не импортирует), прежний M работает как был. Несколько видов
 		одного модуля — SwapKinds. *)
-		VAR ks: ARRAY 1 OF Kind; on: Kernel.Name; same, done: BOOLEAN;
+		VAR ks, hs: ARRAY 1 OF Kind; on: Kernel.Name; same, done: BOOLEAN;
 	BEGIN
 		ASSERT(k # NIL, 20);
 		ks[0] := k;
 		Kernel.GetModName(k.typ.mod, on);
 		same := SameNameTemp(on, newMod);
-		done := SwapIn(ks, 1, newMod, same, timeoutMs, res);
+		done := SwapIn(ks, 1, hs, 0, newMod, same, timeoutMs, res);
 		IF ~done & same & ~(mut2SwapSameNoRollback IN mutations2) THEN DropTemp(newMod) END;
 		RETURN done
 	END Swap;
@@ -4371,8 +4441,8 @@ MODULE ActorV;
 		END
 	END SwapAbort;
 
-	PROCEDURE SwapIn (IN ks: ARRAY OF Kind; nk: INTEGER; IN newMod: ARRAY OF CHAR; same: BOOLEAN; timeoutMs: INTEGER;
-		OUT res: INTEGER): BOOLEAN;
+	PROCEDURE SwapIn (IN ks: ARRAY OF Kind; nk: INTEGER; IN hs: ARRAY OF Kind; nh: INTEGER; IN newMod: ARRAY OF CHAR;
+		same: BOOLEAN; timeoutMs: INTEGER; OUT res: INTEGER): BOOLEAN;
 	(** Горячая замена кода видов ks[0 .. nk-1] одного модуля (ADR 0110, 0117): тип состояния с тем же именем из модуля
 		newMod, состояния живых ячеек перенесены по именам полей (новое — ноль, удалённое отброшено, сменившее тип —
 		State.Migrate; вложенные записи и массивы записей — по полям, массивы слов — по словам), письма в ящиках, таймеры,
@@ -4384,7 +4454,9 @@ MODULE ActorV;
 		Ссылки внутри состояния (ADR 0113; цепочки ActorRx, ActorSeq): адрес в прежнем месте состояния любой ячейки вида
 		переносится в новое место по карте полей, описатель типа прежнего модуля — в тип с тем же именем и раскладкой
 		нового модуля. Слово, которое указывает в прежний модуль или прежнее состояние и не пересвязалось (пары типа нет,
-		процедурная переменная на код прежнего модуля, удалённое поле), — отказ swapDesc.
+		процедурная переменная на код прежнего модуля, удалённое поле), — отказ swapDesc. Держатели hs[0 .. nh-1]
+		(SwapKindsWith, ADR 0154): виды других модулей тихие вместе с ks, слова их состояний пересвязываются на месте
+		после проверки всех.
 		Пост: TRUE — замена сделана, res = ok или swapOldKept; FALSE — ничего не изменилось, res: swapBusy, swapModule
 		(в т. ч. newMod — имя прежнего модуля, виды из разных модулей), swapInUse, hasPointers (указатели в прежнем или
 		новом типе), noMemory, swapDesc (swapRefOffs, swapRefKind). *)
@@ -4397,6 +4469,11 @@ MODULE ActorV;
 			FOR j := 0 TO q - 1 DO ASSERT(ks[j] # ks[q], 20) END
 		END;
 		oldM := ks[0].typ.mod;
+		FOR q := 0 TO nh - 1 DO
+			ASSERT((hs[q] # NIL) & ~InKinds(hs[q], ks, nk) & (hs[q].typ.mod # oldM), 20);
+			FOR j := 0 TO q - 1 DO ASSERT(hs[j] # hs[q], 20) END;
+			IF hs[q].heap THEN res := hasPointers; RETURN FALSE END
+		END;
 		Kernel.GetModName(oldM, on);
 		IF on = newMod THEN res := swapModule; RETURN FALSE END;
 		FOR q := 0 TO nk - 1 DO
@@ -4404,7 +4481,8 @@ MODULE ActorV;
 			IF ks[q].typ.mod # oldM THEN res := swapModule; RETURN FALSE END
 		END;
 		IF (oldM.refcnt > 0) OR OtherKindsUse(oldM, ks, nk) THEN res := swapInUse; RETURN FALSE END;
-		NEW(p, nk);
+		NEW(p, nk + nh);
+		FOR q := 0 TO nh - 1 DO p[nk + q].k := hs[q] END;
 		FOR q := 0 TO nk - 1 DO
 			k := ks[q]; p[q].k := k; p[q].oldT := k.typ;
 			Kernel.GetTypeName(k.typ, tn);
@@ -4427,6 +4505,10 @@ MODULE ActorV;
 				INC(p[q].nmap)
 			END
 		END;
+		FOR q := nk TO nk + nh - 1 DO	(* держатели: тихая точка, новых кусков нет *)
+			IF ~Quieten(p[q].k, deadline, p[q].gens, p[q].n) THEN SwapAbort(p, q); res := swapBusy; RETURN FALSE END;
+			p[q].quiet := TRUE
+		END;
 		swapRefOffs := -1; swapRefKind := 0;
 		x.all := p; x.nk := nk; x.oldM := oldM; x.newM := p[0].newT.mod; Kernel.DescRange(oldM, x.dAdr, x.dSize);
 		FOR q := 0 TO nk - 1 DO
@@ -4436,8 +4518,23 @@ MODULE ActorV;
 				IF ODD(c.gen) THEN
 					a := p[q].nsts[i DIV chunkCells] + (i MOD chunkCells) * p[q].stride;
 					MigrateState(p[q].old, p[q].new, StateAdr(k, i), a, p[q].newT, p[q].oldT.size);
-					IF ~Relink(x, a, p[q].newT.size) THEN SwapAbort(p, nk); res := swapDesc; RETURN FALSE END
+					IF ~Relink(x, a, p[q].newT.size, TRUE) THEN SwapAbort(p, nk + nh); res := swapDesc; RETURN FALSE END
 				END
+			END
+		END;
+		x.cur := 0;
+		FOR q := nk TO nk + nh - 1 DO	(* держатели: сначала проверка всех, затем пересвязка на месте (ADR 0154) *)
+			k := p[q].k;
+			FOR i := 0 TO k.hi - 1 DO
+				IF ODD(CellOf(k, i).gen) & ~Relink(x, StateAdr(k, i), k.size, FALSE) THEN
+					SwapAbort(p, nk + nh); res := swapDesc; RETURN FALSE
+				END
+			END
+		END;
+		IF ~(mut2SwapHoldersSkip IN mutations2) THEN
+			FOR q := nk TO nk + nh - 1 DO
+				k := p[q].k;
+				FOR i := 0 TO k.hi - 1 DO IF ODD(CellOf(k, i).gen) & Relink(x, StateAdr(k, i), k.size, TRUE) THEN END END
 			END
 		END;
 		FOR q := 0 TO nk - 1 DO
@@ -4447,7 +4544,7 @@ MODULE ActorV;
 			FOR i := 0 TO nch - 1 DO k.sts[i] := p[q].nsts[i] END;
 			p[q].nmap := 0
 		END;
-		SwapAbort(p, nk);	(* куски уже отданы (nmap = 0): только выдача ячеек и Unclaim *)
+		SwapAbort(p, nk + nh);	(* куски уже отданы (nmap = 0): только выдача ячеек и Unclaim *)
 		IF same & ~(mut2SwapSameNoRename IN mutations2) THEN TakeName(p[0].newT.mod, oldM) END;
 		Kernel.UnloadMod(oldM);
 		IF oldM.refcnt >= 0 THEN res := swapOldKept ELSE res := ok END;

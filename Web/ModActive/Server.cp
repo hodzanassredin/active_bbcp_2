@@ -26,8 +26,8 @@ MODULE WebServer;
 	модуль не выгружается, пока его обработчик ведёт поток (SSE, WebSocket, туннель h2, отложенный ответ), и пока
 	его обработчик в таблице маршрутов, а CLOSE уже отработал или его нет (забытый CLOSE). Причина отказа — refused.
 	Объект фреймворка, который зовёт код приложения через свой объект (WebWsServer.Endpoint и его сессия — Listener
-	приложения), отвечает за него методом Delegates (ADR 0117): сторож считает такой обработчик, сессию или источник
-	кодом модуля приложения. *)
+	приложения; WebChain.Handler — звенья и условия приложения), отвечает за него методом Delegates (ADR 0117, 0154):
+	сторож считает такой обработчик, сессию или источник тела (Source.Delegates) кодом модуля приложения. *)
 
 	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebDeflate, WebMultipart,
 		Os, Strings;
@@ -274,6 +274,13 @@ MODULE WebServer;
 
 	PROCEDURE (s: Source) Release* , NEW, EMPTY;
 	(** Источник больше не нужен (кончился или соединение закрыто): закрыть файл. *)
+
+	PROCEDURE (s: Source) Delegates* (mod: Kernel.Module): BOOLEAN, NEW, EXTENSIBLE;
+	(** Источник зовёт код модуля mod через свой объект (обёртка над источником приложения: сжатие, склейка): сторож
+		выгрузки держит mod, пока тело идёт (ADR 0154). По умолчанию — нет; тип самого источника сторож видит сам. *)
+	BEGIN
+		RETURN FALSE
+	END Delegates;
 
 	(* --- вспомогательное ---------------------------------------------------------- *)
 
@@ -1400,6 +1407,11 @@ MODULE WebServer;
 		RETURN (s # NIL) & (Owns(s^, mod) OR ~(mutNoDelegate IN mutations) & s.Delegates(mod))
 	END OwnsS;
 
+	PROCEDURE OwnsSrc (s: Source; mod: Kernel.Module): BOOLEAN;
+	BEGIN
+		RETURN (s # NIL) & (Owns(s^, mod) OR ~(mutNoDelegate IN mutations) & s.Delegates(mod))
+	END OwnsSrc;
+
 	PROCEDURE (srv: Server) Name (h: Handler; c: Conn), NEW;
 		(* refused := префикс маршрута обработчика h, иначе путь запроса c *)
 		VAR i, n: INTEGER;
@@ -1428,7 +1440,7 @@ MODULE WebServer;
 		WHILE srv # NIL DO
 			c := srv.held;
 			WHILE c # NIL DO
-				IF OwnsH(c.hh, mod) OR OwnsS(c.session, mod) OR (c.src # NIL) & Owns(c.src^, mod) THEN
+				IF OwnsH(c.hh, mod) OR OwnsS(c.session, mod) OR OwnsSrc(c.src, mod) THEN
 					srv.Name(c.hh, c); RETURN TRUE
 				END;
 				c := c.hnext
