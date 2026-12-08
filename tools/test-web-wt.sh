@@ -11,7 +11,7 @@ set -u
 [ -x "$INTERP" ] || { echo "test-web-wt: нет $INTERP" >&2; exit 2; }
 PY="${AIOQUIC_PYTHON:-$HOME/.local/aioquic-venv/bin/python}"
 [ -x "$PY" ] || { echo "SKIP test-web-wt: нет $PY (uv venv ~/.local/aioquic-venv; uv pip install aioquic)"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport LinQuicUdp LinQuicServer Web_devWtServe >/tmp/web-wt-build.log 2>&1 || { tail -20 /tmp/web-wt-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport Os LinOs WebQuicServer Web_devWtServe >/tmp/web-wt-build.log 2>&1 || { tail -20 /tmp/web-wt-build.log >&2; exit 2; }
 TMP=$(mktemp -d); SPID=""; trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 P=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 ( echo "Web_devWtServe.Serve"; sleep 120 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &

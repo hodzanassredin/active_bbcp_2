@@ -2,9 +2,9 @@ MODULE Web_devH3Serve;
 (** Сервер HTTP/3 для внешних клиентов (curl --http3, aioquic): UDP-порт WEB_PORT (по умолчанию 18443); tools/test-web-h3.sh.
 	Тикеты TLS с 0-RTT (ADR 0145). Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
 	/up (тело потоком в Handler.Chunk, ответ «got N»), /hdr (своё поле x-trace), остальные 404. Сертификат и ключ тестовые (localhost).
-	Только Linux. *)
+	Linux (amd64, i386) и Windows (wine). *)
 
-	IMPORT S := SYSTEM, Services, WebServer, LinQuicServer, LinQuicUdp, CryptoTLS, Libc := LinLibc, Console;
+	IMPORT S := SYSTEM, Services, WebServer, Os, QS := WebQuicServer, CryptoTLS, Console;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
@@ -16,7 +16,7 @@ MODULE Web_devH3Serve;
 
 	VAR
 		srv: WebServer.Server;
-		qs: LinQuicServer.Server;
+		qs: QS.Server;
 		cert, key: ARRAY 2048 OF SHORTCHAR;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
@@ -109,16 +109,11 @@ MODULE Web_devH3Serve;
 	END Serve;
 
 	PROCEDURE Port (): INTEGER;
-		VAR name: ARRAY 16 OF SHORTCHAR; p: Libc.PtrSTR; v, i: INTEGER;
+		VAR v: LONGINT;
 	BEGIN
-		name := "WEB_PORT";
-		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
-		v := 0;
-		IF p # NIL THEN
-			i := 0; WHILE (p[i] >= "0") & (p[i] <= "9") DO v := v * 10 + ORD(p[i]) - 48; INC(i) END
-		END;
-		IF v = 0 THEN v := 18443 END;
-		RETURN v
+		v := Os.hook.EnvInt("WEB_PORT");
+		IF (v <= 0) OR (v > 65535) THEN v := 18443 END;
+		RETURN SHORT(v)
 	END Port;
 
 	PROCEDURE Serve*;
@@ -136,7 +131,7 @@ MODULE Web_devH3Serve;
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		port := Port();
-		IF LinQuicServer.Start(srv, ctx, LinQuicUdp.Peer(127, 0, 0, 1, 0) DIV 65536, port, qs) THEN
+		IF QS.Start(srv, ctx, QS.Ip(127, 0, 0, 1), port, qs) THEN
 			Console.WriteStr("Web_devH3Serve: ready"); Console.WriteLn
 		ELSE
 			Console.WriteStr("Web_devH3Serve: нет сокета"); Console.WriteLn

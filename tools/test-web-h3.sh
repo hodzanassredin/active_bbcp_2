@@ -3,6 +3,10 @@
 # (tools/h3-check.py) и, если curl собран с HTTP/3, против curl --http3.
 #
 #   BB_KERNEL=active tools/iso.sh tools/test-web-h3.sh
+#   tools/iso.sh tools/test-web-h3.sh --world 32      # сервер на i386 (build/BB32LIN-active; сначала tools/test32.sh --kernel active)
+#   tools/iso.sh tools/test-web-h3.sh --world win64   # сервер под wine (build/BB64WIN-active; сначала tools/test-win64.sh --kernel active)
+#
+# Сервер — WebQuicServer (ADR 0146) на Os: один исходник для трёх миров; клиенты (aioquic, curl) — на Linux.
 #
 # aioquic: uv venv ~/.local/aioquic-venv && VIRTUAL_ENV=~/.local/aioquic-venv uv pip install aioquic (не системно).
 # curl --http3: нужен curl с ngtcp2/nghttp3 (curl --version показывает HTTP3); системный curl 8.5.0 Ubuntu собран без него,
@@ -13,32 +17,55 @@ set -u
 [ -x "$INTERP" ] || { echo "test-web-h3: нет $INTERP" >&2; exit 2; }
 PY="${AIOQUIC_PYTHON:-$HOME/.local/aioquic-venv/bin/python}"
 [ -x "$PY" ] || { echo "SKIP test-web-h3: нет $PY (uv venv ~/.local/aioquic-venv; uv pip install aioquic)"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 LinQuicUdp LinQuicServer Web_devH3Serve >/tmp/web-h3-build.log 2>&1 || { tail -20 /tmp/web-h3-build.log >&2; exit 2; }
-TMP=$(mktemp -d); SPID=""; trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
+WORLD=64
+case "${1:-}" in --world) WORLD="${2:-}"; shift 2;; esac
+case "$WORLD" in
+	64) BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebMultipart WebServer WebHpack WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 Os LinOs WebQuicServer Web_devH3Serve >/tmp/web-h3-build.log 2>&1 || { tail -20 /tmp/web-h3-build.log >&2; exit 2; };;
+	32) BB32="$BB/build/BB32LIN-active"
+		[ -f "$BB32/Web_dev/Code/H3Serve.ocf" ] || { echo "test-web-h3: нет Web_devH3Serve в $BB32 (tools/test32.sh --kernel active)" >&2; exit 2; };;
+	win64) WIN="$BB/build/BB64WIN-active"
+		command -v wine >/dev/null 2>&1 || { echo "SKIP test-web-h3 --world win64: нет wine"; exit 0; }
+		[ -f "$WIN/Web_dev/Code/H3Serve.ocf" ] || { echo "test-web-h3: нет Web_devH3Serve в $WIN (tools/test-win64.sh --kernel active)" >&2; exit 2; };;
+	*) echo "test-web-h3: --world 64|32|win64" >&2; exit 2;;
+esac
+TMP=$(mktemp -d); SPID=""; trap 'stop; rm -rf "$TMP"' EXIT
+stop() { # сервер и его конвейер (sleep, run64/wine): дети $SPID по pid, затем сам $SPID
+	[ -n "$SPID" ] || return 0
+	for c in $(pgrep -P "$SPID" 2>/dev/null); do pkill -P "$c" 2>/dev/null; kill "$c" 2>/dev/null; done
+	kill "$SPID" 2>/dev/null; SPID=""
+	[ "$WORLD" = win64 ] && WINEPREFIX="$BB/.work/wine64" wineserver -k 2>/dev/null
+	return 0
+}
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
 start() { # $1 — команда Oberon
 	P=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-	( echo "$1"; sleep 120 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &
+	case "$WORLD" in
+	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &;;
+	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >"$TMP/srv.log" 2>&1 &;;
+	win64) ( echo "$1"; sleep 120 ) | (cd "$WIN" && WEB_PORT=$P WINEPREFIX="$BB/.work/wine64" WINEARCH=win64 WINEDEBUG=-all \
+			DISPLAY= WAYLAND_DISPLAY= exec wine ./blackbox-console.exe) >"$TMP/srv.log" 2>&1 &;;
+	esac
 	SPID=$!
-	i=0; while ! grep -q ready "$TMP/srv.log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+	i=0; while ! grep -q ready "$TMP/srv.log" && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done
+	grep -q ready "$TMP/srv.log" || { echo "FAIL сервер ($WORLD) не поднялся:"; tail -5 "$TMP/srv.log"; }
 }
 start Web_devH3Serve.Serve
 out=$("$PY" "$BB/tools/h3-check.py" "$P" 2>&1); rc=$?
 echo "$out"
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
-kill $SPID 2>/dev/null; SPID=""
+stop
 start Web_devH3Serve.ServeRetry
 out=$("$PY" "$BB/tools/h3-check.py" "$P" 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [Retry] /; s/^FAIL /FAIL [Retry] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
-kill $SPID 2>/dev/null; SPID=""
+stop
 # хвосты QUIC (ADR 0145): обновление ключей, миграция, 0-RTT — tools/quic-check.py (aioquic без asyncio)
 start Web_devH3Serve.Serve
 out=$("$PY" "$BB/tools/quic-check.py" "$P" ${QUIC_CHECK_ARGS:-} 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [quic] /; s/^FAIL /FAIL [quic] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
-kill $SPID 2>/dev/null; SPID=""
+stop
 CURL="${CURL:-$HOME/.local/curl-h3/bin/curl}"; [ -x "$CURL" ] || CURL=curl
 if "$CURL" --version | grep -qi http3; then
 	start Web_devH3Serve.Serve
@@ -54,8 +81,8 @@ if "$CURL" --version | grep -qi http3; then
 	[ "$out" = "got 2000000" ] && check "curl --http3 POST /up без длины" ok || check "curl /up без длины" bad "$out"
 	out=$($C -D - "https://localhost:$P/hdr" "https://localhost:$P/hdr" 2>&1 | grep -ci '^x-trace: abcdefgh')
 	[ "$out" = "2" ] && check "curl --http3 /hdr дважды (QPACK)" ok || check "curl /hdr" bad "$out"
-	kill $SPID 2>/dev/null; SPID=""
+	stop
 else
 	echo "SKIP curl --http3: curl без HTTP/3 (системный Ubuntu); внешняя сверка — aioquic выше"
 fi
-[ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }
+[ $FAILS -eq 0 ] && echo "tests ($WORLD): failed 0" || { echo "tests: failed $FAILS"; exit 1; }

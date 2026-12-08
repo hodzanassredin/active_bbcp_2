@@ -1,5 +1,5 @@
 MODULE LinOs;
-(** Linux-делегат Os для amd64 (ADR 0093): clock_gettime, time, stat, open, pread через lseek64, fork и execv, poll.
+(** Linux-делегат Os для amd64 (ADR 0093): clock_gettime, time, stat, open, pread через lseek64, fork и execv, poll, UDP (sendto/recvfrom).
 	Вариант i386 — Lin/ModActive/Os.cp: там time_t — INTEGER, а stat в LinLibc нет (__xstat64); остальное то же. *)
 
 	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Net := LinNet, Thr := LinThreads, LinNative, Os;
@@ -411,6 +411,45 @@ MODULE LinOs;
 		FOR i := 0 TO n - 1 DO items[i].revents := pfds[i].revents; IF pfds[i].revents # 0 THEN INC(c) END END;
 		RETURN c
 	END NetPoll;
+
+	PROCEDURE (h: Impl) UdpOpen (ip, port: INTEGER; OUT bound: INTEGER): INTEGER;
+		VAR a: Net.sockaddr_in; al: Net.socklen_t; one, r, fd: INTEGER;
+	BEGIN
+		bound := 0;
+		fd := Net.socket(Net.PF_INET, Net.SOCK_DGRAM, Net.IPPROTO_UDP);
+		IF fd < 0 THEN RETURN -2 END;
+		Addr(ip, port, a);
+		one := 1; r := Net.setsockopt(fd, Net.SOL_SOCKET, Net.SO_REUSEADDR, S.ADR(one), 4);
+		IF Net.bind(fd, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0 THEN r := Libc.close(fd); RETURN -3 END;
+		al := SIZE(Net.sockaddr_in);
+		r := Net.getsockname(fd, S.VAL(Net.sockaddr, a), al);
+		bound := Net.htons(a.sin_port) MOD 65536;
+		RETURN fd
+	END UdpOpen;
+
+	PROCEDURE (h: Impl) UdpSend (fd: INTEGER; a: S.ADDRESS; n, ip, port: INTEGER): INTEGER;
+		VAR to: Net.sockaddr_in; k: S.ADDRESS;
+	BEGIN
+		Addr(ip, port, to);
+		k := Net.sendto(fd, a, n, dontWait + noSignal, S.VAL(Net.sockaddr, to), SIZE(Net.sockaddr_in));
+		IF k = n THEN RETURN n END;
+		IF (k < 0) & (Errno() = Libc.EAGAIN) THEN RETURN 0 END;
+		RETURN -1
+	END UdpSend;
+
+	PROCEDURE (h: Impl) UdpRecv (fd: INTEGER; a: S.ADDRESS; n: INTEGER; OUT ip, port: INTEGER): INTEGER;
+		VAR from: Net.sockaddr_in; al: Net.socklen_t; k: S.ADDRESS;
+	BEGIN
+		ip := 0; port := 0;
+		al := SIZE(Net.sockaddr_in);
+		k := Net.recvfrom(fd, a, n, dontWait, S.VAL(Net.sockaddr, from), al);
+		IF k >= 0 THEN
+			ip := from.sin_addr.S_un.S_addr; port := Net.htons(from.sin_port) MOD 65536;
+			RETURN S.VAL(INTEGER, k)
+		END;
+		IF Errno() = Libc.EAGAIN THEN RETURN -1 END;
+		RETURN -2
+	END UdpRecv;
 
 	PROCEDURE Init;
 		VAR h: Impl;

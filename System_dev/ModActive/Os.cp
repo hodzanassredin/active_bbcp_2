@@ -1,6 +1,6 @@
 MODULE System_devOs;
 (** Общая платформа Os (ADR 0093): одни и те же проверки на Linux и на Windows (wine). Часы и окружение, файлы с
-	позицией и файлы подряд (пути UTF-8, как у WebStatic), процессы, TCP без ожидания. Проверки перенесены из
+	позицией и файлы подряд (пути UTF-8, как у WebStatic), процессы, TCP и UDP без ожидания. Проверки перенесены из
 	Actor_devVOs вместе с процедурами, из WebOs — через Web_devServer; файлы подряд проверены здесь отдельно. *)
 
 	IMPORT S := SYSTEM, Console, Dialog, Os, UnitAssert;
@@ -257,5 +257,49 @@ MODULE System_devOs;
 		UnitAssert.EqualInt(1, Os.hook.NetSend(c, S.ADR(port), 1), "the socket still sends");
 		Os.hook.NetClose(c); Os.hook.NetClose(ls)
 	END TestProcNoDelayOnSocket;
+
+	PROCEDURE TestProcUdpLoopback*;
+		(* две датаграммы между двумя сокетами на 127.0.0.1 с портом 0: порт назначен, адрес и порт отправителя верны,
+			границы датаграмм сохранены, длинная обрезается, пустой сокет даёт -1 *)
+		VAR u, v, w, pu, pv, pw, ip, port, n, i: INTEGER; it: ARRAY 2 OF Os.PollItem; a, b: ARRAY 1500 OF BYTE; ok: BOOLEAN;
+	BEGIN
+		u := Os.hook.UdpOpen(loopbackIp, 0, pu); v := Os.hook.UdpOpen(loopbackIp, 0, pv);
+		UnitAssert.True((u >= 0) & (v >= 0), "two UDP sockets");
+		UnitAssert.True((pu > 0) & (pu < 65536) & (pv > 0) & (pv # pu), "port 0 gives distinct real ports");
+		UnitAssert.EqualInt(-1, Os.hook.UdpRecv(v, S.ADR(b[0]), 1500, ip, port), "nothing yet: -1");
+		Fill(a, 1200, 7);
+		UnitAssert.EqualInt(1200, Os.hook.UdpSend(u, S.ADR(a[0]), 1200, loopbackIp, pv), "send 1200");
+		UnitAssert.EqualInt(30, Os.hook.UdpSend(u, S.ADR(a[100]), 30, loopbackIp, pv), "send 30");
+		UnitAssert.True(Wait1(it, v, Os.evIn), "the receiver becomes readable");
+		n := Os.hook.UdpRecv(v, S.ADR(b[0]), 1500, ip, port);
+		UnitAssert.EqualInt(1200, n, "first datagram whole");
+		ok := TRUE; FOR i := 0 TO 1199 DO IF a[i] # b[i] THEN ok := FALSE END END;
+		UnitAssert.True(ok, "bytes arrive unchanged");
+		UnitAssert.EqualInt(loopbackIp, ip, "sender address");
+		UnitAssert.EqualInt(pu, port, "sender port");
+		UnitAssert.True(Wait1(it, v, Os.evIn), "second datagram is there");
+		n := Os.hook.UdpRecv(v, S.ADR(b[0]), 1500, ip, port);
+		UnitAssert.EqualInt(30, n, "datagram boundary kept");
+		UnitAssert.True(b[0] = a[100], "second datagram content");
+		(* ответ по адресу отправителя *)
+		UnitAssert.EqualInt(5, Os.hook.UdpSend(v, S.ADR(a[0]), 5, ip, port), "reply to the sender");
+		UnitAssert.True(Wait1(it, u, Os.evIn), "the sender gets the reply");
+		UnitAssert.EqualInt(5, Os.hook.UdpRecv(u, S.ADR(b[0]), 1500, ip, port), "reply length");
+		UnitAssert.EqualInt(pv, port, "reply comes from the receiver port");
+		(* длинная датаграмма обрезается до размера буфера *)
+		UnitAssert.EqualInt(1000, Os.hook.UdpSend(u, S.ADR(a[0]), 1000, loopbackIp, pv), "send 1000");
+		UnitAssert.True(Wait1(it, v, Os.evIn), "long datagram arrives");
+		UnitAssert.EqualInt(10, Os.hook.UdpRecv(v, S.ADR(b[0]), 10, ip, port), "truncated to 10");
+		UnitAssert.EqualInt(-1, Os.hook.UdpRecv(v, S.ADR(b[0]), 1500, ip, port), "the rest is dropped");
+		(* отправка на закрытый порт: на Windows следующий recvfrom даёт WSAECONNRESET — UdpRecv его пропускает *)
+		w := Os.hook.UdpOpen(loopbackIp, 0, pw); UnitAssert.True(w >= 0, "third socket"); Os.hook.NetClose(w);
+		UnitAssert.EqualInt(3, Os.hook.UdpSend(u, S.ADR(a[0]), 3, loopbackIp, pw), "send to a closed port");
+		Os.hook.SleepUs(20000);
+		UnitAssert.EqualInt(-1, Os.hook.UdpRecv(u, S.ADR(b[0]), 1500, ip, port), "port unreachable is not an error");
+		UnitAssert.EqualInt(7, Os.hook.UdpSend(v, S.ADR(a[0]), 7, loopbackIp, pu), "a live peer sends");
+		UnitAssert.True(Wait1(it, u, Os.evIn), "readable");
+		UnitAssert.EqualInt(7, Os.hook.UdpRecv(u, S.ADR(b[0]), 1500, ip, port), "the next datagram is received");
+		Os.hook.NetClose(u); Os.hook.NetClose(v)
+	END TestProcUdpLoopback;
 
 END System_devOs.
