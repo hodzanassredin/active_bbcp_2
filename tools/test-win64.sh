@@ -145,9 +145,18 @@ run() {
 	(cd "$OUT" && printf 'UnitRunner.Run %s %s quit\n' "$mod" "$marks" \
 		| timeout "$(tmo_of "$mod")" wine ./blackbox-console.exe) >"$out" 2>&1
 	rc=$?
-	grep -E '^(PASS|FAIL|EMPTY|SKIP|== Unit|System_devWinTasks:)' "$out" || true
-	if [ $rc -ne 0 ] || ! grep -q 'failed 0,' "$out" || ! grep -q "$expect" "$out"; then
-		echo "test-win64: $mod — провал (код $rc)" >&2
+	# Вердикт — по одному чтению журнала: строки итога берёт один grep, проверки — встроенный case. Прежде журнал читали три
+	# отдельных grep, и дважды (q51, 09.12.2026: Crypto_devOcspAia; 08.12.2026: Actor_devVPar) модуль с кодом 0 и итогом
+	# «passed N, failed 0» в том же файле получил «провал (код 0)» без причины (ADR 0181). Теперь причина пишется: код
+	# процесса, код grep, нет итога.
+	sum=$(grep -E '^(PASS|FAIL|EMPTY|SKIP|== Unit|System_devWinTasks:)' "$out"); g=$?
+	[ -n "$sum" ] && printf '%s\n' "$sum"
+	why=""
+	[ $rc -ne 0 ] && why="код $rc"
+	[ $g -gt 1 ] && why="$why, grep журнала: код $g"
+	case "$sum" in *"== Unit: $expect, failed 0,"*) ;; *) why="$why, нет итога «$expect, failed 0»";; esac
+	if [ -n "$why" ]; then
+		echo "test-win64: $mod — провал (${why#, })" >&2
 		tail -25 "$out" >&2; return 1
 	fi
 }
@@ -155,7 +164,7 @@ run() {
 ok=0; bad=0
 echo "$TESTS" | while IFS='|' read -r mod marks expect; do
 	[ -n "$mod" ] || continue
-	run "$mod" "$marks" "$expect" || echo "BAD $mod" >>"$OUT/bad.list"
+	run "$mod" "$marks" "$expect" || { echo "BAD $mod" >>"$OUT/bad.list"; continue; }
 	[ "$mod" = Unit_devMain ] && { grep -q "TestFailRu.*провал" "$OUT/run-Unit_devMain.out" || {
 		echo "test-win64: кириллица в консоли испорчена" >&2; grep -a TestFailRu "$OUT/run-Unit_devMain.out" >&2; echo "BAD cyr" >>"$OUT/bad.list"; }; }
 	echo "test-win64: $mod ок"
