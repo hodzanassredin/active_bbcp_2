@@ -73,3 +73,6 @@ Raft_devVMembers|proc|passed 7|ActorV ActorVGrain ActorVRemind ActorVHash ActorV
 Raft_devVNodeTcp|proc|passed 23|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec RaftCore RaftSm RaftStorage RaftVNode RaftVNodeTcp RaftVMembers RaftVLog ActorVTls Actor_devVTlsData|active
 Raft_devVPort|proc|passed 8|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers|active
 Obx_devAnts|proc|passed 9|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec ActorVNetTcp ActorVTls ActorJournal ActorVJournal ObxAnts ObxAntsNode|active
+Obx_devIfaces||passed 8|IfaceIfaces ObxPrintables ObxComparables ObxPoints|
+Obx_devIfacesUnload|proc|passed 1|IfaceIfaces ObxPrintables ObxComparables ObxPoints|
+Obx_devVisitor||passed 4|ObxVisitor|

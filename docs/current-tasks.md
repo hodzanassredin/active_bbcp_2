@@ -1387,3 +1387,11 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
   рисование — только на настоящей Windows (wine без экрана).
 - Windows i386: `tools/test-win32.sh` — мир собирается, линкуется (`Kernel$+`), 5 тестов под wine зелёные; кириллица в 32-битном `WinConsole` починена.
 - Не сделано: active на Windows i386, GUI i386 (COM), проверка на настоящей Windows.
+
+## 08.12.2026 — замена интерфейсов: регистрация процедур и визитор (ветка ifaces, ADR 0155)
+
+**Решения (одобрено владельцем, места модулей — решил сам):**
+- Подсистема `Iface` — общий реестр `IfaceIfaces`; примеры `ObxPrintables`, `ObxComparables`, `ObxPoints`, `ObxVisitor` — в `Obx`.
+- Тесты `Obx_devIfaces`, `Obx_devIfacesUnload`, `Obx_devVisitor` — в `tests.txt`, `test32.sh` (SHARED), `tests-win.txt`; `Iface` добавлена
+  в списки подсистем сборки (`env.sh`, `build32.sh`, `test-win64.sh`).
+- Документ выбора приёма — `docs/interfaces.md`. Код проекта на новые приёмы не переписывается (правило владельца: только без накладных расходов).

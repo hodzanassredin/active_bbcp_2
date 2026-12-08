@@ -325,6 +325,7 @@ code, and the checks to run before a commit.
 | `docs/stacks-study.md` | task stacks: where time goes, stack depth, switching and CPU counters |
 | `docs/speed-main.md` | task speed in the main branch: stack providers, before/after measurements |
 | `docs/monitor-object.md` | monitor object and pass in `Tasks`: signatures, rules, examples, measurements, divergences |
+| `docs/interfaces.md` | replacing interfaces in CP: procedure registration (`Iface`), visitor, messages, Twin — choice table (Russian) |
 | `docs/gl3d.md` | subsystem `Gl3d`: OpenGL and SDL2 from BlackBox amd64, city demo, 60 fps in the GUI, measurements, licences (Russian) |
 | `docs/traffic.md` | machines as actors on the OSM road graph of Kaluga: IDM, traffic-light actors, trips, A* over travel times, flat and 3D views (Russian) |
 | `docs/adr/README.md` | decision records (Russian only): options considered and why rejected |

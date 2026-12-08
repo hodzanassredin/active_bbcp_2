@@ -59,10 +59,10 @@ unset DISPLAY WAYLAND_DISPLAY
 #    и AsyncWork, а Async целиком обходом не собрать (в нём модули Linux). Obx в active не обходится: его Mod64Active —
 #    примеры на акторах, подсистем Actor и Async в Windows-обходе нет.
 if [ "$BB_KERNEL" = active ]; then
-	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Xhtml Sql Paket Crypto"
+	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Iface Xhtml Sql Paket Crypto"
 	PRE="DevCompiler64.CompileThis Console Kernel Services Fonts Ports Files Log Math Strings Librarian Dialog AsyncWork AsyncWinSock Poller\n"
 else
-	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket"
+	SUBS="Win System Std Cons Text Fig Form Dev Comm Cas Iface Obx Xhtml Sql Paket"
 	PRE=""
 fi
 if [ "$mode" != run ] && { [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; }; then

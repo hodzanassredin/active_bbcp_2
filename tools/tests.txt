@@ -163,6 +163,10 @@ Obx_devTrafficCityFile|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow Act
 Obx_devTrafficTransit|proc|900|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity||active
 # Положение Солнца, восход/закат, часовой пояс (ObxSun, ADR 0074): эталон — tools/sun_ref.py и api.sunrise-sunset.org.
 Obx_devSun||180|ObxSun
+# Замена интерфейсов (docs/interfaces.md, ADR 0155): регистрация процедур (IfaceIfaces) и визитор.
+Obx_devIfaces||180|IfaceIfaces ObxPrintables ObxComparables ObxPoints
+Obx_devIfacesUnload|proc|180|IfaceIfaces ObxPrintables ObxComparables ObxPoints
+Obx_devVisitor||120|ObxVisitor
 # Транзакционная память: откат, Retry, OrElse, ожидание, цена.
 Async_devStm|proc slow|300|AsyncStm AsyncSelect AsyncChan||active
 # Парные замеры задач, каналов и свободного монитора-объекта (итог обмена).
