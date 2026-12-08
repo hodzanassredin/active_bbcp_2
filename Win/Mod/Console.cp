@@ -15,6 +15,7 @@ MODULE WinConsole;
 
 	CONST
 		inBufLen = 128; (* > 0 *)
+		utf8 = 65001;	(* CP_UTF8: тот же вид вывода, что у консоли Linux и Win/Mod64 (OEM теряла кириллицу; ADR 0153) *)
 
 	VAR
 		cons: Cons;
@@ -60,7 +61,7 @@ MODULE WinConsole;
 		UNTIL done;
 
 		IF W > 0 THEN
-			res1 := WinApi.MultiByteToWideChar(WinApi.CP_OEMCP, {}, ss, W, text, LEN(text) - 1);
+			res1 := WinApi.MultiByteToWideChar(utf8, {}, ss, W, text, LEN(text) - 1);
 			IF (res1 > 0) & (res1 < LEN(text)) THEN
 				text[res1] := 0X
 			ELSE
@@ -75,7 +76,7 @@ MODULE WinConsole;
 		VAR res, written: INTEGER;
 	BEGIN
 		IF len > 0 THEN
-			res := WinApi.WideCharToMultiByte(WinApi.CP_OEMCP, {}, s, len, ss, LEN(ss), NIL, NIL);
+			res := WinApi.WideCharToMultiByte(utf8, {}, s, len, ss, LEN(ss), NIL, NIL);
 			IF (res > 0) & (res <= LEN(ss)) THEN
 				res := WinApi.WriteFile(out, SYSTEM.ADR(ss[0]), res, written, NIL)
 			END
@@ -115,6 +116,8 @@ MODULE WinConsole;
 
 		out := WinApi.GetStdHandle(WinApi.STD_OUTPUT_HANDLE);
 		in := WinApi.GetStdHandle(WinApi.STD_INPUT_HANDLE);
+		(* окно консоли показывает байты в своей кодовой странице; для канала и файла вызов ничего не меняет *)
+		res := WinApi.SetConsoleOutputCP(utf8); res := WinApi.SetConsoleCP(utf8);
 
 		inBufW := 0; inBufR := 0;
 

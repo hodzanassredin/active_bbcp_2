@@ -7,7 +7,7 @@ MODULE Gl3d_devWin;
 	ставят буферы в очередь. *)
 
 	IMPORT SYSTEM, Console, WinApi, MM := WinMM, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Aud := Gl3dAudio, Mem := Gl3dMem,
-		Sdl := Gl3dSdl, UnitAssert;
+		Sdl := Gl3dSdl, GlTest := Gl3dTest, Gl3dBench, UnitAssert;
 
 	PROCEDURE Skip (IN what, why: ARRAY OF CHAR);
 	BEGIN
@@ -127,6 +127,36 @@ MODULE Gl3d_devWin;
 			UnitAssert.True(~Win.IsOpen(), "после отказа окна нет")
 		END
 	END TestCoreContext;
+
+	PROCEDURE TestGlAddress*;
+	(* Gl3dSdl.GL_GetProcAddress (нужен Gl3dTest.Raw): функции OpenGL 1.1 wglGetProcAddress не отдаёт и без контекста, их адрес —
+		экспорт Opengl32.dll; неизвестное имя — 0 *)
+		VAR a, b: SYSTEM.ADDRESS;
+	BEGIN
+		a := Sdl.GL_GetProcAddress("glTranslatef"); b := Sdl.GL_GetProcAddress("glClear");
+		UnitAssert.True(a # 0, "glTranslatef найден без контекста");
+		UnitAssert.True((b # 0) & (b # a), "glClear найден, адрес другой");
+		UnitAssert.True(Sdl.GL_GetProcAddress("glNoSuchFunction") = 0, "неизвестная функция — 0");
+		UnitAssert.True(Sdl.GL_GetProcAddress("glGenBuffers") = 0, "расширение без контекста — 0")
+	END TestGlAddress;
+
+	PROCEDURE TestGl3dTestTools*;
+	(* Gl3dTest и Gl3dBench (Gl3d/Mod) собраны для Windows без своих вариантов ModWin и загрузились (импорт этого модуля).
+		С окном (настоящая Windows) — проверки Gl3dTest целиком: Floats ([ms64] кладёт SHORTREAL в xmm, обход не нужен), Info
+		(core 3.3, шейдер, VBO, пиксель) и Raw (прямой вызов glTranslatef через адрес); без окна — отказ с причиной. Замер
+		Gl3dBench.Run (секунды на каждом размере) — вручную, см. docs/gl3d.md. *)
+	BEGIN
+		GlTest.Floats;
+		IF GlTest.result = GlTest.noWindow THEN
+			Skip("TestGl3dTestTools", "окна нет — " + Win.error);
+			UnitAssert.True(Win.error # "", "отказ назван причиной");
+			UnitAssert.True(~Win.IsOpen(), "после отказа окна нет")
+		ELSE
+			UnitAssert.EqualInt(GlTest.ok, GlTest.result, "Gl3dTest.Floats");
+			GlTest.Info; UnitAssert.EqualInt(GlTest.ok, GlTest.result, "Gl3dTest.Info");
+			GlTest.Raw; UnitAssert.EqualInt(GlTest.ok, GlTest.result, "Gl3dTest.Raw: [ms64] без обхода")
+		END
+	END TestGl3dTestTools;
 
 	PROCEDURE TestAudio*;
 		VAR cars: ARRAY 2 OF Aud.Car; i: INTEGER;
