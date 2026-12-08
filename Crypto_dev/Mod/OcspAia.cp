@@ -3,13 +3,15 @@ MODULE Crypto_devOcspAia;
 	проверка nonce ответа, отказ клиента TLS без ответа у сертификата must-staple, разбор URL и ответа HTTP в CryptoOcspFetch.
 	Клиент TLS сам спрашивает ответчика из AIA листа сервера (CryptoTLS.Context.SetOcspAia, ADR 0169): отозванный — отказ,
 	ответчик недоступен — соединение идёт, выключено — запроса нет; транспорт подменён (CryptoOcspFetch.post).
+	Автообновление степлинга (CryptoOcspFetch.Stapler, ADR 0174): модельные часы (F.clock), шаг Step зовётся прямо.
 	Живой запрос к ответчику openssl — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData, Crypto_devOcspCliData. *)
 
-	IMPORT CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData,
+	IMPORT Kernel, Services, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData,
 		C := Crypto_devOcspCliData;
 
 	VAR der, out: ARRAY 4096 OF SHORTCHAR;
 		fake: ARRAY 4096 OF SHORTCHAR; fakeLen, fakeRes, posts: INTEGER;	(* подменный ответчик *)
+		modelNow: LONGINT;	(* модельные часы автообновления *)
 
 	PROCEDURE Cert (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
 		VAR res: INTEGER;
@@ -306,5 +308,181 @@ MODULE Crypto_devOcspAia;
 		UnitAssert.True(~HandshakeAia(0) & (posts = 1), "порча mutAiaAlways: запрос без настройки (ловит TestClientAiaOff)");
 		CryptoTLS.mutations := {}
 	END TestMutClientAia;
+
+	(* ---------------- сервер: автообновление степлинга (ADR 0174) ---------------- *)
+
+	PROCEDURE ModelClock (): LONGINT;
+	BEGIN
+		RETURN modelNow
+	END ModelClock;
+
+	PROCEDURE Expiry (): LONGINT;
+	(* nextUpdate фикстур Crypto_devOcspCliData: 2126-01-01 00:00:00 *)
+		VAR dt: Dates.DateTime;
+	BEGIN
+		dt.year := 2126; dt.month := 1; dt.day := 1; dt.hour := 0; dt.minute := 0; dt.second := 0;
+		RETURN F.Secs(dt)
+	END Expiry;
+
+	PROCEDURE ServerCtx (): CryptoTLS.Context;
+		VAR sctx: CryptoTLS.Context; ok: BOOLEAN;
+	BEGIN
+		sctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(C.LeafPem), "сертификат сервера");
+		IF ~sctx.LoadPrivateKeyPem(C.LeafKeyPem) THEN ok := sctx.LoadEcPrivateKeyPem(C.LeafKeyPem) END;
+		RETURN sctx
+	END ServerCtx;
+
+	PROCEDURE Stapled (sctx: CryptoTLS.Context): BOOLEAN;
+	(* клиент требует степлинг (режим 2): TRUE — сервер отдал годный ответ *)
+		VAR cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; k: INTEGER; ok: BOOLEAN; save: F.PostProc;
+	BEGIN
+		save := F.post; F.post := FakePost;
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(C.CaPem), "корень клиента");
+		cctx.SetOcsp(2);
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		k := 0;
+		WHILE (k < 20) & ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		F.post := save;
+		RETURN s.Established() & c.Established()
+	END Stapled;
+
+	PROCEDURE NewStapler (VAR sctx: CryptoTLS.Context): F.Stapler;
+	(* модельные часы за 1000 с до nextUpdate; первый шаг (без очереди Services) берёт good *)
+		VAR s: F.Stapler;
+	BEGIN
+		CryptoTLS.mutations := {};
+		modelNow := Expiry() - 1000; F.clock := ModelClock;
+		sctx := ServerCtx();
+		Responder(C.Good, F.ok); F.post := FakePost;
+		s := F.New(sctx, Cert(C.CaPem), FALSE, 1000);
+		s.Step;
+		UnitAssert.EqualInt(F.ok, s.lastRes, "первый запрос — good");
+		UnitAssert.EqualInt(1, posts, "один запрос");
+		UnitAssert.True(s.expires = Expiry(), "срок — nextUpdate ответа");
+		RETURN s
+	END NewStapler;
+
+	PROCEDURE Done;
+	BEGIN
+		F.post := F.Post; F.clock := NIL; F.mutations := {}
+	END Done;
+
+	PROCEDURE TestAutoEarly*;
+	(* обновление заранее: через долю share оставшегося срока (500 промилле — на середине), не в nextUpdate *)
+		VAR s: F.Stapler; sctx: CryptoTLS.Context; save: PROCEDURE (): LONGINT;
+	BEGIN
+		save := F.clock;
+		s := NewStapler(sctx);
+		UnitAssert.True(Stapled(sctx), "ответ отдан");
+		UnitAssert.True(s.due = modelNow + 500, "следующий шаг — на середине срока");
+		INC(modelNow, 499); s.Step;
+		UnitAssert.EqualInt(1, posts, "рано — запроса нет");
+		INC(modelNow); s.Step;
+		UnitAssert.EqualInt(2, posts, "в срок доли — запрос");
+		UnitAssert.EqualInt(2, s.refreshes, "обновлено");
+		s.share := 900; posts := 0;
+		modelNow := s.due; s.Step;
+		UnitAssert.EqualInt(1, posts, "настройка доли");
+		UnitAssert.True(s.due = modelNow + (Expiry() - modelNow) * 900 DIV 1000, "доля 900");
+		Done; F.clock := save
+	END TestAutoEarly;
+
+	PROCEDURE TestAutoRetry*;
+	(* неудача — повтор с отступом (удвоение до retryMax), прежний годный ответ остаётся *)
+		VAR s: F.Stapler; sctx: CryptoTLS.Context; save: PROCEDURE (): LONGINT; t: LONGINT;
+	BEGIN
+		save := F.clock;
+		s := NewStapler(sctx);
+		s.retryMin := 60; s.retryMax := 200;
+		INC(modelNow, 500); Responder("", F.noConnect); F.post := FakePost;
+		s.Step;
+		UnitAssert.EqualInt(F.noConnect, s.lastRes, "ответчик недоступен");
+		UnitAssert.EqualInt(1, s.fails, "неудача");
+		UnitAssert.True(Stapled(sctx), "прежний ответ остаётся");
+		t := modelNow;
+		UnitAssert.True(s.due = t + 60, "повтор через retryMin");
+		modelNow := s.due; s.Step;
+		UnitAssert.True(s.due = modelNow + 120, "отступ удвоен");
+		modelNow := s.due; s.Step;
+		UnitAssert.True(s.due = modelNow + 200, "предел retryMax");
+		UnitAssert.EqualInt(3, posts, "три попытки");
+		Responder(C.Good, F.ok); F.post := FakePost;
+		modelNow := s.due; s.Step;
+		UnitAssert.EqualInt(F.ok, s.lastRes, "ответчик снова отвечает");
+		UnitAssert.EqualInt(0, s.fails, "неудачи сброшены");
+		Done; F.clock := save
+	END TestAutoRetry;
+
+	PROCEDURE TestAutoExpired*;
+	(* nextUpdate наступил, нового ответа нет — степлинг снят: просроченный не отдаётся *)
+		VAR s: F.Stapler; sctx: CryptoTLS.Context; save: PROCEDURE (): LONGINT;
+	BEGIN
+		save := F.clock;
+		s := NewStapler(sctx);
+		s.retryMin := 3000; s.retryMax := 3000;
+		INC(modelNow, 500); Responder("", F.noConnect); F.post := FakePost;
+		s.Step;
+		UnitAssert.True(s.due = Expiry(), "следующий шаг — в nextUpdate, раньше повтора");
+		UnitAssert.True(Stapled(sctx), "до срока ответ отдаётся");
+		modelNow := s.due; s.Step;
+		UnitAssert.True(~Stapled(sctx), "срок вышел — степлинга нет");
+		UnitAssert.True(s.expires = 0, "срока нет");
+		Responder(C.Good, F.ok); F.post := FakePost;
+		modelNow := s.due; s.Step;
+		UnitAssert.True(Stapled(sctx), "новый ответ — степлинг снова");
+		Done; F.clock := save
+	END TestAutoExpired;
+
+	PROCEDURE TestAutoStop*;
+	(* Start ставит действие в Services, Stop его снимает (ADR 0167); ответ остаётся *)
+		VAR s: F.Stapler; sctx: CryptoTLS.Context; save: PROCEDURE (): LONGINT; m: Kernel.Module; n0: INTEGER;
+	BEGIN
+		save := F.clock;
+		m := Kernel.ThisMod("CryptoOcspFetch");
+		n0 := Services.Actions(m);
+		CryptoTLS.mutations := {};
+		modelNow := Expiry() - 1000; F.clock := ModelClock;
+		sctx := ServerCtx();
+		Responder(C.Good, F.ok); F.post := FakePost;
+		s := F.Start(sctx, Cert(C.CaPem), FALSE, 1000);
+		UnitAssert.True(s.running, "запущен");
+		UnitAssert.EqualInt(n0 + 1, Services.Actions(m), "действие в очереди");
+		s.Stop;
+		UnitAssert.EqualInt(n0, Services.Actions(m), "Stop снял действие");
+		UnitAssert.True(~s.running, "остановлен");
+		UnitAssert.True(Stapled(sctx), "ответ остаётся");
+		Services.RemoveAction(s);
+		Done; F.clock := save
+	END TestAutoStop;
+
+	PROCEDURE TestMutAuto*;
+	(* порчи: каждую ловит один из тестов автообновления *)
+		VAR s: F.Stapler; sctx: CryptoTLS.Context; save: PROCEDURE (): LONGINT; m: Kernel.Module; n0: INTEGER;
+	BEGIN
+		save := F.clock;
+		F.mutations := {F.mutNoEarly};
+		s := NewStapler(sctx);
+		UnitAssert.True(s.due = Expiry(), "порча mutNoEarly: обновление в nextUpdate (ловит TestAutoEarly)");
+		F.mutations := {F.mutDropOnFail};
+		s := NewStapler(sctx);
+		INC(modelNow, 500); Responder("", F.noConnect); F.post := FakePost; s.Step;
+		UnitAssert.True(~Stapled(sctx), "порча mutDropOnFail: ответ снят (ловит TestAutoRetry)");
+		F.mutations := {F.mutNoDrop};
+		s := NewStapler(sctx);
+		Responder("", F.noConnect); F.post := FakePost;
+		modelNow := Expiry(); s.Step;
+		UnitAssert.True(Stapled(sctx), "порча mutNoDrop: просроченный отдаётся (ловит TestAutoExpired)");
+		F.mutations := {F.mutNoRemove};
+		m := Kernel.ThisMod("CryptoOcspFetch"); n0 := Services.Actions(m);
+		Responder(C.Good, F.ok); F.post := FakePost;
+		s := F.Start(ServerCtx(), Cert(C.CaPem), FALSE, 1000); s.Stop;
+		UnitAssert.EqualInt(n0 + 1, Services.Actions(m), "порча mutNoRemove: действие осталось (ловит TestAutoStop)");
+		Services.RemoveAction(s);
+		Done; F.clock := save
+	END TestMutAuto;
 
 END Crypto_devOcspAia.

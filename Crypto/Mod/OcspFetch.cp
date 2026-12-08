@@ -5,7 +5,13 @@ MODULE CryptoOcspFetch;
 	Refresh(ctx, issuer, strict, ms): лист — собственный сертификат контекста (Context.OwnChain), издатель — issuer или
 	следующий сертификат цепочки; запрос с nonce (16 байтов, RFC 8954), ответ проверяется (CheckOcspNonce, CheckOcsp: подпись,
 	CertID, срок, статус good) и ставится Context.SetOcspResponse. Неудача не трогает прежний ответ. Обновлять — по сроку
-	ответа (nextUpdate, OUT next): автоматического обновления нет, расписание — у вызывающего.
+	ответа (nextUpdate, OUT next) — сам вызывающий или автообновление Start.
+
+	Автообновление (ADR 0174): Start(ctx, issuer, strict, ms) ставит Stapler — действие Services.DoLater (второго таймера
+	нет). Ответ обновляется заранее: через долю share (промилле) оставшегося до nextUpdate срока; неудача — повтор через
+	retry с отступом (удвоение до retryMax), прежний годный ответ остаётся; наступил nextUpdate, а нового ответа нет —
+	степлинг снимается (просроченный ответ не отдаётся). Stop снимает действие; CLOSE модуля останавливает все свои
+	Stapler (ADR 0167). Часы стены — переменная clock (секунды), тесты её подменяют.
 
 	Клиент TLS (ADR 0169): при загрузке модуль ставит CryptoTLS.ocspAia — тот же Fetch (nonce нестрого: ответ без nonce
 	принимается, чужой — нет); включается Context.SetOcspAia(ms), мягкий отказ решает CryptoTLS.
@@ -14,7 +20,7 @@ MODULE CryptoOcspFetch;
 	цикл. Только http: ответчики OCSP работают по http, ответ подписан. Выделяет память (запрос раз в часы, не горячий путь). *)
 
 	IMPORT SYSTEM, Kernel, CommStreams, AosComm := CryptoAosCommStreams, AO := CryptoAosCompat, X509 := CryptoX509,
-		CryptoTLS, Dates := CryptoAosDates, Rng := CryptoFortunaRng;
+		CryptoTLS, Dates := CryptoAosDates, Rng := CryptoFortunaRng, Services;
 
 	CONST
 		ok* = 0;
@@ -37,15 +43,36 @@ MODULE CryptoOcspFetch;
 		Head = ARRAY 4096 OF BYTE;
 
 	TYPE
+		Stapler* = POINTER TO RECORD (Services.Action)
+		(** Автообновление степлинга одного контекста сервера. Настройки можно менять до и после Start. *)
+			share*: INTEGER;	(** доля оставшегося срока ответа, после которой обновлять, промилле (1..1000; 500) *)
+			retryMin*, retryMax*: INTEGER;	(** повтор после неудачи, с: первый и предел удвоения (60, 3600) *)
+			noNextSecs*: INTEGER;	(** ответ без nextUpdate: обновлять через столько секунд (3600) *)
+			lastRes-: INTEGER;	(** итог последнего обновления (как у Refresh; -1 — ещё не было) *)
+			refreshes-, fails-: INTEGER;	(** удачные обновления; неудачи подряд *)
+			expires-: LONGINT;	(** nextUpdate поставленного нами ответа, с (clock); 0 — ответа нет или срок не указан *)
+			due-: LONGINT;	(** когда следующий шаг, с (clock) *)
+			running-: BOOLEAN;
+			ctx: CryptoTLS.Context; issuer: X509.Certificate; strict, has: BOOLEAN; ms: INTEGER;
+			refreshAt, retry: LONGINT;
+			link: Stapler
+		END;
+
 		PostProc* = PROCEDURE (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER;
 			VAR resp: ARRAY OF SHORTCHAR; OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
 
 	VAR
 		mutations*: SET;	(** порчи для тестов: mutNoNonceCheck *)
 		post*: PostProc;	(** транспорт Fetch: Post; тесты подменяют ответчика *)
+		clock*: PROCEDURE (): LONGINT;	(** часы стены автообновления, с (как Dates.Now у CheckOcsp); тесты подменяют *)
+		staplers: Stapler;	(* запущенные Start: CLOSE их останавливает *)
 
 	CONST
 		mutNoNonceCheck* = 0;	(** nonce ответа не сверяется *)
+		mutNoDrop* = 1;	(** автообновление: просроченный ответ не снимается *)
+		mutDropOnFail* = 2;	(** автообновление: неудача снимает прежний ответ *)
+		mutNoRemove* = 3;	(** Stop не снимает действие из Services *)
+		mutNoEarly* = 4;	(** обновление только в nextUpdate (доля share не действует) *)
 
 	PROCEDURE ParseUrl* (IN url: ARRAY OF SHORTCHAR; OUT adr, host, path: ARRAY OF CHAR): BOOLEAN;
 	(** http://хост[:порт][/путь] -> adr «хост:порт» (порт 80 по умолчанию), host — для заголовка Host, path (по умолчанию «/»).
@@ -263,7 +290,111 @@ MODULE CryptoOcspFetch;
 		END
 	END ClientCheck;
 
+	PROCEDURE Secs* (IN dt: Dates.DateTime): LONGINT;
+	(** Секунды от 1970-01-01 00:00 по полям dt (григорианский календарь). *)
+		VAR y, m, era, yoe, doy, doe: LONGINT;
+	BEGIN
+		y := dt.year; m := dt.month;
+		IF m <= 2 THEN DEC(y) END;
+		era := y DIV 400; yoe := y - era * 400;
+		IF m > 2 THEN doy := (153 * (m - 3) + 2) DIV 5 + dt.day - 1 ELSE doy := (153 * (m + 9) + 2) DIV 5 + dt.day - 1 END;
+		doe := yoe * 365 + yoe DIV 4 - yoe DIV 100 + doy;
+		RETURN ((era * 146097 + doe - 719468) * 24 + dt.hour) * 3600 + dt.minute * 60 + dt.second
+	END Secs;
+
+	PROCEDURE WallClock (): LONGINT;
+		VAR dt: Dates.DateTime;
+	BEGIN
+		Dates.NowInto(dt);
+		RETURN Secs(dt)
+	END WallClock;
+
+	PROCEDURE (s: Stapler) Step*, NEW;
+	(** Один шаг автообновления по clock: снять просроченный ответ, обновить, если пора, и поставить следующий шаг
+		(при running). Его зовёт действие Services; тесты зовут прямо с подменёнными часами. *)
+		VAR now, left: LONGINT; next: Dates.DateTime; hasNext: BOOLEAN; res: INTEGER; z: ARRAY 1 OF SHORTCHAR;
+	BEGIN
+		now := clock();
+		IF s.has & (s.expires > 0) & (now >= s.expires) & ~(mutNoDrop IN mutations) THEN
+			IF s.ctx.SetOcspResponse(z, 0) THEN END;
+			s.has := FALSE; s.expires := 0
+		END;
+		IF ~s.has OR (now >= s.refreshAt) THEN
+			res := Refresh(s.ctx, s.issuer, s.strict, s.ms, next, hasNext);
+			s.lastRes := res;
+			IF res = ok THEN
+				INC(s.refreshes); s.fails := 0; s.has := TRUE;
+				IF hasNext THEN
+					s.expires := Secs(next); left := s.expires - now;
+					IF left < 0 THEN left := 0 END;
+					IF mutNoEarly IN mutations THEN s.refreshAt := s.expires
+					ELSE s.refreshAt := now + left * MAX(1, MIN(1000, s.share)) DIV 1000
+					END
+				ELSE s.expires := 0; s.refreshAt := now + MAX(1, s.noNextSecs)
+				END
+			ELSE
+				INC(s.fails);
+				IF (mutDropOnFail IN mutations) & s.has THEN
+					IF s.ctx.SetOcspResponse(z, 0) THEN END; s.has := FALSE; s.expires := 0
+				END;
+				IF (s.fails = 1) OR (s.retry < 1) THEN s.retry := MAX(1, s.retryMin) END;
+				s.refreshAt := now + s.retry;
+				s.retry := MIN(2 * s.retry, MAX(s.retryMin, s.retryMax))
+			END
+		END;
+		s.due := s.refreshAt;
+		IF s.has & (s.expires > 0) & (s.expires < s.due) THEN s.due := s.expires END;
+		IF s.due < now THEN s.due := now END;
+		IF s.running THEN Services.DoLater(s, Services.Ticks() + (s.due - now) * Services.resolution) END
+	END Step;
+
+	PROCEDURE (s: Stapler) Do-;
+	BEGIN
+		s.Step
+	END Do;
+
+	PROCEDURE (s: Stapler) Stop*, NEW;
+	(** Остановить автообновление: действие снимается из Services (ADR 0167). Поставленный ответ остаётся. *)
+		VAR p: Stapler;
+	BEGIN
+		s.running := FALSE;
+		IF ~(mutNoRemove IN mutations) THEN Services.RemoveAction(s) END;
+		IF staplers = s THEN staplers := s.link
+		ELSE
+			p := staplers; WHILE (p # NIL) & (p.link # s) DO p := p.link END;
+			IF p # NIL THEN p.link := s.link END
+		END;
+		s.link := NIL
+	END Stop;
+
+	PROCEDURE New* (ctx: CryptoTLS.Context; issuer: X509.Certificate; strict: BOOLEAN; ms: INTEGER): Stapler;
+	(** Автообновление для ctx (issuer, strict, ms — как у Refresh), не запущено: настройки по умолчанию. *)
+		VAR s: Stapler;
+	BEGIN
+		ASSERT(ctx # NIL, 20);
+		NEW(s); s.ctx := ctx; s.issuer := issuer; s.strict := strict; s.ms := ms;
+		s.share := 500; s.retryMin := 60; s.retryMax := 3600; s.noNextSecs := 3600; s.lastRes := -1;
+		RETURN s
+	END New;
+
+	PROCEDURE (s: Stapler) Start*, NEW;
+	(** Запустить: первый шаг (запрос) сразу в вызове, дальше — по Services. Пост: lastRes — итог первого запроса. *)
+	BEGIN
+		IF ~s.running THEN s.running := TRUE; s.link := staplers; staplers := s END;
+		s.Step
+	END Start;
+
+	PROCEDURE Start* (ctx: CryptoTLS.Context; issuer: X509.Certificate; strict: BOOLEAN; ms: INTEGER): Stapler;
+	(** New и Start одним вызовом. *)
+		VAR s: Stapler;
+	BEGIN
+		s := New(ctx, issuer, strict, ms); s.Start;
+		RETURN s
+	END Start;
+
 BEGIN
-	post := Post;
+	post := Post; clock := WallClock;
 	CryptoTLS.ocspAia := ClientCheck
+CLOSE
+	WHILE staplers # NIL DO staplers.Stop END
 END CryptoOcspFetch.
