@@ -26,6 +26,9 @@ MODULE Windows;
 		eager* = FALSE; lazy* = TRUE;
 
 		notRecorded = 3;
+
+		(** подписчиков на закрытие окна (ADR 0164) **)
+		maxClosed* = 16;
 		
 	TYPE
 		Window* = POINTER TO ABSTRACT RECORD
@@ -99,7 +102,13 @@ MODULE Windows;
 		
 		LangNotifier = POINTER TO RECORD (Dialog.LangNotifier) END;
 
+		(** Подписчик на закрытие окна (ADR 0164): зовётся из Window.Close до разборки окна (w.doc, w.seq ещё на месте),
+			для каждого закрываемого окна, в том числе подокна. Модуль подписчика снимает подписку в CLOSE. **)
+		ClosedProc* = PROCEDURE (w: Window);
+
 	VAR dir-, stdDir-: Directory;
+		closed: ARRAY maxClosed OF ClosedProc;	(* подписчики; пустые места — NIL *)
+		nClosed: INTEGER;	(* верхняя граница занятых мест *)
 
 
 	PROCEDURE ^ Reset (s: StdSequencer);
@@ -211,9 +220,42 @@ MODULE Windows;
 		END
 	END KeyDown;
 
+	(** Подписка на закрытие окна **)
+
+	PROCEDURE SubscribeClosed* (p: ClosedProc; OUT ok: BOOLEAN);
+		(** p будет звана при закрытии каждого окна. Повторная подписка той же процедуры — ok без второго места;
+			мест нет — ~ok. Без выделений: места — массив модуля. **)
+		VAR i, free: INTEGER;
+	BEGIN
+		ASSERT(p # NIL, 20);
+		free := -1; i := 0;
+		WHILE (i < nClosed) & (closed[i] # p) DO IF (free < 0) & (closed[i] = NIL) THEN free := i END; INC(i) END;
+		IF i < nClosed THEN ok := TRUE
+		ELSIF free >= 0 THEN closed[free] := p; ok := TRUE
+		ELSIF nClosed < maxClosed THEN closed[nClosed] := p; INC(nClosed); ok := TRUE
+		ELSE ok := FALSE
+		END
+	END SubscribeClosed;
+
+	PROCEDURE UnsubscribeClosed* (p: ClosedProc);
+		(** Снять подписку p (из CLOSE модуля подписчика); не подписана — ничего. **)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO nClosed - 1 DO IF closed[i] = p THEN closed[i] := NIL END END;
+		WHILE (nClosed > 0) & (closed[nClosed - 1] = NIL) DO DEC(nClosed) END
+	END UnsubscribeClosed;
+
+	PROCEDURE NotifyClosed (w: Window);
+		VAR i: INTEGER; p: ClosedProc;
+	BEGIN
+		i := 0;
+		WHILE i < nClosed DO p := closed[i]; IF p # NIL THEN p(w) END; INC(i) END
+	END NotifyClosed;
+
 	PROCEDURE (w: Window) Close*, NEW, EXTENSIBLE;
 		VAR u: Window; f: Views.Frame; s: Sequencers.Sequencer; msg: Sequencers.RemoveMsg;
 	BEGIN
+		IF nClosed > 0 THEN NotifyClosed(w) END;
 		u := w.link; WHILE u.link # w DO u := u.link END;
 		u.link := w.link;
 		f := w.frame; s := w.seq;

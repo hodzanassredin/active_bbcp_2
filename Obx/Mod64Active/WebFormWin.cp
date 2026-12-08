@@ -7,8 +7,8 @@ MODULE ObxWebFormWin;
 	Окон до maxWin одновременно (форма у каждого своя, в том числе одна и та же форма в двух окнах). Окно — место w в
 	массиве win: элементы управления связаны с переменными win[w].txt[i], .chk[i], .sel[i], .msg[i] по именам (Meta находит
 	экспортированную переменную по пути), уведомитель Changed(n) получает n = w * 256 + номер поля, кнопка — SendWin(w).
-	Место занимает Build; когда мест нет, новое окно занимает самое старое — оно устаревает (его элементы больше не
-	связаны). Уведомитель Changed читает значение поля i окна w, зовёт State.Set, обновляет тексты ошибок и показывает или
+	Место занимает Build; закрытие окна освобождает его место (подписка Windows.SubscribeClosed, ADR 0164); когда мест
+	нет, новое окно занимает самое старое — оно устаревает (его элементы больше не связаны). Уведомитель Changed читает значение поля i окна w, зовёт State.Set, обновляет тексты ошибок и показывает или
 	убирает строки полей, чья видимость изменилась (строка — на своём месте, свободное место остаётся пустым: строку, на
 	которой стоит курсор, убирать нельзя, а условие поля ссылается только на поле с меньшим номером, поэтому убираются
 	лишь строки ниже изменённой).
@@ -17,7 +17,7 @@ MODULE ObxWebFormWin;
 	SendWin(w) — отправка (кнопка окна w). Итог отправки: win[w].status, при приёме — win[w].json (значения видимых
 	полей, как у WriteJson) и StdLog. *)
 
-	IMPORT Strings, Utf, Dialog, Ports, Views, Documents, Containers, Controls, FormModels, FormViews, FormControllers,
+	IMPORT Strings, Utf, Dialog, Ports, Views, Documents, Windows, Containers, Controls, FormModels, FormViews, FormControllers,
 		StdLog, WebReply, WebForm, ObxWebForm;
 
 	CONST
@@ -30,6 +30,9 @@ MODULE ObxWebFormWin;
 		errX = 114 * Ports.mm; errW = 60 * Ports.mm;
 		width = 178 * Ports.mm;
 		me = "ObxWebFormWin";
+
+		(** порчи — только для тестов (mutations) *)
+		mutKeepOnClose* = 0;	(** закрытие окна не освобождает место *)
 
 	TYPE
 		Row = RECORD
@@ -53,6 +56,7 @@ MODULE ObxWebFormWin;
 			st: WebForm.State;
 			model: FormModels.Model;
 			fview: FormViews.View;
+			doc: Views.View;	(* документ окна: по нему закрытие окна находит место *)
 			row: ARRAY maxField OF Row;
 			on: ARRAY maxField OF BOOLEAN	(* строка поля сейчас в окне *)
 		END;
@@ -62,6 +66,7 @@ MODULE ObxWebFormWin;
 		inst: ARRAY maxWin OF Inst;
 		nextWin: INTEGER;			(* место, которое займёт следующее окно, когда свободных нет *)
 		jbody: WebReply.Body;
+		mutations*: SET;	(** порчи для тестов *)
 
 	(* --- строки и ссылки ---------------------------------------------------------------------------- *)
 
@@ -225,8 +230,18 @@ MODULE ObxWebFormWin;
 		d := Controls.dir.NewPushButton(p); x.model.Insert(d, ctlX, h, ctlX + 30 * Ports.mm, h + 6 * Ports.mm);
 		p := Prop(); p.link := me + ".win[" + k + "].status"; p.opt[Controls.left] := TRUE; p.guard := me + ".ReadOnly(0)";
 		d := Controls.dir.NewField(p); x.model.Insert(d, errX - 30 * Ports.mm, h, width, h + 6 * Ports.mm);
-		v := Documents.dir.New(x.fview, width, h + 10 * Ports.mm)
+		v := Documents.dir.New(x.fview, width, h + 10 * Ports.mm); x.doc := v
 	END Build;
+
+	PROCEDURE Closed (cw: Windows.Window);
+		(* подписчик Windows: закрыто окно с документом места w — место свободно *)
+		VAR w: INTEGER;
+	BEGIN
+		IF (cw.doc = NIL) OR (mutKeepOnClose IN mutations) THEN RETURN END;
+		FOR w := 0 TO maxWin - 1 DO
+			IF (inst[w] # NIL) & (inst[w].doc = cw.doc) THEN inst[w] := NIL END
+		END
+	END Closed;
 
 	PROCEDURE Open* (IN f: WebForm.Form; IN title: ARRAY OF CHAR);
 		VAR v: Views.View; t: Views.Title; w: INTEGER;
@@ -303,7 +318,16 @@ MODULE ObxWebFormWin;
 		Open(ObxWebForm.form, "Registration")
 	END OpenRegistration;
 
+	PROCEDURE Init;
+		VAR ok: BOOLEAN;
+	BEGIN
+		jbody := WebReply.NewBody(1024);
+		nextWin := 0;
+		Windows.SubscribeClosed(Closed, ok); ASSERT(ok, 100)
+	END Init;
+
 BEGIN
-	jbody := WebReply.NewBody(1024);
-	nextWin := 0
+	Init
+CLOSE
+	Windows.UnsubscribeClosed(Closed)
 END ObxWebFormWin.
