@@ -233,6 +233,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutNoPrevKey* = 10;	(* тикет под прежним ключом после ротации не принимается *)
 		mutClientBadTicket* = 11;	(* клиент портит последний байт состояния в тикете: подлинность проверяет сервер *)
 		mutNoMustStaple* = 12;	(* клиент не требует OCSP-ответ у сертификата с tls_feature status_request (ADR 0146) *)
+		mutAiaHard* = 13;	(* клиент, спрашивающий OCSP по AIA: нет ответа — отказ вместо мягкого пропуска (ADR 0169) *)
+		mutAiaIgnore* = 14;	(* клиент: ответ revoked, неверная подпись или nonce по AIA не дают отказа (ADR 0169) *)
+		mutAiaAlways* = 15;	(* клиент спрашивает по AIA, хотя запрос не включён (ADR 0169) *)
 	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
 		TkVersion = 2X;
@@ -395,6 +398,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			tkStore : TicketStore;	(* хранилище ключей тикетов и реестра повторов 0-RTT (ADR 0165); NIL — тикетов без хранения нет *)
 			tkMem : MemTicketStore;	(* реализация по умолчанию: в памяти процесса *)
 			ocspMode : INTEGER;	(* клиент: 0 — не просить OCSP-ответ, 1 — просить и проверять, если пришёл, 2 — требовать *)
+			ocspAiaMs : INTEGER;	(* клиент: > 0 — без проверенного степлинга спросить ответчика из AIA листа, предел мс (ADR 0169) *)
 			ocspResp : POINTER TO ARRAY OF SHORTCHAR;	(* сервер: готовый OCSPResponse для вложения в сертификат (степлинг) *)
 			noPqHybrid : BOOLEAN	(* политика: гибрид X25519MLKEM768 выключен (по умолчанию включён и предпочитается) *)
 		END;
@@ -515,6 +519,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			clientName : POINTER TO ARRAY OF SHORTCHAR;	(* SNI, присланное клиентом (сторона сервера); NIL — не прислано *)
 			statusReq : BOOLEAN;	(* сервер: клиент прислал status_request *)
 			stapleOk : BOOLEAN;	(* клиент: OCSP-ответ проверен *)
+			aiaDone : BOOLEAN;	(* клиент: ответчик из AIA уже спрошен (TLS 1.2 проверяет дважды) *)
 			alpnChosen : ARRAY 32 OF SHORTCHAR;	(* согласованный протокол ALPN; пусто — не согласован *)
 			group : Group;
 			group2 : Group;	(* клиент: вторая доля ClientHello (X25519 рядом с гибридом) *)
@@ -568,6 +573,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		defaultCipherPolicy: Policy;
 		LastCertError*: AO.SIGNED32;
 		mutations*: SET;	(* порчи для тестов: mutNoBinder.. *)
+		ocspAia*: PROCEDURE (leaf, issuer : X509.Certificate; ms : INTEGER): INTEGER;
+			(* запрос OCSP клиентом по AIA листа (ставит CryptoOcspFetch при загрузке): X509.Ok — good; код CryptoX509 — ответ
+			   получен и не принят (ErrRevoked, ErrBadSignature, ErrNonce, ...); -1 — ответа нет (сеть, срок, HTTP, разбор) *)
+		LastOcspAia*: AO.SIGNED32;	(* итог последнего запроса по AIA (как у ocspAia); не трогается, если запроса не было *)
 		clockSkew*: LONGINT;	(* добавка к часам тикетов, мс — для тестов срока и возраста *)
 		(** Размер буферов расшифрованных данных на соединение: труба
 			приложения и буфер записи в неё. Большой буфер дорог сборщику
@@ -2779,6 +2788,19 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF (mode < 0) OR (mode > 2) THEN mode := 0 END;
 		SELF.ocspMode := mode
 	END SetOcsp;
+
+	PROCEDURE (SELF: Context) SetOcspAia* (ms : INTEGER): BOOLEAN, NEW;
+	(** Клиент: если сервер не прислал проверенный OCSP-ответ, после проверки цепочки спросить ответчика OCSP из AIA листа
+		(ADR 0169; решение владельца 08.12.2026). Мягкий отказ: ответчик недоступен, URL нет, ответ не пришёл за ms мс или не
+		разобран — соединение идёт; ответ revoked, с неверной подписью или чужим nonce — отказ (certificate_revoked или
+		bad_certificate_status_response). Рукопожатие ждёт ответчика до ms мс (запрос блокирующий). ms <= 0 — выключено
+		(по умолчанию). Нужен загруженный CryptoOcspFetch (ставит ocspAia); без него — FALSE и запрос не включается. *)
+	BEGIN
+		IF ms <= 0 THEN SELF.ocspAiaMs := 0; RETURN TRUE END;
+		IF ocspAia = NIL THEN RETURN FALSE END;
+		SELF.ocspAiaMs := ms;
+		RETURN TRUE
+	END SetOcspAia;
 
 	PROCEDURE (SELF: Context) SetOcspResponse* (IN der : ARRAY OF SHORTCHAR; len : AO.SIZE): BOOLEAN, NEW;
 	(** Сервер: готовый DER OCSPResponse, который уходит клиенту в сертификате, если тот просил status_request.
@@ -6470,6 +6492,35 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END CheckStaple;
 
+	PROCEDURE (SELF: Connection) AiaCheck (chain : X509.Certificate): BOOLEAN, NEW;
+	(** Клиент, SetOcspAia: без проверенного степлинга спросить ответчика из AIA листа chain (ADR 0169). FALSE — отказ
+		отправлен. Выключено — одно сравнение, без выделений. *)
+		VAR issuer : X509.Certificate; err, ms : INTEGER;
+	BEGIN
+		ms := SELF.context.ocspAiaMs;
+		IF ms <= 0 THEN
+			IF ~(mutAiaAlways IN mutations) THEN RETURN TRUE END;
+			ms := 1000
+		END;
+		IF SELF.aiaDone OR SELF.stapleOk OR (chain = NIL) THEN RETURN TRUE END;
+		SELF.aiaDone := TRUE;
+		issuer := NIL;
+		IF (ocspAia # NIL) & (chain.ocspUrl # NIL) THEN issuer := X509.IssuerOf(chain, chain, SELF.context.trustedRoots) END;
+		IF issuer = NIL THEN err := -1 ELSE err := ocspAia(chain, issuer, ms); LastOcspAia := err END;
+		IF ((err = X509.ErrRevoked) OR (err = X509.ErrBadSignature) OR (err = X509.ErrNonce)) & ~(mutAiaIgnore IN mutations) THEN
+			LastCertError := 380 + err;
+			IF err = X509.ErrRevoked THEN SELF.SendError(CertificateRevoked)
+			ELSE SELF.SendError(BadCertificateStatusResponse) END;
+			RETURN FALSE
+		END;
+		IF (err # X509.Ok) & (mutAiaHard IN mutations) THEN
+			LastCertError := 380;
+			SELF.SendError(BadCertificate);
+			RETURN FALSE
+		END;
+		RETURN TRUE
+	END AiaCheck;
+
 	PROCEDURE (SELF: Connection) ReceiveCertificateStatus (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): BOOLEAN, NEW;
 	(* TLS 1.2: CertificateStatus (RFC 6066, 8) после Certificate; в TLS 1.3 OCSP-ответ едет в записи сертификата. *)
 		VAR staple : POINTER TO ARRAY OF SHORTCHAR; sl, i : AO.SIZE;
@@ -6835,7 +6886,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END;
 			RETURN (-1)
 		END;
-		IF ~SELF.CheckStaple(staple, chain) THEN RETURN (-1) END;
+		IF ~SELF.CheckStaple(staple, chain) OR ~SELF.AiaCheck(chain) THEN RETURN (-1) END;
 		SELF.peerVerified := TRUE;
 		RETURN AwaitCertificateVerify13
 	END ReceiveCertificate13;
@@ -7526,7 +7577,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					IF subAction = CertificateStatus THEN
 						IF ~SELF.ReceiveCertificateStatus(data, ofs, len) THEN RETURN END
 					ELSIF subAction = ServerKeyExchange THEN
-						IF SELF.StapleMissing() THEN RETURN END;
+						IF SELF.StapleMissing() OR ~SELF.AiaCheck(SELF.serverCert) THEN RETURN END;
 						SELF.handshakeState := SELF.ReceiveServerKeyExchange(data, ofs, len)
 					ELSE
 						SELF.SendError(UnexpectedMessage)
@@ -7537,7 +7588,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					ELSIF subAction = CertificateStatus THEN
 						IF ~SELF.ReceiveCertificateStatus(data, ofs, len) THEN RETURN END
 					ELSIF subAction = ServerHelloDone THEN
-						IF SELF.StapleMissing() THEN RETURN END;
+						IF SELF.StapleMissing() OR ~SELF.AiaCheck(SELF.serverCert) THEN RETURN END;
 						SELF.handshakeState := SELF.ReceiveServerHelloDone(data, ofs, len);
 						SELF.Transition(dummy, Handshake, 0, 0, 0)
 					ELSE

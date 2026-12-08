@@ -8,6 +8,8 @@
 # good/revoked видны как есть; без файла «no response sent».
 # Наш клиент (Crypto_devTLSWeb.Client, CRYPTO_TLS_OCSP=0|1|2) — `openssl s_server -status_file`: режим 2 с good — рукопожатие;
 # с revoked, чужим ответом, без ответа — отказ; режим 1 без ответа — рукопожатие; режим 0 — не просит.
+# Наш клиент с CRYPTO_TLS_OCSP_AIA=<мс> сам спрашивает ответчика из AIA листа s_server (ADR 0169, мягкий отказ): good —
+# рукопожатие; revoked (TLS 1.3 и 1.2) и чужой nonce — отказ; ответчик недоступен — рукопожатие; выключено — запроса нет.
 # Нужен openssl 3.5 (OPENSSL35, по умолчанию ~/.local/bin/openssl35); без него — SKIP.
 set -u
 . "$(dirname "$0")/env.sh"
@@ -164,5 +166,48 @@ $O ocsp -issuer ca.pem -cert c3.pem -url http://127.0.0.1:$RP -respout good3.der
 out=$(mcli "");        echo "$out" | grep -q "client FAILED" && check "клиент: must-staple без ответа, режим 1 — отказ" ok || check "клиент must-staple без ответа" bad "$out"
 out=$(mcli good3.der); echo "$out" | grep -q "client alpn=" && check "клиент: must-staple с ответом — рукопожатие" ok || check "клиент must-staple с ответом" bad "$out"
 out=$(cli 0 revoked.der); echo "$out" | grep -q "client alpn=" && check "клиент: режим 0 не просит — рукопожатие даже при revoked у сервера" ok || check "клиент режим 0" bad "$out"
+
+# 4. наш клиент сам спрашивает ответчика из AIA (ADR 0169): s_server без степлинга, лист с AIA
+RR=$(port)
+printf 'R\t99991231235959Z\t260101000000Z\t1003\tunknown\t/CN=aia\n' > idx_rev3
+$O ocsp -index idx_rev3 -port $RR -rsigner ca.pem -rkey ca.key -CA ca.pem -ndays 1 >"$TMP/resp-rev.log" 2>&1 &
+PIDS="$PIDS $!"
+sed "s/127.0.0.1:$RP/127.0.0.1:$RR/" e3.cnf > e6.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e6.cnf -out c6.pem 2>/dev/null
+# счётчик запросов: ответчик с чужим nonce (stale.der о c5), каждый POST — строка в hits
+CNT=$(port); : > hits
+python3 -I -c '
+import sys, http.server
+body = open(sys.argv[2], "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        open(sys.argv[3], "a").write("post\n")
+        self.send_response(200); self.send_header("Content-Type", "application/ocsp-response")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+' "$CNT" "$TMP/stale.der" "$TMP/hits" &
+PIDS="$PIDS $!"; sleep 1
+sed "s/127.0.0.1:$RP/127.0.0.1:$CNT/" e3.cnf > e7.cnf
+$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e7.cnf -out c7.pem 2>/dev/null
+$O ocsp -issuer ca.pem -cert c7.pem -reqout rq7.der >/dev/null 2>&1
+$O ocsp -index idx_good -CA ca.pem -rsigner ca.pem -rkey ca.key -reqin rq7.der -respout stale.der -ndays 1 >/dev/null 2>&1
+acli() { # $1 — лист; $2 — CRYPTO_TLS_OCSP_AIA (пусто — выключено); $3 — версия s_server
+	P=$(port)
+	$O s_server -accept 127.0.0.1:$P $3 -cert $1 -key k.pem -www >"$TMP/ss.log" 2>&1 &
+	SSPID=$!; PIDS="$PIDS $SSPID"; sleep 1
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Client\n' | LD_LIBRARY_PATH="$INSTALL" timeout 30 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CA="$TMP/ca.pem" --CRYPTO_TLS_NAME=localhost ${2:+--CRYPTO_TLS_OCSP_AIA="$2"} 2>&1 )
+	kill $SSPID 2>/dev/null; wait $SSPID 2>/dev/null
+}
+out=$(acli c3.pem 3000 -tls1_3); echo "$out" | grep -q "client alpn=.* aia= 0" && check "клиент AIA: ответчик good — рукопожатие" ok || check "клиент AIA good" bad "$out"
+out=$(acli c6.pem 3000 -tls1_3); echo "$out" | grep -q "client FAILED .*cert= 389 aia= 9" && check "клиент AIA: revoked (TLS 1.3) — отказ" ok || check "клиент AIA revoked 1.3" bad "$out"
+out=$(acli c6.pem 3000 -tls1_2); echo "$out" | grep -q "client FAILED .*cert= 389 aia= 9" && check "клиент AIA: revoked (TLS 1.2) — отказ" ok || check "клиент AIA revoked 1.2" bad "$out"
+out=$(acli c4.pem 3000 -tls1_3); echo "$out" | grep -q "client alpn=.* aia= -1" && check "клиент AIA: ответчик недоступен — рукопожатие (мягкий отказ)" ok || check "клиент AIA недоступен" bad "$out"
+out=$(acli c4.pem 3000 -tls1_2); echo "$out" | grep -q "client alpn=.* aia= -1" && check "клиент AIA: недоступен (TLS 1.2) — рукопожатие" ok || check "клиент AIA недоступен 1.2" bad "$out"
+out=$(acli c7.pem 3000 -tls1_3); echo "$out" | grep -q "client FAILED .*cert= 393 aia= 13" && [ "$(wc -l < hits)" -eq 1 ] && check "клиент AIA: чужой nonce — отказ, один запрос" ok || check "клиент AIA чужой nonce" bad "$out hits=$(wc -l < hits)"
+: > hits
+out=$(acli c7.pem "" -tls1_3); echo "$out" | grep -q "client alpn=.* aia= -2" && [ ! -s hits ] && check "клиент AIA: выключено — запроса нет" ok || check "клиент AIA выключено" bad "$out hits=$(wc -l < hits)"
 
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

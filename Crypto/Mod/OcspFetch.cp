@@ -7,6 +7,9 @@ MODULE CryptoOcspFetch;
 	CertID, срок, статус good) и ставится Context.SetOcspResponse. Неудача не трогает прежний ответ. Обновлять — по сроку
 	ответа (nextUpdate, OUT next): автоматического обновления нет, расписание — у вызывающего.
 
+	Клиент TLS (ADR 0169): при загрузке модуль ставит CryptoTLS.ocspAia — тот же Fetch (nonce нестрого: ответ без nonce
+	принимается, чужой — нет); включается Context.SetOcspAia(ms), мягкий отказ решает CryptoTLS.
+
 	Ввод-вывод блокирующий с пределом ms: ожидание — CryptoAosCommStreams.onWait (в задаче — уступка), вне задач — занятый
 	цикл. Только http: ответчики OCSP работают по http, ответ подписан. Выделяет память (запрос раз в часы, не горячий путь). *)
 
@@ -33,8 +36,13 @@ MODULE CryptoOcspFetch;
 		Bytes = ARRAY OF BYTE;
 		Head = ARRAY 4096 OF BYTE;
 
+	TYPE
+		PostProc* = PROCEDURE (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER;
+			VAR resp: ARRAY OF SHORTCHAR; OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+
 	VAR
 		mutations*: SET;	(** порчи для тестов: mutNoNonceCheck *)
+		post*: PostProc;	(** транспорт Fetch: Post; тесты подменяют ответчика *)
 
 	CONST
 		mutNoNonceCheck* = 0;	(** nonce ответа не сверяется *)
@@ -204,7 +212,7 @@ MODULE CryptoOcspFetch;
 		Rng.Generate(nonce, 0, nonceLen);
 		IF ~X509.MakeOcspRequest(leaf, issuer, nonce, nonceLen, req, rl) THEN RETURN badRequest END;
 		NEW(resp, maxResp);
-		res := Post(url, req, rl, resp^, ofs, len, ms);
+		res := post(url, req, rl, resp^, ofs, len, ms);
 		IF res # ok THEN RETURN res END;
 		NEW(der, len);
 		FOR i := 0 TO len - 1 DO der[i] := resp[ofs + i] END;
@@ -242,4 +250,20 @@ MODULE CryptoOcspFetch;
 		RETURN ok
 	END Refresh;
 
+	PROCEDURE ClientCheck (leaf, issuer: X509.Certificate; ms: INTEGER): INTEGER;
+	(* CryptoTLS.ocspAia: X509.Ok — good; код CryptoX509 — ответ разобран и не принят; -1 — ответа нет (сеть, срок, HTTP,
+		ответ не разобран) *)
+		VAR der: POINTER TO ARRAY OF SHORTCHAR; next: Dates.DateTime; hasNext: BOOLEAN; res: INTEGER;
+	BEGIN
+		IF (leaf = NIL) OR (issuer = NIL) OR (leaf.ocspUrl = NIL) THEN RETURN -1 END;
+		res := Fetch(leaf, issuer, leaf.ocspUrl^, FALSE, ms, der, next, hasNext);
+		IF res = ok THEN RETURN X509.Ok
+		ELSIF (res > checkFailed) & (res # checkFailed + X509.ErrMalformed) THEN RETURN res - checkFailed
+		ELSE RETURN -1
+		END
+	END ClientCheck;
+
+BEGIN
+	post := Post;
+	CryptoTLS.ocspAia := ClientCheck
 END CryptoOcspFetch.

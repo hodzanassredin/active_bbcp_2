@@ -1,11 +1,15 @@
 MODULE Crypto_devOcspAia;
 (** OCSP по AIA, nonce и must-staple (ADR 0146): разбор AIA и tls_feature в CryptoX509, запрос OCSPRequest (сверка с openssl),
 	проверка nonce ответа, отказ клиента TLS без ответа у сертификата must-staple, разбор URL и ответа HTTP в CryptoOcspFetch.
-	Живой запрос к ответчику openssl — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData. *)
+	Клиент TLS сам спрашивает ответчика из AIA листа сервера (CryptoTLS.Context.SetOcspAia, ADR 0169): отозванный — отказ,
+	ответчик недоступен — соединение идёт, выключено — запроса нет; транспорт подменён (CryptoOcspFetch.post).
+	Живой запрос к ответчику openssl — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData, Crypto_devOcspCliData. *)
 
-	IMPORT CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData;
+	IMPORT CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData,
+		C := Crypto_devOcspCliData;
 
 	VAR der, out: ARRAY 4096 OF SHORTCHAR;
+		fake: ARRAY 4096 OF SHORTCHAR; fakeLen, fakeRes, posts: INTEGER;	(* подменный ответчик *)
 
 	PROCEDURE Cert (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
 		VAR res: INTEGER;
@@ -200,5 +204,107 @@ MODULE Crypto_devOcspAia;
 		UnitAssert.EqualInt(F.noUrl, Refresh(ctx, Cert(D.CaPem)), "нет URL");
 		UnitAssert.EqualInt(F.noIssuer, Refresh(ctx, NIL), "издателя в цепочке нет")
 	END TestFetchNoUrl;
+
+	(* ---------------- клиент TLS: запрос OCSP по AIA (ADR 0169) ---------------- *)
+
+	PROCEDURE FakePost (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
+			OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		INC(posts); ofs := 0; len := 0;
+		IF fakeRes # F.ok THEN RETURN fakeRes END;
+		FOR i := 0 TO fakeLen - 1 DO resp[i] := fake[i] END;
+		len := fakeLen;
+		RETURN F.ok
+	END FakePost;
+
+	PROCEDURE Responder (IN b64: ARRAY OF SHORTCHAR; res: INTEGER);
+	(* ответчик отдаёт b64 (res = ok) или отвечает отказом сети res *)
+	BEGIN
+		posts := 0; fakeRes := res; fakeLen := 0;
+		IF b64 # "" THEN fakeLen := CryptoBase64.Decode(b64, fake) END;
+		F.post := FakePost;
+		CryptoTLS.LastOcspAia := -2
+	END Responder;
+
+	PROCEDURE HandshakeAia (ms: INTEGER): BOOLEAN;
+	(* лист с AIA без степлинга; клиент: ms > 0 — спрашивать ответчика, 0 — нет (по умолчанию) *)
+		VAR sctx, cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		sctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(C.LeafPem), "сертификат сервера");
+		IF ~sctx.LoadPrivateKeyPem(C.LeafKeyPem) THEN ok := sctx.LoadEcPrivateKeyPem(C.LeafKeyPem) END;
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(C.CaPem), "корень клиента");
+		IF ms > 0 THEN UnitAssert.True(cctx.SetOcspAia(ms), "запрос по AIA включён") END;
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		k := 0;
+		WHILE (k < 20) & ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		F.post := F.Post;
+		RETURN s.Established() & c.Established()
+	END HandshakeAia;
+
+	PROCEDURE TestClientAiaRevoked*;
+	(* ответчик говорит revoked — отказ (certificate_revoked); подпись или nonce неверны — тоже отказ *)
+	BEGIN
+		CryptoTLS.mutations := {};
+		Responder(C.Revoked, F.ok);
+		UnitAssert.True(~HandshakeAia(1000), "revoked — отказ");
+		UnitAssert.EqualInt(1, posts, "один запрос");
+		UnitAssert.EqualInt(CryptoX509.ErrRevoked, CryptoTLS.LastOcspAia, "итог запроса — отозван");
+		UnitAssert.EqualInt(380 + CryptoX509.ErrRevoked, CryptoTLS.LastCertError, "код отказа");
+		Responder(C.BadSig, F.ok);
+		UnitAssert.True(~HandshakeAia(1000), "подпись неверна — отказ");
+		UnitAssert.EqualInt(CryptoX509.ErrBadSignature, CryptoTLS.LastOcspAia, "итог — подпись");
+		Responder(C.WrongNonce, F.ok);
+		UnitAssert.True(~HandshakeAia(1000), "чужой nonce — отказ");
+		UnitAssert.EqualInt(CryptoX509.ErrNonce, CryptoTLS.LastOcspAia, "итог — nonce");
+		Responder(C.Good, F.ok);
+		UnitAssert.True(HandshakeAia(1000), "good — соединение");
+		UnitAssert.EqualInt(CryptoX509.Ok, CryptoTLS.LastOcspAia, "итог — good")
+	END TestClientAiaRevoked;
+
+	PROCEDURE TestClientAiaSoft*;
+	(* ответчик недоступен, молчит или ответ не разобран — мягкий отказ: соединение идёт *)
+	BEGIN
+		CryptoTLS.mutations := {};
+		Responder("", F.noConnect);
+		UnitAssert.True(HandshakeAia(1000), "ответчик недоступен — соединение");
+		UnitAssert.EqualInt(1, posts, "запрос был");
+		UnitAssert.EqualInt(-1, CryptoTLS.LastOcspAia, "итог — ответа нет");
+		Responder("", F.timeout);
+		UnitAssert.True(HandshakeAia(1000), "срок вышел — соединение");
+		Responder("", F.badHttp);
+		UnitAssert.True(HandshakeAia(1000), "HTTP не 200 — соединение");
+		Responder("MAA=", F.ok);
+		UnitAssert.True(HandshakeAia(1000), "ответ не разобран — соединение")
+	END TestClientAiaSoft;
+
+	PROCEDURE TestClientAiaOff*;
+	(* по умолчанию выключено: запроса нет, отозванный у ответчика не мешает *)
+	BEGIN
+		CryptoTLS.mutations := {};
+		Responder(C.Revoked, F.ok);
+		UnitAssert.True(HandshakeAia(0), "выключено — соединение");
+		UnitAssert.EqualInt(0, posts, "запроса нет");
+		UnitAssert.EqualInt(-2, CryptoTLS.LastOcspAia, "итог не тронут")
+	END TestClientAiaOff;
+
+	PROCEDURE TestMutClientAia*;
+	(* порчи: каждую ловит один из тестов выше *)
+	BEGIN
+		CryptoTLS.mutations := {CryptoTLS.mutAiaIgnore};
+		Responder(C.Revoked, F.ok);
+		UnitAssert.True(HandshakeAia(1000), "порча mutAiaIgnore: revoked пропущен (ловит TestClientAiaRevoked)");
+		CryptoTLS.mutations := {CryptoTLS.mutAiaHard};
+		Responder("", F.noConnect);
+		UnitAssert.True(~HandshakeAia(1000), "порча mutAiaHard: недоступен — отказ (ловит TestClientAiaSoft)");
+		CryptoTLS.mutations := {CryptoTLS.mutAiaAlways};
+		Responder(C.Revoked, F.ok);
+		UnitAssert.True(~HandshakeAia(0) & (posts = 1), "порча mutAiaAlways: запрос без настройки (ловит TestClientAiaOff)");
+		CryptoTLS.mutations := {}
+	END TestMutClientAia;
 
 END Crypto_devOcspAia.

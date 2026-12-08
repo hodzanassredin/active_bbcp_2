@@ -12,7 +12,8 @@ MODULE Crypto_devTLSWeb;
 
 	OCSP-степлинг (tools/test-tls-ocsp.sh, ADR 0131): Serve с CRYPTO_TLS_OCSP=<файл DER> вкладывает ответ клиенту, просившему
 	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp. Serve с CRYPTO_TLS_OCSP_AIA=1 (2 — nonce строго) сам берёт
-	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146).
+	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146). Client с CRYPTO_TLS_OCSP_AIA=<мс> сам
+	спрашивает ответчика из AIA листа сервера (Context.SetOcspAia, ADR 0169) и печатает итог «aia=» (-2 — запроса не было).
 
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
 	CRYPTO_TLS_EARLY=<байт> принимает ранние данные; в ответе добавляются "resumed=" и "early=". Client с CRYPTO_TLS_REPEAT=<n>
@@ -221,7 +222,7 @@ MODULE Crypto_devTLSWeb;
 	END Repeat;
 
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW, ocspW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
+		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW, ocspW, aiaW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
 			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
 	BEGIN
 		GetPar("CRYPTO_TLS_REPEAT", repW);
@@ -240,6 +241,9 @@ MODULE Crypto_devTLSWeb;
 		ok := ctx.AddTrustedFile(ca);
 		GetPar("CRYPTO_TLS_OCSP", ocspW);
 		IF ocspW[0] # 0X THEN ctx.SetOcsp(SHORT(Num(ocspW, 0))) END;
+		GetPar("CRYPTO_TLS_OCSP_AIA", aiaW);
+		CryptoTLS.LastOcspAia := -2;
+		IF (aiaW[0] # 0X) & ~ctx.SetOcspAia(SHORT(Num(aiaW, 0))) THEN StdLog.String("client aia NOT SET"); StdLog.Ln END;
 		IF alpn[0] # 0X THEN ctx.SetAlpn(alpn) END;
 		con := CryptoTLS.GetConnection();
 		con.SetContext(ctx);
@@ -252,9 +256,11 @@ MODULE Crypto_devTLSWeb;
 			StdLog.String(" suite="); StdLog.Int(con.NegotiatedSuite());
 			StdLog.String(" scheme="); StdLog.Int(con.NegotiatedScheme());
 			IF con.NegotiatedCnsa() THEN StdLog.String(" cnsa=yes") ELSE StdLog.String(" cnsa=no") END;
+			StdLog.String(" aia="); StdLog.Int(CryptoTLS.LastOcspAia);
 			StdLog.Ln
 		ELSE
-			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.String(" cert="); StdLog.Int(CryptoTLS.LastCertError); StdLog.Ln
+			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.String(" cert="); StdLog.Int(CryptoTLS.LastCertError);
+			StdLog.String(" aia="); StdLog.Int(CryptoTLS.LastOcspAia); StdLog.Ln
 		END;
 		con.Close
 	END Client;
