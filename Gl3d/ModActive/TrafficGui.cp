@@ -12,6 +12,8 @@ MODULE Gl3dTrafficGui;
 	  Gl3dTrafficGui.FastTransit — замер 8 с с жителями, автобусами и пешеходами (CARS, HALF); печатает «Transit, автобусов …»;
 	  параметр THREADS=n — шаг мира на n рабочих нитях ActorV, кадр его не ждёт (ADR 0138; с жителями — ADR 0148); POP — жителей в процентах от карты (100);
 	  CARS — до Gl3dTraffic.MaxCars;
+	  параметр DIAG=1 — раз в секунду строка «Gl3dTrafficGui: diag, …» в консоль: опросов, кадров, наибольший кадр и опрос (мс), событий SDL,
+			Bind (кадров, где текущим был чужой контекст GTK4, ADR 0156), шаг мира, машин;
 	  параметр HIDPI=1 — поверхность GL в физических пикселях (резко на HiDPI), по умолчанию 0;
 	  Gl3dTrafficGui.Fast60  — замер 8 с: кадр раз в 16 мс; печатает кадр/с, шагов мира в секунду, машин, выделения кучи на кадр.
 **)
@@ -32,6 +34,7 @@ MODULE Gl3dTrafficGui;
 		kind: ActorV.Kind; me: ActorV.Ref;
 		measure: BOOLEAN;
 		chain: INTEGER; poller: Poller;
+		diag: BOOLEAN; pulses, dFrames: INTEGER; diagT, pulseMax, stepMax: LONGINT;	(* журнал DIAG=1: раз в секунду в консоль *)
 		lastDraw, lastSim, startT: LONGINT; stepsInFrame: INTEGER; frames, slow: INTEGER; worst: LONGINT; allocs0, allocsStart: LONGINT; tick0: INTEGER;
 
 	PROCEDURE Num (x: LONGINT; VAR s: ARRAY OF CHAR);
@@ -84,6 +87,22 @@ MODULE Gl3dTrafficGui;
 		IF measure THEN Kernel.Quit(0) END
 	END Finish;
 
+	PROCEDURE Diag (now: LONGINT);
+	(* DIAG=1: раз в секунду строка в консоль — опросов Pulse, кадров, наибольший опрос и кадр (мс), событий SDL, шаг мира. *)
+		VAR s: ARRAY 256 OF CHAR; d: LONGINT;
+	BEGIN
+		INC(pulses); d := Win.Ticks() - now; IF d > pulseMax THEN pulseMax := d END;
+		IF Win.Ms(now - diagT) >= 1000 THEN
+			s := "Gl3dTrafficGui: diag, опросов "; Num(pulses, s); s := s + ", кадров "; Num(frames - dFrames, s);
+			s := s + ", кадр до "; Tenths(Win.Ms(stepMax), s); s := s + " мс, опрос до "; Tenths(Win.Ms(pulseMax), s);
+			s := s + " мс, событий SDL "; Num(Win.events, s); s := s + ", Bind "; Num(Win.binds, s); s := s + ", шаг мира "; Num(T.tick, s);
+			s := s + ", idle "; IF T.Idle() THEN s := s + "1" ELSE s := s + "0" END;
+			s := s + ", машин "; Num(T.nc, s);
+			Console.WriteStr(s); Console.WriteLn;
+			diagT := now; pulses := 0; dFrames := frames; pulseMax := 0; stepMax := 0
+		END
+	END Diag;
+
 	PROCEDURE Pulse (): INTEGER;
 	(* Один опрос: рисуем не чаще раза в FrameMs, между кадрами заказываем шаги мира (по одному за опрос, пока не вышел бюджет
 		SimBudgetMs после кадра; первый шаг после кадра — всегда). Итог — через сколько мс опросить снова; -1 — конец (окно закрыто
@@ -102,11 +121,13 @@ MODULE Gl3dTrafficGui;
 				IF Win.Ms(d) > 25 THEN INC(slow) END
 			END;
 			View.Step(dt, TRUE, FALSE);
+			IF Win.Ticks() - now > stepMax THEN stepMax := Win.Ticks() - now END;
 			INC(frames); stepsInFrame := 0; sinceDraw := 0
 		END;
 		launched := View.Sim(Win.Ms(now - lastSim) / 1000, (stepsInFrame = 0) OR (sinceDraw < SimBudgetMs));
 		lastSim := now;
 		IF launched THEN INC(stepsInFrame) END;
+		IF diag THEN Diag(now) END;
 		IF Win.quit OR measure & (Win.Ms(Win.Ticks() - startT) >= MeasureMs) THEN Finish; RETURN -1 END;
 		toDraw := FrameMs - SHORT(ENTIER(Win.Ms(Win.Ticks() - lastDraw)));
 		IF toDraw < 0 THEN toDraw := 0 END;
@@ -144,7 +165,7 @@ MODULE Gl3dTrafficGui;
 	END GetInt;
 
 	PROCEDURE Start (meas, residents, transit: BOOLEAN; level: INTEGER);
-		VAR f: Frame; s: Painter; res, id, cars, threads: INTEGER; ok: BOOLEAN; none: ActorV.Ref;
+		VAR f: Frame; s: Painter; res, id, cars, threads: INTEGER; s0: ARRAY 80 OF CHAR; ok: BOOLEAN; none: ActorV.Ref;
 	BEGIN
 		Win.HiDpi(GetInt("HIDPI", 0) # 0);	(* поверхность GL в физических пикселях (по умолчанию выкл.) *)
 		measure := meas; frames := 0; slow := 0; worst := 0;
@@ -174,8 +195,10 @@ MODULE Gl3dTrafficGui;
 		IF (threads > 0) & ~View.StartThreads(threads) THEN
 			Console.WriteStr("Gl3dTrafficGui: THREADS не включены (нити не запустились)"); Console.WriteLn; threads := 0
 		END;
+		diag := GetInt("DIAG", 0) # 0; pulses := 0; dFrames := 0; pulseMax := 0; stepMax := 0;
+		IF diag THEN s0 := "Gl3dTrafficGui: diag, старт, нитей "; Num(threads, s0); Console.WriteStr(s0); Console.WriteLn END;
 		allocs0 := Kernel.AllocCount();
-		tick0 := T.tick; startT := Win.Ticks(); lastDraw := startT; lastSim := startT; stepsInFrame := 0;
+		tick0 := T.tick; startT := Win.Ticks(); lastDraw := startT; lastSim := startT; stepsInFrame := 0; diagT := startT;
 		INC(chain);
 		IF threads > 0 THEN NEW(poller); poller.chain := chain; ActorV.Poll(poller, 0); RETURN END;
 		ActorV.Attach;

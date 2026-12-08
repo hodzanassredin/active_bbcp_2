@@ -992,12 +992,13 @@ MODULE Gl3dTraffic;
 		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0; resTot := 0; resTrip := 0; resSleep := 0; carEx := 0; carMeso := 0; carPark := 0;
 		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
 		SetView(TRUE); heat := TRUE; speedLevel := 1; debt := 0; stepsN := 0; realX := 0; frame := 0; built := TRUE;
+		Win.Release;	(* сцена загружена: текущим снова чужой контекст (GTK4), кадр возьмёт свой Bind *)
 		RETURN TRUE
 	END Open;
 
 	PROCEDURE Close*;
 	BEGIN
-		Aud.Close;
+		Aud.Close; Win.Bind;
 		IF built THEN
 			Glx.DeleteBuffers(1, SYSTEM.ADR(sta.vbo)); Glx.DeleteVertexArrays(1, SYSTEM.ADR(sta.vao));
 			IF hasLc THEN Gl.DeleteTextures(1, SYSTEM.ADR(lcTex)); hasLc := FALSE END;
@@ -1233,6 +1234,7 @@ MODULE Gl3dTraffic;
 		END;
 		IF sim THEN IF Sim(dt, TRUE) THEN END END;
 		INC(frame);
+		Win.Bind;	(* контекст окна — текущий (GTK4 в GUI-процессе держит свой); Swap вернёт чужой *)
 		Draw;
 		IF Aud.Active() & ~Aud.muted THEN AudioTick(dt) END;
 		Win.Swap

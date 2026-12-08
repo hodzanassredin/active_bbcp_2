@@ -10,7 +10,7 @@ MODULE Gl3dWin;
 	CONST
 		EglOpenGlApi = 30A2H; EglWindowBit = 4; EglOpenGlBit = 8; EglNone = 3038H;
 		EglSurfaceType = 3033H; EglRenderableType = 3040H; EglRed = 3024H; EglGreen = 3023H; EglBlue = 3022H; EglDepth = 3025H;
-		EglNativeVisualId = 302EH;
+		EglNativeVisualId = 302EH; EglDraw = 3059H; EglRead = 305AH;
 		EglCtxMajor = 3098H; EglCtxMinor = 30FBH; EglCtxProfile = 30FDH; EglCoreBit = 1;
 		SdlSysWmX11 = 2;
 
@@ -27,6 +27,8 @@ MODULE Gl3dWin;
 		PSwapInterval = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; interval: INTEGER): INTEGER;
 		PDestroy = PROCEDURE [ccall] (dpy, obj: SYSTEM.ADDRESS): INTEGER;
 		PGetError = PROCEDURE [ccall] (): INTEGER;
+		PGetCurrent = PROCEDURE [ccall] (): SYSTEM.ADDRESS;
+		PGetCurrentSurface = PROCEDURE [ccall] (which: INTEGER): SYSTEM.ADDRESS;
 		PDefaultScreen = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS): INTEGER;
 		PDefaultVisual = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; screen: INTEGER): SYSTEM.ADDRESS;
 		PVisualId = PROCEDURE [ccall] (visual: SYSTEM.ADDRESS): LONGINT;
@@ -37,6 +39,7 @@ MODULE Gl3dWin;
 		winWidth-, winHeight-: INTEGER;	(* размер окна в логических пикселях (SDL_GetWindowSize) *)
 		scale-: INTEGER;	(* пикселей поверхности на логический пиксель окна: 1, на HiDPI с включённым HiDpi — 2 и больше *)
 		highDpi: BOOLEAN;
+		events-: INTEGER;	(* событий SDL, выбранных Poll (счётчик для журнала) *)
 		fullscreen-: BOOLEAN;	(* окно на весь экран (Fullscreen) *)
 		quit-: BOOLEAN;	(* закрыто окно, F10 или (escExit) Esc *)
 		down: ARRAY 512 OF BOOLEAN;	(* свои нажатия по KEYDOWN/KEYUP: массив SDL_GetKeyboardState не нужен *)
@@ -50,7 +53,13 @@ MODULE Gl3dWin;
 		(* свой EGL (OpenEgl): окно SDL без флага OPENGL, поверхность и контекст EGL — наши *)
 		ownEgl: BOOLEAN; eDpy, eSurf, eCtx: SYSTEM.ADDRESS;
 		eSwap: PSwapBuffers; eSwapInterval: PSwapInterval; eDestroySurface, eDestroyContext: PDestroy;
-		eMakeCurrent: PMakeCurrent; eGetError: PGetError;	(* scancode последней клавиши, нажатой на этом Poll (0 — нет) *)
+		eMakeCurrent: PMakeCurrent; eGetError: PGetError;
+		(* контекст EGL окна (свой EGL или SDL+EGL) и чужой контекст нити (GTK4 рисует окно BlackBox своим контекстом EGL на той же
+			главной нити): Bind делает текущим наш, Release (в конце Swap) возвращает чужой — иначе рисунок одного уходит в поверхность
+			другого, а кэш текущего контекста в GDK и SDL не замечает подмены (ADR 0156) *)
+		gDpy, gSurf, gCtx: SYSTEM.ADDRESS; oDpy, oDraw, oRead, oCtx: SYSTEM.ADDRESS; bound: BOOLEAN;
+		eCurCtx, eCurDpy: PGetCurrent; eCurSurf: PGetCurrentSurface;
+		binds-: INTEGER;	(* сколько раз Bind застал чужой контекст текущим (журнал, тест) *)
 
 	PROCEDURE SdlText (OUT s: ARRAY OF CHAR);
 		VAR t: Sdl.Text; i: INTEGER;
@@ -107,6 +116,50 @@ MODULE Gl3dWin;
 		why := what$;
 		IF eGetError # NIL THEN Hex(eGetError(), c); why := why + " (EGL " + c + ")" END
 	END EglFail;
+
+	PROCEDURE LoadCurrent;
+	(* Функции текущего контекста EGL (eglGetCurrent*, eglMakeCurrent); нет libEGL — Bind и Release ничего не делают. *)
+		VAR egl: Dl.HANDLE; l1: ARRAY 24 OF SHORTCHAR;
+	BEGIN
+		IF eCurCtx # NIL THEN RETURN END;
+		l1 := "libEGL.so.1"; egl := Dl.dlopen(SYSTEM.VAL(Dl.PtrSTR, SYSTEM.ADR(l1)), Dl.RTLD_LAZY);
+		IF egl = 0 THEN RETURN END;
+		eCurDpy := SYSTEM.VAL(PGetCurrent, Sym(egl, "eglGetCurrentDisplay"));
+		eCurSurf := SYSTEM.VAL(PGetCurrentSurface, Sym(egl, "eglGetCurrentSurface"));
+		IF eMakeCurrent = NIL THEN eMakeCurrent := SYSTEM.VAL(PMakeCurrent, Sym(egl, "eglMakeCurrent")) END;
+		IF (eCurDpy # NIL) & (eCurSurf # NIL) & (eMakeCurrent # NIL) THEN
+			eCurCtx := SYSTEM.VAL(PGetCurrent, Sym(egl, "eglGetCurrentContext"))
+		END
+	END LoadCurrent;
+
+	PROCEDURE SaveOther;
+	(* Запомнить текущий контекст EGL нити, если он не наш (контекст GTK4). *)
+		VAR c: SYSTEM.ADDRESS;
+	BEGIN
+		IF eCurCtx = NIL THEN RETURN END;
+		c := eCurCtx();
+		IF (c # 0) & (c # gCtx) THEN oCtx := c; oDpy := eCurDpy(); oDraw := eCurSurf(EglDraw); oRead := eCurSurf(EglRead) END
+	END SaveOther;
+
+	PROCEDURE Bind*;
+	(** До рисования кадра: контекст окна — текущий на нити. Если текущим был чужой (GTK4 в GUI-процессе), он запоминается и вернётся
+		в Release. Контекст через GLX (без EGL) не трогается. Выделений нет. **)
+		VAR r: INTEGER;
+	BEGIN
+		IF (gCtx = 0) OR (eCurCtx = NIL) THEN RETURN END;
+		IF eCurCtx() # gCtx THEN
+			SaveOther; r := eMakeCurrent(gDpy, gSurf, gSurf, gCtx); INC(binds)
+		END;
+		bound := TRUE
+	END Bind;
+
+	PROCEDURE Release*;
+	(** После кадра: вернуть чужой контекст, запомненный Bind или Open (GTK4 ждёт свой текущим: GDK помнит его сам и не перепроверяет). **)
+		VAR r: INTEGER;
+	BEGIN
+		IF (oCtx # 0) & (eCurCtx # NIL) THEN r := eMakeCurrent(oDpy, oDraw, oRead, oCtx); oCtx := 0 END;
+		bound := FALSE
+	END Release;
 
 	PROCEDURE CloseEgl;
 		VAR r: INTEGER;
@@ -250,7 +303,8 @@ MODULE Gl3dWin;
 		3. SDL с GLX (подходит вне GUI). Переменная SDL_VIDEO_X11_FORCE_EGL в окружении главнее подсказки. **)
 		VAR r: INTEGER; e1, e2, e3: ARRAY 120 OF CHAR;
 	BEGIN
-		error := ""; ownEgl := FALSE;
+		error := ""; ownEgl := FALSE; gCtx := 0; oCtx := 0; bound := FALSE;
+		LoadCurrent; SaveOther;	(* контекст GTK4, если он текущий: вернётся в Release после загрузки сцены *)
 		IF ~TryOpen(title, w, h, core, vsync, TRUE, e1) THEN
 			Log.String("Gl3dWin: SDL+EGL отказал: " + e1$); Log.Ln;
 			IF ~OpenEgl(title, w, h, core, vsync, e2) THEN
@@ -259,6 +313,11 @@ MODULE Gl3dWin;
 					Fail("SDL+EGL: " + e1 + "; свой EGL: " + e2 + "; GLX: " + e3); RETURN FALSE
 				END
 			END
+		END;
+		IF ownEgl THEN gDpy := eDpy; gSurf := eSurf; gCtx := eCtx
+		ELSIF eCurCtx # NIL THEN	(* SDL+EGL: контекст и поверхность — те, что SDL сделал текущими; GLX — 0 *)
+			gCtx := eCurCtx(); gDpy := eCurDpy(); gSurf := eCurSurf(EglDraw);
+			IF (gCtx = oCtx) OR (gDpy = 0) THEN gCtx := 0 END
 		END;
 		Measure;
 		freq := Sdl.GetPerformanceFrequency();
@@ -281,8 +340,9 @@ MODULE Gl3dWin;
 
 	PROCEDURE Close*;
 	BEGIN
-		CloseEgl;
+		Bind; CloseEgl;
 		IF ctx # 0 THEN Sdl.GL_DeleteContext(ctx); ctx := 0 END;
+		Release; gCtx := 0;
 		IF win # 0 THEN Sdl.DestroyWindow(win); win := 0; Sdl.Quit END
 	END Close;
 
@@ -293,7 +353,9 @@ MODULE Gl3dWin;
 
 	PROCEDURE Swap*;
 	BEGIN
-		IF ownEgl THEN IF eSwap(eDpy, eSurf) = 0 THEN END ELSE Sdl.GL_SwapWindow(win) END
+		IF ~bound THEN Bind END;
+		IF ownEgl THEN IF eSwap(eDpy, eSurf) = 0 THEN END ELSE Sdl.GL_SwapWindow(win) END;
+		Release
 	END Swap;
 
 	PROCEDURE Poll*;
@@ -304,7 +366,7 @@ MODULE Gl3dWin;
 	BEGIN
 		pressed := 0; wheel := 0;
 		WHILE Sdl.PollEvent(ev) = 1 DO
-			SYSTEM.GET(SYSTEM.ADR(ev), type);
+			SYSTEM.GET(SYSTEM.ADR(ev), type); INC(events);
 			IF type = Sdl.EV_QUIT THEN quit := TRUE
 			ELSIF type = Sdl.EV_WHEEL THEN
 				SYSTEM.GET(SYSTEM.ADR(ev) + 20, sc); INC(wheel, sc)	(* SDL_MouseWheelEvent.y *)
