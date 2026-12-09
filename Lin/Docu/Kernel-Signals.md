@@ -7,6 +7,15 @@ therefore be called again after GTK initialization or from a trap viewer
 without attempting to replace an active signal stack.
 
 BlackBox handles SIGINT, SIGILL, SIGFPE, SIGBUS, SIGPIPE, SIGTERM and SIGSEGV.
+SIGTERM on the main thread is not a trap (ADR 0190): the handler only sets
+`Kernel.termSignal` and returns (async-signal-safe: no allocation, no
+output). The console loop (`ConsInterp.Run`), the GUI loop (`Loop`) and the
+Gl3d window (`Gl3dWin.Poll`) notice the flag and leave; `Kernel.Quit(0)` then
+runs module terminators (CLOSE) and exits with 143. A command that never
+polls the flag is ended by a second SIGTERM: `exit_group(143)` at once,
+without CLOSE. Before ADR 0190 SIGTERM produced a trap report with error 0
+wherever it caught the main thread, and the process went on
+(`tools/test-sigterm.sh`).
 SIGSEGV uses the alternative stack. SIGCHLD is ignored with SA_NOCLDWAIT,
 preserving the existing child-process policy. Other signals retain their
 existing disposition; native-library service signals must not be translated

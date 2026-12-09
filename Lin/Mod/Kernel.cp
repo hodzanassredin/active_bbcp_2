@@ -64,6 +64,7 @@ MODULE LinKernel;
 		currentTryContext: POINTER TO Libc.sigjmp_buf; (* trap return context, if Kernel.Try has been used. *)
 		isReadableContext: Libc.sigjmp_buf; (* for IsReadable *)
 		isReadableCheck: BOOLEAN;
+		termAt: LONGINT;	(* Kernel.Time первого SIGTERM (ADR 0190) *)
 		
 		trap: RECORD
 			depth: INTEGER;	(** counts recursive traps *)
@@ -457,10 +458,19 @@ MODULE LinKernel;
 		ExitGroup
 	END WorkerTrapped;
 
+	PROCEDURE [code] ExitTerm
+		0BBH, 8FH, 0, 0, 0, 0B8H, 0FCH, 0, 0, 0, 0CDH, 80H;	(* второй SIGTERM, а флаг не замечен (команда не опрашивает): mov ebx, 143; mov eax, 252 (exit_group); int 80h *)
+
 	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
 		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+		IF sig = Libc.SIGTERM THEN	(* не трап, ADR 0190: только флаг; второй SIGTERM не раньше 0,5 с — выход сразу *)
+			IF ~Kernel.termSignal THEN termAt := Kernel.Time(); Kernel.termSignal := TRUE	(* clock_gettime — async-signal-safe *)
+			ELSIF Kernel.Time() - termAt >= 500 THEN ExitTerm	(* timeout шлёт TERM дважды подряд: ребёнку и группе *)
+			END;
+			RETURN
+		END;
 		IF isReadableCheck THEN
 			isReadableCheck := FALSE;
 			Libc.siglongjmp(isReadableContext, 1)

@@ -1669,3 +1669,12 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 ## ADR 0188: UDP на 0.0.0.0 отвечает с адреса, на который спросили (09.12.2026, ветка q39)
 
 `Os.UdpRecvTo`/`UdpSendFrom`, `LinOs` — `recvmsg`/`sendmsg` с `IP_PKTINFO`, `WebQuicServer` — таблица «отправитель → наш адрес». Тесты `System_devOs.TestProcUdpPktInfo`, `Web_devQuicServer.TestProcAnyAddress`; порчи 3. Прогоны: test.sh std 63/63, active 193/193; test32 std 57/57, active 155/155; test-win64 active 91/91. Не сделано — раздел ADR 0188.
+
+## 09.12.2026 — трап консольного Gl3dTraffic.Run: SIGTERM (ветка `ctrap`, ADR 0190)
+
+- Причина «трапа 0 в `Ground`/`GroundAt`» (ADR 0170) — SIGTERM от `timeout`, а не драйвер GL и не контекст EGL: `HandleTrap`
+  превращал SIGTERM в отчёт трапа с номером 0 там, где застал главную нить. С `timeout -s KILL` трапа нет ни разу (до 150 с).
+- Решение владельца (вариант «б»): обработчик ставит только `Kernel.termSignal`; `ConsInterp.Run`, `Loop`, `Gl3dWin.Poll` выходят,
+  `Kernel.Quit` — CLOSE модулей и код 143; второй SIGTERM — `exit_group(143)` сразу. `tools/test-sigterm.sh` (idle, poll, spin,
+  порча `mutNoTermFlag`, `Gl3dTraffic.Run` 8 нитей под `timeout`); GUI `blackbox` в Xephyr выходит 143.
+- Не сделано: Windows (CTRL_CLOSE/CTRL_C) — ADR 0190; test-sigterm не входит в `tools/test.sh`; i386 проверен вручную.

@@ -48,7 +48,7 @@ MODULE Loop;
 		REPEAT
 			Services.actionHook.Loop; (* immediates *)
 			IF Validate # NIL THEN Validate END;
-			exit := Guard();
+			exit := Guard() OR Kernel.termSignal;	(* SIGTERM (ADR 0190): выход из цикла, Quit — CLOSE модулей и код 143 *)
 			IF (gc <= 0) OR Kernel.WouldFinalize() & ~exit THEN
 				(* Периодическая сборка имеет смысл только если с прошлой
 				   сборки были выделения: иначе собирать нечего, а полный
