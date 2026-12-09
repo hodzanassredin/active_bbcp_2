@@ -5,12 +5,14 @@ MODULE Gl3dWin;
 	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
 **)
 
-	IMPORT Console, SYSTEM, Kernel, Sdl := Gl3dSdl, Log, Dl := LinDl;
+	IMPORT Console, SYSTEM, Kernel, Sdl := Gl3dSdl, Log, Dl := LinDl, Libc := LinLibc;
 
 	CONST
 		EglOpenGlApi = 30A2H; EglWindowBit = 4; EglOpenGlBit = 8; EglNone = 3038H;
 		EglSurfaceType = 3033H; EglRenderableType = 3040H; EglRed = 3024H; EglGreen = 3023H; EglBlue = 3022H; EglDepth = 3025H;
 		EglNativeVisualId = 302EH; EglDraw = 3059H; EglRead = 305AH;
+		pathSdlEgl* = 1; pathEgl* = 2; pathGlx* = 3;	(** пути открытия (Open, PathOf, path) *)
+		maxScale = 4;
 		EglCtxMajor = 3098H; EglCtxMinor = 30FBH; EglCtxProfile = 30FDH; EglCoreBit = 1;
 		SdlSysWmX11 = 2;
 
@@ -32,6 +34,9 @@ MODULE Gl3dWin;
 		PDefaultScreen = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS): INTEGER;
 		PDefaultVisual = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS; screen: INTEGER): SYSTEM.ADDRESS;
 		PVisualId = PROCEDURE [ccall] (visual: SYSTEM.ADDRESS): LONGINT;
+		POpenDisplay = PROCEDURE [ccall] (name: SYSTEM.ADDRESS): SYSTEM.ADDRESS;
+		PResString = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS): Libc.PtrSTR;
+		PCloseDisplay = PROCEDURE [ccall] (dpy: SYSTEM.ADDRESS): INTEGER;
 
 	VAR
 		win: Sdl.Handle; ctx: Sdl.Handle;
@@ -39,6 +44,8 @@ MODULE Gl3dWin;
 		winWidth-, winHeight-: INTEGER;	(* размер окна в логических пикселях (SDL_GetWindowSize) *)
 		scale-: INTEGER;	(* пикселей поверхности на логический пиксель окна: 1, на HiDPI с включённым HiDpi — 2 и больше *)
 		highDpi: BOOLEAN;
+		eScale: INTEGER;	(* свой EGL с HiDpi: пикселей на логический пиксель (GDK_SCALE, иначе Xft.dpi / 96); иначе 1 *)
+		path-: INTEGER;	(** каким путём открыто окно: pathSdlEgl, pathEgl, pathGlx; 0 — не открыто *)
 		events-: INTEGER;	(* событий SDL, выбранных Poll (счётчик для журнала) *)
 		fullscreen-: BOOLEAN;	(* окно на весь экран (Fullscreen) *)
 		quit-: BOOLEAN;	(* закрыто окно, F10 или (escExit) Esc *)
@@ -78,15 +85,86 @@ MODULE Gl3dWin;
 
 	PROCEDURE HiDpi* (on: BOOLEAN);
 	(** До Open: поверхность GL в физических пикселях (SDL_WINDOW_ALLOW_HIGHDPI). По умолчанию выключено: окно рисуется в логическом
-		размере и растягивается композитором. Вьюпорт и проекция идут от width и height, надписи HUD — от scale. **)
+		размере и растягивается композитором. Вьюпорт и проекция идут от width и height, надписи HUD — от scale.
+		Свой EGL (X11, где SDL2 HiDPI не знает): масштаб s — ScaleOf(GDK_SCALE, Xft.dpi); окно w*s x h*s пикселей экрана, width и height —
+		они же, winWidth и winHeight — логические (DIV s). Смещения мыши (Mouse) — в пикселях экрана. **)
 	BEGIN highDpi := on
 	END HiDpi;
 
-	PROCEDURE Measure;
+	PROCEDURE Logical* (pw, ph, s: INTEGER; OUT lw, lh, ls: INTEGER);
+	(** Окно своего EGL на X11 (SDL2 там не знает HiDPI): SDL даёт размер окна в пикселях экрана, он же — размер поверхности; логический
+		размер — пиксели DIV s, не меньше 1; масштаб ls = s, если окно в логических пикселях не пустое. **)
 	BEGIN
-		Sdl.GetWindowSize(win, winWidth, winHeight);
-		IF ownEgl THEN width := winWidth; height := winHeight ELSE Sdl.GL_GetDrawableSize(win, width, height) END;
-		IF (winWidth > 0) & (width > winWidth) THEN scale := width DIV winWidth ELSE scale := 1 END
+		IF s < 1 THEN s := 1 END;
+		lw := pw DIV s; lh := ph DIV s;
+		IF (lw < 1) OR (lh < 1) THEN s := 1; lw := pw; lh := ph END;
+		IF lw < 1 THEN lw := 1 END; IF lh < 1 THEN lh := 1 END;
+		ls := s
+	END Logical;
+
+	PROCEDURE ScaleOf* (IN gdkScale: ARRAY OF CHAR; xftDpi: INTEGER): INTEGER;
+	(** Целый масштаб HiDPI, как у GTK на X11: GDK_SCALE (целое 1..), если задан и годен; иначе Xft.dpi DIV 96; от 1 до 4. **)
+		VAR i, v, s: INTEGER;
+	BEGIN
+		v := 0; i := 0;
+		WHILE (i < LEN(gdkScale)) & (gdkScale[i] >= "0") & (gdkScale[i] <= "9") & (v < 1000) DO
+			v := v * 10 + ORD(gdkScale[i]) - ORD("0"); INC(i)
+		END;
+		IF (i = 0) OR (i < LEN(gdkScale)) & (gdkScale[i] # 0X) THEN v := 0 END;
+		IF v > 0 THEN s := v ELSE s := xftDpi DIV 96 END;
+		IF s < 1 THEN s := 1 ELSIF s > maxScale THEN s := maxScale END;
+		RETURN s
+	END ScaleOf;
+
+	PROCEDURE XftDpi* (IN res: ARRAY OF SHORTCHAR): INTEGER;
+	(** Значение Xft.dpi из строки ресурсов X (XResourceManagerString: строки «имя:\tзначение»), целая часть; нет — 0. **)
+		VAR i, j, v: INTEGER; key: ARRAY 9 OF SHORTCHAR; bol: BOOLEAN;
+	BEGIN
+		key := "Xft.dpi:"; i := 0; bol := TRUE;
+		WHILE (i < LEN(res)) & (res[i] # 0X) DO
+			IF bol THEN
+				j := 0;
+				WHILE (j < 8) & (i + j < LEN(res)) & (res[i + j] = key[j]) DO INC(j) END;
+				IF j = 8 THEN
+					i := i + 8; WHILE (i < LEN(res)) & ((res[i] = " ") OR (res[i] = 9X)) DO INC(i) END;
+					v := 0;
+					WHILE (i < LEN(res)) & (res[i] >= "0") & (res[i] <= "9") & (v < 100000) DO v := v * 10 + ORD(res[i]) - ORD("0"); INC(i) END;
+					RETURN v
+				END
+			END;
+			bol := res[i] = 0AX; INC(i)
+		END;
+		RETURN 0
+	END XftDpi;
+
+	PROCEDURE PathOf* (IN v: ARRAY OF CHAR): SET;
+	(** Пути открытия по значению GL3D_PATH: пусто — все три по порядку; sdl-egl, egl (свой EGL), glx — только он; иное — ни одного. **)
+	BEGIN
+		IF v = "" THEN RETURN {pathSdlEgl, pathEgl, pathGlx}
+		ELSIF v = "sdl-egl" THEN RETURN {pathSdlEgl}
+		ELSIF v = "egl" THEN RETURN {pathEgl}
+		ELSIF v = "glx" THEN RETURN {pathGlx}
+		ELSE RETURN {}
+		END
+	END PathOf;
+
+	PROCEDURE Env (IN name: ARRAY OF SHORTCHAR; OUT v: ARRAY OF CHAR);
+		VAR n: ARRAY 32 OF SHORTCHAR; p: Libc.PtrSTR; i: INTEGER;
+	BEGIN
+		n := name$; p := Libc.getenv(SYSTEM.VAL(Libc.PtrSTR, SYSTEM.ADR(n))); i := 0;
+		IF p # NIL THEN WHILE (i < LEN(v) - 1) & (p[i] # 0X) DO v[i] := p[i]; INC(i) END END;
+		v[i] := 0X
+	END Env;
+
+	PROCEDURE Measure;
+		VAR pw, ph: INTEGER;
+	BEGIN
+		IF ownEgl THEN
+			Sdl.GetWindowSize(win, pw, ph); width := pw; height := ph; Logical(pw, ph, eScale, winWidth, winHeight, scale)
+		ELSE
+			Sdl.GetWindowSize(win, winWidth, winHeight); Sdl.GL_GetDrawableSize(win, width, height);
+			IF (winWidth > 0) & (width > winWidth) THEN scale := width DIV winWidth ELSE scale := 1 END
+		END
 	END Measure;
 
 	PROCEDURE Sym (lib: Dl.HANDLE; IN name: ARRAY OF SHORTCHAR): SYSTEM.ADDRESS;
@@ -183,6 +261,8 @@ MODULE Gl3dWin;
 			getDisplay: PGetDisplay; init: PInit; bind: PBindApi; choose: PChoose; attrib: PCfgAttrib;
 			createSurface: PCreateSurface; createContext: PCreateContext; defScreen: PDefaultScreen;
 			defVisual: PDefaultVisual; visId: PVisualId; l1, l2: ARRAY 24 OF SHORTCHAR;
+			openDpy: POpenDisplay; resString: PResString; closeDpy: PCloseDisplay; d: SYSTEM.ADDRESS; rs: Libc.PtrSTR;
+			gs: ARRAY 16 OF CHAR; dpi: INTEGER; rb: ARRAY 16384 OF SHORTCHAR;
 	BEGIN
 		why := ""; ownEgl := FALSE; eDpy := 0; eSurf := 0; eCtx := 0; eGetError := NIL;
 		l1 := "libEGL.so.1"; l2 := "libX11.so.6";
@@ -205,10 +285,24 @@ MODULE Gl3dWin;
 				OR (eDestroyContext = NIL) OR (eGetError = NIL) OR (defScreen = NIL) OR (defVisual = NIL) OR (visId = NIL) THEN
 			why := "в libEGL/libX11 нет нужных функций"; eGetError := NIL; RETURN FALSE
 		END;
+		eScale := 1;
+		IF highDpi THEN	(* масштаб — до окна: окно сразу в пикселях экрана *)
+			openDpy := SYSTEM.VAL(POpenDisplay, Sym(x11, "XOpenDisplay")); resString := SYSTEM.VAL(PResString, Sym(x11, "XResourceManagerString"));
+			closeDpy := SYSTEM.VAL(PCloseDisplay, Sym(x11, "XCloseDisplay"));
+			dpi := 0;
+			IF (openDpy # NIL) & (resString # NIL) & (closeDpy # NIL) THEN
+				d := openDpy(0);
+				IF d # 0 THEN rs := resString(d); IF rs # NIL THEN
+					i := 0; WHILE (i < LEN(rb) - 1) & (rs[i] # 0X) DO rb[i] := rs[i]; INC(i) END; rb[i] := 0X; dpi := XftDpi(rb)
+				END; r := closeDpy(d) END
+			END;
+			Env("GDK_SCALE", gs); eScale := ScaleOf(gs, dpi);
+			Log.String("Gl3dWin: свой EGL, HiDPI: GDK_SCALE=" + gs + ", Xft.dpi="); Log.Int(dpi); Log.String(", масштаб "); Log.Int(eScale); Log.Ln
+		END;
 		t := SHORT(title$);
 		hn := "SDL_VIDEO_X11_FORCE_EGL"; hv := "1"; r := Sdl.SetHint(hn, hv);
 		IF Sdl.Init(Sdl.INIT_VIDEO + Sdl.INIT_EVENTS) # 0 THEN SdlText(why); RETURN FALSE END;
-		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w, h, Sdl.WINDOW_SHOWN);
+		win := Sdl.CreateWindow(t, Sdl.WINDOWPOS_UNDEFINED, Sdl.WINDOWPOS_UNDEFINED, w * eScale, h * eScale, Sdl.WINDOW_SHOWN);
 		IF win = 0 THEN SdlText(why); Sdl.Quit; RETURN FALSE END;
 		FOR i := 0 TO 127 DO info[i] := 0 END;
 		info[0] := 2;	(* SDL_SysWMinfo.version: major 2 *)
@@ -301,16 +395,21 @@ MODULE Gl3dWin;
 		RTX 5070 Ti + 5060 Ti: выбор устройства ни при чём, EGL с X11 даёт 5070 Ti).
 		2. Своя поверхность EGL на окне SDL без OPENGL (OpenEgl): без этого атрибута, тоже рядом с GTK4.
 		3. SDL с GLX (подходит вне GUI). Переменная SDL_VIDEO_X11_FORCE_EGL в окружении главнее подсказки. **)
-		VAR r: INTEGER; e1, e2, e3: ARRAY 120 OF CHAR;
+		VAR r: INTEGER; e1, e2, e3: ARRAY 120 OF CHAR; pv: ARRAY 16 OF CHAR; ps: SET;
 	BEGIN
-		error := ""; ownEgl := FALSE; gCtx := 0; oCtx := 0; bound := FALSE;
+		error := ""; ownEgl := FALSE; gCtx := 0; oCtx := 0; bound := FALSE; path := 0; eScale := 1;
+		Env("GL3D_PATH", pv); ps := PathOf(pv);	(* GL3D_PATH=sdl-egl|egl|glx — только этот путь (проверка на других картах) *)
+		e1 := "не пробовали"; e2 := e1; e3 := e1;
 		LoadCurrent; SaveOther;	(* контекст GTK4, если он текущий: вернётся в Release после загрузки сцены *)
-		IF ~TryOpen(title, w, h, core, vsync, TRUE, e1) THEN
-			Log.String("Gl3dWin: SDL+EGL отказал: " + e1$); Log.Ln;
-			IF ~OpenEgl(title, w, h, core, vsync, e2) THEN
-				Log.String("Gl3dWin: свой EGL отказал: " + e2$); Log.Ln;
-				IF ~TryOpen(title, w, h, core, vsync, FALSE, e3) THEN
-					Fail("SDL+EGL: " + e1 + "; свой EGL: " + e2 + "; GLX: " + e3); RETURN FALSE
+		IF (pathSdlEgl IN ps) & TryOpen(title, w, h, core, vsync, TRUE, e1) THEN path := pathSdlEgl
+		ELSE
+			IF pathSdlEgl IN ps THEN Log.String("Gl3dWin: SDL+EGL отказал: " + e1$); Log.Ln END;
+			IF (pathEgl IN ps) & OpenEgl(title, w, h, core, vsync, e2) THEN path := pathEgl
+			ELSE
+				IF pathEgl IN ps THEN Log.String("Gl3dWin: свой EGL отказал: " + e2$); Log.Ln END;
+				IF (pathGlx IN ps) & TryOpen(title, w, h, core, vsync, FALSE, e3) THEN path := pathGlx
+				ELSE
+					Fail("GL3D_PATH=" + pv + "; SDL+EGL: " + e1 + "; свой EGL: " + e2 + "; GLX: " + e3); RETURN FALSE
 				END
 			END
 		END;
@@ -343,7 +442,8 @@ MODULE Gl3dWin;
 		Bind; CloseEgl;
 		IF ctx # 0 THEN Sdl.GL_DeleteContext(ctx); ctx := 0 END;
 		Release; gCtx := 0;
-		IF win # 0 THEN Sdl.DestroyWindow(win); win := 0; Sdl.Quit END
+		IF win # 0 THEN Sdl.DestroyWindow(win); win := 0; Sdl.Quit END;
+		path := 0
 	END Close;
 
 	PROCEDURE IsOpen* (): BOOLEAN;
@@ -433,5 +533,5 @@ MODULE Gl3dWin;
 	END Delay;
 
 BEGIN
-	scale := 1
+	scale := 1; eScale := 1
 END Gl3dWin.

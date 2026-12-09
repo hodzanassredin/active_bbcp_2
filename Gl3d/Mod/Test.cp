@@ -4,6 +4,8 @@ MODULE Gl3dTest;
 	  Gl3dTest.Info   — версия/производитель, загрузка расширений в контексте core 3.3, сборка шейдера, VBO, VAO.
 	  Gl3dTest.Floats — матрица после Translatef/Rotatef/Scalef через Gl3dGlf (контекст совместимости): красная — нужен
 	                    обход Gl3dGlRaw (дыра компилятора, SHORTREAL в [ccall]); зелёная — обход работает или снят.
+	  Gl3dTest.HiDpi  — окно с Gl3dWin.HiDpi(TRUE): поверхность = окно x scale, кадр заполняет всю поверхность (угол и центр);
+	                    на Linux свой EGL (GL3D_PATH=egl) берёт масштаб из GDK_SCALE или Xft.dpi (ADR 0136, п.53).
 	  Gl3dTest.Raw    — то же БЕЗ обхода (прямой вызов glTranslatef с SHORTREAL): показывает, исправлен ли компилятор.
 	Итог — строки «OK ...»/«FAIL ...» и «Gl3dTest: ok|fail», и result (для тестов: Gl3d_devWin).
 	Модуль один для Linux и Windows (ADR 0153): соглашение прямого вызова — тип Gl3dGlGlRaw.PTranslatef своей платформы
@@ -82,6 +84,37 @@ MODULE Gl3dTest;
 		Win.Close;
 		Done
 	END Info;
+
+	PROCEDURE Pixel (x, y: INTEGER; mem: SYSTEM.ADDRESS): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		SYSTEM.PUT(mem, 0); Gl.ReadPixels(x, y, 1, 1, Gl.GL_RGB, Gl.GL_UNSIGNED_BYTE, mem); SYSTEM.GET(mem, i);
+		RETURN i MOD 1000000H
+	END Pixel;
+
+	PROCEDURE HiDpi*;
+		VAR s: ARRAY 160 OF CHAR; mem: SYSTEM.ADDRESS;
+	BEGIN
+		failed := FALSE;
+		Win.HiDpi(TRUE);
+		IF ~Win.Open("Gl3dTest", 320, 240, TRUE, FALSE) THEN Win.HiDpi(FALSE); NoWindow; RETURN END;
+		Win.HiDpi(FALSE);
+		Str(Gl.GetString(Gl.GL_RENDERER), s); Log.String("GL_RENDERER " + s); Log.Ln;
+		Log.String("окно "); Log.Int(Win.winWidth); Log.String("x"); Log.Int(Win.winHeight); Log.String(", поверхность ");
+		Log.Int(Win.width); Log.String("x"); Log.Int(Win.height); Log.String(", масштаб "); Log.Int(Win.scale); Log.Ln;
+		Check((Win.winWidth = 320) & (Win.winHeight = 240), "окно 320x240 логических пикселей");
+		Check((Win.width = Win.winWidth * Win.scale) & (Win.height = Win.winHeight * Win.scale), "поверхность = окно x масштаб");
+		mem := Mem.Alloc(64); Gl.PixelStorei(Gl.GL_PACK_ALIGNMENT, 1);
+		Gl.Viewport(0, 0, Win.width, Win.height);
+		Glf.ClearColor(1, 0, 0, 1); Gl.Clear(Gl.GL_COLOR_BUFFER_BIT);
+		Check(Pixel(Win.width - 1, Win.height - 1, mem) = 0FFH, "дальний угол поверхности закрашен (буфер в пикселях экрана)");
+		Check(Pixel(Win.width DIV 2, Win.height DIV 2, mem) = 0FFH, "центр поверхности закрашен");
+		Win.Swap;
+		Mem.Free(mem, 64);
+		Check(Gl.GetError() = Gl.GL_NO_ERROR, "glGetError = 0");
+		Win.Close;
+		Done
+	END HiDpi;
 
 	PROCEDURE Floats*;
 		VAR m: ARRAY 16 OF SHORTREAL; v: ARRAY 4 OF INTEGER;

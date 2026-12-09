@@ -1473,7 +1473,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 ### 3D / трафик
 51. ~~Граница часа на нитях блокирует кадр (0,56 с город, 1,1 с при POP=200): разбить итог на куски между кадрами; перевод границы жителей на `Quiesce`+последовательную половину — 0138, 0148 — рывок кадра — M.~~ — сделано (0178): граница часа на нитях кусками по 4 мс между кадрами, исполнитель-действие снят на время границы; наибольший кадр `FastResidents` 200 тыс. машин `POP=200` 8 нитей 1268–1335 → 45–58 мс, `POP=100` 644 → 33 мс; хеш и заказы те же, что у границы целиком (порча `mutWholeBoundary`). Без нитей граница прежняя (~1,3 с) — не сделано.
 52. ~~Выделения на нитях (1–2 на кадр) в `ObxTraffic`; консольный `Gl3dTraffic.Run` без параметра нитей — 0138, 0148 — S.~~ — сделано (0170): выделений 0 за 300 шагов на 2/8 нитях, порча `mutAllocStep` ловится; `Run` берёт `--CARS`/`--THREADS`.
-53. HiDPI в своём EGL; проверка на машине без NVIDIA — 0136 — внешн. (другая видеокарта) — S.
+53. ~~HiDPI в своём EGL; проверка на машине без NVIDIA — 0136 — внешн. (другая видеокарта) — S.~~ — сделано 10.12, ADR 0210 (ветка q53): AMD radeonsi через Mesa, масштаб 2 из Xft.dpi.
 54. ~~Дубль текста `Glx` и `Compile/BuildProgram` у двух платформ — 0127 — S (уборка).~~ Сделано: общий `Gl3dShader` — ADR 0195.
 
 ### Прочее
@@ -1783,3 +1783,11 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 
 - Дефект: окно `ObxWebFormWin` не показывало запись — добавлены `Load/Store(w, rec)` и окно профиля (`OpenProfile`); `Obx_devWebFormWin` 9 тестов, порча `mutLoadNoWin`.
 - `tools/test-webform-live.sh` (SKIP без `DISPLAY`): сценарий `Obx_devWebFormWinGui` на экране — два окна регистрации, профиль, закрытие; снимки своего окна в `.work/logs/webform-live`.
+
+## ADR 0210: свой EGL — HiDPI и проверка на AMD/Mesa (10.12.2026, ветка q53; п.53 очереди)
+
+- `Gl3dWin`: `GL3D_PATH=sdl-egl|egl|glx`, `path`; HiDPI своего EGL — масштаб из `GDK_SCALE` или `Xft.dpi DIV 96` (1..4), окно w·s×h·s, логический размер `winWidth/winHeight`.
+- `Gl3dTest.HiDpi`, `tools/test-gl3d-egl.sh`, `Gl3d_devEgl` 4/4, порчи 4 красные.
+- GL_RENDERER своим EGL: RTX 5070 Ti (экран), RTX 5060 Ti (NVIDIA-G0), AMD Raphael radeonsi (Mesa, DRI_PRIME=pci-0000_79_00_0); на NVIDIA-устройствах Mesa — llvmpipe. Дефектов Mesa не найдено.
+- Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test 197/197 и 65/65, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5).
+- Не сделано: HiDPI в пути SDL+EGL на X11 (SDL2 не умеет), Wayland-масштаб в своём EGL (свой EGL только X11), дробные масштабы.

@@ -297,6 +297,8 @@ Obx_devWebFormWin|proc|300|WebHttp Os LinOs WebDeflate WebZstd WebBrotliDict Web
 Gl3d_devAudio||180|Gl3dAudioSynth
 # Сборка программы шейдеров (Gl3dShader, общий для Linux и Windows, ADR 0195): без Gl3dGlx.Load — отказ без вызовов GL.
 Gl3d_devShader||180|Gl3dSdl Gl3dGlx Gl3dShader Gl3dShader
+# Свой EGL в Gl3dWin (Linux, ADR 0136, п.53): масштаб HiDPI из GDK_SCALE и Xft.dpi, разбор ресурсов X, выбор пути GL3D_PATH, логический размер окна.
+Gl3d_devEgl||180|Gl3dSdl Gl3dWin
 # Шаг мира 3D-вида на нитях ActorV: хеш не зависит от числа нитей, Sim не ждёт шага (ADR 0138). Нужны libSDL2 и libGL.
 Gl3d_devTraffic|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity ObxSun Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic||active
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.
