@@ -33,7 +33,8 @@ python3 tools/ppm2png.py .work/BB64LIN/Gl3d/city-path.ppm кадр.png
 | `Gl3dSdl` | `Gl3d/Mod/Sdl.cp` | привязка SDL2 (`libSDL2-2.0.so.0`): окно, контекст, события, клавиатура, мышь, время; около 25 функций |
 | `Gl3dGl` | `Gl.cp` | OpenGL 1.1 (`libGL.so.1`): состояние, глубина, смешение, матрицы, вершинные массивы, immediate-режим, свет, материалы, текстуры, `ReadPixels`, `GetError`, `GetString`; константы `GL_*` |
 | `Gl3dGlRaw`, `Gl3dGlf` | `GlRaw.cp`, `Glf.cp` | функции с аргументом float (`ClearColor`, `Translatef`, `Uniform1f` …): обход дыры компилятора, раздел 5 |
-| `Gl3dGlx` | `Glx.cp` | расширения после 1.1 через `SDL_GL_GetProcAddress`: буферы (`GenBuffers`, `BindBuffer`, `BufferData`, `BufferSubData`), шейдеры (`CreateShader` … `UseProgram`, `Uniform*`, `GetUniformLocation`, `VertexAttribPointer`, `EnableVertexAttribArray`), VAO; `BuildProgram` собирает программу из двух текстов |
+| `Gl3dGlx` | `Glx.cp` | расширения после 1.1 через `SDL_GL_GetProcAddress`: буферы (`GenBuffers`, `BindBuffer`, `BufferData`, `BufferSubData`), шейдеры (`CreateShader` … `UseProgram`, `Uniform*`, `GetUniformLocation`, `VertexAttribPointer`, `EnableVertexAttribArray`), VAO |
+| `Gl3dShader` | `Shader.cp` | `BuildProgram` собирает программу из двух текстов; общий для Linux и Windows (`ModWin`), без `Gl3dGlx.Load` — отказ (ADR 0195) |
 | `Gl3dAudio`, `Gl3dAudioSynth` | `Audio.cp`, `AudioSynth.cp` | звук без файлов: очередь `SDL_QueueAudio` (привязки в `Gl3dSdl`) и синтез; применение — `docs/traffic.md`, «Звук 3D-окна» |
 | `Gl3dMem` | `Mem.cp` | память вне кучи (`mmap`) и указатели `[untagged]` на неё |
 | `Gl3dWin` | `Win.cp` | окно + контекст core 3.3 или совместимости, `Poll`, `Key`, `Mouse`, `Swap`, время |

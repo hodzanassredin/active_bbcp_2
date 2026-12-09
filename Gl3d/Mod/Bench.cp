@@ -10,7 +10,7 @@ MODULE Gl3dBench;
 	  (задержка от вызова до готовности), выделений из кучи за все кадры (Kernel.AllocCount).
 **)
 
-	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem;
+	IMPORT SYSTEM, Kernel, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Shader := Gl3dShader, Win := Gl3dWin, Mem := Gl3dMem;
 
 	CONST
 		W = 1280; H = 720; Stride = 24; Frames = 200;
@@ -82,7 +82,7 @@ MODULE Gl3dBench;
 		VAR tris, mode: INTEGER; err: INTEGER;
 	BEGIN
 		IF ~Win.Open("Gl3dBench", W, H, TRUE, FALSE) THEN Log.String("Gl3dBench: нет окна"); Log.Ln; RETURN END;
-		IF ~Glx.Load() OR ~Glx.BuildProgram(VS, FS, prog) THEN Win.Close; RETURN END;
+		IF ~Glx.Load() OR ~Shader.BuildProgram(VS, FS, prog) THEN Win.Close; RETURN END;
 		Glx.GenVertexArrays(1, SYSTEM.ADR(vao)); Glx.BindVertexArray(vao); Glx.GenBuffers(1, SYSTEM.ADR(vbo));
 		Glx.BindBuffer(Glx.GL_ARRAY_BUFFER, vbo);
 		Glx.VertexAttribPointer(0, 3, Gl.GL_FLOAT, FALSE, Stride, 0); Glx.EnableVertexAttribArray(0);

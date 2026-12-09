@@ -15,7 +15,7 @@ MODULE Gl3dSky;
 	днём, от Луны ночью.
 **)
 
-	IMPORT SYSTEM, Math, Gl := Gl3dGl, Glx := Gl3dGlx;
+	IMPORT SYSTEM, Math, Gl := Gl3dGl, Glx := Gl3dGlx, Shader := Gl3dShader;
 
 	CONST
 		Pi = 3.14159265358979;
@@ -154,7 +154,7 @@ MODULE Gl3dSky;
 		VAR names: ARRAY 15 OF ARRAY 12 OF SHORTCHAR; i: INTEGER;
 	BEGIN
 		IF ready THEN RETURN TRUE END;
-		IF ~Glx.BuildProgram(VS, FS, prog) THEN RETURN FALSE END;
+		IF ~Shader.BuildProgram(VS, FS, prog) THEN RETURN FALSE END;
 		names[0] := "uFwd"; names[1] := "uRight"; names[2] := "uUp"; names[3] := "uSun"; names[4] := "uMoon"; names[5] := "uHor"; names[6] := "uZen";
 		names[7] := "uGlow"; names[8] := "uSunTint"; names[9] := "uCloud"; names[10] := "uSR0"; names[11] := "uSR1"; names[12] := "uSR2"; names[13] := "uP0"; names[14] := "uP1";
 		FOR i := 0 TO 14 DO loc[i] := Glx.GetUniformLocation(prog, names[i]) END;

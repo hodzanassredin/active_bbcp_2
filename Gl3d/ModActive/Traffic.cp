@@ -26,7 +26,7 @@ MODULE Gl3dTraffic;
 	GUI-версия BlackBox (60 кадров/с): Gl3dTrafficGui.
 **)
 
-	IMPORT SYSTEM, Kernel, Log, Math, Dialog, Strings, ActorV, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
+	IMPORT SYSTEM, Kernel, Log, Math, Dialog, Strings, ActorV, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Shader := Gl3dShader, Win := Gl3dWin, Mem := Gl3dMem,
 		Sdl := Gl3dSdl, Aud := Gl3dAudio, City := Gl3dCity0, Map := ObxTrafficMap, Bld := ObxTrafficBld, Dem := ObxTrafficDem, Sun := ObxSun, Sky := Gl3dSky, Lc := ObxTrafficLc, T := ObxTraffic, Bus := ObxTrafficBus, Ped := ObxTrafficPed;
 
 	CONST
@@ -970,7 +970,7 @@ MODULE Gl3dTraffic;
 		VAR res: INTEGER;
 	BEGIN
 		IF ~Win.Open(title, W, H, TRUE, vsync) THEN RETURN FALSE END;
-		IF ~Glx.Load() OR ~Sky.Init() OR ~Glx.BuildProgram(VS, FS, prog) OR ~Glx.BuildProgram(VSI, FS, progI) OR ~Glx.BuildProgram(VSP, FSP, progP) THEN Win.Close; RETURN FALSE END;
+		IF ~Glx.Load() OR ~Sky.Init() OR ~Shader.BuildProgram(VS, FS, prog) OR ~Shader.BuildProgram(VSI, FS, progI) OR ~Shader.BuildProgram(VSP, FSP, progP) THEN Win.Close; RETURN FALSE END;
 		Dem.Load(Dem.defPath, res); hasDem := res = Dem.ok; vz := 1;
 		IF hasDem THEN BuildTerrain ELSE Log.String("Gl3dTraffic: рельефа нет (Obx/Rsrc/Traffic/kaluga.dem)"); Log.Ln END;
 		BuildStatic;

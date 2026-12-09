@@ -18,7 +18,7 @@ ldconfig -p 2>/dev/null | grep -q 'libGL.so.1' || { echo "SKIP Gl3d: нет libG
 [ -x "$INTERP" ] || { echo "test-gl3d: нет $INTERP — tools/build64.sh" >&2; exit 2; }
 
 python3 -I "$BB/tools/gl3d-check-consts.py" || exit 1
-"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dTest Gl3dCity0 >/dev/null || { echo "test-gl3d: компиляция не удалась" >&2; exit 1; }
+"$BB/tools/go64.sh" Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dTest Gl3dCity0 >/dev/null || { echo "test-gl3d: компиляция не удалась" >&2; exit 1; }
 
 fail=0
 for c in Gl3dTest.Info Gl3dTest.Floats; do

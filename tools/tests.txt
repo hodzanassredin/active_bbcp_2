@@ -293,8 +293,10 @@ Obx_devWebMulti|proc|300|WebHttp WebDeflate Os LinOs WebServer WebReply WebWs We
 Obx_devWebFormWin|proc|300|WebHttp Os LinOs WebDeflate WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm ObxWebForm ObxWebFormWin CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSHA1 CryptoBase64||active
 # Звук 3D-окна (Gl3dAudioSynth, синтез без файлов и без SDL): детерминизм и хеш 10 секунд, гул от числа машин и ночью, мотор по расстоянию, скорости и id, панорама, гудки только в пробке и редко, птицы днём и низко, диапазон 16 бит, ноль выделений.
 Gl3d_devAudio||180|Gl3dAudioSynth
+# Сборка программы шейдеров (Gl3dShader, общий для Linux и Windows, ADR 0195): без Gl3dGlx.Load — отказ без вызовов GL.
+Gl3d_devShader||180|Gl3dSdl Gl3dGlx Gl3dShader Gl3dShader
 # Шаг мира 3D-вида на нитях ActorV: хеш не зависит от числа нитей, Sim не ждёт шага (ADR 0138). Нужны libSDL2 и libGL.
-Gl3d_devTraffic|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity ObxSun Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic||active
+Gl3d_devTraffic|proc|600|ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity ObxSun Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic||active
 # Выборочный профилировщик Linux (ADR 0086): SIGPROF, цепочка кадров, таблица стеков, свёрнутые стеки; порчи — tools/prof-mut.sh.
 Dev_devProfLin|proc|300|DevProfiler DevProfiler__Lin|
 # Профиль акторов ActorV (ProfileOn/ProfileOf: письма, время в Receive, длина ящика, задержка) и выборки на нитях исполнителя (ADR 0086).

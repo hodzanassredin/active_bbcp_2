@@ -10,7 +10,7 @@ MODULE Gl3dTest;
 	([ccall] или [ms64]), адрес — Gl3dSdl.GL_GetProcAddress.
 **)
 
-	IMPORT SYSTEM, Log, Sdl := Gl3dSdl, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem,
+	IMPORT SYSTEM, Log, Sdl := Gl3dSdl, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Shader := Gl3dShader, Win := Gl3dWin, Mem := Gl3dMem,
 		GlRaw := Gl3dGlRaw;
 
 	CONST ok* = 0; fail* = 1; noWindow* = 2;	(** значения result *)
@@ -57,7 +57,7 @@ MODULE Gl3dTest;
 		Gl.GetIntegerv(Glx.GL_CONTEXT_PROFILE_MASK, SYSTEM.ADR(mask)); Check(ODD(mask), "профиль core");
 		Check(Glx.Load(), "Gl3dGlx.Load: все функции найдены");
 		IF Glx.loaded THEN
-			Check(Glx.BuildProgram(
+			Check(Shader.BuildProgram(
 				"#version 330 core" + 0AX + "layout(location=0) in vec3 p; void main(){gl_Position=vec4(p,1.0);}",
 				"#version 330 core" + 0AX + "out vec4 o; void main(){o=vec4(1.0);}", prog), "шейдеры собраны и связаны");
 			Glx.UseProgram(prog);
