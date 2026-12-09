@@ -483,6 +483,8 @@ MODULE Kernel;
 		watcher*: PROCEDURE (event: INTEGER);	(* for debugging *)
 		
 		debug*: BOOLEAN;
+		termSignal*: BOOLEAN;	(** просьба ОС завершить процесс (Linux: SIGTERM); ставит обработчик сигнала, замечают главный цикл
+			и консоль (ADR 0190); Quit(0) после неё выходит с кодом 143 **)
 		blockCollect*: BOOLEAN;
 		
 		sentry: Sentry;	(* used in GetRefFrame *)
@@ -3724,6 +3726,7 @@ MODULE Kernel;
 	PROCEDURE Quit* (exitCode: INTEGER);
 		VAR m: Module; term: Command; t: BOOLEAN;
 	BEGIN
+		IF termSignal & (exitCode = 0) THEN exitCode := 143 END;	(* 128 + SIGTERM: выход по просьбе ОС *)
 		trapViewer := NIL; trapChecker := NIL;
 		t := terminating; terminating := TRUE; m := modList;
 		WHILE m # NIL DO	(* call terminators *)

@@ -24,6 +24,7 @@
 > | А12 — вещественные аргументы `[ms64]` | `Dev_devCFloatWin` под wine (`tools/test-win64.sh`) |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |
+> | Б11 — SIGTERM: штатный выход | `tools/test-sigterm.sh` (amd64; i386 — вручную, ADR 0190) |
 > | Б1–Б6, Б8, Б9 — быстродействие, привязки | замеры и сборка; тестов Unit нет |
 
 Каждая правка — отдельный коммит; в сообщении коммита записаны дефект, его проявление и суть
@@ -61,6 +62,7 @@
 | Б7 | `6f5622b0` | `Dev/Mod/CPE.cp`, `Dev/Mod/CPM.cp` | `--BB_COMPILE_TIME=...` — побайтно воспроизводимые `.ocf` | самосборка: 604 файла и `blackbox-console` двух стадий совпали побайтно |
 | Б8 | `43eba5a8` | `Lin/Mod64/Libc.cp`, `Lin/Mod/Libc.cp` | привязки `fsync` и `fdatasync` | компиляция |
 | Б9 | `05c0256d` | `Comm/Mod/TCP__Lin.cp` | очередь `listen` 128 вместо 5 | компиляция |
+| Б11 | ADR 0190 | `Lin/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp`, `System/Mod64/Kernel.cp`, `System/Mod/Kernel.cp` (и ядра active), `System/Mod/Loop.cp`, `Cons/Mod/Interp.cp` | Linux: SIGTERM — флаг `Kernel.termSignal` (обработчик ничего больше не делает), консольный и главный цикл выходят, `Kernel.Quit` исполняет CLOSE модулей, код 143; второй SIGTERM — выход сразу. Раньше — отчёт трапа с номером 0 там, где застал нить, и процесс жил дальше | `tools/test-sigterm.sh --kernel std`: на базе — отчёт трапа и выход 1, после — CLOSE и 143; порча `ConsInterp.mutNoTermFlag` ловится |
 | Б10 | `06a11352` | `System/Mod64/Kernel.cp`, `System/Mod/Kernel.cp`, `Lin/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp` | Linux: `NEW` и сборка мусора на чужой нити ОС (pthread, обратный вызов C-библиотеки) — трап 124 до того, как куча тронута, а не порча; трап чужой нити — одна строка в stderr и выход с кодом 3 вместо отчёта главной нити | `DemoFixForeignNew.Do`: прогоном, amd64 и i386: до правки процесс гибнет по-разному (повторный трап, трап 137 или 22 в `NewBlock`, выход 1 или 2), после — строка `err=124` и код 3; цена — в пределах шума (2.5) |
 
 Примеры — коммиты `8c5660e7`, `764d6779` (А9, А10), `6916c925` (Б10) `f656eab6` (А11) и `62801ac4` (А12), модули `Demo/Mod/Fix*.cp`.

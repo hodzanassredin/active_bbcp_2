@@ -5,13 +5,14 @@ MODULE ConsInterp;
 	*)
 
 	IMPORT
-		Console, Dialog,
+		Kernel, Console, Dialog,
 		DevCommanders, TextModels,
 		Services,
 		StdLog;
 
 	VAR
 		textR: TextModels.Reader;
+		mutNoTermFlag*: BOOLEAN;	(** порча для tools/test-sigterm.sh: цикл не замечает Kernel.termSignal **)
 
 	PROCEDURE ShowStdLog;
 		VAR c: CHAR;
@@ -127,7 +128,9 @@ MODULE ConsInterp;
 				Console.ReadLn(s);
 				done := ~Call(s)	(* Call = FALSE на конце ввода *)
 			END
-		UNTIL done
+		UNTIL done OR Kernel.termSignal & ~mutNoTermFlag;
+		(* SIGTERM (ADR 0190): цикл вышел, дальше LinIntInit зовёт Kernel.Quit(0) — CLOSE модулей и код 143 *)
+		IF Kernel.termSignal THEN Console.WriteStr("SIGTERM: CLOSE and exit 143"); Console.WriteLn END
 	END Run;
 
 BEGIN

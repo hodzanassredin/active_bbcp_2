@@ -5,7 +5,7 @@ MODULE Gl3dWin;
 	Open — контекст core 3.3 (core = TRUE) или совместимости (FALSE: матрицы, свет, immediate-режим GL 1.1).
 **)
 
-	IMPORT Console, SYSTEM, Sdl := Gl3dSdl, Log, Dl := LinDl;
+	IMPORT Console, SYSTEM, Kernel, Sdl := Gl3dSdl, Log, Dl := LinDl;
 
 	CONST
 		EglOpenGlApi = 30A2H; EglWindowBit = 4; EglOpenGlBit = 8; EglNone = 3038H;
@@ -365,6 +365,7 @@ MODULE Gl3dWin;
 		VAR type, sc, i, dummy, dummy2: INTEGER; b: BYTE;
 	BEGIN
 		pressed := 0; wheel := 0;
+		IF Kernel.termSignal THEN quit := TRUE END;	(* SIGTERM (ADR 0190): окно закрывается, как по F10 *)
 		WHILE Sdl.PollEvent(ev) = 1 DO
 			SYSTEM.GET(SYSTEM.ADR(ev), type); INC(events);
 			IF type = Sdl.EV_QUIT THEN quit := TRUE
