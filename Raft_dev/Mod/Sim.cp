@@ -1320,6 +1320,96 @@ MODULE Raft_devSim;
 		Core.mutations := {}
 	END SeedsOf;
 
+	(* --- замер: время выборов с арендой голоса и без неё (ADR 0198) -------- *)
+
+	PROCEDURE ElectionRounds (size: INTEGER; s: LONGINT; pv: BOOLEAN; mut: SET): INTEGER;
+	(* Лидер выбран, затем отрезан от всех (для остальных — как упал). Пост: кругов (тик каждого узла и доставка всех
+	   писем) до лидера в новом сроке среди остальных; -1 — первый лидер не выбран; 1000 — не выбран за 1000 кругов. *)
+		VAR l, t0, i, r, nl: INTEGER; side: ARRAY maxN OF BOOLEAN;
+	BEGIN
+		Core.mutations := {};
+		Setup(size, size, s, pv, TRUE, FALSE, 0); lossy := FALSE;
+		l := Settle(600);
+		IF l < 0 THEN RETURN -1 END;
+		Core.mutations := mut;
+		t0 := nodes[l].term;
+		FOR i := 0 TO maxN - 1 DO side[i] := FALSE END;
+		side[l] := TRUE; Cut(side);
+		r := 0; nl := -1;
+		WHILE ok & (nl < 0) & (r < 1000) DO
+			Quiet(1); INC(r);
+			FOR i := 0 TO size - 1 DO
+				IF (i # l) & (nodes[i].role = Core.leader) & (nodes[i].term > t0) THEN nl := i END
+			END
+		END;
+		Core.mutations := {}; Heal; DropAll;
+		RETURN r
+	END ElectionRounds;
+
+	PROCEDURE ElectionStats (size, from, count: INTEGER; pv: BOOLEAN; mut: SET; OUT med, p95, max, fails: INTEGER);
+		VAR v: ARRAY 512 OF INTEGER; nv, i, j, r, t: INTEGER;
+	BEGIN
+		ASSERT(count <= LEN(v), 20);
+		nv := 0; fails := 0;
+		FOR i := 0 TO count - 1 DO
+			r := ElectionRounds(size, from + i, pv, mut);
+			IF ~ok OR (r < 0) OR (r >= 1000) THEN INC(fails)
+			ELSE
+				j := nv; WHILE (j > 0) & (v[j - 1] > r) DO v[j] := v[j - 1]; DEC(j) END;
+				v[j] := r; INC(nv)
+			END;
+			ok := TRUE
+		END;
+		IF nv = 0 THEN med := -1; p95 := -1; max := -1
+		ELSE med := v[nv DIV 2]; t := nv * 95 DIV 100; IF t >= nv THEN t := nv - 1 END; p95 := v[t]; max := v[nv - 1]
+		END
+	END ElectionStats;
+
+	PROCEDURE LogStats (IN what: ARRAY OF CHAR; med, p95, max, fails: INTEGER);
+		VAR a, b, c, d: ARRAY 16 OF CHAR;
+	BEGIN
+		Strings.IntToString(med, a); Strings.IntToString(p95, b); Strings.IntToString(max, c); Strings.IntToString(fails, d);
+		Log.String("выборы " + what + ": медиана " + a$ + ", p95 " + b$ + ", наибольшее " + c$ + " кругов, не выбрано " + d$); Log.Ln
+	END LogStats;
+
+	PROCEDURE TestElectionLeaseTime*;
+	(** Замер: кругов от потери лидера до нового лидера, с арендой голоса и без неё (Core.mutNoVoteLease), 3 и 5 узлов
+		по 200 зёрен, с PreVote и без. Аренда не даёт голос, пока узел слышал лидера меньше тайм-аута назад, — выборы
+		обязаны оставаться живыми; цифры — в журнале (Log) и в ADR 0198. *)
+		VAR size, m1, q1, x1, f1, m0, q0, x0, f0: INTEGER;
+	BEGIN
+		FOR size := 3 TO 5 BY 2 DO
+			ElectionStats(size, 5000, 200, TRUE, {}, m1, q1, x1, f1);
+			ElectionStats(size, 5000, 200, TRUE, {Core.mutNoVoteLease}, m0, q0, x0, f0);
+			IF size = 3 THEN LogStats("3 узла, с арендой", m1, q1, x1, f1); LogStats("3 узла, без аренды", m0, q0, x0, f0)
+			ELSE LogStats("5 узлов, с арендой", m1, q1, x1, f1); LogStats("5 узлов, без аренды", m0, q0, x0, f0)
+			END;
+			UnitAssert.EqualInt(0, f1, "с арендой лидер выбирается на каждом зерне");
+			UnitAssert.EqualInt(0, f0, "без аренды лидер выбирается на каждом зерне");
+			UnitAssert.True(m1 <= m0 + electionTicks, "аренда задерживает выборы (медиана) не больше тайм-аута");
+			UnitAssert.True(q1 <= q0 + 2 * electionTicks, "аренда задерживает выборы (p95) не больше двух тайм-аутов")
+		END;
+		(* без PreVote (узел старой сборки): аренда — единственное, что держит голос *)
+		ElectionStats(3, 5000, 200, FALSE, {}, m1, q1, x1, f1);
+		ElectionStats(3, 5000, 200, FALSE, {Core.mutNoVoteLease}, m0, q0, x0, f0);
+		LogStats("3 узла без PreVote, с арендой", m1, q1, x1, f1); LogStats("3 узла без PreVote, без аренды", m0, q0, x0, f0);
+		UnitAssert.EqualInt(0, f1, "без PreVote с арендой лидер выбирается");
+		(* замер 09.12.2026, 200 зёрен: с PreVote медиана/p95 19/29 и 19/29 (3 узла), 18/28 и 18/26 (5 узлов) — аренда
+		   ничего не стоит, предвыборы и так ждут тайм-аута у избирателя; без PreVote 27/33 против 14/30 — аренда держит
+		   голос до тайм-аута избирателя, медиана выше примерно на тайм-аут (ADR 0198) *)
+		UnitAssert.True(m1 <= m0 + 2 * electionTicks, "без PreVote аренда задерживает выборы не больше двух тайм-аутов");
+		Core.mutations := {}
+	END TestElectionLeaseTime;
+
+	PROCEDURE TestMutVoteLeaseForever*;
+	(* порча: аренда голоса без срока — замер обязан увидеть, что нового лидера нет *)
+		VAR m1, q1, x1, f1: INTEGER;
+	BEGIN
+		ElectionStats(3, 5000, 20, TRUE, {Core.mutVoteLeaseForever}, m1, q1, x1, f1);
+		UnitAssert.True(f1 > 0, "бессрочная аренда голоса не остановила выборы");
+		Core.mutations := {}
+	END TestMutVoteLeaseForever;
+
 	PROCEDURE TestReturnKeepsTerm*;
 	(** Отрезанное меньшинство возвращается: лидер и срок кластера прежние. *)
 		VAR f: INTEGER; msg: ARRAY 256 OF CHAR;

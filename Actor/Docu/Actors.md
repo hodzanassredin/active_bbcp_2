@@ -161,9 +161,11 @@ paths allocate nothing (`Actor_devVSup.TestProcSupervisionNoAllocations`). Tests
 
 `ActorV.ProfileOn(TRUE)` turns on per-kind counters; when off, the profile costs one flag test per message (ADR 0086).
 
-- `ProfileOn(on): BOOLEAN`, `Profiling()`; the first call maps memory outside the heap (135 KB plus 4 bytes of send stamp per message place), after that nothing is allocated.
+- `ProfileOn(on): BOOLEAN`, `Profiling()`; the first call maps memory outside the heap (135 KB per kind table, 264 KB per message-type table, plus 4 bytes of send stamp per message place), after that nothing is allocated.
 - `ProfileOf(k, p)`, `ProfileTotal(p)` fill a `ProfileRec`: `msgs` (including `Started` and `Stopping`), `handlerNs`/`handlerMaxNs` (time inside `Receive`, ns), `mailN`, `mailSum`, `mailMax`
   (mailbox length when the message is taken, the message included; mean = `mailSum / mailN`), `delaySumNs`/`delayMaxNs` (from `Tell` to the start of `Receive`). Summed over all threads, exact at quiescence; `ProfileReset` clears.
+- By message type (ADR 0198): `ProfileOfMsg(sample, p)` or `ProfileOfType(mtype, p)` fill the same `ProfileRec` for one message type over all kinds; type numbers are `1 .. ProfileTypes() - 1`, the name is `TypeName(mtype, name)`; `Started`/`Stopping` have their own numbers; types numbered 63 and above share one slot.
+- By key of a virtual actor (ADR 0198): `ActorVGrain.ProfileKeys(TRUE)` maps 32 bytes per cell outside the heap; `ProfileOfKey(k, key, p)` gives `msgs`, `handlerNs`, `handlerMaxNs` of a raised key (FALSE — not raised), `ProfileTopKeys(k, top)` fills the caller's array with the busiest raised keys, `ProfileKeysReset` clears. A key's count lives while it is raised.
 - Limits: kinds numbered 63 and above share one slot; the delay stamp wraps at 275 s; with worker threads the mailbox length is the chain the executor has already taken (a lower bound), with `Run` it is exact.
 - Cost: +70-80 ns per message when on (three `CLOCK_MONOTONIC` reads); when off, within noise (measurements in ADR 0086).
 

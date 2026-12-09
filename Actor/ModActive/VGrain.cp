@@ -55,7 +55,7 @@ MODULE ActorVGrain;
 	Небезопасный код (SYSTEM) — в этом модуле и в ActorV; модуль
 	пользователя SYSTEM не импортирует. Память вне кучи — ActorVOs (Linux, Windows). *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Os := ActorVOs, ActorV;
+	IMPORT S := SYSTEM, Kernel, Services, Os := ActorVOs, SysOs := Os, ActorV;
 
 	CONST
 		retryMax = 20000;	(* Passivate, With: уступок процессора в ожидании занятого актора (режим нитей) *)
@@ -102,6 +102,7 @@ MODULE ActorVGrain;
 		mutSplitBit* = 23;	(** деление куска таблицы ключей идёт не по тому биту хеша: ключи уходят не в свой кусок *)
 		mutSegEdge* = 24;	(** адресация таблицы ключей: последнее место куска — это его первое место *)
 		mutClaimLeak* = 25;	(** письмо с подъёмом (LocTell): поднятая ячейка не отпускается после письма — Started и письмо не разбираются *)
+		mutProfKeyCell0* = 27;	(** профиль по ключу: все ключи копятся в одной записи (ячейка 0), не в своей (ADR 0198) *)
 		mutNoSeq* = 26;	(** запись таблицы ключей не меняет версию шарда: читатель без замка видит смесь двух записей (ADR 0124) *)
 
 		snapHead = 24;	(* typeNo, версия, длина, 0, номер записи журнала (8) *)
@@ -113,6 +114,7 @@ MODULE ActorVGrain;
 		maxDirBits = 18;	(* каталог — до 2^18 кусков (старшие биты хеша; младшие 12 — место в куске) *)
 		maxEsz = 32;	(* самая большая запись таблицы кусками (MemStore) *)
 		sideBytes = 40;
+		pkBytes = 32;	(* запись профиля по ключу: ключ, писем, время Handle — сумма и наибольшее (ADR 0198) *)
 		page = 4096;
 		arenaBytes = 100000H;
 		memShards = 16;	(* долей MemStore *)
@@ -221,6 +223,7 @@ MODULE ActorVGrain;
 			kindNo, typeNo: INTEGER;	(* номера в словаре хранилища *)
 			convs: Conv;
 			side: Addrs; nside: INTEGER;
+			pk: Addrs;	(* профиль по ключу: куски по ячейкам параллельно side, вне кучи; 0 — нет (ADR 0198) *)
 			tab: ARRAY nShards OF Chunks;	(* таблицы «ключ -> ячейка» кусками, по шардам ключа *)
 			cursor-: INTEGER;	(** ячейка, с которой продолжит проход Tick; 0 — проход окончен (ADR 0178) *)
 			bstamp, bidx: INTEGER	(* номер пачки и номер вида в её словаре *)
@@ -230,6 +233,15 @@ MODULE ActorVGrain;
 		   запроса в пути (Services.Ticks), поколение, проход последнего
 		   письма, флаги, писем с последнего снимка; затем временная часть *)
 		SideRec = RECORD key, snap, until: LONGINT; gen, last, flags, cnt: INTEGER END;
+		PkRec = RECORD key, msgs, hNs, hMax: LONGINT END;	(* pkBytes *)
+		Pk = POINTER [untagged] TO PkRec;
+
+		(** Профиль виртуального актора по ключу (ProfileOfKey, ProfileTopKeys): с подъёма в ячейке или ProfileKeysReset. *)
+		KeyProfile* = RECORD
+			key-: LONGINT;
+			msgs-: LONGINT;	(** писем разобрано Handle (с Started и Stopping) *)
+			handlerNs-, handlerMaxNs-: LONGINT	(** время в Handle, нс: сумма и наибольшее *)
+		END;
 		Side = POINTER [untagged] TO SideRec;
 		TabRec = RECORD key: LONGINT; i, gen: INTEGER END;
 		TE = POINTER [untagged] TO TabRec;
@@ -269,6 +281,7 @@ MODULE ActorVGrain;
 	VAR
 		lastRes-: INTEGER;	(** причина последнего отказа *)
 		mutations*: SET;	(** порчи для тестов *)
+		keyProf: BOOLEAN;	(* профиль по ключу включён (ProfileKeys) *)
 
 		kinds: POINTER TO ARRAY OF Kind; nKinds: INTEGER;
 		byV: POINTER TO ARRAY OF Kind;	(* номер вида ActorV -> вид *)
@@ -1232,7 +1245,14 @@ MODULE ActorVGrain;
 			IF k.nside = LEN(k.side) THEN
 				NEW(na, 2 * k.nside); FOR j := 0 TO k.nside - 1 DO na[j] := k.side[j] END; k.side := na
 			END;
-			k.side[k.nside] := a; INC(k.nside)
+			k.side[k.nside] := a;
+			IF k.pk # NIL THEN
+				IF LEN(k.pk) < LEN(k.side) THEN
+					NEW(na, LEN(k.side)); FOR j := 0 TO k.nside - 1 DO na[j] := k.pk[j] END; k.pk := na
+				END;
+				k.pk[k.nside] := Map(Pages(chunkCells, pkBytes))	(* 0 — нет памяти: ячейки куска без профиля *)
+			END;
+			INC(k.nside)
 		END;
 		ActorV.SpinUnlock(sidel);
 		RETURN TRUE
@@ -1509,6 +1529,23 @@ MODULE ActorVGrain;
 
 	(* --- обработчик ячейки ---------------------------------------------------------- *)
 
+	(* --- профиль по ключу (ADR 0198) ------------------------------------------------- *)
+
+	PROCEDURE KeyAccount (k: Kind; i: INTEGER; key, ns: LONGINT);
+	(* Письмо ключа key разобрано в ячейке i за ns. Запись ячейки пишет только нить, держащая ячейку; новый ключ в
+	   ячейке (подъём после выгрузки другого) начинает счёт с нуля. Без выделений. *)
+		VAR pk: Addrs; a: S.ADDRESS; e: Pk;
+	BEGIN
+		pk := k.pk;
+		IF (pk = NIL) OR (i DIV chunkCells >= LEN(pk)) THEN RETURN END;
+		a := pk[i DIV chunkCells];
+		IF a = 0 THEN RETURN END;
+		IF mutProfKeyCell0 IN mutations THEN i := 0 END;
+		e := S.VAL(Pk, a + (i MOD chunkCells) * pkBytes);
+		IF e.key # key THEN e.key := key; e.msgs := 0; e.hNs := 0; e.hMax := 0 END;
+		INC(e.msgs); INC(e.hNs, ns); IF ns > e.hMax THEN e.hMax := ns END
+	END KeyAccount;
+
 	PROCEDURE Deliver (VAR s: State; IN self: Id; VAR t: Temp; IN m: ActorV.Msg);
 	BEGIN
 		s.Handle(self, t, m)
@@ -1560,14 +1597,16 @@ MODULE ActorVGrain;
 	(** Служебный: обработчик ActorV для ячеек виртуальных акторов. Письмо зерна без журнала разбирается без замков
 		(ADR 0079): ячейку держит одна нить ActorV, а Handle трогает только её состояние; таблицу ключей трогают Stopping
 		(под замком шарда) и отложенная выгрузка (тоже). Журнальный вид — под общим замком: пачка и журнал одни на всех. *)
-		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len, bi: INTEGER; got, tail, g: BOOLEAN; seq: LONGINT;
+		VAR k: Kind; sd: Side; id: Id; ta: S.ADDRESS; len, bi: INTEGER; got, tail, g: BOOLEAN; seq, t0: LONGINT;
 	BEGIN
 		k := byV[self.kind]; tail := FALSE; sd := SideOf(k, self.i); ta := S.VAL(S.ADDRESS, sd) + sideBytes;
 		g := Journaled(k);
 		IF ~(m IS ActorV.Started) & ~(m IS ActorV.Stopping) & ~g THEN
 			IF sd.last # k.clock THEN sd.last := k.clock END;	(* строка боковой записи остаётся общей для чтения (ADR 0107) *)
 			id.kind := k.id; id.pad := 0; id.key := sd.key;
+			IF keyProf THEN t0 := SysOs.hook.NowNs() END;
 			Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
+			IF keyProf THEN KeyAccount(k, self.i, sd.key, SysOs.hook.NowNs() - t0) END;
 			IF (fPass IN BITS(sd.flags)) & (sd.gen = self.gen) THEN AfterLetterSh(k, self, sd, m) END;
 			RETURN
 		END;
@@ -1589,7 +1628,9 @@ MODULE ActorVGrain;
 		END;
 		IF sd.last # k.clock THEN sd.last := k.clock END;
 		id.kind := k.id; id.pad := 0; id.key := sd.key;
+		IF keyProf THEN t0 := SysOs.hook.NowNs() END;
 		Deliver(s, id, S.THISRECORD(ta, S.VAL(S.ADDRESS, k.ttyp)), m);
+		IF keyProf THEN KeyAccount(k, self.i, sd.key, SysOs.hook.NowNs() - t0) END;
 		IF tail & (sd.gen = self.gen) & ActorV.Alive(self) THEN ReplayTail(k, self, sd) END;	(* после Started, как при подъёме *)
 		IF m IS ActorV.Stopping THEN
 			(* Выгрузка (Retire) обнулила sd.gen до отпускания ячейки: забывать нечего, и замок шарда не берётся — его строка
@@ -1727,6 +1768,101 @@ MODULE ActorVGrain;
 	BEGIN
 		RETURN k.vk.failed
 	END Failures;
+
+	PROCEDURE ProfileKeys* (on: BOOLEAN): BOOLEAN;
+	(** Включает или выключает профиль виртуальных акторов по ключу: писем и время в Handle на каждый поднятый ключ
+		(ProfileOfKey, ProfileTopKeys). Выключен — на письмо одна проверка флага. Включение отводит вне кучи по 32 байта
+		на ячейку каждого вида (и новым кускам при росте), потом на письмо — ни выделений, ни замков. Счёт ключа живёт,
+		пока ключ поднят: подъём другого ключа в той же ячейке начинает с нуля. Зовётся с главной нити.
+		Пост: FALSE — не хватило памяти, профиль выключен. *)
+		VAR i, j: INTEGER; k: Kind; na: Addrs; bad: BOOLEAN;
+	BEGIN
+		IF ~on THEN keyProf := FALSE; RETURN TRUE END;
+		bad := FALSE;
+		ActorV.SpinLock(sidel);
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF k.pk = NIL THEN NEW(na, LEN(k.side)); k.pk := na END;
+			FOR j := 0 TO k.nside - 1 DO
+				IF k.pk[j] = 0 THEN k.pk[j] := Map(Pages(chunkCells, pkBytes)); IF k.pk[j] = 0 THEN bad := TRUE END END
+			END
+		END;
+		ActorV.SpinUnlock(sidel);
+		keyProf := ~bad;
+		RETURN ~bad
+	END ProfileKeys;
+
+	PROCEDURE ProfilingKeys* (): BOOLEAN;
+	BEGIN
+		RETURN keyProf
+	END ProfilingKeys;
+
+	PROCEDURE ProfileKeysReset*;
+	(** Обнуляет профиль по ключу всех видов. Точно при тишине (ActorV.Quiesce). *)
+		VAR i, j: INTEGER; k: Kind;
+	BEGIN
+		FOR i := 1 TO nKinds - 1 DO
+			k := kinds[i];
+			IF k.pk # NIL THEN
+				FOR j := 0 TO k.nside - 1 DO IF k.pk[j] # 0 THEN Zero(k.pk[j], chunkCells * pkBytes) END END
+			END
+		END
+	END ProfileKeysReset;
+
+	PROCEDURE PkAt (k: Kind; i: INTEGER): Pk;
+	(* Запись профиля ячейки i или NIL. *)
+		VAR a: S.ADDRESS;
+	BEGIN
+		IF (k.pk = NIL) OR (i DIV chunkCells >= k.nside) OR (i DIV chunkCells >= LEN(k.pk)) THEN RETURN NIL END;
+		a := k.pk[i DIV chunkCells];
+		IF a = 0 THEN RETURN NIL END;
+		RETURN S.VAL(Pk, a + (i MOD chunkCells) * pkBytes)
+	END PkAt;
+
+	PROCEDURE CopyPk (e: Pk; OUT p: KeyProfile);
+	BEGIN
+		p.key := e.key; p.msgs := e.msgs; p.handlerNs := e.hNs; p.handlerMaxNs := e.hMax
+	END CopyPk;
+
+	PROCEDURE ProfileOfKey* (k: Kind; key: LONGINT; OUT p: KeyProfile): BOOLEAN;
+	(** Пред: k # NIL — 20. Пост: TRUE — ключ поднят, p — его счёт; FALSE — не поднят или профиль не включался
+		(p — нули). Точно при тишине: нить, разбирающая письмо ключа, может дописать своё. Без выделений. *)
+		VAR pos, sh: INTEGER; e: Pk; found: BOOLEAN;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		p.key := key; p.msgs := 0; p.handlerNs := 0; p.handlerMaxNs := 0;
+		sh := ShardOf(key); sl[sh].Lock;
+		found := TFind(k, key, pos);
+		IF found THEN e := PkAt(k, TAt(k, pos).i); found := (e # NIL) & (e.key = key) END;
+		IF found THEN CopyPk(e, p) END;
+		sl[sh].Unlock;
+		RETURN found
+	END ProfileOfKey;
+
+	PROCEDURE ProfileTopKeys* (k: Kind; VAR top: ARRAY OF KeyProfile): INTEGER;
+	(** Самые занятые поднятые ключи вида k по числу писем, по убыванию: top[0 .. результат - 1], не больше LEN(top).
+		Проход по ячейкам вида без выделений и без замков шардов (ключ ячейки и счёт читаются как есть).
+		Пред: k # NIL — 20. *)
+		VAR i, hi, n, j: INTEGER; sd: Side; e: Pk;
+	BEGIN
+		ASSERT(k # NIL, 20);
+		n := 0;
+		hi := k.vk.hi; IF hi > k.nside * chunkCells THEN hi := k.nside * chunkCells END;
+		FOR i := 0 TO hi - 1 DO
+			sd := SideOf(k, i); e := PkAt(k, i);
+			IF (sd.gen # 0) & (e # NIL) & (e.key = sd.key) & (e.msgs > 0) THEN
+				IF n < LEN(top) THEN j := n; INC(n)
+				ELSIF (n > 0) & (e.msgs > top[n - 1].msgs) THEN j := n - 1
+				ELSE j := -1
+				END;
+				IF j >= 0 THEN
+					WHILE (j > 0) & (top[j - 1].msgs < e.msgs) DO top[j] := top[j - 1]; DEC(j) END;
+					CopyPk(e, top[j])
+				END
+			END
+		END;
+		RETURN n
+	END ProfileTopKeys;
 
 	PROCEDURE Delivered* (k: Kind): LONGINT;
 	(** Пост: писем разобрано акторами вида (с Started и Stopping). *)

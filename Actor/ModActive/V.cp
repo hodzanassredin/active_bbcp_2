@@ -145,6 +145,7 @@ MODULE ActorV;
 		mut2HungRealClock* = 17;	(** 49: сторож нитей под SetSimClock меряет Receive реальными часами (ADR 0161) *)
 		mut2DeadRealClock* = 18;	(** 50: окно предела мёртвой почты под SetSimClock — по реальным часам (ADR 0161) *)
 		mut2SwapShapeSkip* = 19;	(** 51: смена числа измерений массива в состоянии не отказывает — элементы по линейному номеру (ADR 0166) *)
+		mut2ProfTypeAsKind* = 20;	(** 52: профиль по типу письма копится по номеру вида, а не типа (ADR 0198) *)
 		nameDims = 8;	(* измерений в имени элемента для Migrate (поле[i][j]...); глубже — внутренние без индекса (ADR 0166) *)
 
 		(* многонитевой исполнитель (ADR 0079) *)
@@ -165,6 +166,8 @@ MODULE ActorV;
 		pfKinds = 64;	(* видов в таблице профиля: номера от pfKinds - 1 считаются вместе *)
 		pfRecBytes = 64;
 		pfBytes = (maxW + 1) * pfKinds * pfRecBytes;	(* строка на рабочую нить и строка для Run *)
+		pfTypes = 64;	(* типов писем в таблице профиля по типу: номера от pfTypes - 1 считаются вместе (ADR 0198) *)
+		pfmBytes = (maxW + 1) * pfTypes * pfRecBytes;
 		stampUnit = 64;	(* метка времени письма — в единицах по 64 нс, по модулю 2^32 (275 с) *)
 
 		(** события отладочного крючка (SetDebugHook, ADR 0083) *)
@@ -469,7 +472,8 @@ MODULE ActorV;
 
 		(* профиль акторов (ADR 0086): выключен — на письмо одна проверка profOn *)
 		profOn: BOOLEAN;
-		pf: S.ADDRESS;	(* pfBytes вне кучи: строка 0 — Run, строка i + 1 — рабочая нить i *)
+		pf: S.ADDRESS;	(* pfBytes + pfmBytes вне кучи: строка 0 — Run, строка i + 1 — рабочая нить i; с pf + pfBytes — то же по
+		   типу письма (ADR 0198; без новой глобальной — раскладка закреплена) *)
 		slabStamp: Addrs; stampsOn: BOOLEAN;	(* метка времени каждого блока: по участку, 4 байта на место *)
 		dbg: DebugHook;	(* отладочный крючок или NIL: на горячем пути одна проверка *)
 		placeHook: PlaceHook;	(* место трапа рабочей нити для отладчика или NIL *)
@@ -1734,9 +1738,17 @@ MODULE ActorV;
 		RETURN (((now DIV stampUnit) - u) MOD 4294967296) * stampUnit
 	END Delay;
 
-	PROCEDURE Account (row, kid: INTEGER; hNs, dNs: LONGINT; mail: INTEGER);
-	(* Одно письмо разобрано: вид kid, строка нити row; mail < 0 — служебное письмо (длины ящика нет). *)
-		VAR r: Pf; kx: INTEGER;
+	PROCEDURE AddTo (r: Pf; hNs, dNs: LONGINT; mail: INTEGER);
+	BEGIN
+		INC(r.msgs); INC(r.hNs, hNs); IF hNs > r.hMax THEN r.hMax := hNs END;
+		INC(r.dSum, dNs); IF dNs > r.dMax THEN r.dMax := dNs END;
+		IF mail >= 0 THEN INC(r.mailN); INC(r.mailSum, mail); IF mail > r.mailMax THEN r.mailMax := mail END END
+	END AddTo;
+
+	PROCEDURE Account (row, kid, mtype: INTEGER; hNs, dNs: LONGINT; mail: INTEGER);
+	(* Одно письмо типа mtype разобрано: вид kid, строка нити row; mail < 0 — служебное письмо (длины ящика нет).
+	   Строку нити пишет только эта нить: и по виду, и по типу письма (ADR 0198). *)
+		VAR kx, tx: INTEGER;
 	BEGIN
 		IF mutations # {} THEN
 			IF mutProfNoDelay IN mutations THEN dNs := 0 END;
@@ -1744,10 +1756,10 @@ MODULE ActorV;
 			IF (mutProfMailOne IN mutations) & (mail >= 0) THEN mail := 1 END
 		END;
 		IF kid >= pfKinds THEN kx := pfKinds - 1 ELSE kx := kid END;
-		r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
-		INC(r.msgs); INC(r.hNs, hNs); IF hNs > r.hMax THEN r.hMax := hNs END;
-		INC(r.dSum, dNs); IF dNs > r.dMax THEN r.dMax := dNs END;
-		IF mail >= 0 THEN INC(r.mailN); INC(r.mailSum, mail); IF mail > r.mailMax THEN r.mailMax := mail END END
+		AddTo(S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes), hNs, dNs, mail);
+		IF mut2ProfTypeAsKind IN mutations2 THEN mtype := kid END;
+		IF mtype >= pfTypes THEN tx := pfTypes - 1 ELSIF mtype < 0 THEN tx := 0 ELSE tx := mtype END;
+		AddTo(S.VAL(Pf, pf + pfBytes + (row * pfTypes + tx) * pfRecBytes), hNs, dNs, mail)
 	END Account;
 
 	PROCEDURE MakeBlock (mtype: INTEGER; src: S.ADDRESS; used: INTEGER; IN from: Ref; rid: INTEGER): INTEGER;
@@ -3017,7 +3029,7 @@ MODULE ActorV;
 						S.THISRECORD(BlockAdr(n) + headBytes, S.VAL(S.ADDRESS, types[b.mtype].typ)))
 				END;
 				IF simWatch & (simNow - simT0 > recvLimit) & ~(mut2NoHungWatch IN mutations2) THEN INC(hungs); HALT(hungTrap) END;	(* ADR 0151 *)
-				IF prof THEN Account(0, k.id, NowNs() - t0, dl, qlen) END;
+				IF prof THEN Account(0, k.id, b.mtype, NowNs() - t0, dl, qlen) END;
 				INC(k.delivered); INC(runN); INC(q);
 				Done(stopping);
 				IF stopping THEN Finish(k, i) END
@@ -3270,7 +3282,7 @@ MODULE ActorV;
 				END;
 				w.inRecv := 0;
 				IF w.hung # 0 THEN w.hung := 0; HALT(hungTrap) END;	(* превысил срок: отказ по надзору, как трап в Receive *)
-				IF prof THEN Account(w.idx + 1, k.id, NowNs() - t0, dl, qlen) END;
+				IF prof THEN Account(w.idx + 1, k.id, b.mtype, NowNs() - t0, dl, qlen) END;
 				w.lastC := NIL;
 				IF w.bufN > 0 THEN FlushBuf(w) END;	(* письма этого Receive уходят в ящики до учёта «разобрано» *)
 				INC(q);
@@ -3761,7 +3773,7 @@ MODULE ActorV;
 		IF ~on THEN profOn := FALSE; RETURN TRUE END;
 		IF profOn THEN RETURN TRUE END;
 		IF pf = 0 THEN
-			a := Map(pfBytes); IF a = 0 THEN RETURN FALSE END;
+			a := Map(pfBytes + pfmBytes); IF a = 0 THEN RETURN FALSE END;
 			pf := a
 		END;
 		IF ~stampsOn THEN
@@ -3788,21 +3800,26 @@ MODULE ActorV;
 	PROCEDURE ProfileReset*;
 	(** Обнуляет счётчики профиля. Точно при тишине (Quiesce): нить, разбирающая письмо, может дописать своё. *)
 	BEGIN
-		IF pf # 0 THEN Zero(pf, pfBytes) END
+		IF pf # 0 THEN Zero(pf, pfBytes + pfmBytes) END
 	END ProfileReset;
 
-	PROCEDURE Sum (VAR p: ProfileRec; kx: INTEGER);
-	(* К p — вид kx (слот таблицы) по всем строкам нитей. *)
+	PROCEDURE SumAt (VAR p: ProfileRec; tab: S.ADDRESS; slots, kx: INTEGER);
+	(* К p — слот kx таблицы tab (slots слотов в строке) по всем строкам нитей. *)
 		VAR row: INTEGER; r: Pf;
 	BEGIN
 		FOR row := 0 TO maxW DO
-			r := S.VAL(Pf, pf + (row * pfKinds + kx) * pfRecBytes);
+			r := S.VAL(Pf, tab + (row * slots + kx) * pfRecBytes);
 			INC(p.msgs, r.msgs); INC(p.handlerNs, r.hNs); INC(p.mailN, r.mailN); INC(p.mailSum, r.mailSum);
 			INC(p.delaySumNs, r.dSum);
 			IF r.hMax > p.handlerMaxNs THEN p.handlerMaxNs := r.hMax END;
 			IF r.mailMax > p.mailMax THEN p.mailMax := r.mailMax END;
 			IF r.dMax > p.delayMaxNs THEN p.delayMaxNs := r.dMax END
 		END
+	END SumAt;
+
+	PROCEDURE Sum (VAR p: ProfileRec; kx: INTEGER);
+	BEGIN
+		SumAt(p, pf, pfKinds, kx)
 	END Sum;
 
 	PROCEDURE Clean (VAR p: ProfileRec);
@@ -3827,6 +3844,28 @@ MODULE ActorV;
 		Clean(p);
 		IF pf # 0 THEN FOR kx := 0 TO pfKinds - 1 DO Sum(p, kx) END END
 	END ProfileTotal;
+
+	PROCEDURE ProfileTypes* (): INTEGER;
+	(** Пост: номера типов писем словаря — 1 .. результат - 1 (имя — TypeName). Номера от 63 в профиле считаются вместе. *)
+	BEGIN
+		RETURN nTypes
+	END ProfileTypes;
+
+	PROCEDURE ProfileOfType* (mtype: INTEGER; OUT p: ProfileRec);
+	(** Счётчики писем типа номер mtype (словарь, TypeName; служебные Started, Stopping — тоже свои номера) по всем
+		видам и нитям с последнего ProfileReset; номера от 63 — вместе. Без выделений (ADR 0198). *)
+	BEGIN
+		Clean(p);
+		IF (pf # 0) & (mtype > 0) & (mtype < nTypes) THEN
+			IF mtype >= pfTypes THEN SumAt(p, pf + pfBytes, pfTypes, pfTypes - 1) ELSE SumAt(p, pf + pfBytes, pfTypes, mtype) END
+		END
+	END ProfileOfType;
+
+	PROCEDURE ProfileOfMsg* (IN sample: Msg; OUT p: ProfileRec);
+	(** Счётчики писем типа sample (значение не используется); тип, которого ещё не было, — нули. *)
+	BEGIN
+		ProfileOfType(TypeNo(Kernel.TypeOf(sample)), p)
+	END ProfileOfMsg;
 
 	PROCEDURE Visit (VAR v: Visitor; IN self: Ref; VAR s: State);
 	BEGIN
