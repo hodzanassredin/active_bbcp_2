@@ -1456,7 +1456,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 37. ~~Приём stateless reset; preferred_address; миграция к серверу с `disable_active_migration` — 0132, 0145 — устойчивость соединения — M.~~ — сделано 09.12, ADR 0186 (ветка q37); не сделано: IPv6 в preferred_address, клиент против чужого сервера с preferred_address.
 38. ~~ECN; PMTUD и pacing (датаграмма 1200 байт) — 0132, 0145 — скорость на больших телах — M–L.~~ — PMTUD и пейсинг сделаны 09.12, ADR 0185; ECN — осталось (нужен `recvmsg` с `IP_TOS` в `Os` трёх миров).
 39. ~~IPv6; `IP_PKTINFO`; `sendmmsg`/GSO — 0147 — сервер QUIC только IPv4, ответ не с того адреса при 0.0.0.0 — M.~~ — `IP_PKTINFO` сделано 09.12, ADR 0188 (Linux amd64/i386; сервер QUIC на 0.0.0.0 отвечает с адреса, на который спросили). Не сделано: IPv6, `sendmmsg`/GSO, `IP_PKTINFO` на Windows.
-40. WebTransport: pooling сессий, приоритеты, RESET_STREAM_AT, BLOCKED-капсулы, экспортёр TLS, сервер для h2 в Chrome — 0137 — S–M каждый, низкая польза.
+40. ЧАСТИЧНО СДЕЛАНО (ADR 0203, ветка q40): RESET_STREAM_AT, экспортёр TLS (и сессии WT по h3), BLOCKED-капсулы h2. Осталось: pooling сессий, приоритеты, сервер для h2 в Chrome (причины — ADR 0203). WebTransport: pooling сессий, приоритеты, RESET_STREAM_AT, BLOCKED-капсулы, экспортёр TLS, сервер для h2 в Chrome — 0137 — S–M каждый, низкая польза.
 41. СДЕЛАНО (ADR 0189, ветка q41). curl 0-RTT не проверяет (сборка без сохранения сеанса) — 0145 — проверка внешним клиентом, другой клиент (ngtcp2-client) — S.
 
 ### Акторы / горячая замена / модель
@@ -1723,3 +1723,12 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   до загрузки импортёров, прежние выгружаются с импортёров; откат шагов без замены сессий. `Reload` = набор из одного.
   Ядро и загрузчик не менялись; варианты с ядром (перепривязка импортёров, таблица входов) — в ADR 0201, отложены.
 - Тест `Web_devReload.TestProcImportedLib`, порчи `mutNoImporters`, `mutUnloadForward`.
+
+## ADR 0203: WebTransport — RESET_STREAM_AT, экспортёр TLS, *_BLOCKED (09.12.2026, ветка q40; п.40 очереди)
+
+- `WebQuic`: RESET_STREAM_AT (параметр 0x1D, кадр 0x24, `ResetStreamAt`, приём до надёжного размера); `WebH3Transport` сбрасывает
+  свои потоки с надёжным заголовком; `CryptoTLS.ExportKeyingMaterial`, `WebQuic.Conn.Export`, `WebTransport.Session.Export`
+  (h3); `WebTransportH2` шлёт WT_DATA_BLOCKED/WT_STREAM_DATA_BLOCKED/WT_STREAMS_BLOCKED.
+- Внешне: openssl `-keymatexport` в обе стороны (`tools/test-crypto-tls-web.sh`), aioquic RESET_STREAM_AT в обе стороны
+  (`tools/wt-check.py`). Порчи: `mutResetAtEarly`, `mutResetAtNoData`, две в `TransportH2`, ручные — метка экспортёра, простой сброс WT.
+- Не сделано: pooling, приоритеты WT, сервер h2 для Chrome, экспортёр TLS 1.2 и h2.

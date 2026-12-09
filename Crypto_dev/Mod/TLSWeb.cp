@@ -74,6 +74,17 @@ MODULE Crypto_devTLSWeb;
 		WHILE (i < LEN(s)) & (s[i] # 0X) DO b[n] := s[i]; INC(n); INC(i) END
 	END Put;
 
+	PROCEDURE PutExp (tls: CryptoTLS.Connection; VAR b: ARRAY OF SHORTCHAR; VAR n: INTEGER);
+		(* " exp=" и 32 байта экспортёра TLS 1.3 по метке EXPORTER-bb без контекста (как openssl -keymatexport), шестнадцатерично *)
+		VAR k: ARRAY 32 OF SHORTCHAR; hex: ARRAY 17 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		hex := "0123456789ABCDEF"; Put(b, n, " exp=");
+		IF tls.ExportKeyingMaterial("EXPORTER-bb", 11, "", 0, k, 32) THEN
+			FOR i := 0 TO 31 DO b[n] := hex[ORD(k[i]) DIV 16]; b[n + 1] := hex[ORD(k[i]) MOD 16]; INC(n, 2) END
+		ELSE Put(b, n, "none")
+		END
+	END PutExp;
+
 	PROCEDURE LoadHost (ctx: CryptoTLS.Context; IN cert, key: ARRAY OF CHAR; alpn: ARRAY OF SHORTCHAR);
 		VAR ok: BOOLEAN;
 	BEGIN
@@ -183,6 +194,7 @@ MODULE Crypto_devTLSWeb;
 				bl := 0; Put(body, bl, "alpn="); Put(body, bl, a); Put(body, bl, " sni="); Put(body, bl, sni);
 				IF tls.Resumed() THEN Put(body, bl, " resumed=yes") ELSE Put(body, bl, " resumed=no") END;
 				IF tls.EarlyDataAccepted() THEN Put(body, bl, " early=yes") ELSE Put(body, bl, " early=no") END;
+				PutExp(tls, body, bl);
 				body[bl] := 0X;
 				i := 0; Put(resp, i, "HTTP/1.1 200 OK"); resp[i] := 0DX; resp[i + 1] := 0AX; INC(i, 2);
 				Put(resp, i, "Content-Type: text/plain"); resp[i] := 0DX; resp[i + 1] := 0AX; INC(i, 2);
@@ -248,8 +260,8 @@ MODULE Crypto_devTLSWeb;
 	END Repeat;
 
 	PROCEDURE Client*;
-		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW, ocspW, aiaW: ARRAY 256 OF CHAR; alpn, nm, a: ARRAY 256 OF SHORTCHAR;
-			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res: INTEGER; ok: BOOLEAN;
+		VAR addr, ca, name, alpnW, cnsaW, ccert, ckey, repW, ocspW, aiaW: ARRAY 256 OF CHAR; alpn, nm, a, ex: ARRAY 256 OF SHORTCHAR;
+			ctx: CryptoTLS.Context; con: CryptoTLS.Connection; res, bl: INTEGER; ok: BOOLEAN;
 	BEGIN
 		GetPar("CRYPTO_TLS_REPEAT", repW);
 		IF repW[0] # 0X THEN Repeat; RETURN END;
@@ -283,6 +295,7 @@ MODULE Crypto_devTLSWeb;
 			StdLog.String(" scheme="); StdLog.Int(con.NegotiatedScheme());
 			IF con.NegotiatedCnsa() THEN StdLog.String(" cnsa=yes") ELSE StdLog.String(" cnsa=no") END;
 			StdLog.String(" aia="); StdLog.Int(CryptoTLS.LastOcspAia);
+			bl := 0; PutExp(con, ex, bl); ex[bl] := 0X; StdLog.String(LONG(ex));
 			StdLog.Ln
 		ELSE
 			StdLog.String("client FAILED res="); StdLog.Int(res); StdLog.String(" cert="); StdLog.Int(CryptoTLS.LastCertError);

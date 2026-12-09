@@ -47,6 +47,11 @@ MODULE WebQuic;
 
 	Чего нет (ADR 0132): ECN, постоянной перегрузки, IPv6. Одна нить.
 
+	RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset; ADR 0203): Config.resetAt объявляет параметр reset_stream_at (0x1D, как
+	у aioquic 1.9) и разрешает приём кадра 0x24; ResetStreamAt — сброс, после которого первые rel байтов потока всё равно
+	доставляются (шлются и повторяются); получатель отдаёт приложению данные до надёжного размера, Reset — после них.
+	Export — экспортёр TLS 1.3 соединения.
+
 	DATAGRAM (RFC 9221, ADR 0137): параметр max_datagram_frame_size (Config.dgram, 0 — выключено), кадры 0x30 и 0x31. Отправка —
 	SendDatagram (копия в кольце на 32 места, без выделений; не повторяется при потере, идёт раньше потоков, учитывается в окне
 	перегрузки); приём — кольцо на 32 места, App.Datagram зовётся после обработки пакета; кольцо полное — датаграмма
@@ -80,6 +85,8 @@ MODULE WebQuic;
 		fDataBlocked = 14H; fStreamDataBlocked = 15H; fStreamsBlockedBidi = 16H; fStreamsBlockedUni = 17H;
 		fNewCid = 18H; fRetireCid = 19H; fPathChallenge = 1AH; fPathResponse = 1BH; fCloseT = 1CH; fCloseA = 1DH;
 		fHsDone = 1EH;
+		fResetAt = 24H;						(* RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset) *)
+		pResetAtId = 1DH;					(* параметр reset_stream_at (тот же номер, что у aioquic 1.9) *)
 		fDgram = 30H; fDgramLen = 31H;			(* DATAGRAM (RFC 9221) *)
 
 		(* коды ошибок транспорта *)
@@ -117,6 +124,8 @@ MODULE WebQuic;
 		mutPrefSameLocal* = 12;				(** ответ на зонд — с текущего сокета, не с того, куда пришёл *)
 		mutIgnoreNoMig* = 13;				(** disable_active_migration не соблюдается *)
 		mutNoMigAfterPref* = 14;				(** запрет миграции и после перехода на предпочтительный адрес *)
+		mutResetAtEarly* = 15;				(** RESET_STREAM_AT: сброс виден приложению сразу, данные до надёжного размера не ждутся *)
+		mutResetAtNoData* = 16;				(** RESET_STREAM_AT: данные до надёжного размера после сброса не шлются и не повторяются *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -144,7 +153,8 @@ MODULE WebQuic;
 			keyUpdate*: LONGINT;				(* пакетов 1-RTT на фазу ключа, после чего ключи обновляются сами; 0 — keyLimit *)
 			mtu*: INTEGER;					(* наибольшая датаграмма подбора (и наш max_udp_payload_size); 0 — 1452; 1200 — без подбора *)
 			prefAddr*: LONGINT;				(* сервер: предпочтительный адрес IPv4 (preferred_address) в виде WebQuicServer.Peer; 0 — нет *)
-			noMigration*: BOOLEAN			(* сервер: disable_active_migration *)
+			noMigration*: BOOLEAN;			(* сервер: disable_active_migration *)
+			resetAt*: BOOLEAN				(* объявить reset_stream_at: принимаем RESET_STREAM_AT *)
 		END;
 
 		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
@@ -158,6 +168,8 @@ MODULE WebQuic;
 			finQ, finSent, finAcked, finLost: BOOLEAN;
 			smax: LONGINT;					(* предел смещения от второй стороны *)
 			resetQ, resetSent: BOOLEAN; resetCode: LONGINT;
+			srel, sfinal: LONGINT;			(* RESET_STREAM_AT: надёжный размер (0 — простой RESET_STREAM) и конечный размер сброса *)
+			resetAcked: BOOLEAN;				(* кадр сброса подтверждён *)
 			stopped: BOOLEAN; stopCode: LONGINT;	(* вторая сторона прислала STOP_SENDING *)
 			(* приём *)
 			rb: Buf; rbase, rhigh: LONGINT;		(* rb[0] — смещение rbase; rhigh — наибольший принятый конец *)
@@ -165,6 +177,7 @@ MODULE WebQuic;
 			rfin: LONGINT;					(* конечный размер, -1 — неизвестен *)
 			rmax: LONGINT;					(* предел, объявленный второй стороне *)
 			rreset: BOOLEAN; rresetCode: LONGINT;
+			rAt: BOOLEAN; rrel: LONGINT;		(* пришёл RESET_STREAM_AT: данные до rrel доставляются, сброс виден после них *)
 			stopQ, stopSent: BOOLEAN; stopOut: LONGINT;
 			notified: BOOLEAN;
 			cap: INTEGER;					(* предел буфера отправки *)
@@ -295,7 +308,8 @@ MODULE WebQuic;
 			srTok0: ARRAY 16 OF BYTE; srHave0: BOOLEAN;	(* клиент: stateless_reset_token сервера *)
 			undec: BOOLEAN;					(* в датаграмме короткий пакет, который не вскрылся *)
 			resetRecv-: BOOLEAN;				(* соединение закрыто принятым stateless reset *)
-			pNoMig-: BOOLEAN;					(* вторая сторона прислала disable_active_migration *)
+			pNoMig-: BOOLEAN;
+			pResetAt-: BOOLEAN;				(* вторая сторона объявила reset_stream_at: можно ResetStreamAt *)					(* вторая сторона прислала disable_active_migration *)
 			prefAddr-: LONGINT;				(* клиент: предпочтительный адрес сервера; 0 — нет *)
 			prefCid: Cid;
 			prefState-: INTEGER;				(* 0 — нет, 1 — ждёт подтверждения рукопожатия, 2 — проверка пути, 3 — перешли, 4 — не вышло *)
@@ -393,6 +407,7 @@ MODULE WebQuic;
 		VAR n: LONGINT;
 	BEGIN
 		n := f.rrecv.CoveredTo(f.rbase) - f.rbase + 1;
+		IF f.rAt & (n > f.rrel - f.rbase) THEN n := f.rrel - f.rbase END;	(* за надёжным размером данных нет *)
 		IF n < 0 THEN n := 0 END;
 		IF n > 1073741824 THEN n := 1073741824 END;
 		RETURN SHORT(n)
@@ -405,9 +420,9 @@ MODULE WebQuic;
 	END AtEnd;
 
 	PROCEDURE (f: Stream) Reset* (): BOOLEAN, NEW;
-		(** Вторая сторона сбросила поток. *)
+		(** Вторая сторона сбросила поток. После RESET_STREAM_AT — когда прочитано всё до надёжного размера. *)
 	BEGIN
-		RETURN f.rreset
+		RETURN f.rreset & (~f.rAt OR (f.rbase >= f.rrel) OR (mutResetAtEarly IN mutations))
 	END Reset;
 
 	PROCEDURE (f: Stream) ResetCode* (): LONGINT, NEW;
@@ -647,6 +662,7 @@ MODULE WebQuic;
 		PutParam(b, pos, 11, c.cfg.maxAckDelay);
 		PutParam(b, pos, 14, maxCids);
 		IF c.cfg.dgram > 0 THEN PutParam(b, pos, 32, c.cfg.dgram) END;
+		IF c.cfg.resetAt THEN W.PutVar(b, pos, pResetAtId); W.PutVar(b, pos, 0) END;
 		PutParamBytes(b, pos, 15, c.scid, cidLen);
 		FOR i := 0 TO pos - 1 DO out[i] := SHORT(CHR(b[i] MOD 256)) END;
 		RETURN pos
@@ -678,7 +694,7 @@ MODULE WebQuic;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
 		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2; c.pMaxUdp := 65527;
-		c.pNoMig := FALSE;
+		c.pNoMig := FALSE; c.pResetAt := FALSE;
 		IF ~remembered THEN c.srHave0 := FALSE; c.prefAddr := 0 END;
 		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
 		pos := 0;
@@ -726,6 +742,8 @@ MODULE WebQuic;
 			| 32: IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END; c.pDgram := v
 			| 12: IF len # 0 THEN RETURN 2 END;
 					c.pNoMig := TRUE
+			| pResetAtId: IF len # 0 THEN RETURN 2 END;
+					c.pResetAt := TRUE
 			| 13: IF ~c.client OR ~c.ParsePref(b, pos, SHORT(len)) THEN RETURN 2 END
 			ELSE	(* неизвестные параметры игнорируются *)
 			END;
@@ -1041,8 +1059,8 @@ MODULE WebQuic;
 		VAR t, k: INTEGER; i: LONGINT;
 	BEGIN
 		IF f.crypto THEN RETURN END;
-		IF ~f.sdone & ((f.finQ & f.finAcked & (f.sbase = f.send)) OR f.resetSent & f.sdone) THEN f.sdone := TRUE END;
-		IF ~f.rdone & (f.rreset OR ((f.rfin >= 0) & (f.rbase = f.rfin))) THEN f.rdone := TRUE END;
+		IF ~f.sdone & ((f.finQ & f.finAcked & (f.sbase = f.send)) OR f.resetAcked & (f.sbase >= f.srel)) THEN f.sdone := TRUE END;
+		IF ~f.rdone & (f.Reset() OR ((f.rfin >= 0) & (f.rbase = f.rfin))) THEN f.rdone := TRUE END;
 		IF f.sdone & f.rdone THEN
 			t := SHORT(f.id MOD 4); i := f.id DIV 4;
 			IF c.st[t][SHORT(i)] = f THEN
@@ -1070,6 +1088,7 @@ MODULE WebQuic;
 					f := c.Find(s.ia[i]);
 					IF f # NIL THEN
 						IF s.ic[i] > 0 THEN f.slost.Add(s.ib[i], s.ib[i] + s.ic[i] - 1) END;
+						IF f.resetQ THEN IF f.send > f.srel THEN f.slost.Remove(f.srel, f.send - 1) END END;	(* после сброса повторяется только надёжная часть *)
 						IF (s.ik[i] = kStreamFin) & ~f.finAcked THEN f.finLost := TRUE END
 					END
 			| kMaxData: c.needMaxData := TRUE
@@ -1101,7 +1120,7 @@ MODULE WebQuic;
 					END
 			| kReset:
 					f := c.Find(s.ia[i]);
-					IF f # NIL THEN f.sdone := TRUE; c.CheckDone(f) END
+					IF f # NIL THEN f.resetAcked := TRUE; c.CheckDone(f) END
 			ELSE
 			END
 		END
@@ -1512,7 +1531,7 @@ MODULE WebQuic;
 	END PutDatagram;
 
 	PROCEDURE (c: Conn) Frames (lv: INTEGER; IN b: ARRAY OF BYTE; p, end: INTEGER; OUT elicit: BOOLEAN): BOOLEAN, NEW;
-		VAR t, v, id, off, len, code, fsz, lim: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin, ok: BOOLEAN;
+		VAR t, v, id, off, len, code, fsz, lim, rel: LONGINT; ft, n, i, cl: INTEGER; f: Stream; err, fin, ok: BOOLEAN;
 			sp: Space; delta, e: LONGINT; k, fp: INTEGER;
 	BEGIN
 		elicit := FALSE; sp := c.sp[lv];
@@ -1535,9 +1554,17 @@ MODULE WebQuic;
 			| fPing:
 			| fAck, fAckEcn:
 					IF ~c.HandleAck(lv, b, p, end, ft = fAckEcn) THEN c.Fail(eProto, "bad ACK"); RETURN FALSE END
-			| fReset:
+			| fReset, fResetAt:
 					IF ~W.GetVar(b, p, end, id) OR ~W.GetVar(b, p, end, code) OR ~W.GetVar(b, p, end, fsz) THEN
 						c.Fail(eFrame, "bad RESET_STREAM"); RETURN FALSE END;
+					rel := 0;
+					IF ft = fResetAt THEN
+						(* draft-ietf-quic-reliable-stream-reset, 4: без объявленного параметра — нарушение протокола;
+						   надёжный размер больше конечного — ошибка кодировки кадра *)
+						IF ~W.GetVar(b, p, end, rel) THEN c.Fail(eFrame, "bad RESET_STREAM_AT"); RETURN FALSE END;
+						IF ~c.cfg.resetAt THEN c.Fail(eProto, "RESET_STREAM_AT not negotiated"); RETURN FALSE END;
+						IF rel > fsz THEN c.Fail(eFrame, "RESET_STREAM_AT reliable size"); RETURN FALSE END
+					END;
 					f := c.StreamFor(id, err);
 					IF err THEN c.Fail(eStreamState, "RESET_STREAM on unopened stream"); RETURN FALSE END;
 					IF f # NIL THEN
@@ -1548,7 +1575,12 @@ MODULE WebQuic;
 							INC(c.recvTotal, delta); f.rhigh := fsz;
 							IF c.recvTotal > c.recvMax THEN c.Fail(eFlow, "connection flow control"); RETURN FALSE END
 						END;
-						f.rreset := TRUE; f.rresetCode := code; f.rfin := fsz;
+						(* повторный сброс: код первого; надёжный размер только уменьшается (там же, 5.2) *)
+						IF ~f.rreset THEN f.rresetCode := code; f.rrel := rel
+						ELSIF rel < f.rrel THEN f.rrel := rel
+						END;
+						IF ft = fResetAt THEN f.rAt := TRUE END;
+						f.rreset := TRUE; f.rfin := fsz;
 						c.Notify(f)
 					END
 			| fStop:
@@ -1942,7 +1974,11 @@ MODULE WebQuic;
 	PROCEDURE (f: Stream) Due (c: Conn): BOOLEAN, NEW;
 		(* есть что слать кадром данных: потерянное, новое в пределах окон или конец потока *)
 	BEGIN
-		IF f.sdone OR f.resetQ OR f.resetSent THEN RETURN FALSE END;
+		IF f.sdone THEN RETURN FALSE END;
+		IF f.resetQ OR f.resetSent THEN	(* после RESET_STREAM_AT — только данные до надёжного размера *)
+			IF (f.srel = 0) OR (mutResetAtNoData IN mutations) THEN RETURN FALSE END;
+			RETURN (f.slost.n > 0) OR (f.snext < f.srel) & (f.smax > f.snext) & (c.sendMax > c.sentTotal)
+		END;
 		IF f.slost.n > 0 THEN RETURN TRUE END;
 		IF (f.snext < f.send) & (f.smax > f.snext) & (c.sendMax > c.sentTotal) THEN RETURN TRUE END;
 		RETURN f.finQ & ~f.finAcked & (f.snext = f.send) & (~f.finSent OR f.finLost)
@@ -1971,9 +2007,15 @@ MODULE WebQuic;
 		VAR lo, n, wl: LONGINT; lost, fin, got: BOOLEAN; k, ty: INTEGER;
 	BEGIN
 		(* управляющие кадры приёмной половины идут и после конца отправки: окно потока растёт, пока читают *)
-		IF ~f.sdone & (f.resetQ & ~f.resetSent) & (pend - p >= 30) & (s.ni < maxItems) THEN
-			b[p] := fReset; INC(p);
-			W.PutVar(b, p, f.id); W.PutVar(b, p, f.resetCode); W.PutVar(b, p, f.snext);
+		IF ~f.sdone & (f.resetQ & ~f.resetSent) & (pend - p >= 40) & (s.ni < maxItems) THEN
+			IF f.srel > 0 THEN
+				b[p] := fResetAt; INC(p);
+				W.PutVar(b, p, f.id); W.PutVar(b, p, f.resetCode); W.PutVar(b, p, f.sfinal); W.PutVar(b, p, f.srel)
+			ELSE
+				b[p] := fReset; INC(p);
+				IF f.sfinal < f.snext THEN f.sfinal := f.snext END;
+				W.PutVar(b, p, f.id); W.PutVar(b, p, f.resetCode); W.PutVar(b, p, f.sfinal)
+			END;
 			f.resetSent := TRUE;
 			s.ik[s.ni] := kReset; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
 		END;
@@ -1989,20 +2031,21 @@ MODULE WebQuic;
 			f.needMsd := FALSE;
 			s.ik[s.ni] := kMaxStream; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
 		END;
-		IF f.sdone OR f.resetSent THEN RETURN FALSE END;
+		IF f.sdone OR (f.resetQ OR f.resetSent) & ((f.srel = 0) OR (mutResetAtNoData IN mutations)) THEN RETURN FALSE END;
 		IF ~room OR (s.ni >= maxItems) THEN RETURN FALSE END;
 		wl := Min(f.smax - f.snext, c.sendMax - c.sentTotal);
+		IF f.resetQ THEN wl := Min(wl, f.srel - f.snext) END;	(* RESET_STREAM_AT: новое — только до надёжного размера *)
 		IF wl < 0 THEN wl := 0 END;
 		got := f.NextSend(wl, lo, n, lost);
 		IF ~got THEN
-			IF f.finQ & ~f.finAcked & (f.snext = f.send) & (~f.finSent OR f.finLost) THEN lo := f.send; n := 0; lost := TRUE
+			IF f.finQ & ~f.resetQ & ~f.finAcked & (f.snext = f.send) & (~f.finSent OR f.finLost) THEN lo := f.send; n := 0; lost := TRUE
 			ELSE RETURN FALSE END
 		END;
 		k := pend - p - 1 - W.VarLen(f.id) - W.VarLen(lo) - 2;
 		IF k < 0 THEN RETURN FALSE END;
 		IF n > k THEN n := k END;
 		IF (n = 0) & ~(f.finQ & (lo = f.send)) THEN RETURN FALSE END;
-		fin := f.finQ & (lo + n = f.send);
+		fin := f.finQ & ~f.resetQ & (lo + n = f.send);
 		ty := fStream + 4 + 2;
 		IF fin THEN INC(ty) END;
 		b[p] := SHORT(SHORT(ty)); INC(p);
@@ -2518,6 +2561,13 @@ MODULE WebQuic;
 		RETURN idx * 4 + t
 	END OpenStream;
 
+	PROCEDURE (c: Conn) Export* (IN label: ARRAY OF SHORTCHAR; labelLen: INTEGER; IN ctx: ARRAY OF SHORTCHAR; ctxLen: INTEGER;
+			VAR out: ARRAY OF SHORTCHAR; outLen: INTEGER): BOOLEAN, NEW;
+		(** Экспортёр TLS 1.3 соединения (RFC 8446, 7.5; CryptoTLS.Connection.ExportKeyingMaterial) после рукопожатия. *)
+	BEGIN
+		RETURN c.hsDone & c.tls.ExportKeyingMaterial(label, labelLen, ctx, ctxLen, out, outLen)
+	END Export;
+
 	PROCEDURE (c: Conn) Get* (id: LONGINT): Stream, NEW;
 		(** Поток по номеру (NIL — не открыт или закрыт). *)
 	BEGIN
@@ -2535,7 +2585,10 @@ MODULE WebQuic;
 		INC(c.consumed, n);
 		fin := f.AtEnd();
 		c.Window(f);
-		c.CheckDone(f);
+		IF f.rAt & (n > 0) & f.Reset() THEN
+			c.Notify(f)		(* надёжная часть прочитана: сброс объявляется ещё раз, поток отпускает следующий Read *)
+		ELSE c.CheckDone(f)
+		END;
 		IF f.Avail() > 0 THEN c.Notify(f) END		(* сброшенный поток заново не объявляется: CheckDone выше уже отметил его прочитанным, иначе Epilogue ходил бы по кругу *)
 	END Read;
 
@@ -2561,7 +2614,8 @@ MODULE WebQuic;
 		FOR t := 0 TO 3 DO
 			FOR i := 0 TO c.cnt[t] - 1 DO
 				f := c.st[t][SHORT(i)];
-				IF (f # NIL) & ~f.sdone & ~f.resetQ & ~f.stopped & ((f.sbase < f.send) OR f.finQ & ~f.finAcked) THEN RETURN FALSE END
+				IF (f # NIL) & ~f.sdone & ~f.stopped & (~f.resetQ & ((f.sbase < f.send) OR f.finQ & ~f.finAcked)
+					OR f.resetQ & (f.sbase < f.srel)) THEN RETURN FALSE END
 			END
 		END;
 		RETURN TRUE
@@ -2581,12 +2635,36 @@ MODULE WebQuic;
 	END SetPriority;
 
 	PROCEDURE (c: Conn) ResetStream* (id, code: LONGINT), NEW;
-		(** Прекратить отправку (RESET_STREAM). *)
+		(** Прекратить отправку (RESET_STREAM). После ResetStreamAt — надёжный размер снижается до 0, код прежний. *)
 		VAR f: Stream;
 	BEGIN
 		f := c.Find(id);
-		IF (f # NIL) & ~f.resetQ & ~f.sdone THEN f.resetQ := TRUE; f.resetCode := code END
+		IF (f = NIL) OR f.sdone THEN RETURN END;
+		IF ~f.resetQ THEN f.resetQ := TRUE; f.resetCode := code
+		ELSIF f.srel > 0 THEN f.srel := 0; f.resetSent := FALSE; f.slost.Clear; c.CheckDone(f)
+		END
 	END ResetStream;
+
+	PROCEDURE (c: Conn) ResetStreamAt* (id, code, rel: LONGINT): BOOLEAN, NEW;
+		(** Прекратить отправку, доставив первые rel байтов (RESET_STREAM_AT, draft-ietf-quic-reliable-stream-reset):
+			данные до rel шлются и повторяются и после сброса, вторая сторона прочтёт их до того, как увидит сброс. Нужен
+			параметр reset_stream_at второй стороны (pResetAt). Повторный вызов только снижает rel (код прежний). FALSE —
+			второй стороне не объявлено, rel больше записанного или растёт; rel = 0 — простой RESET_STREAM. *)
+		VAR f: Stream;
+	BEGIN
+		f := c.Find(id);
+		IF (f = NIL) OR f.sdone THEN RETURN f # NIL END;
+		IF ~c.pResetAt OR (rel < 0) OR (rel > f.send) OR f.resetQ & (rel > f.srel) THEN RETURN FALSE END;
+		IF ~f.resetQ THEN
+			f.resetQ := TRUE; f.resetCode := code; f.sfinal := Max(f.snext, rel)
+		ELSIF rel = f.srel THEN RETURN TRUE
+		ELSE f.resetSent := FALSE		(* снижение: кадр заново *)
+		END;
+		f.srel := rel;
+		IF f.send > rel THEN f.slost.Remove(rel, f.send - 1) END;
+		c.CheckDone(f);
+		RETURN TRUE
+	END ResetStreamAt;
 
 	PROCEDURE (c: Conn) StopSending* (id, code: LONGINT), NEW;
 		(** Попросить вторую сторону прекратить отправку (STOP_SENDING). *)

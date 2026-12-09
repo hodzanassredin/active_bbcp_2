@@ -517,7 +517,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		(* Секреты трафика TLS 1.3 обоих направлений и resumption_master_secret одним блоком (ADR 0196): нужны только
 		   KeyUpdate и тикетам, не записи; выделяется при выводе секретов приложения, у TLS 1.2 его нет. *)
 		Keys13 = POINTER TO RECORD
-			readApp, writeApp, resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR
+			readApp, writeApp, resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR;
+			expMaster : ARRAY MaxTLS13Secret OF SHORTCHAR	(* exporter_master_secret (RFC 8446, 7.5): ExportKeyingMaterial *)
 		END;
 		(* Состояние QUIC (RFC 9001, ADR 0132): только у соединений NewQuic. Сообщения идут по уровням ключей 0 (Initial),
 		   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
@@ -1269,6 +1270,24 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN HKDFExpandLabel(hashName, secret, secretLen, label, labelLen,
 			digest, digestLen, out, digestLen)
 	END TLS13DeriveSecret;
+
+	(* TLS-Exporter (RFC 8446, 7.5): HKDF-Expand-Label(Derive-Secret(exporter_master_secret, label, ""), "exporter",
+	   Hash(context), outLen). Метка — целиком, с префиксом «EXPORTER-» (RFC 5705); контекст — байты (пустой и
+	   отсутствующий в TLS 1.3 одно и то же). *)
+	PROCEDURE TLS13Exporter* (IN hashName : ARRAY OF SHORTCHAR;
+			IN expSecret : ARRAY OF SHORTCHAR; secretLen : AO.SIZE;
+			IN label : ARRAY OF SHORTCHAR; labelLen : AO.SIZE;
+			IN context : ARRAY OF SHORTCHAR; contextLen : AO.SIZE;
+			VAR out : ARRAY OF SHORTCHAR; outLen : AO.SIZE): BOOLEAN;
+		VAR empty : ARRAY 1 OF SHORTCHAR; d1, d2, ch : ARRAY 64 OF SHORTCHAR; n, hl : AO.SIZE;
+	BEGIN
+		IF (labelLen < 0) OR (labelLen > LEN(label)) OR (outLen <= 0) OR (outLen > LEN(out)) THEN RETURN FALSE END;
+		empty[0] := 0X;
+		IF ~TranscriptHashWith(hashName, empty, 0, d1, hl) THEN RETURN FALSE END;
+		IF ~HKDFExpandLabel(hashName, expSecret, secretLen, label, labelLen, d1, hl, d2, hl) THEN RETURN FALSE END;
+		IF ~TranscriptHashWith(hashName, context, contextLen, ch, n) THEN RETURN FALSE END;
+		RETURN HKDFExpandLabel(hashName, d2, hl, "exporter", 8, ch, n, out, outLen)
+	END TLS13Exporter;
 
 	(* verify_data по готовому хешу транскрипта: в ReceiveFinished
 	   транскрипт уже содержит принятый Finished, поэтому нужен
@@ -3392,6 +3411,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.DeriveSecret13(SELF.hs.masterSecret13, hl, "s ap traffic", 12,
 			SELF.hs.appDigest, SELF.hs.appDigestLen, SELF.hs.serverAppSecret);
 		IF SELF.keys = NIL THEN NEW(SELF.keys) END;
+		SELF.DeriveSecret13(SELF.hs.masterSecret13, hl, "exp master", 10,
+			SELF.hs.appDigest, SELF.hs.appDigestLen, SELF.keys.expMaster);
 		IF SELF.client THEN
 			SELF.InitAEAD13(SELF.hs.appReadAEAD, SELF.hs.serverAppSecret, hl, keyLen);
 			SELF.InitAEAD13(SELF.hs.appWriteAEAD, SELF.hs.clientAppSecret, hl, keyLen);
@@ -3600,6 +3621,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			INC(i)
 		END
 	END SameName;
+
+	PROCEDURE (SELF: Connection) ExportKeyingMaterial* (IN label : ARRAY OF SHORTCHAR; labelLen : AO.SIZE;
+			IN context : ARRAY OF SHORTCHAR; contextLen : AO.SIZE; VAR out : ARRAY OF SHORTCHAR; outLen : AO.SIZE): BOOLEAN, NEW;
+	(** Экспортёр ключевого материала TLS 1.3 (RFC 8446, 7.5; RFC 5705) после рукопожатия: outLen байтов в out по метке
+		label[0, labelLen) и контексту context[0, contextLen). FALSE — не TLS 1.3, рукопожатие не закончено или длины неверны. *)
+	BEGIN
+		IF ~SELF.tls13 OR (SELF.keys = NIL) OR (SELF.hash13[0] = 0X) THEN RETURN FALSE END;
+		RETURN TLS13Exporter(SELF.hash13, SELF.keys.expMaster, SELF.HashLen13(), label, labelLen, context, contextLen, out, outLen)
+	END ExportKeyingMaterial;
 
 	PROCEDURE (SELF: Connection) NegotiatedAlpn* (OUT proto : ARRAY OF SHORTCHAR), NEW;
 	(** Согласованный протокол ALPN после рукопожатия; пустая строка — не согласован. *)

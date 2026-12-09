@@ -1,5 +1,6 @@
 #!/bin/sh
-# ALPN, SNI (виртуальные хосты), срок рукопожатия и HTTPS нашего TLS против openssl и curl.
+# ALPN, SNI (виртуальные хосты), срок рукопожатия, экспортёр ключей TLS 1.3 (RFC 8446, 7.5) и HTTPS нашего TLS против
+# openssl и curl.
 #
 #   tools/iso.sh tools/test-crypto-tls-web.sh
 #
@@ -35,18 +36,23 @@ serve() { # аргументы окружения заданы вызывающ�
 }
 
 # 1. openssl s_client: ALPN выбран сервером, SNI выбирает сертификат хоста
-P=$(port); ALPN="h2,http/1.1"; N=4; serve "$TMP/s1.log"
+P=$(port); ALPN="h2,http/1.1"; N=5; serve "$TMP/s1.log"
 out=$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | $OPENSSL s_client -connect 127.0.0.1:$P -servername localhost -alpn "http/1.1,h2" -CAfile ca.pem -verify_hostname localhost -tls1_3 -quiet 2>&1)
 echo "$out" | grep -q "alpn=h2 sni=localhost" && check "TLS1.3 ALPN по предпочтению сервера (h2) и SNI localhost" ok || check "TLS1.3 ALPN/SNI" bad "$out"
 out=$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | $OPENSSL s_client -connect 127.0.0.1:$P -servername alt.test -alpn "http/1.1" -CAfile ca.pem -verify_hostname alt.test -tls1_2 -quiet 2>&1)
 echo "$out" | grep -q "alpn=http/1.1 sni=alt.test" && check "TLS1.2 ALPN http/1.1, виртуальный хост alt.test (свой сертификат)" ok || check "TLS1.2 ALPN/SNI alt.test" bad "$out"
 out=$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | $OPENSSL s_client -connect 127.0.0.1:$P -servername localhost -alpn "spdy/3" -CAfile ca.pem -tls1_3 -quiet 2>&1)
 echo "$out" | grep -q "alpn= sni=localhost" && check "нет общего ALPN: рукопожатие идёт без ALPN" ok || check "нет общего ALPN" bad "$out"
+# 1а. экспортёр TLS 1.3: наш сервер (Connection.ExportKeyingMaterial) и openssl s_client -keymatexport дают одно и то же
+out=$(printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' | $OPENSSL s_client -connect 127.0.0.1:$P -servername localhost -CAfile ca.pem -tls1_3 -keymatexport EXPORTER-bb -keymatexportlen 32 -ign_eof 2>&1)
+km=$(echo "$out" | sed -n 's/.*Keying material: *\([0-9A-F]*\).*/\1/p' | head -1)
+ours=$(echo "$out" | sed -n 's/.* exp=\([0-9A-F]*\).*/\1/p' | head -1)
+[ -n "$km" ] && [ "$km" = "$ours" ] && check "экспортёр TLS 1.3 сервера совпал с openssl (32 байта)" ok || check "экспортёр сервера" bad "openssl=$km наш=$ours"
 # 2. curl по HTTPS (ALPN h2,http/1.1 от curl; сервер выбирает h2 из списка, но говорит HTTP/1.1 — поэтому для curl список только http/1.1)
 out=$(curl -s --http1.1 --cacert ca.pem --resolve localhost:$P:127.0.0.1 https://localhost:$P/ 2>&1)
 echo "$out" | grep -q "sni=localhost" && check "curl https://localhost (ответ получен)" ok || check "curl" bad "$out"
 wait $SPID 2>/dev/null
-grep -q "served ok= 4" "$TMP/s1.log" && check "сервер обслужил 4 соединения" ok || check "сервер обслужил 4" bad "$(cat $TMP/s1.log)"
+grep -q "served ok= 5" "$TMP/s1.log" && check "сервер обслужил 5 соединений" ok || check "сервер обслужил 5" bad "$(cat $TMP/s1.log)"
 
 # 3. срок рукопожатия: молчащий клиент отпускает Accept
 P=$(port); ALPN="http/1.1"; N=2; HS=1500; serve "$TMP/s2.log"
@@ -68,5 +74,15 @@ PIDS="$PIDS $!"; sleep 1
 out=$( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Client\n' | LD_LIBRARY_PATH="$INSTALL" timeout 30 "$INTERP" \
 	--CRYPTO_TLS_ADDR="localhost:$P" --CRYPTO_TLS_CA="$TMP/ca.pem" --CRYPTO_TLS_NAME=localhost --CRYPTO_TLS_ALPN="http/1.1,h2" 2>&1 )
 echo "$out" | grep -q "client alpn=h2" && check "наш клиент: ALPN h2 от s_server (TLS 1.3)" ok || check "клиент ALPN" bad "$out"
+# экспортёр клиента: s_server печатает материал в журнал соединения (без -www; stdin держит sleep), набор AES-256/SHA-384
+P=$(port)
+sleep 15 | $OPENSSL s_server -accept $P -cert localhost.pem -key localhost.key -keymatexport EXPORTER-bb -keymatexportlen 32 >"$TMP/ss2.log" 2>&1 &
+PIDS="$PIDS $!"; sleep 1
+out=$( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Client\n' | LD_LIBRARY_PATH="$INSTALL" timeout 30 "$INTERP" \
+	--CRYPTO_TLS_ADDR="localhost:$P" --CRYPTO_TLS_CA="$TMP/ca.pem" --CRYPTO_TLS_NAME=localhost 2>&1 )
+sleep 1
+km=$(sed -n 's/.*Keying material: *\([0-9A-F]*\).*/\1/p' "$TMP/ss2.log" | head -1)
+ours=$(echo "$out" | sed -n 's/.* exp=\([0-9A-F]*\).*/\1/p' | head -1)
+[ -n "$km" ] && [ "$km" = "$ours" ] && check "экспортёр TLS 1.3 клиента совпал с openssl s_server" ok || check "экспортёр клиента" bad "openssl=$km наш=$ours"
 echo "tests: failed $FAILS"
 [ $FAILS -eq 0 ]

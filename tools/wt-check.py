@@ -6,7 +6,9 @@
 Проверяет: SETTINGS сервера и расширенный CONNECT :protocol=webtransport (черновик 02, как у aioquic), потоки, открытые
 сервером (односторонний и двусторонний), эхо двустороннего потока клиента (60 КБ), эхо одностороннего потока клиента в новом
 односторонним потоке сервера, датаграммы (эхо), отказ по пути, предел сессий на соединение (429), закрытие сессии концом
-потока CONNECT. Код возврата 0 — всё прошло. Нужен aioquic (uv venv ~/.local/aioquic-venv; uv pip install aioquic).
+потока CONNECT, RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset) в обе стороны: сброс клиента с надёжным размером —
+сервер отдаёт ровно надёжную часть; сброс потока сервером до отправки данных — клиент узнаёт сессию потока по надёжному
+заголовку и получает ResetReceived с кодом. Код возврата 0 — всё прошло. Нужен aioquic (uv venv ~/.local/aioquic-venv; uv pip install aioquic).
 """
 import asyncio
 import os
@@ -16,9 +18,10 @@ from typing import Dict, List
 
 from aioquic.asyncio import QuicConnectionProtocol, connect
 from aioquic.h3.connection import H3_ALPN, H3Connection
-from aioquic.h3.events import DatagramReceived, HeadersReceived, WebTransportStreamDataReceived
+from aioquic.buffer import encode_uint_var
+from aioquic.h3.events import DatagramReceived, HeadersReceived, ResetReceived, WebTransportStreamDataReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import QuicEvent
+from aioquic.quic.events import QuicEvent, StreamDataReceived, StreamReset
 
 
 class WtClient(QuicConnectionProtocol):
@@ -29,8 +32,16 @@ class WtClient(QuicConnectionProtocol):
         self.wt: Dict[int, bytearray] = {}
         self.ended: Dict[int, bool] = {}
         self.datagrams: List[tuple] = []
+        self.resets: Dict[int, int] = {}
+        self.raw: Dict[int, bytearray] = {}
+        self.qresets: Dict[int, tuple] = {}
 
     def quic_event_received(self, event: QuicEvent) -> None:
+        # уровень QUIC: байты потоков сервера и их сбросы (StreamReset приходит после данных до надёжного размера)
+        if isinstance(event, StreamDataReceived) and event.stream_id % 4 == 1:
+            self.raw.setdefault(event.stream_id, bytearray()).extend(event.data)
+        elif isinstance(event, StreamReset):
+            self.qresets[event.stream_id] = (event.error_code, bytes(self.raw.get(event.stream_id, b"")))
         for e in self._http.handle_event(event):
             if isinstance(e, HeadersReceived):
                 self.headers[e.stream_id] = dict(e.headers)
@@ -38,6 +49,8 @@ class WtClient(QuicConnectionProtocol):
                 self.wt.setdefault(e.stream_id, bytearray()).extend(e.data)
                 if e.stream_ended:
                     self.ended[e.stream_id] = True
+            elif isinstance(e, ResetReceived):
+                self.resets[e.stream_id] = e.error_code
             elif isinstance(e, DatagramReceived):
                 self.datagrams.append((e.stream_id, e.data))
 
@@ -77,7 +90,8 @@ def check(name: str, ok: bool, info: str = "") -> None:
 
 
 async def main(port: int) -> None:
-    cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, verify_mode=ssl.CERT_NONE, max_datagram_frame_size=65536)
+    cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, verify_mode=ssl.CERT_NONE, max_datagram_frame_size=65536,
+                            reliable_stream_reset=True)
     async with connect("127.0.0.1", port, configuration=cfg, create_protocol=WtClient, wait_connected=True) as c:
         c: WtClient
         await c.until(lambda: c._http._settings_received, "SETTINGS сервера")
@@ -134,6 +148,28 @@ async def main(port: int) -> None:
         c.send(b2, b"still alive", True)
         await c.until(lambda: c.ended.get(b2), "вторая сессия после закрытия первой")
         check("другая сессия работает после закрытия первой", bytes(c.wt[b2]) == b"still alive", repr(c.wt.get(b2)))
+        # RESET_STREAM_AT клиента: 30 000 байт и сразу сброс с надёжным размером «заголовок + 20 000» — эхо ровно 20 000
+        check("сервер объявил reset_stream_at", bool(c._quic._remote_reset_stream_at))
+        data3 = os.urandom(30000)
+        b3 = c._http.create_webtransport_stream(session_id=sid2, is_unidirectional=False)
+        hdr = len(encode_uint_var(0x41)) + len(encode_uint_var(sid2))
+        c._quic.send_stream_data(b3, data3, end_stream=False)
+        c._quic.reset_stream_at(b3, 0x52e4a40fa8db + 3, hdr + 20000)
+        c.transmit()
+        await c.until(lambda: len(c.wt.get(b3, b"")) >= 20000, "эхо надёжной части", 10)
+        await asyncio.sleep(0.5)
+        check("RESET_STREAM_AT клиента: сервер отдал ровно надёжную часть", bytes(c.wt[b3]) == data3[:20000],
+              "%d" % len(c.wt.get(b3, b"")))
+        # сброс потока сервером до отправки данных (сессия /wt/reset): до сброса доходит ровно заголовок потока (0x41 и номер
+        # сессии), данные за ним — нет. ResetReceived слоя H3 aioquic не даёт: поток без данных приложения ему «не известен»
+        rs = c.open_session("/wt/reset")
+        await c.until(lambda: rs in c.headers, "ответ на /wt/reset")
+        await c.until(lambda: any(i not in seen and i not in c.wt for i in c.qresets), "сброс потока сервера", 10)
+        r = [i for i in c.qresets if i not in seen and i not in c.wt][0]
+        code, got = c.qresets[r]
+        want = encode_uint_var(0x41) + encode_uint_var(rs)
+        check("RESET_STREAM_AT сервера: до сброса дошёл ровно заголовок с номером сессии, код 7",
+              code == 0x52e4a40fa8db + 7 and got == want, "code=%x got=%r want=%r" % (code, got, want))
 
 
 if __name__ == "__main__":

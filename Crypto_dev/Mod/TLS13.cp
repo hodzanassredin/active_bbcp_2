@@ -253,5 +253,25 @@ MODULE Crypto_devTLS13;
 			"SHA-384 Finished")
 	END TestSha384;
 
+	(* Экспортёр (RFC 8446, 7.5): exporter_master_secret по RFC 8448 («exp master» от master secret и транскрипта до
+	   server Finished), затем TLS-Exporter; ожидаемые значения посчитаны независимо (hmac/hashlib Python). *)
+	PROCEDURE TestExporter*;
+		VAR t : ARRAY 1536 OF SHORTCHAR;
+			master, es, got : ARRAY 64 OF SHORTCHAR;
+			tLen, n : AO.SIZE;
+	BEGIN
+		HexTo(Data.MasterSecret, master, n);
+		BuildServerFinishedTranscript(t, tLen);
+		UnitAssert.True(CryptoTLS.TLS13DeriveSecret(HashName, master, HashLen,
+			"exp master", 10, t, tLen, es, n), "exp master");
+		Check(es, HashLen, Data.ExporterSecret, "RFC 8448 exporter_master_secret");
+		UnitAssert.True(CryptoTLS.TLS13Exporter(HashName, es, HashLen, "EXPORTER-test", 13, "abc", 3, got, 32), "exporter abc");
+		Check(got, 32, "EB68E82E21EC09626CCAE8BAFED434F3BA63D9563A084580A6064164D4338B84", "exporter EXPORTER-test/abc/32");
+		UnitAssert.True(CryptoTLS.TLS13Exporter(HashName, es, HashLen, "EXPORTER-test", 13, "", 0, got, 48), "exporter empty");
+		Check(got, 48, "AB532E577FA009172120B5E7F7BA2E4245644A104629DF64C0D5D8AFD705ECC9C66AEF5BEE2BF70A3312FAC76C82D422",
+			"exporter EXPORTER-test/пусто/48");
+		UnitAssert.True(~CryptoTLS.TLS13Exporter(HashName, es, HashLen, "EXPORTER-test", 13, "", 0, got, 65), "длина больше out")
+	END TestExporter;
+
 BEGIN
 END Crypto_devTLS13.

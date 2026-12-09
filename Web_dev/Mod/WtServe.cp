@@ -2,7 +2,8 @@ MODULE Web_devWtServe;
 (** Сервер WebTransport по HTTP/3 для внешних клиентов (aioquic: tools/wt-check.py; tools/test-web-wt.sh): UDP-порт WEB_PORT
 	(по умолчанию 18444). Путь /wt/echo: сессия принимается, сервер сразу открывает односторонний поток с текстом и двусторонний
 	поток с текстом; двусторонний поток клиента — эхо; односторонний поток клиента — эхо в новом односторонним потоке сервера;
-	датаграммы — эхо; другой путь — отказ. Сертификат и ключ тестовые (localhost). Linux и Windows. *)
+	датаграммы — эхо; путь /wt/reset: сервер открывает двусторонний поток, пишет 2000 байт и сразу сбрасывает его с кодом 7
+	(RESET_STREAM_AT с надёжным заголовком: клиент узнаёт сессию потока и сброс); другой путь — отказ. Сертификат и ключ тестовые (localhost). Linux и Windows. *)
 
 	IMPORT S := SYSTEM, WebServer, Os, QS := WebQuicServer, CryptoTLS, T := WebTransport, X := WebH3Transport, Console;
 
@@ -64,12 +65,20 @@ MODULE Web_devWtServe;
 
 	PROCEDURE (l: L) Accept (s: T.Session): BOOLEAN;
 	BEGIN
-		RETURN s.path = "/wt/echo"
+		RETURN (s.path = "/wt/echo") OR (s.path = "/wt/reset")
 	END Accept;
 
 	PROCEDURE (l: L) Open (s: T.Session);
-		VAR st: T.Stream;
+		VAR st: T.Stream; b: ARRAY 2000 OF BYTE; k: INTEGER;
 	BEGIN
+		IF s.path = "/wt/reset" THEN
+			st := s.OpenStream(TRUE);
+			IF st # NIL THEN
+				FOR k := 0 TO LEN(b) - 1 DO b[k] := 120 END;
+				k := st.Write(b, 0, LEN(b), FALSE); st.Reset(7)
+			END;
+			RETURN
+		END;
 		st := s.OpenStream(FALSE);
 		IF st # NIL THEN Text(st, "hello from server (uni)", TRUE) END;
 		st := s.OpenStream(TRUE);

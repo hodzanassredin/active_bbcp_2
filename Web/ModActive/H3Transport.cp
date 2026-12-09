@@ -13,7 +13,9 @@ MODULE WebH3Transport;
 
 	Поток сессии принимается раньше, чем известна сессия (CONNECT пришёл позже): до maxPending потоков ждут, остальные
 	отвергаются кодом WT_BUFFERED_STREAM_REJECTED; ранние датаграммы отбрасываются (draft-ietf-webtrans-http3, 4.6 разрешает).
-	Сброс потока — RESET_STREAM (RESET_STREAM_AT черновика 17 не реализован: данные потока с заголовком могут быть потеряны при сбросе).
+	Сброс своего потока — RESET_STREAM_AT с надёжным размером, равным заголовку потока (признак и номер сессии; черновик 17, 4.4):
+	вторая сторона узнаёт сессию сброшенного потока, даже если данные ещё не дошли. Config объявляет reset_stream_at; если вторая
+	сторона его не объявила — простой RESET_STREAM.
 
 	Пределы: сессий на соединение — Endpoint.maxPerConn (по умолчанию 1), всего — maxTotal; сверх — ответ 429 или 403. Одна нить
 	соединения QUIC. *)
@@ -38,6 +40,7 @@ MODULE WebH3Transport;
 			hs: INTEGER;
 			hdr: ARRAY 8 OF BYTE; nhdr, need: INTEGER; sid: LONGINT;
 			rxDone, txDone, blocked, finSeen: BOOLEAN;
+			thdr: INTEGER;						(* свой поток: длина записанного нами заголовка (надёжный размер сброса); 0 — чужой *)
 			pos: INTEGER							(* место в sess.strms *)
 		END;
 
@@ -71,8 +74,14 @@ MODULE WebH3Transport;
 	PROCEDURE Config* (VAR cfg: Q.Config);
 		(** Включить в конфигурации QUIC датаграммы (max_datagram_frame_size), нужные WebTransport. *)
 	BEGIN
-		cfg.dgram := dgramSize
+		cfg.dgram := dgramSize; cfg.resetAt := TRUE
 	END Config;
+
+	PROCEDURE (x: Ext) ResetOut (st: Strm; code: LONGINT), NEW;
+		(* сброс отправки потока: свой — с надёжным заголовком (RESET_STREAM_AT), если вторая сторона умеет *)
+	BEGIN
+		IF (st.thdr = 0) OR ~x.h3.c.ResetStreamAt(st.id, code, st.thdr) THEN x.h3.c.ResetStream(st.id, code) END
+	END ResetOut;
 
 	PROCEDURE Dropped* (): LONGINT;
 		(** Принятых датаграмм без сессии. *)
@@ -206,7 +215,7 @@ MODULE WebH3Transport;
 		(* сессия закончилась: поток сброшен с WT_SESSION_GONE *)
 	BEGIN
 		IF st.hs = hsDead THEN RETURN END;
-		IF ~st.txDone THEN x.h3.c.ResetStream(st.id, T.errSessionGone) END;
+		IF ~st.txDone THEN x.ResetOut(st, T.errSessionGone) END;
 		IF ~st.rxDone THEN x.h3.c.StopSending(st.id, T.errSessionGone) END;
 		IF ~st.reset THEN st.SetReset(-1) END;
 		IF st.blocked THEN st.blocked := FALSE; DEC(x.nblocked) END;
@@ -264,7 +273,7 @@ MODULE WebH3Transport;
 	PROCEDURE (st: Strm) Reset* (code: LONGINT);
 	BEGIN
 		IF (st.hs # hsLive) OR st.txDone THEN RETURN END;
-		st.x.h3.c.ResetStream(st.id, T.AppToHttp(code));
+		st.x.ResetOut(st, T.AppToHttp(code));
 		st.txDone := TRUE; st.x.MaybeRelease(st)
 	END Reset;
 
@@ -592,9 +601,29 @@ MODULE WebH3Transport;
 		W.PutVar(ob, p, s.rid);
 		n := x.h3.c.Write(qid, ob, 0, p, FALSE);
 		IF n # p THEN x.h3.c.ResetStream(qid, T.errBufferedRejected); RETURN NIL END;
+		st.thdr := p;
 		x.Register(st); s.AddStream(st);
 		RETURN st
 	END OpenStream;
+
+	PROCEDURE (s: Sess) Export* (IN label: ARRAY OF SHORTCHAR; labelLen: INTEGER; IN ctx: ARRAY OF BYTE; ctxLen: INTEGER;
+			VAR out: ARRAY OF BYTE; outLen: INTEGER): BOOLEAN;
+		(* экспортёр сессии (draft-ietf-webtrans-http3, «Session-Level Exporter»): экспортёр TLS с меткой «EXPORTER-WebTransport» и
+		   контекстом { номер сессии (8 байт), длина метки (1), метка, длина контекста (1), контекст } — на стеке *)
+		VAR c, o: ARRAY 530 OF SHORTCHAR; p, i: INTEGER; v: LONGINT;
+	BEGIN
+		IF (labelLen < 0) OR (labelLen > 255) OR (labelLen > LEN(label)) OR (ctxLen < 0) OR (ctxLen > 255) OR (ctxLen > LEN(ctx))
+			OR (outLen <= 0) OR (outLen > LEN(out)) OR (outLen > LEN(o)) THEN RETURN FALSE END;
+		v := s.rid;
+		FOR i := 7 TO 0 BY -1 DO c[i] := SHORT(CHR(v MOD 256)); v := v DIV 256 END;
+		c[8] := SHORT(CHR(labelLen)); p := 9;
+		FOR i := 0 TO labelLen - 1 DO c[p] := label[i]; INC(p) END;
+		c[p] := SHORT(CHR(ctxLen)); INC(p);
+		FOR i := 0 TO ctxLen - 1 DO c[p] := SHORT(CHR(ctx[i] MOD 256)); INC(p) END;
+		IF ~s.x.h3.c.Export("EXPORTER-WebTransport", 21, c, p, o, outLen) THEN RETURN FALSE END;
+		FOR i := 0 TO outLen - 1 DO out[i] := S.VAL(BYTE, o[i]) END;
+		RETURN TRUE
+	END Export;
 
 	PROCEDURE (s: Sess) MaxDatagram* (): INTEGER;
 		VAR m: INTEGER;
