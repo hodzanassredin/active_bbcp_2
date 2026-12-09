@@ -1,11 +1,11 @@
 MODULE Web_devH3Serve;
 (** Сервер HTTP/3 для внешних клиентов (curl --http3, aioquic): UDP-порт WEB_PORT (по умолчанию 18443); tools/test-web-h3.sh.
-	Тикеты TLS с 0-RTT (ADR 0145). Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
+	Тикеты TLS с 0-RTT (ADR 0145); ServeNoEarly и ServeDgram — отказ в 0-RTT по тикету Serve (ADR 0189), WEB_TLS_MUT — порчи CryptoTLS. Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
 	/up (тело потоком в Handler.Chunk, ответ «got N»; заключительное поле x-sum, увиденное в последнем пустом Chunk, — « tr=…»),
-	/hdr (своё поле x-trace), /drain (плавная остановка: GOAWAY всем соединениям, WebQuicServer.Drain), остальные 404. Сертификат и ключ тестовые (localhost).
+	/hdr (своё поле x-trace), /zero (счётчики 0-RTT: «early N pkts M»), /drain (плавная остановка: GOAWAY всем соединениям, WebQuicServer.Drain), остальные 404. Сертификат и ключ тестовые (localhost).
 	Linux (amd64, i386) и Windows (wine). *)
 
-	IMPORT S := SYSTEM, Services, WebServer, Os, QS := WebQuicServer, CryptoTLS, Console;
+	IMPORT S := SYSTEM, Strings, Services, WebServer, Os, QS := WebQuicServer, CryptoTLS, Console;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
@@ -99,7 +99,7 @@ MODULE Web_devH3Serve;
 	END Serve;
 
 	PROCEDURE (h: Hd) Serve (c: WebServer.Conn);
-		VAR w: WebServer.Work; g: Gen; t: Ticker;
+		VAR w: WebServer.Work; g: Gen; t: Ticker; n, m: LONGINT; a, b: ARRAY 24 OF CHAR; r: ARRAY 64 OF CHAR; rs: ARRAY 64 OF SHORTCHAR;
 	BEGIN
 		w := c.w;
 		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h3")
@@ -112,6 +112,10 @@ MODULE Web_devH3Serve;
 		ELSIF c.PathIs("/drain") THEN
 			c.ReplyStr(200, "text/plain", "draining");
 			IF qs # NIL THEN qs.Drain END
+		ELSIF c.PathIs("/zero") & (qs # NIL) THEN		(* счётчики 0-RTT сервера (ADR 0189): «early N pkts M» *)
+			qs.Early(n, m);
+			Strings.IntToString(n, a); Strings.IntToString(m, b);
+			r := "early " + a$ + " pkts " + b$; rs := SHORT(r$); c.ReplyStr(200, "text/plain", rs)
 		ELSIF c.PathIs("/hdr") THEN
 			c.AddHeader("x-trace", "abcdefgh"); c.ReplyStr(200, "text/plain", "hdr")
 		ELSIF c.PathIs("/big") THEN
@@ -127,33 +131,47 @@ MODULE Web_devH3Serve;
 		RETURN SHORT(v)
 	END Port;
 
-	PROCEDURE Serve*;
-		(** Сервер на 127.0.0.1:WEB_PORT. *)
-		VAR h: Hd; u: Up; ctx: CryptoTLS.Context; ok: BOOLEAN; port: INTEGER;
+	PROCEDURE Run (early, dgram: INTEGER; retry: BOOLEAN);
+		(* сервер на 127.0.0.1:WEB_PORT; early — SetEarlyData, dgram — размер DATAGRAM (0 — без них; меняет контекст ранних
+		   данных), retry — проверка адреса; WEB_TLS_MUT — порчи CryptoTLS (биты mutations, проверка тестов ADR 0189) *)
+		VAR h: Hd; u: Up; ctx: CryptoTLS.Context; ok: BOOLEAN; port, i: INTEGER; m: LONGINT; ms: ARRAY 24 OF CHAR;
 	BEGIN
 		Pems;
+		m := Os.hook.EnvInt("WEB_TLS_MUT");
+		IF m > 0 THEN
+			Strings.IntToString(m, ms); Console.WriteStr("Web_devH3Serve: WEB_TLS_MUT " + ms); Console.WriteLn;
+			FOR i := 0 TO 30 DO IF ODD(m) THEN INCL(CryptoTLS.mutations, i) END; m := m DIV 2 END
+		END;
 		ctx := CryptoTLS.NewContext();
 		ok := ctx.LoadCertificatePem(cert);
 		IF ~ctx.LoadPrivateKeyPem(key) THEN ok := ctx.LoadEcPrivateKeyPem(key) END;
 		ctx.SetAlpn("h3");
-		ctx.SetTickets(TRUE); ctx.SetEarlyData(1);		(* тикеты с 0-RTT (ADR 0145): GET из ранних данных *)
+		ctx.SetTickets(TRUE); ctx.SetEarlyData(early);		(* тикеты с 0-RTT (ADR 0145): GET из ранних данных *)
+		(* общий ключ тикетов без хранения: тикет одного запуска годен следующему (ServeNoEarly, ServeDgram; ADR 0189) *)
+		ok := ctx.SetTicketKey("Web_devH3Serve test ticket key32", 32);
 		srv := WebServer.NewServer(); NEW(h);
 		NEW(u); srv.Handle("/up", WebServer.allMethods, FALSE, u);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		port := Port();
-		IF QS.Start(srv, ctx, QS.Ip(127, 0, 0, 1), port, qs) THEN
+		IF QS.StartExt(srv, ctx, QS.Ip(127, 0, 0, 1), port, dgram, NIL, qs) THEN
+			IF retry THEN qs.RequireRetry(TRUE) END;
 			Console.WriteStr("Web_devH3Serve: ready"); Console.WriteLn
 		ELSE
 			Console.WriteStr("Web_devH3Serve: нет сокета"); Console.WriteLn
 		END
+	END Run;
+
+	PROCEDURE Serve*;
+		(** Сервер на 127.0.0.1:WEB_PORT. *)
+	BEGIN
+		Run(1, 0, FALSE)
 	END Serve;
 
 	PROCEDURE ServeRetry*;
 		(** То же с проверкой адреса (Retry). *)
 	BEGIN
-		Serve;
-		IF qs # NIL THEN qs.RequireRetry(TRUE) END
+		Run(1, 0, TRUE)
 	END ServeRetry;
 
 	PROCEDURE ServePref*;
@@ -170,6 +188,18 @@ MODULE Web_devH3Serve;
 			ELSE Console.WriteStr("Web_devH3Serve: нет второго сокета"); Console.WriteLn END
 		END
 	END ServePref;
+
+	PROCEDURE ServeNoEarly*;
+		(** Ранние данные выключены: 0-RTT по тикету Serve отвергается, запрос идёт в 1-RTT (ADR 0189). *)
+	BEGIN
+		Run(0, 0, FALSE)
+	END ServeNoEarly;
+
+	PROCEDURE ServeDgram*;
+		(** DATAGRAM 1200: контекст ранних данных другой, чем у Serve, — 0-RTT по его тикету отвергается (RFC 9001, 4.6.2). *)
+	BEGIN
+		Run(1, 1200, FALSE)
+	END ServeDgram;
 
 	PROCEDURE Stop*;
 	BEGIN

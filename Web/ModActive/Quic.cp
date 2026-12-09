@@ -200,6 +200,7 @@ MODULE WebQuic;
 
 		Conn* = POINTER TO RECORD
 			client-: BOOLEAN;
+			ep: Endpoint;						(* сервер: своя точка (счётчики 0-RTT); клиент — NIL *)
 			cfg: Config;
 			app*: App;
 			peer*: LONGINT;
@@ -318,7 +319,8 @@ MODULE WebQuic;
 			rr: INTEGER;
 			sq: ARRAY 8 OF Buf; sqTo: ARRAY 8 OF LONGINT; sqLcl: ARRAY 8 OF INTEGER; nsq: INTEGER;
 			local-: INTEGER;					(* свой сокет датаграммы последнего Poll *)
-			accepted-, dropped-, retries-, vneg-, resets-: LONGINT
+			accepted-, dropped-, retries-, vneg-, resets-: LONGINT;
+			early-, earlyPkts-: LONGINT		(* рукопожатий с принятым 0-RTT и разобранных в них пакетов 0-RTT (ADR 0189) *)
 		END;
 
 	VAR
@@ -930,6 +932,7 @@ MODULE WebQuic;
 			(* конец 0-RTT: сервер забывает ключи приёма; клиент, если сервер не принял, повторит кадры в 1-RTT *)
 			c.zeroOn := FALSE; c.zRx := NIL;
 			IF c.client & (c.zTx # NIL) & ~c.tls.QuicEarlyAccepted() THEN c.zeroLost := TRUE END;
+			IF (c.ep # NIL) & c.tls.QuicEarlyAccepted() THEN INC(c.ep.early); INC(c.ep.earlyPkts, c.zeroPkts) END;
 			c.pc[0].len := c.dlen; Copy(c.dcid, 0, c.pc[0].id, 0, c.dlen); c.pc[0].seq := 0; c.pc[0].live := TRUE;
 			c.pc[0].tk := c.client & c.srHave0; IF c.pc[0].tk THEN Copy(c.srTok0, 0, c.pc[0].tok, 0, 16) END;
 			IF c.client & (c.prefAddr # 0) THEN
@@ -2887,7 +2890,7 @@ MODULE WebQuic;
 			FOR i := 0 TO e.n - 1 DO nc[i] := e.conns[i] END;
 			e.conns := nc
 		END;
-		e.conns[e.n] := c; INC(e.n)
+		e.conns[e.n] := c; INC(e.n); c.ep := e
 	END Add;
 
 	PROCEDURE (e: Endpoint) DatagramAt* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from: LONGINT; local: INTEGER; now: LONGINT), NEW;

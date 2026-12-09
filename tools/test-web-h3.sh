@@ -9,6 +9,8 @@
 # Сервер — WebQuicServer (ADR 0147) на Os: один исходник для трёх миров; клиенты (aioquic, curl) — на Linux.
 #
 # aioquic: uv venv ~/.local/aioquic-venv && VIRTUAL_ENV=~/.local/aioquic-venv uv pip install aioquic (не системно).
+# 0-RTT curl: нужен curl с SSLS-EXPORT (--enable-ssls-export: сеанс QUIC в файле между запусками) — $CURL_SSLS или
+# ~/.local/curl-h3-ssls/bin/curl; без него раздел пропускается.
 # curl --http3: нужен curl с ngtcp2/nghttp3 (curl --version показывает HTTP3); системный curl 8.5.0 Ubuntu собран без него,
 # берётся $CURL или ~/.local/curl-h3/bin/curl. С curl: /hello, поток /sse, загрузка 2 МБ потоком в /up, /hdr дважды одним
 # соединением (QPACK nghttp3).
@@ -51,11 +53,12 @@ while True:
 	finally: t.close(); u.close()'
 }
 N=0
-start() { # $1 — команда Oberon. Журнал каждого запуска — свой файл, созданный здесь, до фона (ADR 0187): перенаправление
+start() { # $1 — команда Oberon; KEEP_P=1 — тот же порт, что у прошлого сервера (сеанс curl привязан к хосту и порту).
+	# Журнал каждого запуска — свой файл, созданный здесь, до фона (ADR 0187): перенаправление
 	# `>файл &` выполняет фоновый потомок, и под нагрузкой он обнулял общий журнал позже первой проверки — цикл видел
 	# «ready» прошлого сервера, а проверка после цикла — пустой файл.
 	N=$((N+1)); LOG="$TMP/srv$N.log"; : >"$LOG"
-	P=$(freeport); P2=$(freeport)
+	[ "${KEEP_P:-0}" = 1 ] || P=$(freeport); P2=$(freeport)
 	case "$WORLD" in
 	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P WEB_PORT2=$P2 BB_KERNEL=active "$BB/tools/run64.sh" >>"$LOG" 2>&1 &;;
 	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P WEB_PORT2=$P2 LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >>"$LOG" 2>&1 &;;
@@ -124,5 +127,46 @@ if "$CURL" --version | grep -qi http3; then
 	fi
 else
 	echo "SKIP curl --http3: curl без HTTP/3 (системный Ubuntu); внешняя сверка — aioquic выше"
+fi
+# 0-RTT внешним клиентом (ADR 0189): curl с сохранением сеанса QUIC между запусками (--ssl-sessions; сборка
+# --enable-ssls-export, в curl -V — SSLS-EXPORT) и --tls-earlydata. Правду о приёме говорит сервер: /zero — «early N pkts M»
+# (рукопожатий с принятым 0-RTT и разобранных в них пакетов 0-RTT); %{tls_earlydata} curl лишь печатается — curl 8.23 с
+# ngtcp2 1.26/OpenSSL 3.5 называет отвергнутые ранние данные принятыми. Тикеты — из Serve; отказ — на сервере без ранних
+# данных (ServeNoEarly) и с другим контекстом ранних данных (ServeDgram: DATAGRAM 1200 — другой отпечаток, RFC 9001, 4.6.2);
+# сеанс curl привязан к порту, поэтому эти серверы встают на тот же порт. WEB_TLS_MUT — порчи CryptoTLS на сервере (биты
+# mutations: 16 — mutEarlyOff, 65536 — mutNoEctx), чтобы показать, что проверка их ловит.
+CURL0="${CURL_SSLS:-$HOME/.local/curl-h3-ssls/bin/curl}"; [ -x "$CURL0" ] || CURL0="$CURL"
+if "$CURL0" --version | grep -q SSLS-EXPORT && "$CURL0" --version | grep -qi http3; then
+	z() { # $1 — файл сеанса, дальше — аргументы curl: тело и « ed=N»
+		f=$1; shift
+		"$CURL0" -k -s -m 60 --http3-only --resolve "localhost:$P:127.0.0.1" --tls-earlydata --ssl-sessions "$TMP/$f" \
+			-w ' ed=%{tls_earlydata}' "$@" 2>&1
+	}
+	zero() { "$CURL0" -k -s -m 60 --http3-only --resolve "localhost:$P:127.0.0.1" "https://localhost:$P/zero" 2>&1; }
+	start Web_devH3Serve.Serve
+	out=$(z s0 "https://localhost:$P/hello"); n=$(zero)
+	[ "$out" = "Hello h3 ed=0" ] && [ "$n" = "early 0 pkts 0" ] && check "curl 0-RTT: первый запуск — полное рукопожатие, тикет сохранён" ok \
+		|| check "curl 0-RTT первый" bad "$out / $n"
+	cp "$TMP/s0" "$TMP/s1"; cp "$TMP/s0" "$TMP/s2"; cp "$TMP/s0" "$TMP/s3"
+	out=$(z s1 "https://localhost:$P/hello"); n=$(zero)
+	case "$n" in "early 1 pkts "[1-9]*) r=ok;; *) r=bad;; esac
+	[ "${out% ed=*}" = "Hello h3" ] && [ $r = ok ] && check "curl 0-RTT: GET /hello в ранних данных, сервер принял ($n; curl: ${out##* })" ok \
+		|| check "curl 0-RTT GET" bad "$out / $n"
+	head -c 3000 /dev/urandom >"$TMP/u3k"
+	out=$(z s1 --data-binary @"$TMP/u3k" "https://localhost:$P/up"); n=$(zero)
+	case "$n" in "early 2 pkts "[1-9]*) r=ok;; *) r=bad;; esac
+	[ "${out% ed=*}" = "got 3000" ] && [ $r = ok ] && check "curl 0-RTT: POST /up 3000 байт с ранними данными, тело целиком ($n)" ok \
+		|| check "curl 0-RTT POST" bad "$out / $n"
+	stop
+	for v in NoEarly Dgram; do
+		case $v in NoEarly) f=s2; what="сервер без ранних данных";; Dgram) f=s3; what="другой контекст ранних данных (DATAGRAM)";; esac
+		sleep 1; KEEP_P=1 start Web_devH3Serve.Serve$v
+		out=$(z $f "https://localhost:$P/hello"); n=$(zero)
+		[ "${out% ed=*}" = "Hello h3" ] && [ "$n" = "early 0 pkts 0" ] && check "curl 0-RTT: $what — отказ, ответ через 1-RTT ($n)" ok \
+			|| check "curl 0-RTT отказ: $what" bad "$out / $n"
+		stop
+	done
+else
+	echo "SKIP curl 0-RTT: нет curl с SSLS-EXPORT (\$CURL_SSLS или ~/.local/curl-h3-ssls/bin/curl; сборка curl --enable-ssls-export)"
 fi
 [ $FAILS -eq 0 ] && echo "tests ($WORLD): failed 0" || { echo "tests: failed $FAILS"; exit 1; }
