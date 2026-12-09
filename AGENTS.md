@@ -228,6 +228,7 @@ tools/test.sh System_devMain  # selected modules
 tools/test32.sh               # i386: Unit, Tasks, Cas, Kv, Crypto, Async, Actor, Raft, Web
 tools/test-crypto-tls.sh --world 32   # TLS on the i386 build (also test-robust)
 tools/test-win64.sh           # Windows x64 under wine
+tools/accept.sh               # full acceptance: both kernels, i386, win64, win32 (each under iso.sh)
 tools/test-gui.sh             # tasks in the window, gtk4-broadwayd
 tools/test-demo-gui.sh        # DemoAnts in the window, gtk4-broadwayd
 tools/check-examples.sh --run # examples in documentation against modules and logs

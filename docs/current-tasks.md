@@ -1478,7 +1478,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 
 ### Прочее
 55. Тесты и самосборка ветки: `Win/Mod` (i386), `CommTCP__Win`, `WinConsole` на Windows — стр. current-tasks — внешн.
-56. Мелкое по инструментам: `tools/test-win32.sh` не входит в `tools/iso.sh`; разметка md в карте сырая, ссылки не кликабельны; скрипт не встроен в build64.sh — 0153, стр. current-tasks — S.
+56. ✔ сделано (ADR 0197: `tools/accept.sh` с test-win32; разметка/ссылки и встраивание gui-world в build64 уже были) — Мелкое по инструментам: `tools/test-win32.sh` не входит в `tools/iso.sh`; разметка md в карте сырая, ссылки не кликабельны; скрипт не встроен в build64.sh — 0153, стр. current-tasks — S.
 57. fsync в `FileStore` (в этой среде непереносим) — стр. current-tasks — S; зависит от среды.
 
 ### Ждёт среды (не брать без неё)

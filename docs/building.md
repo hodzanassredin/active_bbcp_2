@@ -91,6 +91,7 @@ tools/test32.sh --kernel active
 tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки); --world 64|32|win
 tools/test-kernel-variants.sh             # проба механизма и сверка, обе разрядности
 tools/test-win64.sh --kernel active       # Windows x64 под wine, build/BB64WIN-active (std — build/BB64WIN)
+tools/accept.sh                           # приёмка целиком: оба ядра x64/i386, win64 active, win32; журналы .work/logs/accept (ADR 0197)
 ```
 
 ## 4. Запуск
