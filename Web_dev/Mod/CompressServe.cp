@@ -4,16 +4,18 @@ MODULE Web_devCompressServe;
 	адрес из FETCH_URL (http://хост:порт/путь), печатает «len=… crc=…» тела после распаковки (CRC-32 сверяется с python).
 	Таблица HPACK (ADR 0179, tools/test-web-hpack.sh): WEB_HTAB — SETTINGS_HEADER_TABLE_SIZE сервера; FetchH2N — FETCH_N одинаковых
 	запросов одним соединением WebH2Client, печать «h2n ok=… bytes=…» (сумма блоков заголовков); FETCH_MUT=1 — порча
-	WebH2Client.mutNoPeerLimit. Только Linux. *)
+	WebH2Client.mutNoPeerLimit. br и zstd (ADR 0202, tools/test-web-brzstd.sh): сервер распаковывает тела запросов, /echo
+	возвращает тело как получил обработчик (X-Decoded); Post — WebClient шлёт POST FETCH_URL с телом /text (60 КБ),
+	сжатым FETCH_ENC (gzip, br, zstd); Bench — размер и скорость наших gzip -6, br и zstd на файлах PACK_FILES. Только Linux. *)
 
-	IMPORT S := SYSTEM, Strings, Kernel, Services, Tasks, Poller, Os, WebServer, WebH2, WebDeflate, WebClient, WebH2Client, Libc := LinLibc,
+	IMPORT S := SYSTEM, Strings, Kernel, Services, Tasks, Poller, Os, WebServer, WebH2, WebDeflate, WebEncoding, WebClient, WebH2Client, Libc := LinLibc,
 		Console;
 
 	CONST textN = 60000;
 
 	TYPE
 		H = POINTER TO RECORD (WebServer.Handler) END;
-		Job = POINTER TO RECORD (Tasks.Task) h2: BOOLEAN; n: INTEGER END;
+		Job = POINTER TO RECORD (Tasks.Task) h2, post: BOOLEAN; n, enc: INTEGER END;
 
 	VAR
 		srv: WebServer.Server;
@@ -43,6 +45,9 @@ MODULE Web_devCompressServe;
 		ELSIF c.PathIs("/small") THEN c.ReplyStr(200, "text/plain", "tiny")
 		ELSIF c.PathIs("/bin") THEN c.ReplyAt(200, "application/octet-stream", text^, 0, textN)
 		ELSIF c.PathIs("/rand") THEN c.ReplyAt(200, "text/plain", rnd^, 0, 20000)
+		ELSIF c.PathIs("/echo") THEN
+			IF c.decoded THEN c.AddHeader("X-Decoded", "1") ELSE c.AddHeader("X-Decoded", "0") END;
+			c.ReplyAt(200, "application/octet-stream", c.w.in^, c.w.bodyBeg, c.w.bodyLen)
 		ELSIF (c.w.req.uriLen = 3) & c.PathIs("/f0") THEN c.ReplyAt(200, "text/plain", files[0]^, 0, flen[0])
 		ELSIF (c.w.req.uriLen = 3) & c.PathIs("/f1") THEN c.ReplyAt(200, "text/plain", files[1]^, 0, flen[1])
 		ELSIF (c.w.req.uriLen = 3) & c.PathIs("/f2") THEN c.ReplyAt(200, "text/plain", files[2]^, 0, flen[2])
@@ -94,6 +99,7 @@ MODULE Web_devCompressServe;
 		srv := WebServer.NewServer(); NEW(h);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetCompression(256, 6);
+		srv.SetRequestDecoding(TRUE); srv.SetLimits(1000, 8192, 65536, 8 * 1024 * 1024);
 		WebH2.Install(srv);
 		WebH2.EnableH2c(srv, TRUE, TRUE);
 		Env("WEB_HTAB", addr); IF addr # "" THEN Strings.StringToInt(addr, n, res); WebH2.SetHeaderTable(n) END;
@@ -124,7 +130,11 @@ MODULE Web_devCompressServe;
 			base: ARRAY 128 OF SHORTCHAR; sum: INTEGER;
 	BEGIN
 		Env("FETCH_URL", url); u := SHORT(url$);
-		IF ~t.h2 THEN
+		IF t.post THEN
+			cl := WebClient.New(); cl.reqEnc := t.enc; cl.reqMin := 1;
+			r := cl.Do("POST", u, "", text^, textN);
+			Report("post", r.err, r.status, r.bodyLen, r.decoded, r.body^)
+		ELSIF ~t.h2 THEN
 			cl := WebClient.New();
 			r := cl.Get(u);
 			Report("h1", r.err, r.status, r.bodyLen, r.decoded, r.body^)
@@ -159,10 +169,14 @@ MODULE Web_devCompressServe;
 		REPEAT Services.actionHook.Step; IF Poller.Wait(1) THEN END UNTIL Kernel.Time() - t0 >= ms
 	END Pump;
 
-	PROCEDURE Run (h2: BOOLEAN; n: INTEGER);
-		VAR j: Job; t0: LONGINT;
+	PROCEDURE Run (h2: BOOLEAN; n: INTEGER; post: BOOLEAN);
+		VAR j: Job; t0: LONGINT; e: ARRAY 16 OF CHAR; b: ARRAY 16 OF BYTE; k: INTEGER;
 	BEGIN
-		NEW(j); j.h2 := h2; j.n := n; done := FALSE; Tasks.Start(j);
+		NEW(j); j.h2 := h2; j.n := n; j.post := post; done := FALSE;
+		Env("FETCH_ENC", e); k := 0; WHILE e[k] # 0X DO b[k] := SHORT(SHORT(ORD(e[k]))); INC(k) END;
+		IF k > 0 THEN j.enc := WebEncoding.Parse(b, 0, k) END;
+		IF text = NIL THEN Fill END;
+		Tasks.Start(j);
 		t0 := Kernel.Time();
 		WHILE ~done & (Kernel.Time() - t0 < 10000) DO Pump(2) END;
 		IF ~done THEN Console.WriteStr("timeout"); Console.WriteLn END
@@ -170,13 +184,51 @@ MODULE Web_devCompressServe;
 
 	PROCEDURE Fetch*;
 		(** WebClient (HTTP/1.1). *)
-	BEGIN Run(FALSE, 0)
+	BEGIN Run(FALSE, 0, FALSE)
 	END Fetch;
 
 	PROCEDURE FetchH2*;
 		(** WebH2Client (h2c по приглашению). *)
-	BEGIN Run(TRUE, 0)
+	BEGIN Run(TRUE, 0, FALSE)
 	END FetchH2;
+
+	PROCEDURE Post*;
+		(** WebClient: POST FETCH_URL с телом /text, сжатым FETCH_ENC; печать «post err=… len=… crc=…» ответа. *)
+	BEGIN Run(FALSE, 0, TRUE)
+	END Post;
+
+	PROCEDURE Bench*;
+		(** Для каждого файла PACK_FILES: «bench <n> <байт> <кодирование> <сжато> <сжатие МБ/с> <распаковка МБ/с> <ok>»
+			для gzip -6, br и zstd (свои реализации; повторы не меньше 300 мс на замер). *)
+		VAR k, e, rc, rd, i, res: INTEGER; codec: WebEncoding.Codec; t0, tc, td: LONGINT; z: POINTER TO ARRAY OF BYTE; zl: INTEGER;
+			name: ARRAY 16 OF SHORTCHAR; same: BOOLEAN;
+	BEGIN
+		LoadFiles; codec := WebEncoding.NewCodec();
+		FOR k := 0 TO 3 DO
+			IF flen[k] > 0 THEN
+				FOR e := WebEncoding.gzip TO WebEncoding.zstd DO
+					IF e # WebEncoding.deflate THEN
+						rc := 0; t0 := Kernel.Time();
+						REPEAT codec.Encode(e, 6, files[k]^, 0, flen[k]); INC(rc) UNTIL Kernel.Time() - t0 >= 300;
+						tc := Kernel.Time() - t0;
+						zl := codec.outLen; NEW(z, zl + 1); FOR i := 0 TO zl - 1 DO z[i] := codec.out[i] END;
+						rd := 0; t0 := Kernel.Time();
+						REPEAT res := codec.Decode(e, z^, 0, zl, 64 * 1024 * 1024); INC(rd) UNTIL Kernel.Time() - t0 >= 300;
+						td := Kernel.Time() - t0;
+						same := (res = WebEncoding.ok) & (codec.outLen = flen[k]);
+						i := 0; WHILE same & (i < flen[k]) DO same := codec.out[codec.outBeg + i] = files[k][i]; INC(i) END;
+						WebEncoding.Name(e, name);
+						Console.WriteStr("bench "); Int(k); Console.WriteStr(" "); Int(flen[k]); Console.WriteStr(" ");
+						Console.WriteStr(LONG(name$)); Console.WriteStr(" "); Int(zl); Console.WriteStr(" ");
+						Int(SHORT(LONG(flen[k]) * rc DIV tc DIV 1000)); Console.WriteStr(" ");
+						Int(SHORT(LONG(flen[k]) * rd DIV td DIV 1000));
+						IF same THEN Console.WriteStr(" ok") ELSE Console.WriteStr(" BAD") END;
+						Console.WriteLn
+					END
+				END
+			END
+		END
+	END Bench;
 
 	PROCEDURE FetchH2N*;
 		(** WebH2Client: FETCH_N (по умолчанию 100) одинаковых запросов FETCH_URL одним соединением; FETCH_MUT=1 — порча. *)
@@ -184,7 +236,7 @@ MODULE Web_devCompressServe;
 	BEGIN
 		Env("FETCH_N", s); n := 100; IF s # "" THEN Strings.StringToInt(s, n, res) END;
 		Env("FETCH_MUT", s); IF s = "1" THEN WebH2Client.mutations := {WebH2Client.mutNoPeerLimit} END;
-		Run(TRUE, n)
+		Run(TRUE, n, FALSE)
 	END FetchH2N;
 
 END Web_devCompressServe.

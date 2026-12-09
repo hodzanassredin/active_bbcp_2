@@ -1,10 +1,11 @@
 MODULE Web_devCompress;
-(** Тесты сжатия ответов (ADR 0128) на localhost: WebServer.SetCompression по Accept-Encoding (gzip, deflate, веса,
-	«*», identity), типы и размеры, HEAD, ответ с Content-Encoding от обработчика, Vary, без выделений в рабочем режиме;
-	WebClient: запрос Accept-Encoding, распаковка gzip и deflate, снятие полей, отключение, собственный Accept-Encoding,
-	повреждённое тело и «бомба». Сервер и клиентские задачи крутит один насос: Services.actionHook.Step и Poller.Wait. *)
+(** Тесты сжатия ответов (ADR 0128, 0202) на localhost: WebServer.SetCompression по Accept-Encoding (gzip, deflate, br,
+	zstd, веса, «*», identity, порядок сервера SetEncodings), типы и размеры, HEAD, ответ с Content-Encoding от обработчика,
+	Vary, без выделений в рабочем режиме; распаковка тел запросов (SetRequestDecoding: gzip, br, zstd, 415, 413, 400,
+	конвейер за сжатым телом); WebClient: запрос Accept-Encoding, распаковка gzip, deflate, br и zstd, снятие полей,
+	отключение, собственный Accept-Encoding, повреждённое тело и «бомба», сжатие тела запроса (reqEnc). Сервер и клиентские задачи крутит один насос: Services.actionHook.Step и Poller.Wait. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, CommStreams, CommTCP, WebHttp, WebDeflate, WebServer, WebClient,
+	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, CommStreams, CommTCP, WebHttp, WebDeflate, WebEncoding, WebServer, WebClient,
 		UnitAssert;
 
 	CONST
@@ -25,6 +26,7 @@ MODULE Web_devCompress;
 		text, rnd: POINTER TO ARRAY OF BYTE;
 		bomb: POINTER TO ARRAY OF BYTE; bombLen: INTEGER;
 		inf: WebDeflate.Inflater;
+		codec: WebEncoding.Codec;
 		seed: LONGINT;
 		base: ARRAY 64 OF SHORTCHAR;
 		cl: WebClient.Client;
@@ -63,6 +65,9 @@ MODULE Web_devCompress;
 		ELSIF c.PathIs("/range") THEN c.AddHeader("Content-Range", "bytes 0-2999/9999"); c.ReplyAt(206, "text/plain", text^, 0, 3000)
 		ELSIF c.PathIs("/nocontent") THEN c.ReplyAt(204, "text/plain", text^, 0, 0)
 		ELSIF c.PathIs("/bad") THEN c.AddHeader("Content-Encoding", "gzip"); c.ReplyAt(200, "application/octet-stream", text^, 0, 3000)
+		ELSIF c.PathIs("/echo") THEN
+			IF c.decoded THEN c.AddHeader("X-Decoded", "yes") ELSE c.AddHeader("X-Decoded", "no") END;
+			c.ReplyAt(200, "application/octet-stream", c.w.in^, c.w.bodyBeg, c.w.bodyLen)
 		ELSIF c.PathIs("/bomb") THEN c.AddHeader("Content-Encoding", "gzip"); c.ReplyAt(200, "application/octet-stream", bomb^, 0, bombLen)
 		ELSE c.ReplyStr(404, "text/plain", "none") END
 	END Serve;
@@ -87,7 +92,7 @@ MODULE Web_devCompress;
 			FOR i := 1 TO bombN DIV LEN(z) DO d.Write(z, 0, LEN(z)) END;
 			d.Finish;
 			NEW(bomb, d.outLen); S.MOVE(S.ADR(d.out[0]), S.ADR(bomb[0]), d.outLen); bombLen := d.outLen;
-			inf := WebDeflate.NewInflater()
+			inf := WebDeflate.NewInflater(); codec := WebEncoding.NewCodec()
 		END;
 		srv := WebServer.NewServer(); NEW(h);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
@@ -135,8 +140,10 @@ MODULE Web_devCompress;
 	PROCEDURE Recv;
 		VAR n: INTEGER;
 	BEGIN
-		cli.ReadBytes(rx, rxLen, rxCap - rxLen, n);
-		IF n > 0 THEN INC(rxLen, n) END
+		IF rxLen < rxCap THEN
+			cli.ReadBytes(rx, rxLen, rxCap - rxLen, n);
+			IF n > 0 THEN INC(rxLen, n) END
+		END
 	END Recv;
 
 	PROCEDURE Find (IN pat: ARRAY OF SHORTCHAR; from: INTEGER): INTEGER;
@@ -193,10 +200,12 @@ MODULE Web_devCompress;
 	END Get;
 
 	PROCEDURE Encoding (): INTEGER;
-		(* 0 — без, 1 — gzip, 2 — deflate *)
+		(* 0 — без, 1 — gzip, 2 — deflate, 3 — br, 4 — zstd (номера WebEncoding) *)
 	BEGIN
 		IF Find("Content-Encoding: gzip", 0) >= 0 THEN RETURN 1 END;
 		IF Find("Content-Encoding: deflate", 0) >= 0 THEN RETURN 2 END;
+		IF Find("Content-Encoding: br", 0) >= 0 THEN RETURN 3 END;
+		IF Find("Content-Encoding: zstd", 0) >= 0 THEN RETURN 4 END;
 		RETURN 0
 	END Encoding;
 
@@ -220,12 +229,10 @@ MODULE Web_devCompress;
 			UnitAssert.True(SameText(rx, he, n), what + ": тело")
 		ELSE
 			UnitAssert.True(cl < n, what + ": сжатое короче");
-			IF want = 1 THEN fmt := WebDeflate.fGzip ELSE fmt := WebDeflate.fZlib END;
-			inf.Reset;
-			r := inf.Inflate(rx, he, cl, fmt, 1000000);
-			UnitAssert.EqualInt(WebDeflate.ok, r, what + ": распаковка");
-			UnitAssert.EqualInt(n, inf.outEnd - inf.outBeg, what + ": длина после распаковки");
-			UnitAssert.True(SameText(inf.out^, inf.outBeg, n), what + ": данные")
+			r := codec.Decode(want, rx, he, cl, 1000000);
+			UnitAssert.EqualInt(WebEncoding.ok, r, what + ": распаковка");
+			UnitAssert.EqualInt(n, codec.outLen, what + ": длина после распаковки");
+			UnitAssert.True(SameText(codec.out^, codec.outBeg, n), what + ": данные")
 		END
 	END Check;
 
@@ -257,12 +264,135 @@ MODULE Web_devCompress;
 		Check("/text", "identity", 0, bodyN, "identity");
 		Check("/text", "gzip;q=0", 0, bodyN, "gzip;q=0");
 		Check("/text", "*;q=0, deflate", 2, bodyN, "*;q=0, deflate");
-		Check("/text", "br", 0, bodyN, "br — не знаем");
+		Check("/text", "br", 3, bodyN, "br");
+		Check("/text", "zstd", 4, bodyN, "zstd");
+		Check("/text", "compress", 0, bodyN, "compress — не знаем");
 		Check("/text", "GZIP", 1, bodyN, "регистр");
 		Check("/text", "-", 0, bodyN, "без Accept-Encoding");
 		UnitAssert.True(Find("Vary: Accept-Encoding", 0) >= 0, "Vary и без Accept-Encoding");
 		Check("/text", "x-gzip", 1, bodyN, "x-gzip")
 	END TestNegotiation;
+
+	PROCEDURE TestBrZstd*;
+		(* br и zstd: веса, равные веса — порядок сервера (gzip, br, zstd, deflate), SetEncodings меняет порядок *)
+	BEGIN
+		UnitAssert.True(Connect(), "клиент");
+		Check("/text", "gzip, deflate, br, zstd", 1, bodyN, "как браузер: при равных весах gzip");
+		Check("/text", "deflate, br, zstd", 3, bodyN, "без gzip: br");
+		Check("/text", "deflate, zstd", 4, bodyN, "без gzip и br: zstd");
+		Check("/text", "gzip;q=0.5, br;q=0.9, zstd;q=0.7", 3, bodyN, "br весомее");
+		Check("/text", "gzip;q=0.5, br;q=0.6, zstd", 4, bodyN, "zstd весомее");
+		Check("/json", "br", 3, 5000, "json в br");
+		Check("/json", "zstd", 4, 5000, "json в zstd");
+		srv.SetEncodings("zstd, br gzip");
+		Check("/text", "gzip, deflate, br, zstd", 4, bodyN, "SetEncodings: zstd первым");
+		Check("/text", "deflate", 0, bodyN, "deflate не в списке сервера");
+		srv.SetEncodings("");
+		Check("/text", "gzip, br, zstd", 0, bodyN, "пустой список — без сжатия");
+		srv.SetEncodings("gzip br zstd deflate")
+	END TestBrZstd;
+
+	PROCEDURE PostRaw (IN path, ce: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE; n: INTEGER; twice: BOOLEAN): BOOLEAN;
+		(* POST с телом body[0, n) и Content-Encoding ce («-» — без поля); twice — следом второй запрос GET /small
+		   в том же пакете (конвейер). TRUE — получен первый ответ целиком *)
+		VAR req: ARRAY 512 OF SHORTCHAR; t: ARRAY 16 OF SHORTCHAR; b: POINTER TO ARRAY OF BYTE; k, m, w, he, cl, v: INTEGER;
+			t0: LONGINT;
+	BEGIN
+		rxLen := 0;
+		req := "POST "; req := req + path; req := req + " HTTP/1.1" + crlf + "Host: t" + crlf;
+		IF ce # "-" THEN req := req + "Content-Encoding: "; req := req + ce; req := req + crlf END;
+		v := n; k := 0; REPEAT t[k] := SHORT(CHR(48 + v MOD 10)); v := v DIV 10; INC(k) UNTIL v = 0;
+		req := req + "Content-Length: ";
+		m := 0; WHILE req[m] # 0X DO INC(m) END;
+		WHILE k > 0 DO DEC(k); req[m] := t[k]; INC(m) END; req[m] := 0X;
+		req := req + crlf + crlf;
+		NEW(b, 1024 + n);
+		m := 0; WHILE req[m] # 0X DO b[m] := S.VAL(BYTE, ORD(req[m])); INC(m) END;
+		FOR k := 0 TO n - 1 DO b[m + k] := body[k] END; INC(m, n);
+		IF twice THEN
+			req := "GET /small HTTP/1.1" + crlf + "Host: t" + crlf + crlf;
+			k := 0; WHILE req[k] # 0X DO b[m] := S.VAL(BYTE, ORD(req[k])); INC(m); INC(k) END
+		END;
+		k := 0;
+		WHILE k < m DO cli.WriteBytes(b^, k, m - k, w); INC(k, w); IF w = 0 THEN Pump(1) END END;
+		t0 := Kernel.Time();
+		LOOP
+			Pump(1); Recv;
+			he := HeadEnd();
+			IF he >= 0 THEN
+				cl := ContentLength();
+				IF (cl <= 0) OR (rxLen >= he + cl) OR (rxLen = rxCap) THEN RETURN TRUE END
+			END;
+			IF Kernel.Time() - t0 > 3000 THEN RETURN FALSE END
+		END
+	END PostRaw;
+
+	PROCEDURE Status (): INTEGER;
+	BEGIN
+		IF rxLen < 12 THEN RETURN 0 END;
+		RETURN (rx[9] - 48) * 100 + (rx[10] - 48) * 10 + rx[11] - 48
+	END Status;
+
+	PROCEDURE PostEcho (enc: INTEGER; IN what: ARRAY OF CHAR);
+		(* тело text[0, bodyN), сжатое enc: обработчик видит распакованное *)
+		VAR name: ARRAY 16 OF SHORTCHAR; he, k: INTEGER; z: POINTER TO ARRAY OF BYTE;
+	BEGIN
+		codec.Encode(enc, 6, text^, 0, bodyN);
+		NEW(z, codec.outLen + 1); FOR k := 0 TO codec.outLen - 1 DO z[k] := codec.out[k] END;
+		WebEncoding.Name(enc, name);
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", name, z^, codec.outLen, TRUE), what + ": ответ");
+		UnitAssert.EqualInt(200, Status(), what + ": 200");
+		UnitAssert.True(Find("X-Decoded: yes", 0) >= 0, what + ": распаковано сервером");
+		he := HeadEnd();
+		UnitAssert.EqualInt(bodyN, ContentLength(), what + ": длина распакованного");
+		UnitAssert.True(SameText(rx, he, bodyN), what + ": тело");
+		(* второй запрос того же пакета — за сжатым телом *)
+		k := he + bodyN; WHILE (rxLen < k + 100) & (Find("none", 0) < 0) DO Pump(2); Recv END;
+		UnitAssert.True(Find("HTTP/1.1 200", he + bodyN) >= 0, what + ": конвейер за сжатым телом")
+	END PostEcho;
+
+	PROCEDURE TestRequestDecoding*;
+		VAR bad: ARRAY 64 OF BYTE; k: INTEGER;
+	BEGIN
+		srv.SetRequestDecoding(TRUE);
+		PostEcho(WebEncoding.gzip, "gzip"); PostEcho(WebEncoding.br, "br"); PostEcho(WebEncoding.zstd, "zstd");
+		PostEcho(WebEncoding.deflate, "deflate");
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", "-", text^, 300, FALSE), "без Content-Encoding");
+		UnitAssert.True(Find("X-Decoded: no", 0) >= 0, "без кодирования — как есть");
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", "compress", text^, 300, FALSE), "compress");
+		UnitAssert.EqualInt(415, Status(), "неизвестное кодирование — 415");
+		UnitAssert.True(Find("Accept-Encoding: gzip, deflate, br, zstd", 0) >= 0, "415 с Accept-Encoding");
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", "gzip", bomb^, bombLen, FALSE), "бомба");
+		UnitAssert.EqualInt(413, Status(), "8 МБ при пределе 1 МБ — 413");
+		FOR k := 0 TO 63 DO bad[k] := S.VAL(BYTE, k * 7) END;
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", "zstd", bad, 64, FALSE), "испорченное");
+		UnitAssert.EqualInt(400, Status(), "испорченное тело — 400");
+		srv.SetRequestDecoding(FALSE);
+		UnitAssert.True(Connect(), "клиент");
+		UnitAssert.True(PostRaw("/echo", "zstd", bad, 64, FALSE), "выключено");
+		UnitAssert.True(Find("X-Decoded: no", 0) >= 0, "выключено — тело как пришло");
+		UnitAssert.EqualInt(64, ContentLength(), "выключено — длина как пришла")
+	END TestRequestDecoding;
+
+	PROCEDURE TestMutReqNoLimit*;
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		srv.SetRequestDecoding(TRUE);
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebServer.mutations := {WebServer.mutReqNoLimit};
+		UnitAssert.True(Connect(), "клиент");
+		IF PostRaw("/echo", "gzip", bomb^, bombLen, FALSE) THEN END;
+		UnitAssert.EqualInt(413, Status(), "бомба — 413");
+		WebServer.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча «распакованное тело без предела» ловится")
+	END TestMutReqNoLimit;
 
 	PROCEDURE TestNotCompressed*;
 		(* маленькое тело, неподходящий тип, несжимаемое, чужое кодирование, 206, 204 *)
@@ -274,8 +404,11 @@ MODULE Web_devCompress;
 		UnitAssert.True(Get("/rand", "gzip", "GET"), "несжимаемое");
 		UnitAssert.EqualInt(0, Encoding(), "несжимаемое остаётся как есть");
 		UnitAssert.EqualInt(4000, ContentLength(), "длина несжимаемого");
-		Check("/pre", "gzip", 0, 3000, "кодирование от обработчика остаётся");
+		UnitAssert.True(Get("/pre", "gzip", "GET"), "кодирование от обработчика");
+		UnitAssert.EqualInt(3000, ContentLength(), "кодирование от обработчика остаётся: длина");
+		UnitAssert.True(SameText(rx, HeadEnd(), 3000), "кодирование от обработчика остаётся: тело");
 		UnitAssert.True(Find("Content-Encoding: br", 0) >= 0, "br остался");
+		UnitAssert.EqualInt(-1, Find("Content-Encoding: gzip", 0), "gzip не добавлен");
 		UnitAssert.True(Get("/range", "gzip", "GET"), "206");
 		UnitAssert.EqualInt(0, Encoding(), "206 не сжат");
 		UnitAssert.True(Get("/nocontent", "gzip", "GET"), "204");
@@ -380,15 +513,20 @@ MODULE Web_devCompress;
 		VAR i: INTEGER; a0, a1: LONGINT;
 	BEGIN
 		UnitAssert.True(Connect(), "клиент");
-		FOR i := 1 TO 20 DO UnitAssert.True(Get("/text", "gzip", "GET"), "разогрев") END;
+		FOR i := 1 TO 20 DO
+			UnitAssert.True(Get("/text", "gzip", "GET"), "разогрев"); UnitAssert.True(Get("/text", "br", "GET"), "разогрев");
+			UnitAssert.True(Get("/json", "zstd", "GET"), "разогрев")
+		END;
 		a0 := Kernel.AllocCount();
 		FOR i := 1 TO 100 DO
 			UnitAssert.True(Get("/text", "gzip", "GET"), "ответ");
-			UnitAssert.True(Get("/json", "deflate", "GET"), "ответ")
+			UnitAssert.True(Get("/json", "deflate", "GET"), "ответ");
+			UnitAssert.True(Get("/text", "br", "GET"), "ответ br");
+			UnitAssert.True(Get("/json", "zstd", "GET"), "ответ zstd")
 		END;
 		a1 := Kernel.AllocCount();
 		(* сам тест выделяет немного (строки запроса на стеке — нет); допускаем только выделения клиента Unit *)
-		UnitAssert.True(a1 - a0 < 20, "200 сжатых ответов без выделений на стороне сервера")
+		UnitAssert.True(a1 - a0 < 20, "400 сжатых ответов (gzip, deflate, br, zstd) без выделений на стороне сервера")
 	END TestProcNoAllocations;
 
 	(* --- клиент ----------------------------------------------------------------------------------------- *)
@@ -403,6 +541,8 @@ MODULE Web_devCompress;
 		| 4: u := base + "/text"; res := cl.Do("GET", u, "Accept-Encoding: identity" + crlf, none, 0)
 		| 5: u := base + "/small"; res := cl.Get(u)
 		| 6: u := base + "/text"; res := cl.Do("HEAD", u, "", none, 0)
+		| 7: u := base + "/echo"; res := cl.Do("POST", u, "", text^, bodyN)
+		| 8: u := base + "/echo"; res := cl.Do("POST", u, "Content-Encoding: identity" + crlf, text^, 300)
 		END;
 		done := TRUE
 	END Run;
@@ -430,6 +570,50 @@ MODULE Web_devCompress;
 		UnitAssert.True(res.Header("content-type", b, n), "прочие поля остались");
 		UnitAssert.True(res.Header("vary", b, n), "Vary остался")
 	END TestClientDecodes;
+
+	PROCEDURE ClientGets (order: ARRAY OF SHORTCHAR; IN what: ARRAY OF CHAR);
+		VAR b, n: INTEGER;
+	BEGIN
+		srv.SetEncodings(order);
+		UnitAssert.True(RunOp(1), what + ": завершён");
+		UnitAssert.EqualInt(WebClient.ok, res.err, what + ": без ошибки");
+		UnitAssert.True(res.decoded, what + ": распаковано");
+		UnitAssert.EqualInt(bodyN, res.bodyLen, what + ": длина");
+		UnitAssert.True(SameText(res.body^, 0, bodyN), what + ": тело");
+		UnitAssert.True(~res.Header("content-encoding", b, n), what + ": Content-Encoding снят")
+	END ClientGets;
+
+	PROCEDURE TestClientBrZstd*;
+		(* клиент просит gzip, deflate, br, zstd и распаковывает любое *)
+	BEGIN
+		ClientGets("br", "br"); ClientGets("zstd", "zstd"); ClientGets("deflate", "deflate");
+		srv.SetEncodings("gzip br zstd deflate")
+	END TestClientBrZstd;
+
+	PROCEDURE TestClientRequestEncoding*;
+		(* тело запроса сжимается клиентом (reqEnc), сервер распаковывает (SetRequestDecoding) *)
+		VAR e, b, n: INTEGER; name: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		srv.SetRequestDecoding(TRUE);
+		FOR e := WebEncoding.gzip TO WebEncoding.zstd DO
+			WebEncoding.Name(e, name);
+			cl.reqEnc := e; cl.reqMin := 1000;
+			UnitAssert.True(RunOp(7), "завершён");
+			UnitAssert.EqualInt(WebClient.ok, res.err, "без ошибки");
+			UnitAssert.EqualInt(200, res.status, "200");
+			UnitAssert.True(res.Header("x-decoded", b, n) & (res.head[b] = ORD("y")), "сервер распаковал тело");
+			UnitAssert.EqualInt(bodyN, res.bodyLen, "длина");
+			UnitAssert.True(SameText(res.body^, 0, bodyN), "тело")
+		END;
+		cl.reqMin := bodyN + 1;
+		UnitAssert.True(RunOp(7), "завершён");
+		UnitAssert.True(res.Header("x-decoded", b, n) & (res.head[b] = ORD("n")), "короче reqMin — без сжатия");
+		cl.reqMin := 0;
+		UnitAssert.True(RunOp(8), "завершён");
+		UnitAssert.True(res.Header("x-decoded", b, n) & (res.head[b] = ORD("n")), "свой Content-Encoding — без сжатия");
+		UnitAssert.EqualInt(300, res.bodyLen, "тело как есть");
+		cl.reqEnc := WebEncoding.none
+	END TestClientRequestEncoding;
 
 	PROCEDURE TestClientSmall*;
 		(* без сжатия ответ идёт как есть *)

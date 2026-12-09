@@ -32,7 +32,7 @@ Crypto_devTlsResume||passed 32||active
 Crypto_devOcsp||passed 15|Crypto_devOcspData|active
 Crypto_devOcspAia||passed 25|Crypto_devOcspAiaData Crypto_devOcspCliData Crypto_devOcspChainData|active
 Crypto_devTlsMlDsa||passed 8|Crypto_devTlsMlDsaData|active
-Web_devEarly|proc|passed 5|WebHttp WebDeflate Os WinOs WebMultipart WebServer|active
+Web_devEarly|proc|passed 5|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer|active
 Actor_devVTls|proc|passed 67|Crypto_devX509SlhData Crypto_devSlhCerts Os WinOs ActorVOs ActorVOs__Win ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec ActorVNetTcp ActorVTls Actor_devVTlsData|active
 Crypto_devTlsSlh||passed 5|Crypto_devX509SlhData Crypto_devSlhCerts|active
 Actor_devVJournal|proc|passed 17|ActorV ActorVGrain ActorJournal ActorVJournal|active
@@ -40,42 +40,42 @@ Actor_devVPersist|proc|passed 42|Os WinOs ActorVOs ActorVOs__Win ActorV ActorJou
 Actor_devVSim|proc|passed 40|ActorV Os WinOs ActorVOs__Win ActorVSim|active
 Actor_devSwap|proc|passed 21|ActorV ActorRx Os WinOs ActorVOs__Win Actor_devSwapMsg Actor_devSwapV1 Actor_devSwapV2 Actor_devSwapRx1 Actor_devSwapRx2 Actor_devSwapRx3 Actor_devSwapArr1 Actor_devSwapArr2 Actor_devSwapArr3 ActorVGrain ActorSeq Actor_devSwapSeq1 Actor_devSwapSeq2 Actor_devSwapK1 Actor_devSwapK2 Actor_devSwapGrid1 Actor_devSwapGrid2 Actor_devSwapGrid3 Actor_devSwapGrid4 Actor_devSwapGrid5 Actor_devSwapHold Actor_devSwapSame Actor_devSwapSameUse Actor_devSwapSameB=Actor_devSwapSame|active
 Web_devHttp||passed 17|WebHttp|active
-Web_devServer|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebStatic|active
-Web_devConfig||passed 7|WebHttp WebDeflate Os WinOs WebMultipart WebServer|active
-Web_devSse|proc|passed 4|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebSse|active
-Web_devReply|proc|passed 17|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply|active
-Web_devChain|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebChain|active
-Obx_devWebApp|proc|passed 1|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebChain ObxWebApp|active
+Web_devServer|proc|passed 23|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebStatic|active
+Web_devConfig||passed 7|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer|active
+Web_devSse|proc|passed 4|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebSse|active
+Web_devReply|proc|passed 17|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply|active
+Web_devChain|proc|passed 23|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebChain|active
+Obx_devWebApp|proc|passed 1|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebChain ObxWebApp|active
 Comm_devFixes|proc|passed 1||
-Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebClient|active
+Web_devClient|proc|passed 10|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebClient|active
 Web_devWs||passed 9|WebWs|active
-Web_devWsServer|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
-Web_devWsDeflate|proc|passed 32|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
-Web_devWsClient|proc|passed 12|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
-Web_devWsTls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
+Web_devWsServer|proc|passed 11|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
+Web_devWsDeflate|proc|passed 32|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer|active
+Web_devWsClient|proc|passed 12|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
+Web_devWsTls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer WebTls WebWsClient|active
 Web_devHpack||passed 18|WebHpack|active
-Web_devH2|proc|passed 26|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 Web_devH2Client|active
-Web_devH2Tls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 Web_devH2Client WebH2Client|active
-Web_devQuicServer|proc|passed 5|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebQuicServer Web_devH3Serve|active
+Web_devH2|proc|passed 26|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebHpack WebH2 Web_devH2Client|active
+Web_devH2Tls|proc|passed 4|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 Web_devH2Client WebH2Client|active
+Web_devQuicServer|proc|passed 5|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebQuicServer Web_devH3Serve|active
 # QUIC и HTTP/3 (ADR 0176): кадры и пакеты QUIC, ключи RFC 9001, автомат QUIC, H3 и WebTransport поверх него.
 Web_devQuicWire||passed 2|WebQuicWire|active
 Web_devQuicCrypto||passed 7|Web_devQuicData WebQuicCrypto|active
 Web_devQuic||passed 65|WebQuicWire WebQuicCrypto WebQuic|active
-Web_devH3||passed 30|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3|active
-Web_devH3Transport||passed 30|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
-Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
-Web_devH2Cli|proc|passed 14|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client|active
-Web_devH2Up|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebUpload WebHpack WebH2 Web_devH2Client|active
-Web_devConnect|proc|passed 17|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebConnect Web_devH2Client|active
-Web_devWsActor|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer ActorV ActorVTask WebWsActor|active
-Web_devElm|proc|passed 22|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm|active
-Web_devReload|proc|passed 19|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadRb Web_devReloadMulti Web_devReloadWsl WebChain Web_devReloadChain Web_devReloadBox Web_devReloadSrc Web_devReloadAppB=Web_devReloadApp Web_devReloadRbB=Web_devReloadRb Web_devReloadMultiB=Web_devReloadMulti Web_devReloadLib Web_devReloadUse Web_devReloadLibB=Web_devReloadLib|active
-Obx_devWebElm|proc|passed 1|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm ObxWebElm|active
+Web_devH3||passed 30|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3|active
+Web_devH3Transport||passed 30|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
+Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
+Web_devH2Cli|proc|passed 14|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client|active
+Web_devH2Up|proc|passed 23|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebUpload WebHpack WebH2 Web_devH2Client|active
+Web_devConnect|proc|passed 17|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebHpack WebH2 WebConnect Web_devH2Client|active
+Web_devWsActor|proc|passed 11|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer ActorV ActorVTask WebWsActor|active
+Web_devElm|proc|passed 22|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm|active
+Web_devReload|proc|passed 19|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadRb Web_devReloadMulti Web_devReloadWsl WebChain Web_devReloadChain Web_devReloadBox Web_devReloadSrc Web_devReloadAppB=Web_devReloadApp Web_devReloadRbB=Web_devReloadRb Web_devReloadMultiB=Web_devReloadMulti Web_devReloadLib Web_devReloadUse Web_devReloadLibB=Web_devReloadLib|active
+Obx_devWebElm|proc|passed 1|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm ObxWebElm|active
 Web_devMultipart||passed 12|WebMultipart|active
-Web_devUpload|proc|passed 10|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebUpload|active
-Web_devForm|proc|passed 46|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm|active
-Obx_devWebForm|proc|passed 2|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm ObxWebForm|active
-Obx_devWebMulti|proc|passed 1|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm WebUpload ObxWebMulti|active
+Web_devUpload|proc|passed 10|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebUpload|active
+Web_devForm|proc|passed 46|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm|active
+Obx_devWebForm|proc|passed 2|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm ObxWebForm|active
+Obx_devWebMulti|proc|passed 1|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebJson IfaceIfaces WebForm WebUpload ObxWebMulti|active
 Kv_devBasic|proc|passed 12|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devTree|proc|passed 7|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
 Kv_devCrash|proc|passed 2|Os WinOs ActorVOs ActorVOs__Win KvPages KvStore KvFault KvLin KvTree KvDb Kv_devModel|active
