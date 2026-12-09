@@ -78,6 +78,7 @@ MODULE RaftCore;
 		mutSessionTermStale* = 20;	(** не записывать срок последней операции (RaftSm) *)
 		mutNoCommitRestore* = 21;	(** забыть commit при перезапуске: откат к составу старше журнала *)
 		mutNoVoteLease* = 22;	(** принимать RequestVote большего срока, слыша лидера *)
+		mutVoteLeaseForever* = 23;	(** аренда голоса не кончается: узел с CheckQuorum не голосует за больший срок никогда (ADR 0198) *)
 		maxReads = 64;
 
 	TYPE
@@ -671,6 +672,7 @@ MODULE RaftCore;
 	(* узел считает лидера действующим: он сам лидер (CheckQuorum снимет его
 	   без большинства) или слышал лидера в течение своего тайм-аута выборов *)
 	BEGIN
+		IF mutVoteLeaseForever IN mutations THEN RETURN nd.checkQuorum END;
 		RETURN nd.checkQuorum
 			& ((nd.role = leader) OR (nd.leader # none) & (nd.leaderElapsed < nd.timeout))
 	END InLease;
