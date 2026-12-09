@@ -451,6 +451,47 @@ MODULE Raft_devVSim;
 		Done
 	END TestRestartAll;
 
+	PROCEDURE TestStoreCut*;
+	(* срез потока по снимку (ADR 0193): после сжатия подъём читает снимок журнала и хвост, а не весь поток; состояние
+		после подъёма всех узлов то же *)
+		VAR i, before, role, term, leader, commit, applied, most, total: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Reset; compact := 7;
+		ok := Run(3, FALSE); UnitAssert.True(ok, why);
+		UnitAssert.True(Store.cuts > 0, "поток срезан");
+		VN.Status(cfg[0], role, term, leader, before, applied);
+		total := Store.events; most := 0;
+		FOR i := 0 TO n - 1 DO Down(i) END;
+		Tick(100);
+		FOR i := 0 TO n - 1 DO Up(i); Tick(5); IF Store.loadEvents > most THEN most := Store.loadEvents END END;
+		Line("Raft_devVSim срезов=", Store.cuts); Line(" событий всего=", total); Line(" наиб. прочитано при подъёме=", most);
+		Console.WriteLn;
+		UnitAssert.True(most * n * 10 < total, "подъём читает хвост после среза, а не весь поток");
+		Tick(1000);
+		FOR i := 0 TO n - 1 DO
+			VN.Status(cfg[i], role, term, leader, commit, applied);
+			UnitAssert.True(applied >= before, "после подъёма из среза применено не меньше прежнего")
+		END;
+		Propose; Tick(500);
+		Final; UnitAssert.True(bad = 0, why);
+		Done
+	END TestStoreCut;
+
+	PROCEDURE TestMutNoCut*;
+	(* порча: Compact не срезает — подъём читает весь поток, проверка TestStoreCut это видит *)
+		VAR i, most, total: INTEGER; ok: BOOLEAN;
+	BEGIN
+		Reset; compact := 7; Store.mutations := {Store.mutNoCut};
+		ok := Run(3, FALSE); UnitAssert.True(ok, why);
+		total := Store.events; most := 0;
+		FOR i := 0 TO n - 1 DO Down(i) END;
+		Tick(100);
+		FOR i := 0 TO n - 1 DO Up(i); Tick(5); IF Store.loadEvents > most THEN most := Store.loadEvents END END;
+		Line("Raft_devVSim без среза: событий всего=", total); Line(" наиб. прочитано при подъёме=", most); Console.WriteLn;
+		UnitAssert.True(most * n * 10 >= total, "порча mutNoCut: подъём читает весь поток");
+		Done
+	END TestMutNoCut;
+
 	PROCEDURE Behaviour (seed: LONGINT; OUT steps, net, sent, acks, applied: LONGINT);
 	(* то, что делает прогон: шагов, хеш решений сети, отправлено, подтверждено, хеш применённого. След Fingerprint сюда
 		не входит: он хеширует номера ячеек акторов, а они зависят от истории процесса (какие ячейки освободили прошлые
@@ -553,6 +594,13 @@ MODULE Raft_devVSim;
 		Reset; Store.mutations := {Store.mutNoHard}; UnitAssert.True(Caught("mutNoHard", 60), "голос не сохранён");
 		Reset; Store.mutations := {Store.mutLeaderNoLog}; UnitAssert.True(Caught("mutLeaderNoLog", 60), "запись лидера не на носителе")
 	END TestProcMutStore;
+
+	PROCEDURE TestProcMutCut*;
+	(* порчи среза потока (ADR 0193): со снимками каждые 10 записей перебор зёрен находит нарушение *)
+	BEGIN
+		Reset; compact := 10; Store.mutations := {Store.mutCutNoTail}; UnitAssert.True(Caught("mutCutNoTail", 60), "срез без хвоста журнала");
+		Reset; compact := 10; Store.mutations := {Store.mutCutSkip}; UnitAssert.True(Caught("mutCutSkip", 60), "событие за срезом пропущено")
+	END TestProcMutCut;
 
 	PROCEDURE TestProcMutNet*;
 	(* порча модели: разрыв не действует — разделение не мешает, но свойства безопасности держатся; проверка, что

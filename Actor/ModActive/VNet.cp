@@ -41,6 +41,15 @@ MODULE ActorVNet;
 	письме узлу; разбор кадра — на месте, письмо — через буфер вне кучи.
 	Выделяют только смена состава и переезд.
 
+	Перевод версий писем (ADR 0193). Новая раскладка письма — новый тип (ИмяV2); старый остаётся в образе, пока в
+	кластере есть узлы старой версии. Upgrade(старый, новый, conv) — приём: письмо старого типа переводится в новый до
+	ActorVGrain.Tell (цепочка V1 -> V2 -> V3, не больше maxUpgrades подряд; отказ conv или цикл — badUpgrade, письмо
+	не доставляется). Downgrade(новый, старый, conv) — отправка: письмо нового типа уходит старым типом, пока он
+	нужен узлам старой версии; в отпечаток рукопожатия объявленный новый тип входит своим старым, поэтому новый узел
+	с Downgrade соединяется со старыми. Обновление по очереди: новые узлы — с Upgrade и Downgrade; когда старых не
+	осталось, Downgrade снимается (conv = NIL) на всех узлах по очереди же. Таблицы — до прихода писем (без замка);
+	перевод — в буфере вне кучи, без выделений.
+
 	Провод — абстрактный Wire (ActorVNetTcp — TCP); доставка «не более
 	одного раза». Request и Ask между узлами не сделаны (ActorVGrain.remote). *)
 
@@ -67,6 +76,13 @@ MODULE ActorVNet;
 		mutCountOff* = 8;	(** в заголовке кадра на запись меньше *)
 		mutIgnoreDead* = 9;	(** таблица корзин считается и по мёртвым членам *)
 		mutNoRemindMove* = 10;	(** Rebalance не переносит напоминания ушедших ключей *)
+		mutNoUpgrade* = 11;	(** приём не переводит старый тип письма в новый *)
+		mutNoDowngrade* = 12;	(** отправка не переводит новый тип письма в старый *)
+		mutFingerNew* = 13;	(** отпечаток берёт новый тип, а не старый, при Downgrade *)
+
+		maxUpgrades* = 16;	(** переводов в каждой таблице и подряд в одной цепочке *)
+		(** итог Upgrade, Downgrade *)
+		upOk* = 0; upBadType* = 1; upFull* = 2;
 
 		fHead = 16; recHead = 16;
 		frameMagic = 564E4631H;	(* "VNF1" *)
@@ -81,6 +97,10 @@ MODULE ActorVNet;
 			Deliver; первое сообщение соединения — HelloFrame, принимающая
 			сторона сверяет его Accept. *)
 		Wire* = POINTER TO ABSTRACT RECORD END;
+
+		(** Перевод письма: old — запись старого типа, new — обнулённая запись нового (типы — как названы в Upgrade или
+			Downgrade). FALSE — письмо не переводится. Без писем, записей и выделений. *)
+		Converter* = PROCEDURE (IN old: ActorV.Msg; VAR new: ActorV.Msg): BOOLEAN;
 
 		Bytes = POINTER TO ARRAY OF BYTE;
 
@@ -116,6 +136,8 @@ MODULE ActorVNet;
 		movedOut-, movedIn-: LONGINT;	(** снимков ушло и принято при переезде *)
 		remindOut-, remindIn-: LONGINT;	(** записей напоминаний ушло и принято при переезде (ActorVRemind) *)
 		refusedPeers-: LONGINT;	(** рукопожатий отвергнуто *)
+		upgraded-, downgraded-: LONGINT;	(** писем переведено при приёме и при отправке *)
+		badUpgrade-: LONGINT;	(** писем не доставлено: перевод отказал или зациклился *)
 		rebalances-: INTEGER;
 
 		m: ARRAY maxNodes OF Member; n, me: INTEGER;
@@ -124,7 +146,9 @@ MODULE ActorVNet;
 		declared: Declared;
 		rkinds: ARRAY maxBk + 1 OF ActorVGrain.Kind;
 		rtypes: ARRAY maxBt + 1 OF Kernel.Type;
-		rscr: S.ADDRESS;
+		rscr, rup, rdown: S.ADDRESS;	(* приём; второй буфер перевода при приёме; перевод при отправке *)
+		upFrom, upTo, downFrom, downTo: ARRAY maxUpgrades OF Kernel.Type;
+		upConv, downConv: ARRAY maxUpgrades OF Converter; nUp, nDown: INTEGER;
 		snap, rbuf: Bytes;
 		keys: Keys;
 		msgBase: Kernel.Type; startedSample: ActorV.Started;
@@ -313,13 +337,31 @@ MODULE ActorVNet;
 		IF p.n + need > frameCap THEN okw := Ship(j, p) END
 	END Room;
 
+	PROCEDURE^ Put (j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
+	PROCEDURE^ Zero (a: S.ADDRESS; c: INTEGER);
+
 	PROCEDURE Forward (j: INTEGER; IN to: ActorVGrain.Id; IN msg: ActorV.Msg): BOOLEAN;
-		VAR k: ActorVGrain.Kind; t: Kernel.Type; len, ki, ti: INTEGER; okw: BOOLEAN;
+		VAR k: ActorVGrain.Kind; t: Kernel.Type; i: INTEGER;
 	BEGIN
 		k := ActorVGrain.KindAt(to.kind);
 		IF (k = NIL) OR (k.id >= maxBk) THEN INC(dropped); RETURN FALSE END;
 		Ensure(m[j].p); m[j].p.kindOf := letters;
 		t := Kernel.TypeOf(msg);
+		IF (nDown > 0) & ~(mutNoDowngrade IN mutations) THEN
+			i := 0; WHILE (i < nDown) & (downFrom[i] # t) DO INC(i) END;
+			IF i < nDown THEN
+				Zero(rdown, downTo[i].size);
+				IF ~downConv[i](msg, S.THISRECORD(rdown, S.VAL(S.ADDRESS, downTo[i]))) THEN INC(badUpgrade); RETURN FALSE END;
+				INC(downgraded);
+				RETURN Put(j, to, k, downTo[i], S.THISRECORD(rdown, S.VAL(S.ADDRESS, downTo[i])))
+			END
+		END;
+		RETURN Put(j, to, k, t, msg)
+	END Forward;
+
+	PROCEDURE Put (j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
+		VAR len, ki, ti: INTEGER; okw: BOOLEAN;
+	BEGIN
 		Room(j, m[j].p, recHead + t.size + 2 * (recHead + 4 + 4 * Kernel.nameLen) + 8);
 		IF m[j].p.nbt = maxBt THEN okw := Ship(j, m[j].p) END;
 		ki := KindIdx(m[j].p, k); ti := TypeIdx(m[j].p, t);
@@ -332,7 +374,7 @@ MODULE ActorVNet;
 		IF inDeliver THEN INC(forwarded) END;
 		IF mutNoBatch IN mutations THEN okw := Ship(j, m[j].p) END;
 		RETURN TRUE
-	END Forward;
+	END Put;
 
 	PROCEDURE (r: Router) Here (IN to: ActorVGrain.Id): BOOLEAN;
 	BEGIN
@@ -386,12 +428,29 @@ MODULE ActorVNet;
 		WHILE c > 0 DO S.PUT(a, SHORT(SHORT(0))); INC(a); DEC(c) END
 	END Zero;
 
+	PROCEDURE Upgraded (VAR t: Kernel.Type): S.ADDRESS;
+	(* письмо типа t в rscr переводится по таблице Upgrade, пока для его типа есть перевод; буферы rscr и rup — по
+		очереди. Пост: адрес письма последнего типа t; 0 — перевод отказал или зациклился *)
+		VAR cur, nxt: S.ADDRESS; i, hops: INTEGER;
+	BEGIN
+		cur := rscr; nxt := rup; hops := 0;
+		LOOP
+			i := 0; WHILE (i < nUp) & (upFrom[i] # t) DO INC(i) END;
+			IF i = nUp THEN RETURN cur END;
+			IF hops >= maxUpgrades THEN RETURN 0 END;
+			Zero(nxt, upTo[i].size);
+			IF ~upConv[i](S.THISRECORD(cur, S.VAL(S.ADDRESS, t)), S.THISRECORD(nxt, S.VAL(S.ADDRESS, upTo[i]))) THEN RETURN 0 END;
+			INC(upgraded); INC(hops); t := upTo[i];
+			IF cur = rscr THEN cur := rup; nxt := rscr ELSE cur := rscr; nxt := rup END
+		END
+	END Upgraded;
+
 	PROCEDURE Deliver* (IN b: ARRAY OF BYTE; at, len: INTEGER);
 	(** Кадр от провода. Письма — ActorVGrain.Tell (ключ, ушедший дальше по
 		составу этого узла, пересылается); снимки — ActorVGrain.PutIn.
 		Кадр — b[at .. at+len-1]. Испорченный кадр — остаток отбрасывается
 		(dropped). Пред: 0 <= at, at + len <= LEN(b) — 20; не из обработчика. *)
-		VAR a: S.ADDRESS; pos, kt, ln, ki, ti, cnt, kind, magic, lay, ver, got: INTEGER; key: LONGINT;
+		VAR a, ma: S.ADDRESS; pos, kt, ln, ki, ti, cnt, kind, magic, lay, ver, got: INTEGER; key: LONGINT;
 			k: ActorVGrain.Kind; t: Kernel.Type; id: ActorVGrain.Id; full: ARRAY 2 * Kernel.nameLen OF CHAR;
 	BEGIN
 		ASSERT((at >= 0) & (len >= 0) & (at + len <= LEN(b)), 20);
@@ -440,7 +499,9 @@ MODULE ActorVNet;
 						ELSE
 							Zero(rscr, t.size); IF ln > 0 THEN S.MOVE(a + pos + recHead, rscr, ln) END;
 							ActorVGrain.IdOf(k, key, id);
-							IF ActorVGrain.Tell(id, S.THISRECORD(rscr, S.VAL(S.ADDRESS, t))) THEN INC(received) ELSE INC(dropped) END
+							IF (nUp > 0) & ~(mutNoUpgrade IN mutations) THEN ma := Upgraded(t) ELSE ma := rscr END;
+							IF ma = 0 THEN INC(badUpgrade)
+							ELSIF ActorVGrain.Tell(id, S.THISRECORD(ma, S.VAL(S.ADDRESS, t))) THEN INC(received) ELSE INC(dropped) END
 						END
 					END
 				END;
@@ -467,10 +528,22 @@ MODULE ActorVNet;
 		RETURN h
 	END NameHash;
 
+	PROCEDURE Shown (t: Kernel.Type): Kernel.Type;
+	(* тип, которым t видят другие узлы: старый тип Downgrade, пока перевод стоит *)
+		VAR i: INTEGER;
+	BEGIN
+		IF mutFingerNew IN mutations THEN RETURN t END;
+		i := 0; WHILE (i < nDown) & (downFrom[i] # t) DO INC(i) END;
+		IF i < nDown THEN RETURN downTo[i] END;
+		RETURN t
+	END Shown;
+
 	PROCEDURE Fingerprint* (): INTEGER;
 	(** Отпечаток раскладки узла: виды (имя, раскладка сохраняемой части) и
-		типы писем, объявленные Declare; от порядка регистрации не зависит. *)
-		VAR f, i: INTEGER; k: ActorVGrain.Kind; name: ARRAY 256 OF CHAR; d: Declared; full: ARRAY 2 * Kernel.nameLen OF CHAR;
+		типы писем, объявленные Declare (тип с Downgrade — своим старым типом;
+		каждый тип один раз); от порядка регистрации не зависит. *)
+		VAR f, i: INTEGER; k: ActorVGrain.Kind; name: ARRAY 256 OF CHAR; d, e: Declared; t: Kernel.Type;
+			full: ARRAY 2 * Kernel.nameLen OF CHAR;
 	BEGIN
 		f := 0;
 		FOR i := 1 TO ActorVGrain.KindCount() DO
@@ -478,7 +551,12 @@ MODULE ActorVNet;
 			IF name # "" THEN f := f + Mix(NameHash(name), ActorVGrain.StateLayout(k)) END
 		END;
 		d := declared;
-		WHILE d # NIL DO TypeName(d.t, full); f := f + Mix(NameHash(full), ActorV.Layout(d.t)) * 3; d := d.next END;
+		WHILE d # NIL DO
+			t := Shown(d.t);
+			e := declared; WHILE (e # d) & (Shown(e.t) # t) DO e := e.next END;
+			IF e = d THEN TypeName(t, full); f := f + Mix(NameHash(full), ActorV.Layout(t)) * 3 END;	(* тип — один раз *)
+			d := d.next
+		END;
 		RETURN f
 	END Fingerprint;
 
@@ -493,6 +571,40 @@ MODULE ActorVNet;
 		d := declared; WHILE (d # NIL) & (d.t # t) DO d := d.next END;
 		IF d = NIL THEN NEW(d); d.t := t; d.next := declared; declared := d END
 	END Declare;
+
+	PROCEDURE MsgType (IN x: ActorV.Msg): Kernel.Type;
+		VAR t: Kernel.Type;
+	BEGIN
+		t := Kernel.TypeOf(x);
+		IF (Kernel.LevelOf(t) < 1) OR (t.base[0] # msgBase) OR (t.size > ActorV.maxMsg) THEN RETURN NIL END;
+		RETURN t
+	END MsgType;
+
+	PROCEDURE Enter (VAR from, to: ARRAY OF Kernel.Type; VAR conv: ARRAY OF Converter; VAR cnt: INTEGER;
+		IN a, b: ActorV.Msg; c: Converter; OUT res: INTEGER);
+		VAR x, y: Kernel.Type; i: INTEGER;
+	BEGIN
+		x := MsgType(a); y := MsgType(b);
+		IF (x = NIL) OR (y = NIL) OR (x = y) THEN res := upBadType; RETURN END;
+		i := 0; WHILE (i < cnt) & (from[i] # x) DO INC(i) END;
+		res := upOk;
+		IF c = NIL THEN	(* снять перевод *)
+			IF i < cnt THEN DEC(cnt); from[i] := from[cnt]; to[i] := to[cnt]; conv[i] := conv[cnt]; from[cnt] := NIL END
+		ELSIF (i = cnt) & (cnt = maxUpgrades) THEN res := upFull
+		ELSE from[i] := x; to[i] := y; conv[i] := c; IF i = cnt THEN INC(cnt) END
+		END
+	END Enter;
+
+	PROCEDURE Upgrade* (IN old, new: ActorV.Msg; conv: Converter; OUT res: INTEGER);
+	(** Приём: письмо типа old переводится в тип new процедурой conv (old и new — образцы). Тот же old второй раз —
+		перевод заменяется; conv = NIL — перевод снят. Пост: res = upOk; upBadType — типы одинаковы, не письма или
+		длиннее ActorV.maxMsg; upFull — таблица на maxUpgrades полна. Звать до прихода писем. *)
+	BEGIN Enter(upFrom, upTo, upConv, nUp, old, new, conv, res) END Upgrade;
+
+	PROCEDURE Downgrade* (IN new, old: ActorV.Msg; conv: Converter; OUT res: INTEGER);
+	(** Отправка: письмо типа new уходит типом old (перевод conv), в отпечатке рукопожатия new — как old. conv = NIL —
+		перевод снят (старых узлов в кластере не осталось). Итог — как у Upgrade. Звать до отправки писем. *)
+	BEGIN Enter(downFrom, downTo, downConv, nDown, new, old, conv, res) END Downgrade;
 
 	PROCEDURE HelloFrame* (VAR b: ARRAY OF BYTE; OUT len: INTEGER);
 	(** Первое сообщение соединения: метка, ширина адреса, отпечаток, имя.
@@ -630,8 +742,10 @@ MODULE ActorVNet;
 	BEGIN
 		n := 0; me := 0;
 		FOR i := 0 TO buckets - 1 DO owner[i] := 0 END;
-		rscr := Os.hook.Map(ActorV.maxMsg + 4096);
+		rscr := Os.hook.Map(3 * ActorV.maxMsg + 4096);
 		ASSERT(rscr # 0, 100);
+		rup := rscr + (ActorV.maxMsg + 15) DIV 16 * 16; rdown := rup + (ActorV.maxMsg + 15) DIV 16 * 16;
+		nUp := 0; nDown := 0;
 		NEW(snap, 1000000H); NEW(rbuf, ActorVRemind.maxPerActor * 24); NEW(keys, 1024);
 		msgBase := Kernel.TypeOf(startedSample).base[0]
 	END Init;
