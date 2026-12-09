@@ -66,6 +66,7 @@ Web_devH3Transport||passed 30|WebHttp WebDeflate Os WinOs WebMultipart WebServer
 Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
 Web_devH2Cli|proc|passed 14|Taskarch Tasks AsyncIO WebHttp WebDeflate Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client|active
 Web_devH2Up|proc|passed 23|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebUpload WebHpack WebH2 Web_devH2Client|active
+Web_devConnect|proc|passed 17|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebHpack WebH2 WebConnect Web_devH2Client|active
 Web_devWsActor|proc|passed 11|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebWs WebWsDeflate WebWsServer ActorV ActorVTask WebWsActor|active
 Web_devElm|proc|passed 22|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm|active
 Web_devReload|proc|passed 16|WebHttp WebDeflate Os WinOs WebMultipart WebServer WebReply WebWs WebWsDeflate WebWsServer ActorV WebElm WebReload Web_devReloadApp Web_devReloadNoClose Web_devReloadHalf Web_devReloadRb Web_devReloadMulti Web_devReloadWsl WebChain Web_devReloadChain Web_devReloadBox Web_devReloadSrc Web_devReloadAppB=Web_devReloadApp Web_devReloadRbB=Web_devReloadRb Web_devReloadMultiB=Web_devReloadMulti|active

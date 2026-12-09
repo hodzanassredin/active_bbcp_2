@@ -1,7 +1,7 @@
 MODULE Web_devH2Serve;
 (** Сервер HTTPS с HTTP/2 для curl: порт WEB_PORT (по умолчанию 18443); tools/test-web-h2.sh. Только Linux. *)
 
-	IMPORT S := SYSTEM, Strings, WebHttp, WebMultipart, WebServer, WebUpload, WebH2, WebWs, WebWsServer, Web_devH2Tls,
+	IMPORT S := SYSTEM, Strings, WebHttp, WebMultipart, WebServer, WebUpload, WebH2, WebWs, WebWsServer, WebConnect, Web_devH2Tls,
 		Libc := LinLibc, Console;
 
 	TYPE
@@ -10,6 +10,7 @@ MODULE Web_devH2Serve;
 		(* потоковое тело (ADR 0133): байты и контрольная сумма принятого, один запрос за раз *)
 		Raw = POINTER TO RECORD (WebServer.Handler) END;
 		Sum = POINTER TO RECORD (WebUpload.Receiver) END;
+		Local = POINTER TO RECORD (WebConnect.Policy) END;	(* прокси CONNECT только к 127.0.0.1 (ADR 0184) *)
 
 	VAR
 		srv: WebServer.Server;
@@ -95,10 +96,17 @@ MODULE Web_devH2Serve;
 	BEGIN ws.SendBytes(data, beg, len, binary)
 	END Message;
 
+	PROCEDURE (l: Local) Allow (c: WebServer.Conn; IN host: ARRAY OF SHORTCHAR; port: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN host = "127.0.0.1"
+	END Allow;
+
 	PROCEDURE Start (plain: BOOLEAN);
-		VAR name: ARRAY 16 OF SHORTCHAR; p: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER;
+		VAR name: ARRAY 16 OF SHORTCHAR; p: Libc.PtrSTR; addr: ARRAY 32 OF CHAR; i: INTEGER; l: Local;
 	BEGIN
 		IF plain THEN srv := Web_devH2Tls.NewPlain() ELSE srv := Web_devH2Tls.NewServer() END;
+		name := "WEB_CONNECT";		(* задано — обычный CONNECT к 127.0.0.1 (прокси для curl -p -x) *)
+		IF Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name))) # NIL THEN NEW(l); srv.SetConnect(WebConnect.New(l)) END;
 		name := "WEB_PORT";
 		p := Libc.getenv(S.VAL(Libc.PtrSTR, S.ADR(name)));
 		addr := "18443";

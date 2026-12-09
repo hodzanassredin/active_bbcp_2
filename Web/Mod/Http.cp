@@ -19,6 +19,7 @@ MODULE WebHttp;
 		(* методы *)
 		mOther* = 0; mGet* = 1; mHead* = 2; mPost* = 3; mPut* = 4; mDelete* = 5;
 		mOptions* = 6; mPatch* = 7;
+		mConnect* = 8;	(* CONNECT (RFC 9110, 9.3.6): цель — «хост:порт»; вне WebServer.allMethods, маршруты его не видят *)
 
 		maxHeaders* = 48;
 
@@ -216,6 +217,7 @@ MODULE WebHttp;
 		ELSIF NameIsExact(buf, beg, len, "DELETE") THEN RETURN mDelete
 		ELSIF NameIsExact(buf, beg, len, "OPTIONS") THEN RETURN mOptions
 		ELSIF NameIsExact(buf, beg, len, "PATCH") THEN RETURN mPatch
+		ELSIF NameIsExact(buf, beg, len, "CONNECT") THEN RETURN mConnect
 		END;
 		RETURN mOther
 	END MethodOf;

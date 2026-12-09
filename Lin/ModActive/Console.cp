@@ -203,6 +203,8 @@ MODULE LinConsole;
 			hit := (entries[p - 1].events * ev # {}) OR (ev * {3, 4} # {});
 			IF hit & (nReady < maxReady) THEN
 				readyW[nReady] := entries[p - 1].w; readyEv[nReady] := ev; INC(nReady);
+				entries[p - 1].w.slot := 0;	(* запись свободна: Add/Remove этого ожидающего из чужого Ready до его очереди не
+					освобождает её второй раз (кольцо в списке свободных — вечный цикл в ChainMask, ADR 0184) *)
 				Unlink(p - 1)
 			END;
 			p := nx
@@ -214,6 +216,7 @@ MODULE LinConsole;
 				WHILE (p # 0) & (nReady < maxReady) DO
 					nx := entries[p - 1].next;
 					readyW[nReady] := entries[p - 1].w; readyEv[nReady] := entries[p - 1].events; INC(nReady);
+					entries[p - 1].w.slot := 0;
 					Unlink(p - 1);
 					p := nx
 				END

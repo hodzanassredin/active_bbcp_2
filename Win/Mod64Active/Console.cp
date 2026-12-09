@@ -137,6 +137,7 @@ MODULE WinConsole;
 					ev := ToEvents(rev);
 					IF (ev * entries[pidx[i]].events # {}) OR (ev * {3, 4} # {}) THEN
 						readyW[nr] := entries[pidx[i]].w; readyEv[nr] := ev; INC(nr);
+						entries[pidx[i]].w.slot := 0;	(* запись свободна: Add/Remove из чужого Ready не освободит её второй раз (ADR 0184) *)
 						Unlink(pidx[i])
 					END
 				END
