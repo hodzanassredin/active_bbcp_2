@@ -6,7 +6,7 @@ MODULE Crypto_devLMS;
 	и чужом состоянии, восстановление после сбоя, переполнение уровня, исчерпание ключа), хранилище в файле. Наборы SP 800-208 (RFC 9858): SHA-256/192 и SHAKE256 с n = 24 и 32 — примеры
 	приложения A (проверка, порча, подпись байт в байт), смешение семейств и длин уровней. *)
 
-	IMPORT CryptoLMS, CryptoUtils, Cnsa := CryptoCnsa, SigState := CryptoSigState, Files, D := Crypto_devLMSData, M := Crypto_devLMSMoreData,
+	IMPORT CryptoLMS, CryptoUtils, Cnsa := CryptoCnsa, SigState := CryptoSigState, FileSync := CryptoFileSync, Files, Kernel, Log := StdLog, D := Crypto_devLMSData, M := Crypto_devLMSMoreData,
 		UnitAssert, UnitRunner;
 
 	TYPE Bytes = POINTER TO ARRAY OF SHORTCHAR;
@@ -400,6 +400,50 @@ MODULE Crypto_devLMS;
 		Files.dir.Delete(Files.dir.This(path), name);
 		Files.dir.Delete(Files.dir.This(path), tmp)
 	END TestFileStore;
+
+	PROCEDURE TestFileSync*;
+		(** FileStore.Save сбрасывает временный файл на диск до переименования (CryptoFileSync); sync := FALSE и порча
+			mutNoSync — без сброса; сброс несуществующего файла — отказ *)
+		VAR path: ARRAY 64 OF CHAR; fs: SigState.FileStore; blob: ARRAY 64 OF SHORTCHAR; n0, i: INTEGER;
+			loc: Files.Locator; name, tmp: Files.Name;
+	BEGIN
+		UnitRunner.TempDir(path); loc := Files.dir.This(path);
+		name := "sync-state.bin"; tmp := "sync-state.bin~t";
+		UnitAssert.True(FileSync.hook # NIL, "делегат сброса на этой платформе есть");
+		FOR i := 0 TO 47 DO blob[i] := SHORT(CHR(i)) END;
+		fs := SigState.NewFileStore(path, name);
+		n0 := SigState.syncs;
+		UnitAssert.True(fs.Save(blob, 48), "состояние записано");
+		UnitAssert.EqualInt(n0 + 1, SigState.syncs, "файл сброшен на диск один раз");
+		UnitAssert.True(fs.Save(blob, 48), "вторая запись");
+		UnitAssert.EqualInt(n0 + 2, SigState.syncs, "второй сброс");
+		SigState.sync := FALSE;
+		UnitAssert.True(fs.Save(blob, 48), "запись без сброса");
+		SigState.sync := TRUE;
+		UnitAssert.EqualInt(n0 + 2, SigState.syncs, "sync = FALSE не сбрасывает");
+		UnitAssert.True(~FileSync.File(loc, "no-such-file.bin"), "сброс несуществующего файла — отказ");
+		UnitAssert.True(FileSync.File(loc, name), "сброс существующего файла");
+		Files.dir.Delete(loc, name); Files.dir.Delete(loc, tmp)
+	END TestFileSync;
+
+	PROCEDURE BenchSave* (IN path: ARRAY OF CHAR);
+		(** Замер FileStore.Save в каталоге path (должен быть): 200 записей со сбросом и 200 без, мкс на запись — в Log.
+			Команда: Crypto_devLMS.BenchSave('/каталог'). *)
+		VAR fs: SigState.FileStore; blob: ARRAY 64 OF SHORTCHAR; i, k, n: INTEGER; t0, t1: LONGINT;
+	BEGIN
+		FOR i := 0 TO 47 DO blob[i] := SHORT(CHR(i)) END;
+		fs := SigState.NewFileStore(path, "bench-state.bin");
+		n := 200;
+		FOR k := 0 TO 1 DO
+			SigState.sync := k = 0;
+			t0 := Kernel.Time();
+			FOR i := 1 TO n DO IF ~fs.Save(blob, 48) THEN Log.String("bench: Save отказал"); Log.Ln END END;
+			t1 := Kernel.Time();
+			Log.String("bench sync="); Log.Bool(SigState.sync); Log.String(" us/save="); Log.Int(SHORT((t1 - t0) * 1000 DIV n)); Log.Ln
+		END;
+		SigState.sync := TRUE;
+		Files.dir.Delete(Files.dir.This(path), "bench-state.bin")
+	END BenchSave;
 
 	(* ---- наборы SP 800-208 (RFC 9858) ---- *)
 

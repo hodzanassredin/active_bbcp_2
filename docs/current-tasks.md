@@ -690,7 +690,7 @@
   Набор задаётся явно, OID в ключе сверяется (реестры XMSS и XMSS^MT пересекаются). Векторы — Botan `xmss_sig.vec`,
   сертификаты RFC 9802, подписи независимой реализации `xmssref.py` (индексы до 2^59). Тесты `Crypto_devXMSS` — 12.
 - Инвентарь `Crypto/Docu/Algorithms.md` поправлен: SLH-DSA в CNSA 2.0 не входит; HSS и XMSS^MT в NSS не разрешены.
-- Не сделано: наборы SP 800-208 SHA-256/192 и SHAKE; fsync в `FileStore` (в этой среде непереносим).
+- Не сделано: наборы SP 800-208 SHA-256/192 и SHAKE; ~~fsync в `FileStore`~~ — сделано (ADR 0211).
 ## Windows x64: новое ядро и наработки main-obx (ветка win, 03.12.2026)
 
 - 03.12 (решение владельца): новое ядро, `ActorV` и остальное из `main-obx` работают на Windows. ADR 0085. Оценка: основа есть (`Win/`, `WinTasks`, `WinAsyncWork`, wine 9.0 стоит), в Windows-обход не входили `Actor`, `Crypto`, нити кучи.
@@ -1479,7 +1479,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 ### Прочее
 55. Тесты и самосборка ветки: `Win/Mod` (i386), `CommTCP__Win`, `WinConsole` на Windows — стр. current-tasks — внешн.
 56. ✔ сделано (ADR 0197: `tools/accept.sh` с test-win32; разметка/ссылки и встраивание gui-world в build64 уже были) — Мелкое по инструментам: `tools/test-win32.sh` не входит в `tools/iso.sh`; разметка md в карте сырая, ссылки не кликабельны; скрипт не встроен в build64.sh — 0153, стр. current-tasks — S.
-57. fsync в `FileStore` (в этой среде непереносим) — стр. current-tasks — S; зависит от среды.
+57. ✔ сделано (ADR 0211: `CryptoFileSync`, fdatasync/FlushFileBuffers в `CryptoSigState.FileStore`; HDD не замерен) — fsync в `FileStore` (в этой среде непереносим) — стр. current-tasks — S; зависит от среды.
 
 ### Ждёт среды (не брать без неё)
 - Настоящая Windows x64/i386: 3D (`Gl3d_devWin`: `TestWindowGl`, `TestCoreContext`, `TestGl3dTestTools`, `Gl3dBench`), мышь и фокус, `HiDpi`, `Pace` в GUI-процессе, i386-сборки, ядро active на i386 (Tasks, Async, Gl3d `ModWin` — x64-only), QUIC-сервер на настоящем сокете — ADR 0127, 0147, 0153. Пункты 6, 55 тоже.
@@ -1791,3 +1791,12 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - GL_RENDERER своим EGL: RTX 5070 Ti (экран), RTX 5060 Ti (NVIDIA-G0), AMD Raphael radeonsi (Mesa, DRI_PRIME=pci-0000_79_00_0); на NVIDIA-устройствах Mesa — llvmpipe. Дефектов Mesa не найдено.
 - Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test 197/197 и 65/65, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5).
 - Не сделано: HiDPI в пути SDL+EGL на X11 (SDL2 не умеет), Wayland-масштаб в своём EGL (свой EGL только X11), дробные масштабы.
+## ADR 0211: сброс на диск в `CryptoSigState.FileStore` (10.12.2026, ветка q57)
+
+- «Непереносим» значило: `CryptoSigState` пишет через `Files` BlackBox (без дескриптора и сброса), а `Os.FSync` есть только у
+  ядра active; `Crypto` собирается и на std. Журнал `ActorVGrain` (`ActorVJournal.FileLog`) fdatasync на пачку уже делал.
+- Фасад `CryptoFileSync` (`__Lin`: fdatasync файла и fsync каталога; `__Win`: FlushFileBuffers); `FileStore.Save` сбрасывает
+  временный файл до переименования, сбой сброса — отказ `Save`. `sync := FALSE` — выключение, `syncs` — счётчик, порча `mutNoSync`.
+- Исправлен `TempName` (не завершал строку — мусор стека в имени).
+- Замер NVMe: 2,0–2,2 мс на запись со сбросом против 0,09–0,1 мс без. HDD не смонтирован — не замерен.
+- Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5).

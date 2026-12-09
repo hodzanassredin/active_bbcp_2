@@ -11,10 +11,13 @@ MODULE CryptoSigState;
 	Тело состояния — счётчики и метка ключа; что именно в нём, решают `CryptoLMS` и `CryptoXMSS`.
 	`MemStore` держит блоб в памяти процесса: для испытаний и для подписей, которые не переживают процесс.
 	`FileStore` пишет файл через временное имя и переименование: оборванная запись не видна под основным именем.
-	Ни то, ни другое не вызывает fsync: после сбоя питания файл может оказаться старым. Поэтому состояние
-	читается при каждом `Sign`, а не один раз при создании подписывающего. *)
+	Перед переименованием временный файл сбрасывается на диск (`CryptoFileSync`: Linux — fdatasync, Windows —
+	FlushFileBuffers), после — запись каталога (Linux — fsync каталога): после сбоя питания под основным именем
+	новый счётчик. Сброс не удался — `Save` отказывает, подписи нет. `sync := FALSE` выключает сброс (испытания,
+	замеры); платформа без делегата (`CryptoFileSync.hook = NIL`) пишет без сброса, как раньше. `syncs` — число
+	сброшенных файлов. Состояние по-прежнему читается при каждом `Sign`, а не один раз при создании подписывающего. *)
 
-	IMPORT Files, Hashes := CryptoHashes, SHA256 := CryptoSHA256;
+	IMPORT Files, Hashes := CryptoHashes, SHA256 := CryptoSHA256, CryptoFileSync;
 
 	CONST
 		MaxBlob* = 160;
@@ -22,6 +25,9 @@ MODULE CryptoSigState;
 		Ok* = 0; Absent* = 1; Failed* = 2;
 		Head = 8; Tail = 32;
 		M0 = 66; M1 = 66; M2 = 83; M3 = 84;	(* "BBST" *)
+
+		(** порчи — только для тестов *)
+		mutNoSync* = 0;	(** FileStore.Save не сбрасывает файл на диск *)
 
 	TYPE
 		Store* = POINTER TO ABSTRACT RECORD END;
@@ -35,6 +41,11 @@ MODULE CryptoSigState;
 			loc: Files.Locator;
 			name: Files.Name
 		END;
+
+	VAR
+		sync*: BOOLEAN;	(** FileStore.Save сбрасывает файл на диск; по умолчанию TRUE *)
+		syncs-: INTEGER;	(** сброшено файлов (FileStore.Save) *)
+		mutations*: SET;
 
 	PROCEDURE (s: Store) Load* (VAR blob: ARRAY OF SHORTCHAR; VAR len: INTEGER): INTEGER, NEW, ABSTRACT;
 	(** Ok — блоб прочитан; Absent — состояния ещё нет; Failed — состояние не прочитать. *)
@@ -127,6 +138,7 @@ MODULE CryptoSigState;
 	BEGIN
 		tmp := ""; i := 0;
 		WHILE (i < 31) & (name[i] # 0X) DO tmp[i] := name[i]; INC(i) END;
+		tmp[i] := 0X;	(* без него за именем — мусор стека: имя длиннее предела, ENAMETOOLONG *)
 		tmp := tmp + "~t"
 	END TempName;
 
@@ -147,7 +159,7 @@ MODULE CryptoSigState;
 	END Load;
 
 	PROCEDURE (s: FileStore) Save* (IN blob: ARRAY OF SHORTCHAR; len: INTEGER): BOOLEAN;
-		VAR f: Files.File; w: Files.Writer; tmp: Files.Name; res, i: INTEGER; bytes: ARRAY MaxBlob OF BYTE;
+		VAR f: Files.File; w: Files.Writer; tmp: Files.Name; res, i: INTEGER; bytes: ARRAY MaxBlob OF BYTE; doSync: BOOLEAN;
 	BEGIN
 		IF (len < 0) OR (len > MaxBlob) OR (LEN(blob) < len) THEN RETURN FALSE END;
 		FOR i := 0 TO len - 1 DO bytes[i] := SHORT(ORD(blob[i])) END;
@@ -158,8 +170,15 @@ MODULE CryptoSigState;
 		w := f.NewWriter(NIL); w.WriteBytes(bytes, 0, len);
 		f.Register(tmp, "", Files.dontAsk, res);
 		IF res # 0 THEN RETURN FALSE END;
+		f.Close;
+		doSync := sync & (CryptoFileSync.hook # NIL);
+		IF doSync & ~(mutNoSync IN mutations) THEN
+			IF ~CryptoFileSync.File(s.loc, tmp) THEN Files.dir.Delete(s.loc, tmp); RETURN FALSE END;
+			INC(syncs)
+		END;
 		Files.dir.Rename(s.loc, tmp, s.name, Files.dontAsk);
 		IF s.loc.res # 0 THEN Files.dir.Delete(s.loc, tmp); RETURN FALSE END;
+		IF doSync THEN CryptoFileSync.Dir(s.loc) END;
 		RETURN TRUE
 	END Save;
 
@@ -170,5 +189,8 @@ MODULE CryptoSigState;
 		NEW(s); s.loc := Files.dir.This(path); s.name := name;
 		RETURN s
 	END NewFileStore;
+
+BEGIN
+	sync := TRUE
 
 END CryptoSigState.
