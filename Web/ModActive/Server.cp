@@ -29,7 +29,7 @@ MODULE WebServer;
 	приложения; WebChain.Handler — звенья и условия приложения), отвечает за него методом Delegates (ADR 0117, 0154):
 	сторож считает такой обработчик, сессию или источник тела (Source.Delegates) кодом модуля приложения. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebDeflate, WebMultipart,
+	IMPORT S := SYSTEM, Kernel, Services, CommStreams, CommTCP, Poller, WebHttp, WebEncoding, WebMultipart,
 		Os, Strings, Dialog, Console;
 
 	CONST
@@ -64,6 +64,7 @@ MODULE WebServer;
 		mutNoVary* = 4;		(** сжимаемый тип отдаётся без Vary: Accept-Encoding *)
 		mutIgnoreQ* = 5;		(** вес q=0 в Accept-Encoding не учитывается: «gzip;q=0» всё равно получает gzip *)
 		mutKeepLarger* = 6;	(** сжатое берётся, даже если оно не короче исходного *)
+		mutReqNoLimit* = 22;	(** тело запроса распаковывается без предела maxBody (SetRequestDecoding): «бомба» проходит *)
 		mutNoLinger* = 7;	(** после ответа-ошибки соединение закрывается сразу, без плавного закрытия *)
 		mutEarlyAny* = 3;	(** политика ранних данных не действует: небезопасный метод из 0-RTT обслуживается *)
 		mutShortKeep* = 8;	(** источник кончился раньше Content-Length, а соединение остаётся живым: клиент ждёт недостающее *)
@@ -132,6 +133,7 @@ MODULE WebServer;
 			linger: BOOLEAN;		(* после ответа-ошибки — плавное закрытие (Linger), а не сразу *)
 			drained: INTEGER;		(* байт выброшено в sLinger *)
 			replied: BOOLEAN;
+			decoded-: BOOLEAN;	(** тело запроса пришло сжатым (Content-Encoding) и распаковано сервером (SetRequestDecoding) *)
 			inHandler: BOOLEAN;
 			virt: BOOLEAN;			(* поток HTTP/2: сокета нет, запрос и ответ идут через CommStreams.Stream сессии *)
 			alpnDone: BOOLEAN;		(* протокол по ALPN уже проверен *)
@@ -201,6 +203,9 @@ MODULE WebServer;
 			accepted-, rejected-, requests-, timeouts-, errors-: INTEGER;
 			tick: TickAction;
 			cmpMin-, cmpLevel-: INTEGER;	(* сжатие ответов: наименьшая длина тела (0 — выключено) и уровень *)
+			encOrder: ARRAY WebEncoding.count OF INTEGER;	(* кодирования ответов по предпочтению (SetEncodings) *)
+			nEnc: INTEGER;
+			reqDecode-: BOOLEAN;	(* распаковывать тела запросов с Content-Encoding (SetRequestDecoding) *)
 			held: Conn;		(* соединения, чей запрос обслуживает обработчик маршрута *)
 			altOn-: BOOLEAN;	(* Alt-Svc на h3 разрешён (SetAltSvc), по умолчанию да *)
 			altMa-: INTEGER;	(* ma Alt-Svc, секунд *)
@@ -222,7 +227,7 @@ MODULE WebServer;
 		refused-: ARRAY 64 OF SHORTCHAR;	(** маршрут, из-за которого сторож отказал в выгрузке последним *)
 		servers: Server;	(* все серверы (сторож выгрузки) *)
 		mainSrv: Server;	(* сервер приложения (SetMain) *)
-		defl: WebDeflate.Deflater;	(* упаковщик ответов: один на главную нить *)
+		codec: WebEncoding.Codec;	(* упаковщик ответов и распаковщик тел запросов: один на главную нить *)
 
 	(* --- абстрактные методы ---------------------------------------------------- *)
 
@@ -685,32 +690,34 @@ MODULE WebServer;
 	END ExtraHas;
 
 	PROCEDURE (c: Conn) PickEncoding (status, len: INTEGER; IN ctype: ARRAY OF SHORTCHAR): INTEGER, NEW;
-		(* кодирование ответа по Accept-Encoding запроса: 0 — без, 1 — gzip, 2 — deflate (zlib); gzip предпочтителен *)
-		VAR w: Work; b, n, qg, qd, qa: INTEGER;
+		(* кодирование ответа по Accept-Encoding запроса (WebEncoding.none — без): наибольший вес больше 0, при равных —
+		   порядок сервера (SetEncodings; по умолчанию gzip, br, zstd, deflate) *)
+		VAR w: Work; b, n, qa, q, best, bq, i, e: INTEGER; name: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		w := c.w;
-		IF (status < 200) OR (status = 204) OR (status = 205) OR (status = 206) OR (status = 304) THEN RETURN 0 END;
-		IF len < c.srv.cmpMin THEN RETURN 0 END;
-		IF ExtraHas(w.extra, w.extraLen, "content-encoding") OR ExtraHas(w.extra, w.extraLen, "content-range") THEN RETURN 0 END;
-		IF ~w.req.Header(w.in^, "accept-encoding", b, n) THEN RETURN 0 END;
+		IF (status < 200) OR (status = 204) OR (status = 205) OR (status = 206) OR (status = 304) THEN RETURN WebEncoding.none END;
+		IF len < c.srv.cmpMin THEN RETURN WebEncoding.none END;
+		IF ExtraHas(w.extra, w.extraLen, "content-encoding") OR ExtraHas(w.extra, w.extraLen, "content-range") THEN RETURN WebEncoding.none END;
+		IF ~w.req.Header(w.in^, "accept-encoding", b, n) THEN RETURN WebEncoding.none END;
 		qa := WebHttp.QValue(w.in^, b, n, "*");
-		qg := WebHttp.QValue(w.in^, b, n, "gzip");
-		IF qg < 0 THEN qg := WebHttp.QValue(w.in^, b, n, "x-gzip") END;
-		IF qg < 0 THEN qg := qa END;
-		IF (qg = 0) & (mutIgnoreQ IN mutations) THEN qg := 1000 END;
-		qd := WebHttp.QValue(w.in^, b, n, "deflate");
-		IF qd < 0 THEN qd := qa END;
-		IF (qg > 0) & (qg >= qd) THEN RETURN 1 END;
-		IF qd > 0 THEN RETURN 2 END;
-		RETURN 0
+		best := WebEncoding.none; bq := 0;
+		FOR i := 0 TO c.srv.nEnc - 1 DO
+			e := c.srv.encOrder[i]; WebEncoding.Name(e, name);
+			q := WebHttp.QValue(w.in^, b, n, name);
+			IF (q < 0) & (e = WebEncoding.gzip) THEN q := WebHttp.QValue(w.in^, b, n, "x-gzip") END;
+			IF q < 0 THEN q := qa END;
+			IF (q = 0) & (mutIgnoreQ IN mutations) THEN q := 1000 END;
+			IF q > bq THEN best := e; bq := q END
+		END;
+		RETURN best
 	END PickEncoding;
 
 	PROCEDURE (c: Conn) ReplyAt* (status: INTEGER; IN ctype: ARRAY OF SHORTCHAR;
 			IN body: ARRAY OF BYTE; beg, len: INTEGER), NEW;
 		(** Ответить целиком телом body[beg, beg+len). На HEAD тело не пишется, длина остаётся. Можно звать позже
 			(после Defer), не из обработчика. Если включено сжатие (Server.SetCompression), тело сжимаемого типа
-			идёт в gzip или deflate по Accept-Encoding запроса; в ответе — Content-Encoding и Vary. *)
-		VAR w: Work; enc, clen: INTEGER;
+			идёт в gzip, br, zstd или deflate по Accept-Encoding запроса; в ответе — Content-Encoding и Vary. *)
+		VAR w: Work; enc, clen: INTEGER; name: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		IF (c.state = sClosed) OR c.replied THEN RETURN END;
 		clen := len; enc := 0;
@@ -718,13 +725,11 @@ MODULE WebServer;
 			IF ~(mutNoVary IN mutations) THEN c.AddHeader("Vary", "Accept-Encoding") END;
 			enc := c.PickEncoding(status, len, ctype);
 			IF enc > 0 THEN
-				IF defl = NIL THEN defl := WebDeflate.NewDeflater(c.srv.cmpLevel) END;
-				defl.SetLevel(c.srv.cmpLevel);
-				IF enc = 1 THEN defl.Compress(body, beg, len, WebDeflate.fGzip)
-				ELSE defl.Compress(body, beg, len, WebDeflate.fZlib) END;
-				IF (defl.outLen < len) OR (mutKeepLarger IN mutations) THEN
-					clen := defl.outLen;
-					IF enc = 1 THEN c.AddHeader("Content-Encoding", "gzip") ELSE c.AddHeader("Content-Encoding", "deflate") END
+				IF codec = NIL THEN codec := WebEncoding.NewCodec() END;
+				codec.Encode(enc, c.srv.cmpLevel, body, beg, len);
+				IF (codec.outLen < len) OR (mutKeepLarger IN mutations) THEN
+					clen := codec.outLen;
+					WebEncoding.Name(enc, name); c.AddHeader("Content-Encoding", name)
 				ELSE enc := 0 END
 			END
 		END;
@@ -734,7 +739,7 @@ MODULE WebServer;
 		c.PutHead(status, ctype, clen, FALSE);
 		IF (w.req.method # WebHttp.mHead) & (clen > 0) THEN
 			IF enc > 0 THEN
-				IF WebHttp.PutBytes(w.out^, w.outLen, defl.out^, 0, clen) THEN END
+				IF WebHttp.PutBytes(w.out^, w.outLen, codec.out^, 0, clen) THEN END
 			ELSIF WebHttp.PutBytes(w.out^, w.outLen, body, beg, len) THEN END
 		END;
 		c.sent := clen;
@@ -1293,9 +1298,37 @@ MODULE WebServer;
 		RETURN k = 1
 	END WantsH2c;
 
+	PROCEDURE (c: Conn) DecodeBody (b, n: INTEGER): BOOLEAN, NEW;
+		(* тело с Content-Encoding (значение w.in[b, b+n)) распаковать на его место: конвейерные байты за телом сдвигаются.
+		   Не поддержано — 415 с Accept-Encoding, больше maxBody — 413, испорчено — 400; FALSE — ответ-ошибка отправлен *)
+		VAR w: Work; enc, res, k, tail, need, i: INTEGER;
+	BEGIN
+		w := c.w;
+		enc := WebEncoding.Parse(w.in^, b, n);
+		IF enc = WebEncoding.none THEN RETURN TRUE END;
+		IF enc < 0 THEN c.AddHeader("Accept-Encoding", "gzip, deflate, br, zstd"); c.Fail(415); RETURN FALSE END;
+		IF codec = NIL THEN codec := WebEncoding.NewCodec() END;
+		IF mutReqNoLimit IN mutations THEN res := codec.Decode(enc, w.in^, w.bodyBeg, w.bodyLen, MAX(INTEGER) DIV 2)
+		ELSE res := codec.Decode(enc, w.in^, w.bodyBeg, w.bodyLen, c.srv.maxBody) END;
+		IF res = WebEncoding.errTooBig THEN c.Fail(413); RETURN FALSE END;
+		IF res # WebEncoding.ok THEN c.Fail(400); RETURN FALSE END;
+		k := codec.outLen; tail := w.inEnd - w.inBeg;
+		need := w.bodyBeg + k + tail;
+		GrowIn(w, need);
+		IF w.bodyBeg + k > w.inBeg THEN
+			FOR i := tail - 1 TO 0 BY -1 DO w.in[w.bodyBeg + k + i] := w.in[w.inBeg + i] END
+		ELSE
+			FOR i := 0 TO tail - 1 DO w.in[w.bodyBeg + k + i] := w.in[w.inBeg + i] END
+		END;
+		IF k > 0 THEN S.MOVE(S.ADR(codec.out[codec.outBeg]), S.ADR(w.in[w.bodyBeg]), k) END;
+		w.bodyLen := k; w.inBeg := w.bodyBeg + k; w.inEnd := w.inBeg + tail; w.bodyOut := w.inBeg;
+		c.decoded := TRUE;
+		RETURN TRUE
+	END DecodeBody;
+
 	PROCEDURE (c: Conn) ProcessOne (): BOOLEAN, NEW;
 		(* разобрать и обслужить один запрос из входного буфера; TRUE — продвинулись *)
-		VAR w: Work; srv: Server; res, used, hres, limit, n: INTEGER; h: Handler; matched: BOOLEAN;
+		VAR w: Work; srv: Server; res, used, hres, limit, n, b: INTEGER; h: Handler; matched: BOOLEAN;
 			first, up: BOOLEAN;
 	BEGIN
 		srv := c.srv; w := c.w;
@@ -1382,6 +1415,10 @@ MODULE WebServer;
 			   повторит запрос после рукопожатия; безопасные (GET, HEAD) идут к обработчику, который видит c.EarlyData *)
 			IF c.early & ~srv.earlyUnsafe & ~(mutEarlyAny IN mutations) & (w.req.method # WebHttp.mGet) & (w.req.method # WebHttp.mHead) THEN
 				c.Fail(425); RETURN TRUE
+			END;
+			c.decoded := FALSE;
+			IF srv.reqDecode & ~c.streaming & (w.bodyLen > 0) & w.req.Header(w.in^, "content-encoding", b, n) THEN
+				IF ~c.DecodeBody(b, n) THEN RETURN TRUE END
 			END;
 			c.state := sServing; c.replied := FALSE; c.inHandler := TRUE;
 			IF srv.h2cUp & (srv.h2 # NIL) & ~c.virt & ~c.streaming & c.WantsH2c() & srv.h2.Upgrade(c) THEN
@@ -1706,6 +1743,8 @@ MODULE WebServer;
 		srv.maxBody := 1024 * 1024; srv.idleMs := 60000; srv.ioMs := 10000;
 		srv.date := "Thu, 01 Jan 1970 00:00:00 GMT";
 		srv.altOn := TRUE; srv.altMa := 86400;
+		srv.encOrder[0] := WebEncoding.gzip; srv.encOrder[1] := WebEncoding.br; srv.encOrder[2] := WebEncoding.zstd;
+		srv.encOrder[3] := WebEncoding.deflate; srv.nEnc := 4;
 		Prune; srv.nextSrv := servers; servers := srv;
 		IF ~(mutNoParams IN mutations) THEN ApplyParams(srv) END;
 		RETURN srv
@@ -1729,7 +1768,8 @@ MODULE WebServer;
 	END SetLimits;
 
 	PROCEDURE (srv: Server) SetCompression* (minLen, level: INTEGER), NEW;
-		(** Сжатие ответов, отданных целиком (Reply, ReplyAt, ReplyStr), для типов Compressible: gzip или deflate, если
+		(** Сжатие ответов, отданных целиком (Reply, ReplyAt, ReplyStr), для типов Compressible: gzip, br, zstd или deflate
+			(SetEncodings), если
 			клиент принимает (Accept-Encoding с весом больше нуля), а тело не короче minLen. minLen <= 0 выключает
 			(по умолчанию выключено). level 1..9 (6 — обычный). Потоковые ответы (SSE, chunked), ответы из источника
 			(статические файлы) и 206 не сжимаются; ответ с Content-Encoding от обработчика остаётся как есть. *)
@@ -1738,6 +1778,36 @@ MODULE WebServer;
 		IF level < 1 THEN level := 1 ELSIF level > 9 THEN level := 9 END;
 		srv.cmpMin := minLen; srv.cmpLevel := level
 	END SetCompression;
+
+	PROCEDURE (srv: Server) SetEncodings* (IN order: ARRAY OF SHORTCHAR), NEW;
+		(** Кодирования ответов по предпочтению сервера (при равных весах Accept-Encoding): имена через пробел или запятую
+			(gzip, br, zstd, deflate); неизвестные пропускаются. По умолчанию «gzip br zstd deflate». Пустой список —
+			ответы не сжимаются. *)
+		VAR i, j, k, e: INTEGER; v: ARRAY 16 OF BYTE; dup: BOOLEAN;
+	BEGIN
+		srv.nEnc := 0; i := 0;
+		WHILE order[i] # 0X DO
+			WHILE (order[i] = " ") OR (order[i] = ",") DO INC(i) END;
+			j := 0;
+			WHILE (order[i] # 0X) & (order[i] # " ") & (order[i] # ",") DO
+				IF j < LEN(v) THEN v[j] := S.VAL(BYTE, order[i]) END; INC(i); INC(j)
+			END;
+			IF (j > 0) & (j <= LEN(v)) THEN
+				e := WebEncoding.Parse(v, 0, j);
+				dup := FALSE; FOR k := 0 TO srv.nEnc - 1 DO IF srv.encOrder[k] = e THEN dup := TRUE END END;
+				IF (e > 0) & ~dup THEN srv.encOrder[srv.nEnc] := e; INC(srv.nEnc) END
+			END
+		END
+	END SetEncodings;
+
+	PROCEDURE (srv: Server) SetRequestDecoding* (on: BOOLEAN), NEW;
+		(** Тела запросов с Content-Encoding (gzip, deflate, br, zstd) распаковываются до обработчика (Conn.decoded; поля
+			Content-Encoding и Content-Length остаются как пришли). Неизвестное кодирование — 415 с Accept-Encoding,
+			распакованное больше maxBody — 413, испорченное — 400. Потоковые тела (BodyLimit) не трогаются. По умолчанию
+			выключено: тело идёт обработчику как пришло. *)
+	BEGIN
+		srv.reqDecode := on
+	END SetRequestDecoding;
 
 	PROCEDURE AltNum (VAR b: ARRAY OF SHORTCHAR; VAR n: INTEGER; v: INTEGER);
 		VAR d: ARRAY 12 OF SHORTCHAR; k: INTEGER;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Сжатие ответов и распаковка (ADR 0128) против внешних реализаций: сервер Web_devCompressServe против curl (--compressed,
+# Сжатие ответов и распаковка (ADR 0128; br и zstd — tools/test-web-brzstd.sh, ADR 0202) против внешних реализаций: сервер Web_devCompressServe против curl (--compressed,
 # HTTP/1.1 и h2c), gzip и python zlib (распаковка наших gzip/deflate, размер против gzip -6); клиент WebClient против
 # python http.server (gzip, deflate, raw deflate, chunked, без сжатия).
 #
@@ -8,7 +8,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 [ -x "$INTERP" ] || { echo "test-web-compress: нет $INTERP" >&2; exit 2; }
 command -v curl >/dev/null && command -v python3 >/dev/null && command -v gzip >/dev/null || { echo "SKIP test-web-compress: нужны curl, gzip и python3"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-compress-build.log 2>&1 || { tail -20 /tmp/web-compress-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-compress-build.log 2>&1 || { tail -20 /tmp/web-compress-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID $PPID2 2>/dev/null; rm -rf "$TMP"' EXIT
 SPID=""; PPID2=""
 FAILS=0
@@ -53,7 +53,7 @@ curl -s --compressed "$U/text" | cmp -s - "$TMP/text.id" && check "curl --compre
 out=$(curl -s --compressed -D - -o /dev/null "$U/text" | tr -d '\r' | grep -ci '^content-encoding')
 [ "$out" = 1 ] && check "curl --compressed: ответ был сжат" ok || check "curl --compressed: Content-Encoding" bad "$out"
 # не сжимается
-curl -s -H 'Accept-Encoding: br' -D "$TMP/h" "$U/text" -o /dev/null; grep -qi '^content-encoding' "$TMP/h" && check "br: не поддержан, ответ без кодирования" bad "$(cat "$TMP/h")" || check "br: ответ без кодирования" ok
+curl -s -H 'Accept-Encoding: compress' -D "$TMP/h" "$U/text" -o /dev/null; grep -qi '^content-encoding' "$TMP/h" && check "compress: не поддержан, ответ без кодирования" bad "$(cat "$TMP/h")" || check "compress: ответ без кодирования" ok
 curl -s -H 'Accept-Encoding: gzip' -D "$TMP/h" "$U/small" -o /dev/null; grep -qi '^content-encoding' "$TMP/h" && check "/small: меньше порога" bad "$(cat "$TMP/h")" || check "/small: меньше порога, без кодирования" ok
 curl -s -H 'Accept-Encoding: gzip' -D "$TMP/h" "$U/bin" -o /dev/null; grep -qi '^content-encoding' "$TMP/h" && check "/bin: тип не сжимаемый" bad "$(cat "$TMP/h")" || check "/bin: тип application/octet-stream не сжимается" ok
 curl -s -H 'Accept-Encoding: gzip' -D "$TMP/h" "$U/rand" -o /dev/null; grep -qi '^content-encoding' "$TMP/h" && check "/rand: несжимаемые данные" bad "$(cat "$TMP/h")" || check "/rand: несжимаемые данные не раздуваются" ok

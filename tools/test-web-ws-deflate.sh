@@ -10,7 +10,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 [ -x "$INTERP" ] || { echo "test-web-ws-deflate: нет $INTERP" >&2; exit 2; }
 python3 -c 'import websockets' 2>/dev/null || { echo "SKIP test-web-ws-deflate: нужен python3 websockets"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate WebMultipart WebServer WebTls WebWs WebWsDeflate WebWsServer WebWsClient CryptoSHA1 CryptoBase64 Web_devWsEcho Web_devWsDeflateCli >/tmp/web-wsdef-build.log 2>&1 || { tail -20 /tmp/web-wsdef-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding WebMultipart WebServer WebTls WebWs WebWsDeflate WebWsServer WebWsClient CryptoSHA1 CryptoBase64 Web_devWsEcho Web_devWsDeflateCli >/tmp/web-wsdef-build.log 2>&1 || { tail -20 /tmp/web-wsdef-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID $PYPID 2>/dev/null; rm -rf "$TMP"' EXIT
 SPID=""; PYPID=""
 FAILS=0

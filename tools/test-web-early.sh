@@ -8,7 +8,7 @@ set -u
 OPENSSL="${OPENSSL35:-$HOME/.local/bin/openssl35}"
 [ -x "$OPENSSL" ] || { echo "SKIP test-web-early: нет $OPENSSL"; exit 0; }
 [ -x "$INTERP" ] || { echo "test-web-early: нет $INTERP" >&2; exit 2; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebServer WebTls JsonBase JsonWrite Web_devBench >/tmp/web-early-build.log 2>&1 || { tail -20 /tmp/web-early-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding WebServer WebTls JsonBase JsonWrite Web_devBench >/tmp/web-early-build.log 2>&1 || { tail -20 /tmp/web-early-build.log >&2; exit 2; }
 TMP=$(mktemp -d); trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0; SPID=""
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }

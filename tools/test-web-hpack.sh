@@ -9,7 +9,7 @@ set -u
 . "$(dirname "$0")/env.sh"
 NG="${NGHTTP2_HOME:-$HOME/.local/nghttp2}"
 [ -x "$NG/bin/nghttpd" ] && [ -x "$NG/bin/h2load" ] || { echo "SKIP test-web-hpack: нет nghttpd/h2load в $NG"; exit 0; }
-BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-hpack-build.log 2>&1 || { tail -20 /tmp/web-hpack-build.log >&2; exit 2; }
+BB_KERNEL=active "$BB/tools/go64.sh" CryptoTLS CryptoTLSPush Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os LinOs WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client WebClient CryptoSHA1 CryptoBase64 Web_devCompressServe >/tmp/web-hpack-build.log 2>&1 || { tail -20 /tmp/web-hpack-build.log >&2; exit 2; }
 TMP=$(mktemp -d); SPID=""
 trap 'kill $SPID 2>/dev/null; rm -rf "$TMP"' EXIT
 FAILS=0

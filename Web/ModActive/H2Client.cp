@@ -12,13 +12,13 @@ MODULE WebH2Client;
 
 	Вызывать только из задачи (Tasks). Один поток запроса за раз; туннели можно держать открытыми рядом с запросами. *)
 
-	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, CryptoTLS, WebHttp, WebHpack, WebTls, WebDeflate;
+	IMPORT S := SYSTEM, Kernel, Tasks, Poller, AsyncIO, CommStreams, CommTCP, CryptoTLS, WebHttp, WebHpack, WebTls, WebEncoding;
 
 	CONST
 		(* Response.err, результаты операций *)
 		ok* = 0; errUrl* = 1; errConnect* = 2; errTimeout* = 3; errProto* = 4; errTooBig* = 5; errClosed* = 6;
 		errReset* = 7; errGoaway* = 8; errUnsupported* = 9; errNotH2* = 10;
-		errEncoding* = 11;							(* Content-Encoding заявлен (gzip, deflate), но тело не распаковывается *)
+		errEncoding* = 11;							(* Content-Encoding заявлен (gzip, deflate, br, zstd), но тело не распаковывается *)
 
 		tData = 0; tHeaders = 1; tPriority = 2; tRst = 3; tSettings = 4; tPush = 5; tPing = 6; tGoaway = 7;
 		tWindow = 8; tCont = 9;
@@ -70,8 +70,8 @@ MODULE WebH2Client;
 			scheme: ARRAY 8 OF SHORTCHAR;
 			readMs*, totalMs*: LONGINT;
 			maxBody*: INTEGER;
-			compress*: BOOLEAN;							(* просить gzip и deflate и распаковывать ответ; по умолчанию да (ADR 0128) *)
-			inf: WebDeflate.Inflater;
+			compress*: BOOLEAN;							(* просить gzip, deflate, br и zstd и распаковывать ответ; по умолчанию да (ADR 0128, 0202) *)
+			codec: WebEncoding.Codec;
 			connectProto-: BOOLEAN;			(* сервер объявил SETTINGS_ENABLE_CONNECT_PROTOCOL *)
 			gotSettings: BOOLEAN;
 			goaway-: INTEGER;				(* код GOAWAY сервера; -1 — не было *)
@@ -503,7 +503,7 @@ MODULE WebH2Client;
 		IF protocol # "" THEN ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, ":protocol", protocol) END;
 		ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "user-agent", "abb-h2client");
 		IF c.compress & ~HasField(extra, "accept-encoding") THEN
-			ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate")
+			ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate, br, zstd")
 		END;
 		IF (bodyLen > 0) OR (method = "POST") OR (method = "PUT") THEN
 			k := 0; i := bodyLen;
@@ -608,21 +608,20 @@ MODULE WebH2Client;
 	END Header;
 
 	PROCEDURE (c: Conn) Decode (r: Response; IN headers: ARRAY OF SHORTCHAR; isHead: BOOLEAN): INTEGER, NEW;
-		(* тело по Content-Encoding (gzip, deflate); поля Content-Encoding и Content-Length снимаются *)
+		(* тело по Content-Encoding (gzip, deflate, br, zstd); поля Content-Encoding и Content-Length снимаются *)
 		VAR b, n, fmt, res, i, k, e, hl, c1: INTEGER; nb, nh: Bytes;
 	BEGIN
 		IF ~c.compress OR HasField(headers, "accept-encoding") OR isHead OR (r.bodyLen = 0) THEN RETURN ok END;
 		IF ~r.Header("content-encoding", b, n) THEN RETURN ok END;
-		fmt := WebDeflate.ContentFormat(r.head^, b, n);
-		IF fmt < 0 THEN RETURN ok END;
-		IF c.inf = NIL THEN c.inf := WebDeflate.NewInflater() END;
-		c.inf.Reset;
-		res := c.inf.Inflate(r.body^, 0, r.bodyLen, fmt, c.maxBody);
-		IF res = WebDeflate.errTooBig THEN RETURN errTooBig END;
-		IF res # WebDeflate.ok THEN RETURN errEncoding END;
-		n := c.inf.outEnd - c.inf.outBeg;
+		fmt := WebEncoding.Parse(r.head^, b, n);
+		IF fmt <= 0 THEN RETURN ok END;
+		IF c.codec = NIL THEN c.codec := WebEncoding.NewCodec() END;
+		res := c.codec.Decode(fmt, r.body^, 0, r.bodyLen, c.maxBody);
+		IF res = WebEncoding.errTooBig THEN RETURN errTooBig END;
+		IF res # WebEncoding.ok THEN RETURN errEncoding END;
+		n := c.codec.outLen;
 		NEW(nb, n + 1);
-		IF n > 0 THEN FOR i := 0 TO n - 1 DO nb[i] := c.inf.out[c.inf.outBeg + i] END END;
+		IF n > 0 THEN FOR i := 0 TO n - 1 DO nb[i] := c.codec.out[c.codec.outBeg + i] END END;
 		r.body := nb; r.bodyLen := n; r.decoded := TRUE;
 		NEW(nh, r.headLen + 1); hl := 0; i := 0;
 		WHILE i < r.headLen DO
