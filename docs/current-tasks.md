@@ -1465,7 +1465,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 44. ~~Перевод версий писем между узлами (`ActorVNet.Declare`) — 0130 — обновление узлов по очереди ломает письма — M.~~ — сделано 09.12, ADR 0193 (`ActorVNet.Upgrade`/`Downgrade`).
 45. ~~Срез потока `RaftVStore` по снимку~~; смена состава и `ReadIndex` в хаосе; ~~Raft на процессах модели `Raft_devVSim` (ADR 0158); i386-список~~ — 0141, 0151 — M. — срез и i386 сделаны 09.12, ADR 0193; состав и `ReadIndex` в хаосе — осталось.
 46. Обработчик `Stopping` упавшего процесса выполняется — 0151 — S (решение: не выполнять).
-47. `DevLibrarian.SetLib` (правка `Dev/Mod`, `tools/pack-dev0-linux.sh`) — 0119 — M.
+47. **Сделано (ADR 0194).** `DevLibrarian.SetLib` (правка `Dev/Mod`, `tools/pack-dev0-linux.sh`) — 0119 — M.
 48. **Закрыт: решение владельца 08.12.2026 — закрепление `StdMenus`/`StdStdCFrames`/`StdWindows` оставить.** Выгрузка `StdMenus` в тесте; закреплённые `StdStdCFrames`, `StdWindows` — 0119 — S–M (низкая польза); отмена закрепления — решение владельца.
 49. Замена модулей с `refcnt > 0`, два приложения WebElm в модуле, Listener приложения на маршруте фреймворка — стр. current-tasks — M.
 50. Профиль виртуальных акторов по ключу и типу письма; профиль ожидания (ITIMER_PROF); `tools/prof.sh`; отладчик `ActorDense`; стойкая память `ActorReliable`; замер выборов до/после аренды голоса — стр. current-tasks — M каждый.
@@ -1692,3 +1692,10 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 отпечаток рукопожатия с `Downgrade` — как у старого узла), без выделений; срез потока `RaftVStore` снимком журнала в
 `Compact`; `Raft_devVSim` в `test32.sh`. Порчи `VNET_MUT=11..13`, `RaftVStore.mutCutNoTail`, `mutCutSkip`, `mutNoCut` ловятся.
 Не сделано — раздел ADR 0193 (несколько `ActorVNet` в процессе, клиент Raft через модельную сеть, состав и `ReadIndex` в хаосе).
+
+## ADR 0194: `DevLibrarian` снимает библиотекаря в CLOSE (09.12.2026, ветка q47; п.47 очереди)
+
+- CLOSE `DevLibrarian`: если `Librarian.lib` — свой объект, вернуть `Librarian.stdLib`; `dev0Linux` перепакован
+  (`tools/pack-dev0-linux.sh`, D = B побайтно).
+- Тест `System_devHooks.TestProcDevLibrarianUnload` красный на базе, зелёный после; итог Windows `passed 3`.
+- Не сделано: `CountHookObjects` не ловит объект с уже освобождённым описателем типа.

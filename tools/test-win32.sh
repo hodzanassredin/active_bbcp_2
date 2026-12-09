@@ -37,7 +37,7 @@ skip() { echo "SKIP Win32: $*"; exit 0; }
 TESTS="Unit_devMain||passed 7|Unit_devProbe Unit_devBadSetup Unit_devCyr
 Dev_devOpenArr||passed 8|
 Dev_devPtrInit|proc|passed 7|
-System_devHooks|proc|passed 2|
+System_devHooks|proc|passed 3|
 Gl3d_devAudio||passed 16|Gl3dAudioSynth"
 
 if [ "$mode" != run ]; then

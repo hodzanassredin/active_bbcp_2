@@ -6,7 +6,7 @@ Unit_devMain||passed 7|Unit_devProbe Unit_devBadSetup Unit_devCyr|
 Dev_devOpenArr||passed 8||
 Dev_devPtrInit|proc|passed 7||
 System_devTomb|proc|passed 3|System_devTombHold System_devTombCode|
-System_devHooks|proc|passed 2||
+System_devHooks|proc|passed 3||
 System_devPins|proc|passed 3|System_devPinHold System_devPinCode System_devPinFree|
 System_devLater|proc|passed 3|System_devLaterHold System_devLaterCode System_devLaterBad|
 Dev_devCFloatWin||passed 5|Dev_devCFloatWinUcrt Dev_devCFloatWinCrt|

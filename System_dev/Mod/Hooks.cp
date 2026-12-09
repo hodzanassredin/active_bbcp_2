@@ -7,9 +7,11 @@ MODULE System_devHooks;
 	(процедурные переменные) и глобальный указатель на объект, описатель типа которого принадлежит выгруженному модулю
 	(объекты-хуки). Модули берутся по имени (Kernel.ThisMod), никто из них не импортирует их в тесте. *)
 
-	IMPORT SYSTEM, Kernel, UnitAssert;
+	IMPORT SYSTEM, Kernel, Dialog, Librarian, UnitAssert;
 
 	CONST wordSize = SIZE(SYSTEM.ADDRESS);
+
+	VAR negLo, negHi: SYSTEM.ADDRESS;	(* диапазон кода выгружаемого модуля с обратным знаком (см. Unload) *)
 
 	PROCEDURE CountCodeRefs (m: Kernel.Module; lo, hi: SYSTEM.ADDRESS): INTEGER;
 	(* слов в переменных живых модулей, указывающих в [lo, hi) *)
@@ -57,20 +59,31 @@ MODULE System_devHooks;
 	END CountHookObjects;
 
 	PROCEDURE Unload (IN name: ARRAY OF CHAR; OUT loaded: BOOLEAN; OUT left: INTEGER);
-	(* Загрузить модуль, выгрузить, посчитать висячее. loaded — модуль остался (выгрузка отказана). *)
-		VAR m: Kernel.Module; lo, hi: SYSTEM.ADDRESS;
+	(* Загрузить модуль, выгрузить, посчитать висячее. loaded — модуль остался (выгрузка отказана).
+		Диапазон кода хранится в глобальных negLo/negHi с обратным знаком, а не в локальных: консервативный сбор кладёт
+		слова живых рамок стека в Kernel.candidates, и адрес кода в рамке этой процедуры был бы ложной ссылкой в данных
+		Kernel (i386). *)
+		VAR m: Kernel.Module;
 	BEGIN
 		loaded := FALSE; left := 0;
 		m := Kernel.ThisMod(name);
 		IF m = NIL THEN RETURN END;
 		UnitAssert.True(m.refcnt = 0, "модуль никто не импортирует");
-		lo := m.code; hi := m.code + m.csize;
+		negLo := -m.code; negHi := -(m.code + m.csize);
 		Kernel.UnloadMod(m);
 		Kernel.Collect;
 		IF Kernel.ThisLoadedMod(name) # NIL THEN loaded := TRUE
-		ELSE left := CountCodeRefs(m, lo, hi) + CountHookObjects(m)
+		ELSE left := CountCodeRefs(m, -negLo, -negHi) + CountHookObjects(m)
 		END
 	END Unload;
+
+	PROCEDURE UnloadFree (IN name: ARRAY OF CHAR);
+	(* выгрузить загруженный модуль, которого никто не импортирует *)
+		VAR m: Kernel.Module;
+	BEGIN
+		m := Kernel.ThisLoadedMod(name);
+		IF (m # NIL) & (m.refcnt = 0) THEN Kernel.UnloadMod(m) END
+	END UnloadFree;
 
 	PROCEDURE Check (IN name: ARRAY OF CHAR);
 		VAR loaded: BOOLEAN; left: INTEGER;
@@ -91,5 +104,20 @@ MODULE System_devHooks;
 	BEGIN
 		Check("StdFilesBrowser")
 	END TestProcStdFilesBrowserUnload;
+
+	PROCEDURE TestProcDevLibrarianUnload*;
+	(** DevLibrarian.EnableDevLib ставит Librarian.SetLib объект своего типа: после выгрузки DevLibrarian библиотекарь —
+		снова Librarian.stdLib, объекта с типом выгруженного модуля в переменных не остаётся. *)
+		VAR res: INTEGER;
+	BEGIN
+		Dialog.Call("DevLibrarian.EnableDevLib('', 'Mod')", "", res);
+		UnitAssert.EqualInt(0, res, "команда выполнена интерпретатором");
+		UnitAssert.True(Librarian.lib # Librarian.stdLib, "библиотекарь DevLibrarian поставлен");
+		(* консоль при старте зовёт DevCompiler.InitLogMarks: DevCompiler и DevCompiler64 держат DevLibrarian *)
+		UnloadFree("DevCompiler"); UnloadFree("DevCompiler64");
+		Check("DevLibrarian");
+		UnitAssert.True(Kernel.ThisLoadedMod("DevLibrarian") = NIL, "DevLibrarian выгружен");
+		UnitAssert.True(Librarian.lib = Librarian.stdLib, "библиотекарь возвращён к stdLib")
+	END TestProcDevLibrarianUnload;
 
 END System_devHooks.
