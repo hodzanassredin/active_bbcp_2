@@ -721,7 +721,7 @@ MODULE WebElm;
 		Put(b, n, 'if(g===null){if(k=="submit"){var f=el.querySelector("input,textarea");g=f?f.value:"";if(f)f.value=""}');
 		Put(b, n, 'else g=el.value===undefined?"":el.value}var c=el.getAttribute("data-"+k);');
 		Put(b, n, 'if(k=="change"&&el.getAttribute("data-upload")!==null){up(el,c);return}snd("e"+c+" "+g)}');
-		(* загрузка файла самой страницей (ADR 0180): поле с data-upload отправляет файл на этот адрес (fetch + FormData,
+		(* загрузка файла самой страницей (ADR 0183): поле с data-upload отправляет файл на этот адрес (fetch + FormData,
 			часть с именем поля), затем шлёт событие поля: имя файла — принят, «!код» — отказ (0 — сеть) *)
 		Put(b, n, 'function up(el,c){var f=el.files&&el.files[0],d;if(!f){snd("e"+c+" ");return}');
 		Put(b, n, 'd=new FormData;d.append(el.name||"file",f,f.name);');

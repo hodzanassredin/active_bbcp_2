@@ -38,7 +38,7 @@ MODULE Web_devForm;
 			tail*: SHORTINT
 		END;
 
-		(** LONGINT, REAL, SHORTREAL, SHORTCHAR-массив, запись по указателю (ADR 0180) *)
+		(** LONGINT, REAL, SHORTREAL, SHORTCHAR-массив, запись по указателю (ADR 0183) *)
 		Inner* = RECORD v*: INTEGER; s*: ARRAY 8 OF SHORTCHAR END;
 		Wide* = RECORD
 			big*: LONGINT;
@@ -415,7 +415,7 @@ MODULE Web_devForm;
 		UnitAssert.EqualInt(WebForm.select, pform.Kind(3), "AsKind: список");
 		UnitAssert.EqualInt(WebForm.int, pform.Kind(5), "SHORTINT — int");
 		UnitAssert.EqualInt(-1, pform.Index("secret"), "неэкспортированное поле пропущено");
-		UnitAssert.EqualInt(6, pform.Index("total"), "LONGINT привязан (ADR 0180)");
+		UnitAssert.EqualInt(6, pform.Index("total"), "LONGINT привязан (ADR 0183)");
 		UnitAssert.EqualInt(WebForm.int, pform.Kind(6), "LONGINT — int");
 		UnitAssert.EqualInt(-1, pform.Index("ptr"), "указатель пропущен");
 		FOR i := 0 TO 5 DO IF pform.Kind(i) = WebForm.check THEN END END
@@ -651,7 +651,7 @@ MODULE Web_devForm;
 	BEGIN UnitAssert.True(Red(WebForm.mutNoPrefix, MultiScenario), "одинаковые id двух форм ловятся")
 	END TestMutNoPrefix;
 
-	(* --- LONGINT, REAL, SHORTCHAR, указатель; проверяльщик; строки; JSON; загрузка (ADR 0180) ----------------- *)
+	(* --- LONGINT, REAL, SHORTCHAR, указатель; проверяльщик; строки; JSON; загрузка (ADR 0183) ----------------- *)
 
 	PROCEDURE Even (IN v: ARRAY OF SHORTCHAR; num, arg: INTEGER): BOOLEAN;
 	BEGIN

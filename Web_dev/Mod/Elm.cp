@@ -580,7 +580,7 @@ MODULE Web_devElm;
 		UnitAssert.True(SseFind(a, '<div id="elm">', 0) > 0, "корень");
 		UnitAssert.True(SseFind(a, 'B="/c/"', 0) > 0, "префикс в сценарии");
 		UnitAssert.True(SseFind(a, "&lt;test>", 0) > 0, "заголовок экранирован");
-		UnitAssert.True(SseFind(a, 'getAttribute("data-upload")', 0) > 0, "поле с data-upload отправляет файл само (ADR 0180)");
+		UnitAssert.True(SseFind(a, 'getAttribute("data-upload")', 0) > 0, "поле с data-upload отправляет файл само (ADR 0183)");
 		UnitAssert.True(SseFind(a, "new FormData", 0) > 0, "файл — частью FormData");
 		UnitAssert.True(SseFind(a, '"!"+r.status', 0) > 0, "отказ сервера — событием «!код»")
 	END TestPage;

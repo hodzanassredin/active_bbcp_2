@@ -113,7 +113,7 @@ MODULE WebH2;
 			nextS, prevS: Session				(* список сессий starter (для мягкого закрытия) *)
 		END;
 
-		Pipe = POINTER TO RECORD (CommStreams.Stream)
+		Pipe = POINTER TO RECORD (WebServer.HalfStream)
 			sess: Session;
 			id: INTEGER;
 			state: INTEGER;
@@ -127,7 +127,9 @@ MODULE WebH2;
 			isHead: BOOLEAN;
 			needCl: BOOLEAN;
 			recvWin: LONGINT; recvPend: INTEGER;
-			tunnel: BOOLEAN;						(* расширенный CONNECT (WebSocket по h2): тело потока — байты туннеля *)
+			tunnel: BOOLEAN;						(* расширенный CONNECT (WebSocket по h2) или обычный: тело потока — байты туннеля *)
+			plain: BOOLEAN;						(* обычный CONNECT (RFC 9113, 8.5; ADR 0184): туннель TCP с полузакрытием *)
+			ended: BOOLEAN;						(* END_STREAM ответа уже послан (EndOutput) *)
 			cut: BOOLEAN;						(* поток закрыт сбросом или ошибкой: хвостовой RST_STREAM не нужен *)
 			tr: Buf; trLen: INTEGER;				(* заключительные поля ответа: строки «имя: значение» через LF *)
 			(* ответ *)
@@ -419,6 +421,21 @@ MODULE WebH2;
 		RETURN ~p.dead
 	END IsConnected;
 
+	PROCEDURE (p: Pipe) InputDone* (): BOOLEAN;
+		(* туннель обычного CONNECT: клиент прислал END_STREAM, и всё принятое прочитано *)
+	BEGIN
+		RETURN p.plain & (p.state = stRemoteClosed) & (p.Unread() = 0)
+	END InputDone;
+
+	PROCEDURE (p: Pipe) EndOutput*;
+		(* туннель обычного CONNECT: своя сторона кончилась — пустой DATA с END_STREAM; поток закроет виртуальное соединение,
+		   когда кончится и сторона клиента (или Close) *)
+	BEGIN
+		IF p.dead OR p.ended OR (p.phase # pClose) THEN RETURN END;
+		p.ended := TRUE;
+		IF ~(WebServer.mutNoEndStream IN WebServer.mutations) THEN p.sess.Send(tData, flEnd, p.id, 0) END
+	END EndOutput;
+
 	(* --- ответ: HTTP/1.1 из виртуального соединения в кадры ------------------------------------------- *)
 
 	PROCEDURE (s: Session) SendBlock (sid, hl: INTEGER; endStream: BOOLEAN), NEW;
@@ -445,7 +462,7 @@ MODULE WebH2;
 		IF p.dead THEN RETURN END;
 		IF ~s.dying THEN
 			s.Switched;
-			IF p.phase = pClose THEN s.Send(tData, flEnd, p.id, 0)
+			IF p.phase = pClose THEN IF ~p.ended THEN s.Send(tData, flEnd, p.id, 0) END
 			ELSIF p.phase # pDone THEN s.SendRst(p.id, code) END
 		END;
 		s.Release(p)
@@ -482,7 +499,8 @@ MODULE WebH2;
 			IF (k < 0) OR (k > 9) THEN RETURN FALSE END;
 			status := status * 10 + k
 		END;
-		upg := p.tunnel & (status = 101);		(* рукопожатие WebSocket принято: по h2 это «200» без конца потока *)
+		(* рукопожатие WebSocket принято (101) или обычный CONNECT принят (2xx): по h2 это «200» без конца потока *)
+		upg := p.tunnel & ((status = 101) & ~p.plain OR p.plain & (status DIV 100 = 2));
 		outStatus := status; IF upg THEN outStatus := 200 END;
 		num[0] := SHORT(CHR(48 + outStatus DIV 100)); num[1] := SHORT(CHR(48 + outStatus DIV 10 MOD 10));
 		num[2] := SHORT(CHR(48 + outStatus MOD 10)); num[3] := 0X;
@@ -657,7 +675,7 @@ MODULE WebH2;
 		VAR s: Session; i, e, n, k, from: INTEGER; hbn: Buf; found: BOOLEAN;
 	BEGIN
 		s := p.sess; written := 0;
-		IF p.dead THEN written := len; RETURN END;
+		IF p.dead OR p.ended THEN written := len; RETURN END;
 		WHILE (written < len) & ~p.dead DO
 			CASE p.phase OF
 				pHead:
@@ -782,11 +800,37 @@ MODULE WebH2;
 				ELSIF Is(f.buf^, nb, nl, "cookie") THEN INC(ncookie) END
 			END
 		END;
-		IF (im < 0) OR (isch < 0) OR (ip < 0) THEN RETURN FALSE END;
+		IF im < 0 THEN RETURN FALSE END;
+		IF Is(f.buf^, f.vb[im], f.vl[im], "CONNECT") & (ipr < 0) THEN
+			(* обычный CONNECT (RFC 9113, 8.5): только :method и :authority («хост:порт»), без :scheme и :path *)
+			IF (isch >= 0) OR (ip >= 0) OR (ia < 0) OR (f.vl[ia] = 0) THEN RETURN FALSE END;
+			FOR k := 0 TO f.vl[ia] - 1 DO
+				IF (f.buf[f.vb[ia] + k] MOD 256 <= 32) OR (f.buf[f.vb[ia] + k] = 127) THEN RETURN FALSE END
+			END;
+			IF total > hdrList THEN status := 431; RETURN FALSE END;
+			IF ~p.sess.srv.ConnectOn() & ~(WebServer.mutConnectOpen IN WebServer.mutations) THEN status := 501; RETURN FALSE END;
+			p.tunnel := TRUE; p.plain := TRUE;
+			NEW(b, total + 2 * f.vl[ia] + 64);
+			pos := 0;
+			ok := WebHttp.Put(b^, pos, "CONNECT ") & WebHttp.PutBytes(b^, pos, f.buf^, f.vb[ia], f.vl[ia])
+				& WebHttp.Put(b^, pos, " HTTP/1.1") & WebHttp.PutCrlf(b^, pos) & WebHttp.Put(b^, pos, "host: ")
+				& WebHttp.PutBytes(b^, pos, f.buf^, f.vb[ia], f.vl[ia]) & WebHttp.PutCrlf(b^, pos);
+			FOR i := 0 TO f.n - 1 DO
+				nb := f.nb[i]; nl := f.nl[i];
+				IF (f.buf[nb] # 58) & ~Is(f.buf^, nb, nl, "host") & ~Is(f.buf^, nb, nl, "content-length") THEN
+					ok := ok & WebHttp.PutBytes(b^, pos, f.buf^, nb, nl) & WebHttp.Put(b^, pos, ": ")
+						& WebHttp.PutBytes(b^, pos, f.buf^, f.vb[i], f.vl[i]) & WebHttp.PutCrlf(b^, pos)
+				END
+			END;
+			IF ~ok THEN status := 431; RETURN FALSE END;
+			p.hd := b; p.hdLen := pos; p.hdPos := 0;
+			RETURN TRUE
+		END;
+		IF (isch < 0) OR (ip < 0) THEN RETURN FALSE END;
 		IF (f.nl[im] = 0) OR (f.vl[ip] = 0) OR (f.vl[isch] = 0) THEN RETURN FALSE END;
 		tun := Is(f.buf^, f.vb[im], f.vl[im], "CONNECT");
 		IF tun THEN
-			(* расширенный CONNECT (RFC 8441): только с :protocol; обычный CONNECT (туннель TCP) не поддержан *)
+			(* расширенный CONNECT (RFC 8441): с :scheme и :path — только с :protocol (обычный CONNECT — выше) *)
 			IF (ipr < 0) OR (f.vl[ipr] = 0) OR (p.clWant >= 0) THEN RETURN FALSE END
 		ELSIF ipr >= 0 THEN RETURN FALSE END;
 		FOR k := 0 TO f.vl[im] - 1 DO IF ~IsTchar(f.buf[f.vb[im] + k] MOD 256) THEN RETURN FALSE END END;
@@ -1213,7 +1257,10 @@ MODULE WebH2;
 			IF (dl > 0) & ~p.dead & (p.vc # NIL) THEN p.vc.Pump END;
 			IF flags DIV flEnd MOD 2 = 1 THEN
 				p.state := stRemoteClosed;
-				IF ~p.dead & (p.vc # NIL) THEN p.vc.Close END
+				IF p.plain & ~(WebServer.mutNoHalfClose IN WebServer.mutations) THEN
+					(* обычный CONNECT: конец стороны клиента — полузакрытие; соединение дочитает принятое и позовёт Session.Eof *)
+					IF ~p.dead & (p.vc # NIL) THEN p.vc.Pump END
+				ELSIF ~p.dead & (p.vc # NIL) THEN p.vc.Close END
 			ELSIF ~p.dead THEN
 							(* окно потока возвращает чтение туннеля (ReadBytes); отступ в кадре не читается — его возвращаем сразу *)
 							IF len > dl THEN s.Credit(p, len - dl) END

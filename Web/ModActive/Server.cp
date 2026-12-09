@@ -77,6 +77,9 @@ MODULE WebServer;
 		mutNoParams* = 16;	(** NewServer не читает параметры запуска --WEB_… *)
 		mutNoCheck* = 17;	(** команда настройки не проверяет значения: неверное доходит до сервера *)
 		mutCmdLost* = 18;	(** команда настройки не доходит до главного сервера *)
+		mutConnectOpen* = 19;	(** CONNECT без SetConnect не получает 501, а идёт по маршрутам (запасной обработчик) *)
+		mutNoHalfClose* = 20;	(** конец входа туннеля CONNECT закрывает соединение целиком: обратная сторона обрывается *)
+		mutNoEndStream* = 21;	(** CloseWrite туннеля по h2 не шлёт END_STREAM (WebH2): клиент не видит конца ответной стороны *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -93,6 +96,10 @@ MODULE WebServer;
 
 		(** Источник тела: сервер берёт куски по мере того, как сокет принимает. *)
 		Source* = POINTER TO ABSTRACT RECORD END;
+
+		(** Поток виртуального соединения, умеющий полузакрытие (поток HTTP/2, WebH2): туннель CONNECT узнаёт через него конец
+			входа и закрывает свою сторону (ADR 0184). *)
+		HalfStream* = POINTER TO ABSTRACT RECORD (CommStreams.Stream) END;
 
 		LogHook* = PROCEDURE (IN line: ARRAY OF CHAR);
 
@@ -141,7 +148,13 @@ MODULE WebServer;
 			hh: Handler;			(* обработчик маршрута текущего запроса (сторож выгрузки) *)
 			hprev, hnext: Conn;		(* список запросов с обработчиком (Server.held) *)
 			held: BOOLEAN;
-			noAlt: BOOLEAN		(* ответ без Alt-Svc: виртуальное соединение HTTP/3 (NoAltSvc) *)
+			noAlt: BOOLEAN;		(* ответ без Alt-Svc: виртуальное соединение HTTP/3 (NoAltSvc) *)
+			(* туннель CONNECT (Tunnel, ADR 0184): полузакрытие в обе стороны *)
+			half: BOOLEAN;			(* соединение — туннель: конец входа — Session.Eof, а не закрытие *)
+			rdEof: BOOLEAN;		(* вход кончился (FIN, END_STREAM), Eof уже позван *)
+			rdHold: BOOLEAN;		(* HoldInput: вход не читается и сессии не отдаётся *)
+			wrEnd: BOOLEAN;		(* CloseWrite позван: после вывода закрыть свою сторону *)
+			wrDone: BOOLEAN		(* своя сторона закрыта (FIN, close_notify, END_STREAM) *)
 		END;
 
 		Route = RECORD
@@ -174,6 +187,7 @@ MODULE WebServer;
 			routes: ARRAY maxRoutes OF Route;
 			nroutes: INTEGER;
 			fallback: Handler;
+			connect: Handler;		(* обработчик обычного CONNECT (SetConnect); NIL — 501 *)
 			pool: Work;
 			poolN: INTEGER;
 			stopping: BOOLEAN;
@@ -301,6 +315,22 @@ MODULE WebServer;
 
 	PROCEDURE (s: Session) Data* (c: Conn; IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW, EMPTY;
 	PROCEDURE (s: Session) Closed* (c: Conn), NEW, EMPTY;
+
+	PROCEDURE^ (c: Conn) CloseWrite*, NEW;
+
+	PROCEDURE (s: Session) Eof* (c: Conn), NEW, EXTENSIBLE;
+	(** Туннель (Conn.Tunnel): клиент больше не шлёт (FIN у HTTP/1.1, END_STREAM у HTTP/2), всё принятое уже отдано в Data;
+		писать клиенту ещё можно. По умолчанию — закрыть и свою сторону (CloseWrite). Другие сессии Eof не получают: конец
+		входа у них — закрытие (Closed). *)
+	BEGIN
+		c.CloseWrite
+	END Eof;
+
+	PROCEDURE (s: HalfStream) InputDone* (): BOOLEAN, NEW, ABSTRACT;
+	(** Собеседник закончил свою сторону, и всё принятое прочитано. *)
+
+	PROCEDURE (s: HalfStream) EndOutput* , NEW, ABSTRACT;
+	(** Своя сторона кончилась: весь вывод уже записан (WriteBytes), больше записей не будет. *)
 	PROCEDURE (s: Session) Flushed* (c: Conn), NEW, EMPTY;
 	(** Весь накопленный вывод ушёл в сокет (после Upgrade): сессия может писать дальше. *)
 
@@ -811,6 +841,96 @@ MODULE WebServer;
 		IF ~c.inHandler THEN c.Pump END
 	END Upgrade;
 
+	PROCEDURE^ (c: Conn) CloseAfterFlush*, NEW;
+
+	PROCEDURE (c: Conn) EndOutput (): BOOLEAN, NEW;
+		(* туннель: вывод ушёл, закрыть свою сторону — FIN (под TLS сначала close_notify), у потока HTTP/2 — END_STREAM.
+		   FALSE — close_notify ещё не ушёл, ждём сокет *)
+	BEGIN
+		IF c.virt THEN
+			IF c.s IS HalfStream THEN c.s(HalfStream).EndOutput END
+		ELSE
+			IF (c.srv.wrap # NIL) & ~c.srv.wrap.CloseNotify(c.s) THEN c.Arm(Poller.Out); RETURN FALSE END;
+			Os.hook.ShutdownWr(c.fd)
+		END;
+		c.wrDone := TRUE;
+		RETURN TRUE
+	END EndOutput;
+
+	PROCEDURE (c: Conn) CloseWrite*, NEW;
+		(** Туннель (Tunnel): своя сторона кончилась — когда весь вывод уйдёт, клиент получит конец (FIN у HTTP/1.1, END_STREAM
+			у HTTP/2); вход идёт дальше. Когда кончатся обе стороны, соединение закрывается само. Не туннель — Close после
+			вывода (CloseAfterFlush). *)
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		IF ~c.half THEN c.CloseAfterFlush; RETURN END;
+		c.wrEnd := TRUE;
+		IF ~c.inHandler THEN c.Pump END
+	END CloseWrite;
+
+	PROCEDURE (c: Conn) HoldInput* (on: BOOLEAN), NEW;
+		(** Туннель: on — не читать вход и не звать Data (сессии некуда девать байты: собеседник по ту сторону не принимает);
+			у HTTP/2 окно потока тогда не возвращается, и клиент останавливается сам. off — читать снова. *)
+	BEGIN
+		IF (c.state = sClosed) OR (c.rdHold = on) THEN RETURN END;
+		c.rdHold := on;
+		IF ~on & ~c.inHandler THEN c.Pump END
+	END HoldInput;
+
+	PROCEDURE (c: Conn) Tunnel* (ses: Session), NEW;
+		(** Принять CONNECT (обработчик SetConnect, из Serve или позже, после Defer): ответ 2xx без тела, дальше соединение —
+			туннель в обе стороны: байты клиента — ses.Data, конец входа — ses.Eof, свои байты — PutRaw, конец своей стороны —
+			CloseWrite, обрыв — Close (ses.Closed). Срока простоя у туннеля нет: его держит приложение. Пред: запрос — CONNECT,
+			ответа ещё не было — 20. *)
+		VAR w: Work; ok: BOOLEAN;
+	BEGIN
+		IF c.state = sClosed THEN RETURN END;
+		w := c.w;
+		ASSERT((w.req.method = WebHttp.mConnect) & ~c.replied, 20);
+		IF ~c.Reserve(64) THEN RETURN END;
+		ok := WebHttp.Put(w.out^, w.outLen, "HTTP/1.1 200 Connection Established") & WebHttp.PutCrlf(w.out^, w.outLen)
+			& WebHttp.PutCrlf(w.out^, w.outLen);
+		c.status := 200;
+		c.half := TRUE; c.rdEof := FALSE; c.wrEnd := FALSE; c.wrDone := FALSE; c.rdHold := FALSE;
+		c.Upgrade(ses)
+	END Tunnel;
+
+	PROCEDURE (c: Conn) Target* (OUT host: ARRAY OF SHORTCHAR; OUT port: INTEGER): BOOLEAN, NEW;
+		(** Цель запроса CONNECT в виде «хост:порт» (RFC 9110, 9.3.6; у HTTP/2 — :authority): host — имя или адрес (IPv6 без
+			скобок), port — 1..65535. FALSE — запрос не CONNECT или цель не такого вида (нет порта, пусто, лишние знаки). *)
+		VAR w: Work; b, e, i, colon, hb, he, k, d: INTEGER;
+	BEGIN
+		host := ""; port := 0;
+		w := c.w;
+		IF (w = NIL) OR (w.req.method # WebHttp.mConnect) THEN RETURN FALSE END;
+		b := w.req.uriBeg; e := b + w.req.uriLen;
+		colon := e - 1;
+		WHILE (colon > b) & (w.in[colon] # 58) DO DEC(colon) END;
+		IF (colon <= b) OR (colon = e - 1) OR (e - colon - 1 > 5) THEN RETURN FALSE END;
+		FOR i := colon + 1 TO e - 1 DO
+			d := w.in[i] MOD 256 - 48;
+			IF (d < 0) OR (d > 9) THEN RETURN FALSE END;
+			port := port * 10 + d
+		END;
+		IF (port < 1) OR (port > 65535) THEN port := 0; RETURN FALSE END;
+		hb := b; he := colon;
+		IF w.in[b] = 91 THEN	(* [IPv6] *)
+			IF w.in[colon - 1] # 93 THEN port := 0; RETURN FALSE END;
+			hb := b + 1; he := colon - 1
+		END;
+		IF (he <= hb) OR (he - hb >= LEN(host)) THEN port := 0; RETURN FALSE END;
+		k := 0;
+		FOR i := hb TO he - 1 DO
+			d := w.in[i] MOD 256;
+			(* имя, IPv4, IPv6 (с «:» только в скобках): ни «@», ни «/», ни управляющих *)
+			IF ~((d >= 48) & (d <= 57) OR (d >= 65) & (d <= 90) OR (d >= 97) & (d <= 122) OR (d = 45) OR (d = 46) OR (d = 95)
+				OR (d = 58) & (hb > b)) THEN host := ""; port := 0; RETURN FALSE END;
+			host[k] := SHORT(CHR(d)); INC(k)
+		END;
+		host[k] := 0X;
+		RETURN TRUE
+	END Target;
+
 	PROCEDURE (c: Conn) CloseAfterFlush*, NEW;
 		(** Закрыть, когда записан весь накопленный вывод (последний кадр Close и т. п.). *)
 	BEGIN
@@ -820,9 +940,9 @@ MODULE WebServer;
 	END CloseAfterFlush;
 
 	PROCEDURE (c: Conn) PutRaw* (IN x: ARRAY OF BYTE; beg, len: INTEGER), NEW;
-		(** Сырые байты в вывод (после Upgrade). *)
+		(** Сырые байты в вывод (после Upgrade). После CloseWrite туннеля — отбрасываются. *)
 	BEGIN
-		IF (c.state = sClosed) OR (len <= 0) THEN RETURN END;
+		IF (c.state = sClosed) OR (len <= 0) OR c.wrEnd THEN RETURN END;
 		IF ~c.Reserve(len) THEN RETURN END;
 		IF WebHttp.PutBytes(c.w.out^, c.w.outLen, x, beg, len) THEN END;
 		IF ~c.inHandler THEN c.Pump END
@@ -923,7 +1043,9 @@ MODULE WebServer;
 				c.s.WriteBytes(w.out^, w.outSent, w.outLen - w.outSent, n);
 				IF n > 0 THEN INC(w.outSent, n)
 				ELSE
-					IF ~c.s.IsConnected() THEN c.Close; RETURN FALSE END;
+					(* после конца входа туннеля сокет TCP «не соединён» по IsConnected (FIN прочитан), а писать в него можно:
+					   мёртв он, только если поток закрыт (ошибка записи) *)
+					IF ~c.s.IsConnected() & ~(c.rdEof & ~c.virt & (c.s.Handle() >= 0)) THEN c.Close; RETURN FALSE END;
 					c.srv.Touch(c, lstBusy);
 					c.Arm(Poller.Out);
 					RETURN FALSE
@@ -1052,6 +1174,21 @@ MODULE WebServer;
 	BEGIN srv.fallback := h
 	END SetFallback;
 
+	PROCEDURE (srv: Server) SetConnect* (h: Handler), NEW;
+		(** Обработчик обычного CONNECT (HTTP/1.1 и HTTP/2, ADR 0184): Serve видит цель (Conn.Target) и решает сам — принять
+			(Conn.Tunnel), отказать (Reply) или ответить позже (Defer). NIL (по умолчанию) — CONNECT получает 501. Какие цели
+			разрешены, решает только h: сервер открытым прокси не бывает. Главная нить — 22. *)
+	BEGIN
+		ASSERT(Kernel.InMainThread(), 22);
+		srv.connect := h
+	END SetConnect;
+
+	PROCEDURE (srv: Server) ConnectOn* (): BOOLEAN, NEW;
+		(** Обычный CONNECT принимается (SetConnect не NIL). *)
+	BEGIN
+		RETURN srv.connect # NIL
+	END ConnectOn;
+
 	PROCEDURE (srv: Server) Route (c: Conn; OUT h: Handler; OUT pathMatched: BOOLEAN), NEW;
 		VAR i, best, bestLen, plen, j: INTEGER; r: WebHttp.Request; w: Work; ok: BOOLEAN;
 	BEGIN
@@ -1120,7 +1257,11 @@ MODULE WebServer;
 			ELSIF c.session # NIL THEN c.early := FALSE END;	(* HTTP/2 и туннель: ранними считаются только пришедшие в ранней фазе *)
 			RETURN TRUE
 		END;
-		IF ~c.s.IsConnected() THEN c.Close END;
+		IF c.half & ~(mutNoHalfClose IN mutations) THEN
+			IF c.virt THEN
+				IF (c.s IS HalfStream) & c.s(HalfStream).InputDone() THEN c.rdEof := TRUE END
+			ELSIF ~c.s.IsConnected() THEN c.rdEof := TRUE END
+		ELSIF ~c.s.IsConnected() THEN c.Close END;
 		RETURN FALSE
 	END ReadMore;
 
@@ -1187,7 +1328,7 @@ MODULE WebServer;
 			(* заголовок целый *)
 			IF srv.stopping THEN c.closeAfter := TRUE END;
 			limit := srv.maxBody; c.streaming := FALSE;
-			IF (w.req.contentLength # 0) OR w.req.chunked THEN
+			IF ((w.req.contentLength # 0) OR w.req.chunked) & (w.req.method # WebHttp.mConnect) THEN
 				(* обработчик маршрута может принять тело потоком (WebUpload): ему предел свой, буфер не растёт с телом *)
 				srv.Route(c, h, matched);
 				IF h # NIL THEN
@@ -1247,8 +1388,15 @@ MODULE WebServer;
 				c.inHandler := FALSE;
 				RETURN TRUE
 			END;
-			IF c.streaming THEN h := c.hh; matched := TRUE ELSE srv.Route(c, h, matched) END;
-			IF h = NIL THEN
+			IF c.streaming THEN h := c.hh; matched := TRUE
+			ELSIF (w.req.method = WebHttp.mConnect) & ~(mutConnectOpen IN mutations) THEN
+				(* обычный CONNECT (RFC 9110, 9.3.6) идёт только обработчику SetConnect: маршруты и запасной обработчик его
+				   не видят, без SetConnect — 501 (открытого прокси по умолчанию нет; ADR 0184) *)
+				h := srv.connect;
+				IF h = NIL THEN c.ReplyStr(501, "text/plain", "Not Implemented"); matched := TRUE END
+			ELSE srv.Route(c, h, matched) END;
+			IF c.replied THEN	(* 501 на CONNECT *)
+			ELSIF h = NIL THEN
 				IF matched THEN c.ReplyStr(405, "text/plain", "Method Not Allowed")
 				ELSE c.ReplyStr(404, "text/plain", "Not Found") END
 			ELSE
@@ -1318,7 +1466,7 @@ MODULE WebServer;
 			END;
 			IF c.state = sUpgraded THEN
 				w := c.w;
-				IF (w # NIL) & (w.inEnd > w.inBeg) & (c.session # NIL) THEN
+				IF (w # NIL) & (w.inEnd > w.inBeg) & (c.session # NIL) & ~c.rdHold THEN
 					k := w.inBeg; w.inBeg := w.inEnd; c.session.Data(c, w.in^, k, w.inEnd - k);
 					IF c.state = sClosed THEN RETURN END;
 					IF ~c.Flush() THEN RETURN END
@@ -1335,19 +1483,36 @@ MODULE WebServer;
 				END;
 				IF c.state = sClosed THEN RETURN END;
 				IF c.closeAfter THEN c.Close; RETURN END;
+				IF c.half THEN
+					(* туннель: своя сторона кончилась и вывод ушёл — закрыть её; обе стороны кончились — закрыть соединение *)
+					IF c.wrEnd & ~c.wrDone & ~c.EndOutput() THEN RETURN END;
+					IF c.wrDone & c.rdEof THEN c.Close; RETURN END;
+					IF c.rdEof OR c.rdHold THEN
+						(* вход не нужен (кончился) или придержан: сокет на чтение не ставится, буферы отданы, если пусты *)
+						w := c.w;
+						IF (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) THEN c.srv.PutWork(w); c.w := NIL END;
+						RETURN
+					END
+				END;
 				IF ~c.ReadMore() THEN
 					IF c.state # sClosed THEN
-						w := c.w;	(* простаивающая сессия отдаёт буферы: миллион тихих WebSocket не держит по 24 КБ *)
-						IF (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) & (c.src = NIL) THEN c.srv.PutWork(w); c.w := NIL END;
-						c.Arm(Poller.In)
-					END;
-					RETURN
+						IF c.rdEof THEN
+							(* конец входа туннеля: сессия узнаёт о нём, всё принятое уже отдано *)
+							c.inHandler := TRUE; IF c.session # NIL THEN c.session.Eof(c) END; c.inHandler := FALSE;
+							IF c.state = sClosed THEN RETURN END
+						ELSE
+							w := c.w;	(* простаивающая сессия отдаёт буферы: миллион тихих WebSocket не держит по 24 КБ *)
+							IF (w # NIL) & (w.inBeg = w.inEnd) & (w.outLen = 0) & (c.src = NIL) THEN c.srv.PutWork(w); c.w := NIL END;
+							c.Arm(Poller.In); RETURN
+						END
+					ELSE RETURN END
+				ELSE
+					w := c.w; k := w.inBeg; w.inBeg := w.inEnd;
+					IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END;
+					IF c.state = sClosed THEN RETURN END;
+					IF ~c.Flush() THEN RETURN END;
+					IF c.closeAfter THEN c.Close; RETURN END
 				END;
-				w := c.w; k := w.inBeg; w.inBeg := w.inEnd;
-				IF c.session # NIL THEN c.session.Data(c, w.in^, k, w.inEnd - k) END;
-				IF c.state = sClosed THEN RETURN END;
-				IF ~c.Flush() THEN RETURN END;
-				IF c.closeAfter THEN c.Close; RETURN END;
 				INC(loops);
 				(* TLS мог принять больше, чем отдал за раз: остаток в сеансе событием сокета не будится, читаем до пустого *)
 				IF loops > 64 THEN c.Arm(Poller.In); RETURN END
