@@ -9,7 +9,7 @@ export BB_KERNEL="${BB_KERNEL:-active}"
 . "$BB/tools/env.sh"
 for c in Xephyr xwd xwininfo; do command -v $c >/dev/null 2>&1 || { echo "SKIP traffic-gui-present: нет $c"; exit 0; }; done
 [ -n "${DISPLAY:-}" ] || { echo "SKIP traffic-gui-present: нет DISPLAY родителя для Xephyr"; exit 0; }
-"$BB/tools/go64.sh" ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui >/dev/null 2>&1 || { echo "traffic-gui-present: компиляция не удалась" >&2; exit 1; }
+"$BB/tools/go64.sh" ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui >/dev/null 2>&1 || { echo "traffic-gui-present: компиляция не удалась" >&2; exit 1; }
 D=:6
 work=$(mktemp -d)
 Xephyr -br -ac -noreset -screen 1280x720 $D >/dev/null 2>&1 &

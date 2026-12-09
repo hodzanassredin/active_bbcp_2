@@ -5,8 +5,7 @@ MODULE Gl3dGlx;
 	вызов — процедурные переменные [ms64]. Имена, константы и подписи — по спецификации OpenGL 3.3 core и gl.xml (Khronos,
 	Apache-2.0). Указатели — SYSTEM.ADDRESS, GLsizeiptr — LONGINT. Процедурные переменные доступны только для чтения; пока Load
 	не вернул TRUE, звать их нельзя. Скалярные float (Uniform1f ...) — SHORTREAL, как есть ([ms64] кладёт их в xmm); пользователю
-	нужны те же обёртки Gl3dGlf.Uniform1f и др., что и на Linux. BuildProgram и Compile повторяют Linux-модуль (общий текст по
-	ответственности — следующий шаг, если ModWin вырастет).
+	нужны те же обёртки Gl3dGlf.Uniform1f и др., что и на Linux. Сборка программы шейдеров — общий Gl3dShader (ADR 0195).
 **)
 
 	IMPORT SYSTEM, WinApi, Log;
@@ -105,41 +104,5 @@ MODULE Gl3dGlx;
 		loaded := missing = 0;
 		RETURN loaded
 	END Load;
-
-	PROCEDURE Compile (type: INTEGER; IN src: ARRAY OF SHORTCHAR; OUT shader: INTEGER): BOOLEAN;
-		VAR p: ARRAY 1 OF SYSTEM.ADDRESS; ok, n, len: INTEGER; log: ARRAY 2048 OF SHORTCHAR;
-	BEGIN
-		shader := CreateShader(type);
-		p[0] := SYSTEM.ADR(src);
-		ShaderSource(shader, 1, SYSTEM.ADR(p), 0);
-		CompileShader(shader);
-		GetShaderiv(shader, GL_COMPILE_STATUS, SYSTEM.ADR(ok));
-		IF ok = 0 THEN
-			GetShaderInfoLog(shader, LEN(log), SYSTEM.ADR(len), SYSTEM.ADR(log));
-			Log.String("шейдер не собрался: "); Log.String(log$); Log.Ln;
-			DeleteShader(shader)
-		END;
-		RETURN ok # 0
-	END Compile;
-
-	PROCEDURE BuildProgram* (IN vsrc, fsrc: ARRAY OF SHORTCHAR; OUT prog: INTEGER): BOOLEAN;
-	(** Вершинный + фрагментный шейдер → программа; при ошибке в журнал идёт текст компилятора шейдеров. *)
-		VAR vs, fs, ok, len: INTEGER; log: ARRAY 2048 OF SHORTCHAR;
-	BEGIN
-		prog := 0;
-		IF ~Compile(GL_VERTEX_SHADER, vsrc, vs) THEN RETURN FALSE END;
-		IF ~Compile(GL_FRAGMENT_SHADER, fsrc, fs) THEN DeleteShader(vs); RETURN FALSE END;
-		prog := CreateProgram();
-		AttachShader(prog, vs); AttachShader(prog, fs);
-		LinkProgram(prog);
-		DeleteShader(vs); DeleteShader(fs);
-		GetProgramiv(prog, GL_LINK_STATUS, SYSTEM.ADR(ok));
-		IF ok = 0 THEN
-			GetProgramInfoLog(prog, LEN(log), SYSTEM.ADR(len), SYSTEM.ADR(log));
-			Log.String("программа не собралась: "); Log.String(log$); Log.Ln;
-			DeleteProgram(prog); prog := 0
-		END;
-		RETURN ok # 0
-	END BuildProgram;
 
 END Gl3dGlx.

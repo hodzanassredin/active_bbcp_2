@@ -124,7 +124,7 @@ fi
 
 # --- консольный 3D-трафик под timeout (SIGTERM) ---
 if [ $traffic -eq 1 ] && [ "$BB_KERNEL" = active ]; then
-	mods="ActorV LinPace Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic"
+	mods="ActorV LinPace Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficCity Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic"
 	if ! "$BB/tools/go64.sh" $mods >"$work/compile-gl3d.log" 2>&1; then
 		echo "test-sigterm: FAIL компиляция Gl3d:"; tail -20 "$work/compile-gl3d.log"; fail=1
 	else

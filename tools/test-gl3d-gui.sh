@@ -30,7 +30,7 @@ fi
 [ -x "$INSTALL/blackbox" ] || { echo "test-gui: нет $INSTALL/blackbox — соберите tools/build64.sh" >&2; exit 2; }
 
 # Хук --BB_RUN живёт в LinInit; модули Gl3d компилируем в установку вместе с ним.
-mods="ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dCity0Gui"
+mods="ActorV LinPace LinInit Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dShader Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 Gl3dCity0Gui"
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))

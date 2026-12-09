@@ -6,7 +6,7 @@ MODULE Gl3d_devWin;
 	не было. Если окно и устройство нашлись (настоящая Windows, wine с экраном), те же тесты рисуют кадр и читают пиксель,
 	ставят буферы в очередь. *)
 
-	IMPORT SYSTEM, Console, WinApi, MM := WinMM, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Aud := Gl3dAudio, Mem := Gl3dMem,
+	IMPORT SYSTEM, Console, WinApi, MM := WinMM, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Shader := Gl3dShader, Win := Gl3dWin, Aud := Gl3dAudio, Mem := Gl3dMem,
 		Sdl := Gl3dSdl, GlTest := Gl3dTest, Gl3dBench, UnitAssert;
 
 	PROCEDURE Skip (IN what, why: ARRAY OF CHAR);
@@ -81,6 +81,17 @@ MODULE Gl3d_devWin;
 		UnitAssert.True(~Glx.Load(), "Load без контекста — FALSE");
 		UnitAssert.True(Glx.missing > 0, "названы недостающие функции")
 	END TestGlxNoContext;
+
+	PROCEDURE TestShaderNoContext*;
+		VAR prog: INTEGER;
+	BEGIN
+		(* общий Gl3dShader (ADR 0195) поверх Glx варианта ModWin: без загруженных расширений — отказ без вызовов GL *)
+		prog := 7;
+		IF Glx.loaded THEN Skip("TestShaderNoContext", "расширения уже загружены") ELSE
+			UnitAssert.True(~Shader.BuildProgram("void main(){}", "void main(){}", prog), "BuildProgram без Load — FALSE");
+			UnitAssert.EqualInt(0, prog, "prog = 0")
+		END
+	END TestShaderNoContext;
 
 	PROCEDURE DrawCheck (core: BOOLEAN; IN name: ARRAY OF CHAR);
 		VAR px: ARRAY 4 OF BYTE; v: POINTER [untagged] TO ARRAY [untagged] OF SHORTCHAR; e: INTEGER;

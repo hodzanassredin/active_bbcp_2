@@ -14,7 +14,7 @@ MODULE Gl3dCity0;
 	Шаг кадра для других драйверов: Open, Step, Close.
 **)
 
-	IMPORT SYSTEM, Kernel, Files, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Win := Gl3dWin, Mem := Gl3dMem, Sdl := Gl3dSdl;
+	IMPORT SYSTEM, Kernel, Files, Log, Math, Gl := Gl3dGl, Glf := Gl3dGlf, Glx := Gl3dGlx, Shader := Gl3dShader, Win := Gl3dWin, Mem := Gl3dMem, Sdl := Gl3dSdl;
 
 	CONST
 		W* = 1280; H* = 720;
@@ -290,7 +290,7 @@ MODULE Gl3dCity0;
 	(** Окно, контекст 3.3 core, шейдер, сцена в VBO. FALSE — нет окна/расширений/шейдера (причина в журнале). *)
 	BEGIN
 		IF ~Win.Open(title, W, H, TRUE, vsync) THEN RETURN FALSE END;
-		IF ~Glx.Load() OR ~Glx.BuildProgram(VS, FS, prog) THEN Win.Close; RETURN FALSE END;
+		IF ~Glx.Load() OR ~Shader.BuildProgram(VS, FS, prog) THEN Win.Close; RETURN FALSE END;
 		seed := 12345;
 		Build; Upload; MakePath;
 		locVP := Glx.GetUniformLocation(prog, "uVP");
