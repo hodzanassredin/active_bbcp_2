@@ -25,6 +25,17 @@ MODULE WebQuic;
 	на зонд с чужого адреса отвечает туда же. Клиент: Migrate (новый идентификатор сервера и PING), ProbePath. Адрес
 	получателя датаграммы — dest после Send.
 
+	Stateless reset (RFC 9000, 10.3; ADR 0186): токены своих идентификаторов — HMAC ключа конечной точки (Endpoint.SetKey —
+	тот же ключ после перезапуска), нулевого — параметр stateless_reset_token сервера; конечная точка отвечает сбросом на
+	короткий пакет к незнакомому идентификатору (короче вызвавшего, не короче 21 байта); соединение, получившее невскрываемый
+	пакет с токеном второй стороны в хвосте, замолкает (draining, код -2, resetRecv).
+
+	Предпочтительный адрес (RFC 9000, 9.6; ADR 0186): Config.prefAddr сервера — параметр preferred_address (IPv4, идентификатор
+	номер 1 с токеном); конечная точка знает, на какой свой сокет пришла датаграмма (DatagramAt, local; Poll отдаёт local
+	отправки), и отвечает с того же. Клиент после подтверждения рукопожатия проверяет путь к адресу (PATH_CHALLENGE с новым
+	идентификатором) и по ответу с него переходит; без ответа — остаётся (prefState). Config.noMigration —
+	disable_active_migration: клиент не мигрирует сам (Migrate — FALSE), кроме как после перехода на предпочтительный адрес.
+
 	Подбор размера датаграммы (DPLPMTUD, RFC 9000, 14.3; RFC 8899; ADR 0185): после подтверждения рукопожатия — зонды
 	PING+PADDING размера от Config.mtu (0 — 1452) и max_udp_payload_size второй стороны вниз, по одному в полёте; три потери
 	размера — верхняя граница ниже, двоичный поиск до шага 16. Потеря зонда не уменьшает окно перегрузки. Три PTO подряд или пять
@@ -34,7 +45,7 @@ MODULE WebQuic;
 	Пейсинг (RFC 9002, 7.7; ADR 0185): после первого замера RTT пакеты с данными идут не быстрее 5/4 × cwnd / srtt байт в мс
 	(ведро на max(10 датаграмм, 2 мс скорости)); ждущий пейсинга — срок в NextTimer. ACK, зонды PTO и закрытие не ждут.
 
-	Чего нет (ADR 0132): ECN, постоянной перегрузки, приёма stateless reset. Одна нить.
+	Чего нет (ADR 0132): ECN, постоянной перегрузки, IPv6. Одна нить.
 
 	DATAGRAM (RFC 9221, ADR 0137): параметр max_datagram_frame_size (Config.dgram, 0 — выключено), кадры 0x30 и 0x31. Отправка —
 	SendDatagram (копия в кольце на 32 места, без выделений; не повторяется при потере, идёт раньше потоков, учитывается в окне
@@ -93,6 +104,19 @@ MODULE WebQuic;
 		initCwnd = 12000;
 		keyLimit = 4194304;					(* 2^22 пакетов на фазу: вдвое ниже предела конфиденциальности AES-GCM (RFC 9001, 6.6) *)
 		minCwnd = 2400;
+		resetMax = 43;						(* наибольший свой stateless reset *)
+
+		(** порчи — только для тестов (mutations; ADR 0186) *)
+		mutNoResetRecv* = 5;				(** сброс не узнаётся *)
+		mutResetAnyTail* = 6;				(** любой невскрытый короткий пакет — сброс *)
+		mutResetNotSmaller* = 7;			(** сброс не короче вызвавшего пакета *)
+		mutNoResetParam* = 8;				(** сервер не шлёт stateless_reset_token *)
+		mutResetRandTok* = 9;				(** токены NEW_CONNECTION_ID случайны, не от ключа *)
+		mutPrefNoProbe* = 10;				(** переход на предпочтительный адрес без проверки пути *)
+		mutPrefNoSwitch* = 11;				(** ответ с предпочтительного адреса не переводит *)
+		mutPrefSameLocal* = 12;				(** ответ на зонд — с текущего сокета, не с того, куда пришёл *)
+		mutIgnoreNoMig* = 13;				(** disable_active_migration не соблюдается *)
+		mutNoMigAfterPref* = 14;				(** запрет миграции и после перехода на предпочтительный адрес *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -104,6 +128,7 @@ MODULE WebQuic;
 			seq: LONGINT;
 			live: BOOLEAN;						(* в ходу *)
 			sent: BOOLEAN;						(* свой: NEW_CONNECTION_ID отправлен *)
+			tk: BOOLEAN;						(* чужой: токен известен *)
 			tok: ARRAY 16 OF BYTE				(* stateless reset token *)
 		END;
 
@@ -117,7 +142,9 @@ MODULE WebQuic;
 			sendBuf*: INTEGER;				(* предел буфера отправки на поток, байт *)
 			dgram*: INTEGER;					(* max_datagram_frame_size: наибольший кадр DATAGRAM, который принимаем; 0 — не принимаем *)
 			keyUpdate*: LONGINT;				(* пакетов 1-RTT на фазу ключа, после чего ключи обновляются сами; 0 — keyLimit *)
-			mtu*: INTEGER					(* наибольшая датаграмма подбора (и наш max_udp_payload_size); 0 — 1452; 1200 — без подбора *)
+			mtu*: INTEGER;					(* наибольшая датаграмма подбора (и наш max_udp_payload_size); 0 — 1452; 1200 — без подбора *)
+			prefAddr*: LONGINT;				(* сервер: предпочтительный адрес IPv4 (preferred_address) в виде WebQuicServer.Peer; 0 — нет *)
+			noMigration*: BOOLEAN			(* сервер: disable_active_migration *)
 		END;
 
 		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
@@ -261,7 +288,21 @@ MODULE WebQuic;
 			mtuProbes-: INTEGER;				(* отправлено зондов размера *)
 			bigLost: INTEGER;					(* потеряно пакетов больше 1200 с последнего подтверждённого такого *)
 			paceTok, paceT, paceAt: LONGINT;	(* байт в ведре, время пополнения, срок, к которому ведро наполнится; -1 — не ждём *)
-			paced: BOOLEAN						(* в этой Send данные ждут пейсинга *)
+			paced: BOOLEAN;						(* в этой Send данные ждут пейсинга *)
+			(* stateless reset, предпочтительный адрес, свой сокет (RFC 9000, 10.3, 9.6; ADR 0186) *)
+			rkey: ARRAY 32 OF SHORTCHAR; hasKey: BOOLEAN;	(* ключ токенов сброса (сервер — ключ конечной точки) *)
+			srTok0: ARRAY 16 OF BYTE; srHave0: BOOLEAN;	(* клиент: stateless_reset_token сервера *)
+			undec: BOOLEAN;					(* в датаграмме короткий пакет, который не вскрылся *)
+			resetRecv-: BOOLEAN;				(* соединение закрыто принятым stateless reset *)
+			pNoMig-: BOOLEAN;					(* вторая сторона прислала disable_active_migration *)
+			prefAddr-: LONGINT;				(* клиент: предпочтительный адрес сервера; 0 — нет *)
+			prefCid: Cid;
+			prefState-: INTEGER;				(* 0 — нет, 1 — ждёт подтверждения рукопожатия, 2 — проверка пути, 3 — перешли, 4 — не вышло *)
+			prefChalQ: BOOLEAN;				(* зонд на предпочтительный адрес ждёт отправки *)
+			chalOnly: BOOLEAN;					(* строится зонд: только PATH_CHALLENGE и PADDING *)
+			lcl-: INTEGER;						(* сервер: свой сокет текущего пути (Endpoint.DatagramAt) *)
+			lclIn, respLcl: INTEGER;			(* сокет обрабатываемой датаграммы; сокет, на который пришёл PATH_CHALLENGE *)
+			destLcl-: INTEGER					(* сокет отправки последней датаграммы Send *)
 		END;
 
 		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
@@ -275,8 +316,9 @@ MODULE WebQuic;
 			key: ARRAY 32 OF SHORTCHAR;
 			conns: POINTER TO ARRAY OF Conn; n: INTEGER;
 			rr: INTEGER;
-			sq: ARRAY 8 OF Buf; sqTo: ARRAY 8 OF LONGINT; nsq: INTEGER;
-			accepted-, dropped-, retries-, vneg-: LONGINT
+			sq: ARRAY 8 OF Buf; sqTo: ARRAY 8 OF LONGINT; sqLcl: ARRAY 8 OF INTEGER; nsq: INTEGER;
+			local-: INTEGER;					(* свой сокет датаграммы последнего Poll *)
+			accepted-, dropped-, retries-, vneg-, resets-: LONGINT
 		END;
 
 	VAR
@@ -524,6 +566,30 @@ MODULE WebQuic;
 
 	(* --- параметры транспорта --- *)
 
+	PROCEDURE MacKey (IN key: ARRAY OF SHORTCHAR; IN data: ARRAY OF BYTE; n: INTEGER; OUT tag: ARRAY OF BYTE);
+		(* первые 16 байт HMAC-SHA256 ключом key (32 байта) *)
+		VAR h: CryptoHMAC.HMac; t: ARRAY 512 OF SHORTCHAR; m: ARRAY 64 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO n - 1 DO t[i] := SHORT(CHR(data[i] MOD 256)) END;
+		NEW(h); h.Init("CryptoSHA256"); h.Initialize(key, 32); h.Update(t, 0, n); h.GetMac(m, 0);
+		FOR i := 0 TO 15 DO tag[i] := S.VAL(BYTE, ORD(m[i])) END
+	END MacKey;
+
+	PROCEDURE ResetTok (IN key: ARRAY OF SHORTCHAR; IN id: ARRAY OF BYTE; pos: INTEGER; OUT tok: ARRAY OF BYTE);
+		(* токен stateless reset идентификатора id[pos, pos+cidLen): HMAC ключа над «S» и идентификатором (RFC 9000, 10.3.2) *)
+		VAR b: ARRAY 1 + cidLen OF BYTE; i: INTEGER;
+	BEGIN
+		b[0] := ORD("S"); FOR i := 0 TO cidLen - 1 DO b[1 + i] := id[pos + i] END;
+		MacKey(key, b, 1 + cidLen, tok)
+	END ResetTok;
+
+	PROCEDURE (c: Conn) OwnTok (k: INTEGER), NEW;
+		(* токен своего идентификатора own[k]: от ключа конечной точки (сброс переживает потерю состояния); у клиента — случайный *)
+	BEGIN
+		IF c.hasKey & ~((k > 0) & (mutResetRandTok IN mutations)) THEN ResetTok(c.rkey, c.own[k].id, 0, c.own[k].tok)
+		ELSE Rand(c.own[k].tok, 16) END
+	END OwnTok;
+
 	PROCEDURE PutParam (VAR b: ARRAY OF BYTE; VAR pos: INTEGER; id, v: LONGINT);
 	BEGIN
 		W.PutVar(b, pos, id); W.PutVar(b, pos, W.VarLen(v)); W.PutVar(b, pos, v)
@@ -544,13 +610,32 @@ MODULE WebQuic;
 		RETURN m
 	END MtuCap;
 
+	PROCEDURE (c: Conn) PutPref (VAR b: ARRAY OF BYTE; VAR pos: INTEGER), NEW;
+		(* preferred_address (RFC 9000, 18.2): IPv4 и порт, пустой IPv6, идентификатор own[1] и его токен. Адрес — как у
+		   WebQuicServer.Peer: ip (байты в порядке сети, первый — младший) × 65536 + порт *)
+		VAR ip: LONGINT; i: INTEGER;
+	BEGIN
+		W.PutVar(b, pos, 13); W.PutVar(b, pos, 4 + 2 + 16 + 2 + 1 + cidLen + 16);
+		ip := c.cfg.prefAddr DIV 65536;
+		FOR i := 0 TO 3 DO b[pos + i] := S.VAL(BYTE, SHORT(ip MOD 256)); ip := ip DIV 256 END; INC(pos, 4);
+		b[pos] := S.VAL(BYTE, SHORT(c.cfg.prefAddr MOD 65536 DIV 256)); b[pos + 1] := S.VAL(BYTE, SHORT(c.cfg.prefAddr MOD 256));
+		INC(pos, 2);
+		FOR i := 0 TO 17 DO b[pos + i] := 0 END; INC(pos, 18);
+		b[pos] := cidLen; INC(pos);
+		Copy(c.own[1].id, 0, b, pos, cidLen); INC(pos, cidLen);
+		Copy(c.own[1].tok, 0, b, pos, 16); INC(pos, 16)
+	END PutPref;
+
 	PROCEDURE (c: Conn) EncodeParams (VAR out: ARRAY OF SHORTCHAR): INTEGER, NEW;
 		VAR b: ARRAY 256 OF BYTE; pos, i: INTEGER;
 	BEGIN
 		pos := 0;
 		IF ~c.client THEN
 			PutParamBytes(b, pos, 0, c.odcid, c.olen);
-			IF c.hasRetry THEN PutParamBytes(b, pos, 16, c.rcid, c.rlen) END
+			IF c.hasRetry THEN PutParamBytes(b, pos, 16, c.rcid, c.rlen) END;
+			IF ~(mutNoResetParam IN mutations) THEN PutParamBytes(b, pos, 2, c.own[0].tok, 16) END;
+			IF c.cfg.noMigration THEN W.PutVar(b, pos, 12); W.PutVar(b, pos, 0) END;
+			IF c.cfg.prefAddr # 0 THEN c.PutPref(b, pos) END
 		END;
 		PutParam(b, pos, 1, c.cfg.idleMs);
 		PutParam(b, pos, 3, c.MtuCap());
@@ -565,6 +650,22 @@ MODULE WebQuic;
 		RETURN pos
 	END EncodeParams;
 
+	PROCEDURE (c: Conn) ParsePref (IN b: ARRAY OF BYTE; pos, len: INTEGER): BOOLEAN, NEW;
+		(* preferred_address: IPv4 запоминается (IPv6 не поддержан: адрес IPv6 без IPv4 не используется); идентификатор
+		   номер 1 с токеном. Пустой идентификатор — ошибка (RFC 9000, 18.2) *)
+		VAR cl, i: INTEGER; ip, port: LONGINT;
+	BEGIN
+		IF len < 4 + 2 + 16 + 2 + 1 THEN RETURN FALSE END;
+		cl := b[pos + 24] MOD 256;
+		IF (cl < 1) OR (cl > 20) OR (len # 25 + cl + 16) THEN RETURN FALSE END;
+		ip := 0; FOR i := 3 TO 0 BY -1 DO ip := ip * 256 + b[pos + i] MOD 256 END;
+		port := (b[pos + 4] MOD 256) * 256 + b[pos + 5] MOD 256;
+		Copy(b, pos + 25, c.prefCid.id, 0, cl); c.prefCid.len := cl; c.prefCid.seq := 1;
+		Copy(b, pos + 25 + cl, c.prefCid.tok, 0, 16); c.prefCid.tk := TRUE; c.prefCid.live := TRUE;
+		IF port # 0 THEN c.prefAddr := ip * 65536 + port END;
+		RETURN TRUE
+	END ParsePref;
+
 	PROCEDURE (c: Conn) ParseParams (IN raw: ARRAY OF SHORTCHAR; n: INTEGER; remembered: BOOLEAN): INTEGER, NEW;
 		(* разобрать и проверить параметры второй стороны (RFC 9000, 7.4, 18.2): 1 — приняты, 2 — неверны. remembered —
 		   запомненные с тикетом для 0-RTT (7.4.1): берутся пределы, идентификаторы не сверяются *)
@@ -575,6 +676,8 @@ MODULE WebQuic;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
 		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2; c.pMaxUdp := 65527;
+		c.pNoMig := FALSE;
+		IF ~remembered THEN c.srHave0 := FALSE; c.prefAddr := 0 END;
 		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
 		pos := 0;
 		WHILE pos < n DO
@@ -600,7 +703,8 @@ MODULE WebQuic;
 			| 15: IF len # c.dlen THEN RETURN 2 END;
 					FOR i := 0 TO c.dlen - 1 DO IF b[pos + i] # c.dcid[i] THEN RETURN 2 END END;
 					gotS := TRUE
-			| 2: IF ~c.client THEN RETURN 2 END
+			| 2: IF ~c.client OR (len # 16) THEN RETURN 2 END;
+					Copy(b, pos, c.srTok0, 0, 16); c.srHave0 := TRUE
 			| 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14:
 					IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END;
 					CASE ci OF
@@ -618,8 +722,9 @@ MODULE WebQuic;
 					ELSE
 					END
 			| 32: IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END; c.pDgram := v
-			| 12: IF len # 0 THEN RETURN 2 END
-			| 13: IF ~c.client THEN RETURN 2 END
+			| 12: IF len # 0 THEN RETURN 2 END;
+					c.pNoMig := TRUE
+			| 13: IF ~c.client OR ~c.ParsePref(b, pos, SHORT(len)) THEN RETURN 2 END
 			ELSE	(* неизвестные параметры игнорируются *)
 			END;
 			pos := vl
@@ -675,7 +780,7 @@ MODULE WebQuic;
 		i := 0;
 		WHILE (i < maxCids) & (n < liveCids) & (n < c.pAcl) DO
 			IF ~c.own[i].live THEN
-				Rand(c.own[i].id, cidLen); c.own[i].len := cidLen; Rand(c.own[i].tok, 16);
+				Rand(c.own[i].id, cidLen); c.own[i].len := cidLen; c.OwnTok(i);
 				c.own[i].seq := c.ownNext; INC(c.ownNext); c.own[i].live := TRUE; c.own[i].sent := FALSE;
 				INC(n)
 			END;
@@ -726,7 +831,7 @@ MODULE WebQuic;
 			FOR i := 0 TO maxCids - 1 DO IF (k < 0) & ~c.pc[i].live THEN k := i END END;
 			IF k < 0 THEN RETURN FALSE END;
 			Copy(b, p, c.pc[k].id, 0, cl); c.pc[k].len := cl; c.pc[k].seq := seq; c.pc[k].live := seq >= rpt;
-			Copy(b, p + cl, c.pc[k].tok, 0, 16);
+			Copy(b, p + cl, c.pc[k].tok, 0, 16); c.pc[k].tk := TRUE;
 			IF seq < rpt THEN c.QueueRetire(seq) END
 		END;
 		FOR i := 0 TO maxCids - 1 DO
@@ -792,7 +897,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) TlsInput (lv: INTEGER), NEW;
 		(* целые сообщения рукопожатия из потока CRYPTO уровня — в TLS *)
-		VAR f: Stream; av, len, n, k, alert: INTEGER; tmp: Buf; a: ARRAY 32 OF SHORTCHAR;
+		VAR f: Stream; av, len, n, k, alert, i: INTEGER; tmp: Buf; a: ARRAY 32 OF SHORTCHAR;
 	BEGIN
 		f := c.sp[lv].cr;
 		LOOP
@@ -826,6 +931,12 @@ MODULE WebQuic;
 			c.zeroOn := FALSE; c.zRx := NIL;
 			IF c.client & (c.zTx # NIL) & ~c.tls.QuicEarlyAccepted() THEN c.zeroLost := TRUE END;
 			c.pc[0].len := c.dlen; Copy(c.dcid, 0, c.pc[0].id, 0, c.dlen); c.pc[0].seq := 0; c.pc[0].live := TRUE;
+			c.pc[0].tk := c.client & c.srHave0; IF c.pc[0].tk THEN Copy(c.srTok0, 0, c.pc[0].tok, 0, 16) END;
+			IF c.client & (c.prefAddr # 0) THEN
+				(* идентификатор предпочтительного адреса — номер 1 среди полученных (RFC 9000, 5.1.1) *)
+				i := 0; WHILE (i < maxCids) & ((c.pc[i].len > 0) OR c.pc[i].live) DO INC(i) END;
+				IF i < maxCids THEN c.pc[i] := c.prefCid; c.prefState := 1 END
+			END;
 			c.IssueCids();
 			c.CollectKeys();
 			c.tls.QuicTrim();
@@ -966,7 +1077,7 @@ MODULE WebQuic;
 			| kStop: f := c.Find(s.ia[i]); IF f # NIL THEN f.stopSent := FALSE END
 			| kNewCid: FOR k := 0 TO maxCids - 1 DO IF c.own[k].live & (c.own[k].seq = s.ia[i]) THEN c.own[k].sent := FALSE END END
 			| kRetireCid: c.QueueRetire(s.ia[i])
-			| kPathChal: IF c.chalAt > 0 THEN c.chalQ := TRUE END
+			| kPathChal: IF c.prefState = 2 THEN c.prefChalQ := TRUE ELSIF c.chalAt > 0 THEN c.chalQ := TRUE END
 			ELSE
 			END
 		END
@@ -1338,11 +1449,41 @@ MODULE WebQuic;
 		INC(c.migrations)
 	END MoveTo;
 
+	PROCEDURE (c: Conn) UsePref (), NEW;
+		(* путь к предпочтительному адресу подтверждён: туда — с его идентификатором, прежний идентификатор отозвать (9.5);
+		   окно и RTT — сначала (9.4) *)
+		VAR i, k: INTEGER;
+	BEGIN
+		c.chalAt := 0; c.prefChalQ := FALSE; c.pathOk := TRUE;
+		k := -1; FOR i := 0 TO maxCids - 1 DO IF c.pc[i].live & (c.pc[i].seq = 1) THEN k := i END END;
+		IF k >= 0 THEN
+			FOR i := 0 TO maxCids - 1 DO
+				IF c.pc[i].live & (c.pc[i].seq = c.pcSeq) & (i # k) THEN c.pc[i].live := FALSE; c.QueueRetire(c.pcSeq) END
+			END;
+			Copy(c.pc[k].id, 0, c.dcid, 0, c.pc[k].len); c.dlen := c.pc[k].len; c.pcSeq := 1
+		END;
+		c.prevPeer := c.peer; c.peer := c.prefAddr; c.prefState := 3; INC(c.migrations);
+		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := c.now;
+		c.hasRtt := FALSE; c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
+		IF c.mtuState # 0 THEN c.MtuStart() END	(* новый путь: размер с 1200 (RFC 9000, 14.2) *)
+	END UsePref;
+
+	PROCEDURE (c: Conn) StartPref (), NEW;
+		(* клиент, рукопожатие подтверждено: проверить путь к предпочтительному адресу сервера (9.6.1) — зонд с идентификатором
+		   из preferred_address, отдельной датаграммой туда *)
+	BEGIN
+		IF mutPrefNoProbe IN mutations THEN c.UsePref(); RETURN END;
+		Rand(c.chal, 8); c.prefChalQ := TRUE; c.prefState := 2; c.pathOk := FALSE;
+		c.chalAt := c.now + Max(c.PtoTotal(), 6 * initialRtt)
+	END StartPref;
+
 	PROCEDURE (c: Conn) Migrate* (): BOOLEAN, NEW;
 		(** Клиент: перед сменой своего адреса перейти на новый идентификатор сервера (9.5) и послать PING; FALSE — запасного
-			идентификатора нет. Адрес меняет сам вызывающий (сокет). *)
+			идентификатора нет или сервер запретил миграцию (disable_active_migration; после перехода на предпочтительный адрес
+			запрет снят, RFC 9000, 18.2). Адрес меняет сам вызывающий (сокет). *)
 	BEGIN
 		IF ~c.client OR ~c.hsDone OR (c.state # stOpen) THEN RETURN FALSE END;
+		IF c.pNoMig & ~(mutIgnoreNoMig IN mutations) & ((c.prefState # 3) OR (mutNoMigAfterPref IN mutations)) THEN RETURN FALSE END;
 		IF ~c.SwitchCid() THEN RETURN FALSE END;
 		c.pingQ := TRUE;
 		RETURN TRUE
@@ -1494,11 +1635,17 @@ MODULE WebQuic;
 			| fPathChallenge:
 					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_CHALLENGE"); RETURN FALSE END;
 					FOR i := 0 TO 7 DO c.pathResp[i] := b[p + i] END;
-					c.pathRespQ := TRUE; c.respTo := c.from; c.respLen := c.fromLen; INC(p, 8)
+					c.pathRespQ := TRUE; c.respTo := c.from; c.respLen := c.fromLen; INC(p, 8);
+					IF ~(mutPrefSameLocal IN mutations) THEN c.respLcl := c.lclIn ELSE c.respLcl := c.lcl END
 			| fPathResponse:
 					IF p + 8 > end THEN c.Fail(eFrame, "bad PATH_RESPONSE"); RETURN FALSE END;
 					ok := TRUE; FOR i := 0 TO 7 DO IF b[p + i] # c.chal[i] THEN ok := FALSE END END;
-					IF ok & (c.chalAt > 0) THEN c.PathValid() END;
+					IF ok & (c.chalAt > 0) THEN
+						IF c.prefState = 2 THEN
+							(* ответ на зонд предпочтительного адреса — только с него (8.2.2) *)
+							IF (c.from = c.prefAddr) & ~(mutPrefNoSwitch IN mutations) THEN c.UsePref() END
+						ELSE c.PathValid() END
+					END;
 					INC(p, 8)
 			| fCloseT, fCloseA:
 					IF ~W.GetVar(b, p, end, code) THEN c.Fail(eFrame, "bad CONNECTION_CLOSE"); RETURN FALSE END;
@@ -1520,7 +1667,8 @@ MODULE WebQuic;
 			| fHsDone:
 					IF ~c.client THEN c.Fail(eProto, "HANDSHAKE_DONE from client"); RETURN FALSE END;
 					c.confirmed := TRUE;
-					c.DropSpace(lvHs)
+					c.DropSpace(lvHs);
+					IF c.prefState = 1 THEN c.StartPref() END
 			ELSE
 				c.Fail(eFrame, "unknown frame type"); RETURN FALSE
 			END
@@ -1673,6 +1821,7 @@ MODULE WebQuic;
 				lv := lvApp; zero := TRUE
 			ELSIF typ = 0 THEN lv := lvInit ELSE lv := lvHs END
 		ELSE
+			c.undec := TRUE;		(* снимается, если пакет вскрылся *)
 			IF (first DIV 64) MOD 2 = 0 THEN RETURN 0 END;
 			lv := lvApp; pnOfs := pos + 1 + cidLen; pktEnd := end;
 			c.pktSeq := c.OwnSeq(d, pos + 1)
@@ -1701,6 +1850,7 @@ MODULE WebQuic;
 			IF promote THEN c.PeerPhase(pn) END
 		ELSIF ~sp.rx.Unprotect(pb, pnOfs - pos, size, sp.largestRecv, pn, pnLen, plen) THEN RETURN size
 		END;
+		IF first < 128 THEN c.undec := FALSE END;
 		IF (first >= 128) & (((pb[0] MOD 256) DIV 4) MOD 4 # 0) THEN
 			c.Fail(eProto, "reserved bits"); RETURN size END;
 		IF c.client & ~c.cidSet & (first >= 128) THEN
@@ -1875,7 +2025,7 @@ MODULE WebQuic;
 			b[p] := fHsDone; INC(p); c.hsDoneQ := FALSE;
 			s.ik[s.ni] := kHsDone; INC(s.ni); elicit := TRUE
 		END;
-		IF c.pathRespQ & (c.respTo = c.peer) & (pend - p >= 10) THEN
+		IF c.pathRespQ & (c.respTo = c.peer) & (c.respLcl = c.lcl) & (pend - p >= 10) THEN
 			b[p] := fPathResponse; INC(p);
 			FOR k := 0 TO 7 DO b[p + k] := c.pathResp[k] END;
 			INC(p, 8); c.pathRespQ := FALSE; elicit := TRUE
@@ -1960,6 +2110,12 @@ MODULE WebQuic;
 			W.PutVar(out, p, n);
 			FOR i := 0 TO n - 1 DO out[p + i] := S.VAL(BYTE, ORD(c.closeReason[i])) END;
 			INC(p, n)
+		ELSIF c.chalOnly THEN
+			(* зонд нового пути: PATH_CHALLENGE и PADDING до 1200 (8.2.1) *)
+			out[p] := fPathChallenge; INC(p);
+			FOR i := 0 TO 7 DO out[p + i] := c.chal[i] END; INC(p, 8);
+			s.ik[s.ni] := kPathChal; INC(s.ni); elicit := TRUE;
+			WHILE p < pend DO out[p] := 0; INC(p) END
 		ELSIF c.respOnly THEN
 			(* ответ на зонд с чужого адреса: только PATH_RESPONSE и PADDING (8.2.2) *)
 			out[p] := fPathResponse; INC(p);
@@ -2055,15 +2211,32 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Send* (VAR out: ARRAY OF BYTE; now: LONGINT): INTEGER, NEW;
 		(** Следующая датаграмма на отправку (длина) или 0. Звать, пока не вернёт 0. *)
-		VAR pos, lv, limit, full, i, k, pad: INTEGER; closing, hasInit, initElicit, any, resp: BOOLEAN; budget, lim: LONGINT; sp: Space;
+		VAR pos, lv, limit, full, i, k, pad, sl: INTEGER; closing, hasInit, initElicit, any, resp: BOOLEAN; budget, lim: LONGINT; sp: Space;
+			sc: ARRAY 20 OF BYTE;
 	BEGIN
-		c.now := now; npk := 0; pos := 0; c.dest := c.peer;
+		c.now := now; npk := 0; pos := 0; c.dest := c.peer; c.destLcl := c.lcl;
 		IF (c.state = stDraining) OR (c.state = stClosed) THEN RETURN 0 END;
+		IF c.prefChalQ & c.hsDone & (c.state = stOpen) & (LEN(out) >= minInitial) THEN
+			(* зонд предпочтительного адреса: своя датаграмма туда, с идентификатором из preferred_address *)
+			c.prefChalQ := FALSE;
+			Copy(c.dcid, 0, sc, 0, c.dlen); sl := c.dlen;
+			FOR i := 0 TO maxCids - 1 DO
+				IF c.pc[i].live & (c.pc[i].seq = 1) THEN Copy(c.pc[i].id, 0, c.dcid, 0, c.pc[i].len); c.dlen := c.pc[i].len END
+			END;
+			c.chalOnly := TRUE;
+			IF c.Build(lvApp, out, pos, minInitial, FALSE) THEN END;
+			c.chalOnly := FALSE;
+			Copy(sc, 0, c.dcid, 0, sl); c.dlen := sl;
+			IF npk = 0 THEN RETURN 0 END;
+			pk[0].key.Protect(pk[0].pn, pk[0].start, pk[0].pnOfs, 4, pk[0].plen, out);
+			INC(c.bytesSent, pos); c.dest := c.prefAddr; c.SetLossTimer();
+			RETURN pos
+		END;
 		limit := maxPktBuf;
-		resp := c.pathRespQ & (c.respTo # c.peer) & c.hsDone & (c.state = stOpen);
+		resp := c.pathRespQ & ((c.respTo # c.peer) OR (c.respLcl # c.lcl)) & c.hsDone & (c.state = stOpen);
 		IF resp THEN
 			IF 3 * c.respLen < limit THEN limit := 3 * c.respLen END
-		ELSIF c.validating THEN
+		ELSIF c.validating & ~c.client THEN
 			(* новый адрес второй стороны не проверен: не больше трёх принятых с него (8.2) *)
 			budget := 3 * c.pathRecv - c.pathSent;
 			IF budget < 60 THEN RETURN 0 END;
@@ -2085,7 +2258,7 @@ MODULE WebQuic;
 		IF (c.mtuState = 0) & c.confirmed & (c.state = stOpen) & ~(mutNoPmtu IN mutations) THEN c.MtuStart() END;
 		IF resp THEN
 			c.respOnly := TRUE;
-			IF c.Build(lvApp, out, pos, limit, FALSE) THEN c.dest := c.respTo END;
+			IF c.Build(lvApp, out, pos, limit, FALSE) THEN c.dest := c.respTo; c.destLcl := c.respLcl END;
 			c.respOnly := FALSE; c.pathRespQ := FALSE
 		ELSIF c.state = stClosing THEN
 			IF ~closing THEN RETURN 0 END;
@@ -2181,6 +2354,22 @@ MODULE WebQuic;
 		END
 	END Epilogue;
 
+	PROCEDURE (c: Conn) IsReset (IN d: ARRAY OF BYTE; at: INTEGER): BOOLEAN, NEW;
+		(* хвост d[at, at+16) — токен сброса живого идентификатора второй стороны; сравнение без ветвлений по байтам *)
+		VAR i, j: INTEGER; diff: SET;
+	BEGIN
+		IF mutNoResetRecv IN mutations THEN RETURN FALSE END;
+		IF mutResetAnyTail IN mutations THEN RETURN TRUE END;
+		FOR i := 0 TO maxCids - 1 DO
+			IF c.pc[i].live & c.pc[i].tk THEN
+				diff := {};
+				FOR j := 0 TO 15 DO diff := diff + (BITS(d[at + j] MOD 256) / BITS(c.pc[i].tok[j] MOD 256)) END;
+				IF diff = {} THEN RETURN TRUE END
+			END
+		END;
+		RETURN FALSE
+	END IsReset;
+
 	PROCEDURE (c: Conn) Recv* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
 		(** Датаграмма d[pos, pos+len) с адреса from. *)
 		VAR n, end: INTEGER; other: BOOLEAN;
@@ -2188,9 +2377,9 @@ MODULE WebQuic;
 		c.now := now;
 		IF c.state >= stDraining THEN RETURN END;
 		other := from # c.peer;
-		(* чужой адрес: у клиента и до подтверждения рукопожатия отбрасывается (9) *)
-		IF other & (c.client OR ~c.confirmed) THEN RETURN END;
-		c.from := from; c.fromLen := len; c.moveCand := FALSE;
+		(* чужой адрес: у клиента (кроме проверяемого предпочтительного) и до подтверждения рукопожатия отбрасывается (9) *)
+		IF other & (c.client & ~((c.prefState = 2) & (from = c.prefAddr)) OR ~c.confirmed) THEN RETURN END;
+		c.from := from; c.fromLen := len; c.moveCand := FALSE; c.undec := FALSE;
 		INC(c.bytesRecv, len);
 		IF c.state = stClosing THEN c.closeQ := TRUE END;
 		c.idleArm := TRUE;
@@ -2200,8 +2389,17 @@ MODULE WebQuic;
 			IF n <= 0 THEN pos := end ELSE INC(pos, n) END;
 			IF c.state >= stDraining THEN pos := end END
 		END;
-		IF other & c.moveCand & (c.state = stOpen) THEN c.MoveTo(from, len)
+		IF c.undec & (len >= 21) & (c.state = stOpen) & c.IsReset(d, end - 16) THEN
+			(* stateless reset (10.3.1): молчим, приложению — закрытие *)
+			c.resetRecv := TRUE; c.RemoteClose(-2, FALSE); c.Epilogue(); RETURN
+		END;
+		IF other & c.moveCand & (c.state = stOpen) & ~c.client THEN c.lcl := c.lclIn; c.MoveTo(from, len)
 		ELSIF ~other & c.validating THEN INC(c.pathRecv, len) END;
+		IF ~other & c.moveCand & (c.lclIn # c.lcl) & ~c.client & (c.state = stOpen) THEN
+			(* клиент перешёл на другой наш сокет (предпочтительный адрес): отвечаем с него, своим новым идентификатором ему (9.5) *)
+			c.lcl := c.lclIn;
+			IF c.pktSeq # c.peerSeq THEN IF c.SwitchCid() THEN END END
+		END;
 		IF c.moveCand THEN c.peerSeq := c.pktSeq END;
 		c.Epilogue()
 	END Recv;
@@ -2253,7 +2451,8 @@ MODULE WebQuic;
 		IF (c.chalAt > 0) & (now >= c.chalAt) THEN
 			(* путь не подтвердился: назад на прежний проверенный адрес (9.3.2) *)
 			c.chalAt := 0; c.chalQ := FALSE;
-			IF c.validating THEN c.validating := FALSE; c.peer := c.prevPeer END
+			IF c.prefState = 2 THEN c.prefState := 4; c.prefChalQ := FALSE	(* предпочтительный адрес недоступен: остаёмся *)
+			ELSIF c.validating THEN c.validating := FALSE; c.peer := c.prevPeer END
 		END;
 		c.Epilogue()
 	END OnTimer;
@@ -2436,13 +2635,20 @@ MODULE WebQuic;
 		(* свой идентификатор номер 0 — SCID рукопожатия *)
 	BEGIN
 		Copy(c.scid, 0, c.own[0].id, 0, cidLen); c.own[0].len := cidLen; c.own[0].seq := 0;
-		c.own[0].live := TRUE; c.own[0].sent := TRUE; c.ownNext := 1; c.pAcl := 2
+		c.own[0].live := TRUE; c.own[0].sent := TRUE; c.ownNext := 1; c.pAcl := 2;
+		c.OwnTok(0);
+		IF ~c.client & (c.cfg.prefAddr # 0) THEN
+			(* идентификатор номер 1 — в preferred_address, NEW_CONNECTION_ID для него не нужен *)
+			Rand(c.own[1].id, cidLen); c.own[1].len := cidLen; c.own[1].seq := 1; c.OwnTok(1);
+			c.own[1].live := TRUE; c.own[1].sent := TRUE; c.ownNext := 2
+		END
 	END InitOwn;
 
 	PROCEDURE DefaultConfig* (OUT cfg: Config);
 	BEGIN
 		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
-		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0; cfg.keyUpdate := 0; cfg.mtu := defMtu
+		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0; cfg.keyUpdate := 0; cfg.mtu := defMtu;
+		cfg.prefAddr := 0; cfg.noMigration := FALSE
 	END DefaultConfig;
 
 	PROCEDURE NewConn (IN cfg: Config; client: BOOLEAN; peer, now: LONGINT): Conn;
@@ -2497,12 +2703,14 @@ MODULE WebQuic;
 	END EarlyCtx;
 
 	PROCEDURE NewServer (IN cfg: Config; ctx: CryptoTLS.Context; peer, now: LONGINT; IN initCid: ARRAY OF BYTE; icl: INTEGER;
-			IN clientCid: ARRAY OF BYTE; ccl: INTEGER; IN odcid: ARRAY OF BYTE; ol: INTEGER; retry: BOOLEAN): Conn;
+			IN clientCid: ARRAY OF BYTE; ccl: INTEGER; IN odcid: ARRAY OF BYTE; ol: INTEGER; retry: BOOLEAN;
+			IN key: ARRAY OF SHORTCHAR; local: INTEGER): Conn;
 		(* сервер по первому Initial: initCid — DCID пакета (из него начальные ключи), clientCid — SCID клиента;
 		   odcid — DCID первого Initial клиента (после Retry — из токена) *)
 		VAR c: Conn; pr: ARRAY 256 OF SHORTCHAR; n, i: INTEGER;
 	BEGIN
 		c := NewConn(cfg, FALSE, peer, now);
+		FOR i := 0 TO 31 DO c.rkey[i] := key[i] END; c.hasKey := TRUE; c.lcl := local; c.lclIn := local;
 		Rand(c.scid, cidLen); c.InitOwn();
 		FOR i := 0 TO ccl - 1 DO c.dcid[i] := clientCid[i] END; c.dlen := ccl;
 		FOR i := 0 TO ol - 1 DO c.odcid[i] := odcid[i] END; c.olen := ol;
@@ -2548,12 +2756,17 @@ MODULE WebQuic;
 		RETURN e.n
 	END Count;
 
-	PROCEDURE Mac (e: Endpoint; IN data: ARRAY OF BYTE; n: INTEGER; OUT tag: ARRAY OF BYTE);
-		VAR h: CryptoHMAC.HMac; t: ARRAY 512 OF SHORTCHAR; m: ARRAY 64 OF SHORTCHAR; i: INTEGER;
+	PROCEDURE (e: Endpoint) SetKey* (IN key: ARRAY OF SHORTCHAR), NEW;
+		(** Ключ конечной точки (32 байта): токены Retry и stateless reset. Тот же ключ после перезапуска — сброс соединений,
+			которых процесс уже не знает, узнаётся клиентами (RFC 9000, 10.3.2). По умолчанию — случайный. Звать до соединений. *)
+		VAR i: INTEGER;
 	BEGIN
-		FOR i := 0 TO n - 1 DO t[i] := SHORT(CHR(data[i] MOD 256)) END;
-		NEW(h); h.Init("CryptoSHA256"); h.Initialize(e.key, 32); h.Update(t, 0, n); h.GetMac(m, 0);
-		FOR i := 0 TO 15 DO tag[i] := S.VAL(BYTE, ORD(m[i])) END
+		FOR i := 0 TO 31 DO e.key[i] := key[i] END
+	END SetKey;
+
+	PROCEDURE Mac (e: Endpoint; IN data: ARRAY OF BYTE; n: INTEGER; OUT tag: ARRAY OF BYTE);
+	BEGIN
+		MacKey(e.key, data, n, tag)
 	END Mac;
 
 	PROCEDURE PutAddr (VAR b: ARRAY OF BYTE; pos: INTEGER; a: LONGINT);
@@ -2598,10 +2811,27 @@ MODULE WebQuic;
 		RETURN TRUE
 	END CheckToken;
 
-	PROCEDURE (e: Endpoint) Queue (pkt: Buf; to: LONGINT), NEW;
+	PROCEDURE (e: Endpoint) Queue (pkt: Buf; to: LONGINT; local: INTEGER), NEW;
 	BEGIN
-		IF e.nsq < LEN(e.sq) THEN e.sq[e.nsq] := pkt; e.sqTo[e.nsq] := to; INC(e.nsq) END
+		IF e.nsq < LEN(e.sq) THEN e.sq[e.nsq] := pkt; e.sqTo[e.nsq] := to; e.sqLcl[e.nsq] := local; INC(e.nsq) END
 	END Queue;
+
+	PROCEDURE (e: Endpoint) Reset (IN d: ARRAY OF BYTE; pos, len: INTEGER; from: LONGINT; local: INTEGER), NEW;
+		(* короткий пакет к незнакомому идентификатору: stateless reset (RFC 9000, 10.3) — короче вызвавшего (петля двух
+		   сторон затухает), не короче 21 байта, в хвосте токен идентификатора от ключа. Пакет похож на обычный короткий *)
+		VAR pkt: Buf; n: INTEGER; tok: ARRAY 16 OF BYTE; r: ARRAY 1 OF BYTE;
+	BEGIN
+		IF e.nsq >= LEN(e.sq) THEN RETURN END;	(* очередь полна: поток мусора не выделяет памяти *)
+		n := len - 1; IF n > resetMax THEN n := resetMax END;
+		IF mutResetNotSmaller IN mutations THEN n := len END;
+		IF n < 21 THEN RETURN END;
+		ResetTok(e.key, d, pos + 1, tok);
+		NEW(pkt, n);
+		IF n - 16 <= 64 THEN Rand(pkt^, n - 16) ELSE Rand(pkt^, 64) END;	(* больше 64 — только порча *)
+		Rand(r, 1); pkt[0] := SHORT(SHORT(40H + r[0] MOD 64));
+		Copy(tok, 0, pkt^, n - 16, 16);
+		e.Queue(pkt, from, local); INC(e.resets)
+	END Reset;
 
 	PROCEDURE (e: Endpoint) Version (IN d: ARRAY OF BYTE; dp, dl, sp, sl: INTEGER; from: LONGINT), NEW;
 		(* Version Negotiation (RFC 9000, 17.2.1) *)
@@ -2616,7 +2846,7 @@ MODULE WebQuic;
 		pkt[n] := SHORT(SHORT(dl)); INC(n);
 		FOR i := 0 TO dl - 1 DO pkt[n + i] := d[dp + i] END; INC(n, dl);
 		W.PutU32(pkt^, n, version);
-		e.Queue(pkt, from); INC(e.vneg)
+		e.Queue(pkt, from, 0); INC(e.vneg)
 	END Version;
 
 	PROCEDURE (e: Endpoint) SendRetry (IN d: ARRAY OF BYTE; dp, dl, sp, sl: INTEGER; from, now: LONGINT), NEW;
@@ -2637,7 +2867,7 @@ MODULE WebQuic;
 		NEW(pkt, n + 16);
 		FOR i := 0 TO n - 1 DO pkt[i] := full[i] END;
 		FOR i := 0 TO 15 DO pkt[n + i] := tag[i] END;
-		e.Queue(pkt, from); INC(e.retries)
+		e.Queue(pkt, from, 0); INC(e.retries)
 	END SendRetry;
 
 	PROCEDURE (e: Endpoint) Lookup (IN d: ARRAY OF BYTE; pos, n: INTEGER): Conn, NEW;
@@ -2660,8 +2890,9 @@ MODULE WebQuic;
 		e.conns[e.n] := c; INC(e.n)
 	END Add;
 
-	PROCEDURE (e: Endpoint) Datagram* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
-		(** Датаграмма, принятая сокетом с адреса from. *)
+	PROCEDURE (e: Endpoint) DatagramAt* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from: LONGINT; local: INTEGER; now: LONGINT), NEW;
+		(** Датаграмма, принятая своим сокетом номер local (0 — основной, 1 — предпочтительного адреса) с адреса from. Ответ
+			уходит с того сокета, который назовёт Poll (local). *)
 		VAR first, dl, sl, dp, sp, p, end, typ: INTEGER; ver, tl, k: LONGINT; c: Conn; od, ic, cc: ARRAY 20 OF BYTE; ol: INTEGER;
 			ok: BOOLEAN;
 	BEGIN
@@ -2672,7 +2903,7 @@ MODULE WebQuic;
 			(* короткий заголовок: DCID — наш идентификатор фиксированной длины *)
 			IF len < 1 + cidLen THEN INC(e.dropped); RETURN END;
 			c := e.Lookup(d, pos + 1, cidLen);
-			IF c = NIL THEN INC(e.dropped) ELSE c.Recv(d, pos, len, from, now) END;
+			IF c = NIL THEN INC(e.dropped); e.Reset(d, pos, len, from, local) ELSE c.lclIn := local; c.Recv(d, pos, len, from, now) END;
 			RETURN
 		END;
 		IF len < 7 THEN INC(e.dropped); RETURN END;
@@ -2688,7 +2919,7 @@ MODULE WebQuic;
 		IF (dl > 20) OR (sl > 20) THEN INC(e.dropped); RETURN END;
 		typ := (first DIV 16) MOD 4;
 		c := e.Lookup(d, dp, dl);
-		IF c # NIL THEN c.Recv(d, pos, len, from, now); RETURN END;
+		IF c # NIL THEN c.lclIn := local; c.Recv(d, pos, len, from, now); RETURN END;
 		IF (typ # 0) OR (len < minInitial) OR (dl < 8) THEN INC(e.dropped); RETURN END;
 		(* новое соединение: Initial *)
 		p := sp + sl;
@@ -2701,10 +2932,16 @@ MODULE WebQuic;
 		END;
 		FOR k := 0 TO dl - 1 DO ic[SHORT(k)] := d[dp + SHORT(k)] END;
 		FOR k := 0 TO sl - 1 DO cc[SHORT(k)] := d[sp + SHORT(k)] END;
-		c := NewServer(e.cfg, e.ctx, from, now, ic, dl, cc, sl, od, ol, e.retry);
+		c := NewServer(e.cfg, e.ctx, from, now, ic, dl, cc, sl, od, ol, e.retry, e.key, local);
 		e.Add(c); INC(e.accepted);
 		IF e.acc # NIL THEN e.acc.Accept(c) END;
 		c.Recv(d, pos, len, from, now)
+	END DatagramAt;
+
+	PROCEDURE (e: Endpoint) Datagram* (IN d: ARRAY OF BYTE; pos, len: INTEGER; from, now: LONGINT), NEW;
+		(** Датаграмма, принятая (основным) сокетом с адреса from. *)
+	BEGIN
+		e.DatagramAt(d, pos, len, from, 0, now)
 	END Datagram;
 
 	PROCEDURE (e: Endpoint) Reap (), NEW;
@@ -2722,19 +2959,19 @@ MODULE WebQuic;
 		(** Следующая датаграмма на отправку: длина (0 — нечего) и адрес получателя. *)
 		VAR n, i, k: INTEGER;
 	BEGIN
-		to := 0;
+		to := 0; e.local := 0;
 		IF e.nsq > 0 THEN
 			n := LEN(e.sq[0]^);
 			FOR i := 0 TO n - 1 DO out[i] := e.sq[0][i] END;
-			to := e.sqTo[0];
-			FOR i := 1 TO e.nsq - 1 DO e.sq[i - 1] := e.sq[i]; e.sqTo[i - 1] := e.sqTo[i] END;
+			to := e.sqTo[0]; e.local := e.sqLcl[0];
+			FOR i := 1 TO e.nsq - 1 DO e.sq[i - 1] := e.sq[i]; e.sqTo[i - 1] := e.sqTo[i]; e.sqLcl[i - 1] := e.sqLcl[i] END;
 			e.sq[e.nsq - 1] := NIL; DEC(e.nsq);
 			RETURN n
 		END;
 		FOR k := 0 TO e.n - 1 DO
 			i := (e.rr + k) MOD e.n;
 			n := e.conns[i].Send(out, now);
-			IF n > 0 THEN e.rr := (i + 1) MOD e.n; to := e.conns[i].dest; RETURN n END
+			IF n > 0 THEN e.rr := (i + 1) MOD e.n; to := e.conns[i].dest; e.local := e.conns[i].destLcl; RETURN n END
 		END;
 		RETURN 0
 	END Poll;

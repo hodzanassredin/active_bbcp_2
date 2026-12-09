@@ -156,6 +156,21 @@ MODULE Web_devH3Serve;
 		IF qs # NIL THEN qs.RequireRetry(TRUE) END
 	END ServeRetry;
 
+	PROCEDURE ServePref*;
+		(** То же со вторым сокетом 127.0.0.1:WEB_PORT2 — предпочтительный адрес (preferred_address) — и с
+			disable_active_migration (ADR 0183). *)
+		VAR v: LONGINT;
+	BEGIN
+		Serve;
+		IF qs # NIL THEN
+			v := Os.hook.EnvInt("WEB_PORT2"); IF (v < 0) OR (v > 65535) THEN v := 0 END;
+			IF qs.Prefer(QS.Ip(127, 0, 0, 1), SHORT(v)) THEN
+				qs.DisableMigration;
+				Console.WriteStr("Web_devH3Serve: pref"); Console.WriteLn
+			ELSE Console.WriteStr("Web_devH3Serve: нет второго сокета"); Console.WriteLn END
+		END
+	END ServePref;
+
 	PROCEDURE Stop*;
 	BEGIN
 		IF qs # NIL THEN qs.Stop; qs := NIL END
