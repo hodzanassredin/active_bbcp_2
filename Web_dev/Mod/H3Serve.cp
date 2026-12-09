@@ -1,7 +1,8 @@
 MODULE Web_devH3Serve;
 (** Сервер HTTP/3 для внешних клиентов (curl --http3, aioquic): UDP-порт WEB_PORT (по умолчанию 18443); tools/test-web-h3.sh.
 	Тикеты TLS с 0-RTT (ADR 0145). Маршруты: /hello, /echo (тело в ответ), /big (1 МБ по Source), /sse (поток: «tick N» каждые 200 мс, пять строк),
-	/up (тело потоком в Handler.Chunk, ответ «got N»), /hdr (своё поле x-trace), остальные 404. Сертификат и ключ тестовые (localhost).
+	/up (тело потоком в Handler.Chunk, ответ «got N»; заключительное поле x-sum, увиденное в последнем пустом Chunk, — « tr=…»),
+	/hdr (своё поле x-trace), /drain (плавная остановка: GOAWAY всем соединениям, WebQuicServer.Drain), остальные 404. Сертификат и ключ тестовые (localhost).
 	Linux (amd64, i386) и Windows (wine). *)
 
 	IMPORT S := SYSTEM, Services, WebServer, Os, QS := WebQuicServer, CryptoTLS, Console;
@@ -9,7 +10,7 @@ MODULE Web_devH3Serve;
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
-		Up = POINTER TO RECORD (WebServer.Handler) got: INTEGER END;
+		Up = POINTER TO RECORD (WebServer.Handler) got: INTEGER; tr: ARRAY 32 OF SHORTCHAR END;
 		Ticker = POINTER TO RECORD (Services.Action) c: WebServer.Conn; n: INTEGER END;
 
 	CONST bigLen = 1000000;
@@ -70,23 +71,30 @@ MODULE Web_devH3Serve;
 
 	PROCEDURE (h: Up) BodyLimit (c: WebServer.Conn): INTEGER;
 	BEGIN
-		h.got := 0;
+		h.got := 0; h.tr := "";
 		RETURN 100000000
 	END BodyLimit;
 
 	PROCEDURE (h: Up) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
+		VAR v: ARRAY 32 OF SHORTCHAR;
 	BEGIN
-		INC(h.got, end - beg)
+		INC(h.got, end - beg);
+		IF (beg = end) & c.RequestTrailer("x-sum", v) THEN h.tr := v$ END
 	END Chunk;
 
 	PROCEDURE (h: Up) Serve (c: WebServer.Conn);
-		VAR s: ARRAY 32 OF SHORTCHAR; d: ARRAY 12 OF SHORTCHAR; i, k, v: INTEGER;
+		VAR s: ARRAY 80 OF SHORTCHAR; d: ARRAY 12 OF SHORTCHAR; i, k, v: INTEGER;
 	BEGIN
 		v := h.got; i := 0;
 		REPEAT d[i] := SHORT(CHR(48 + v MOD 10)); v := v DIV 10; INC(i) UNTIL v = 0;
 		s := "got "; k := 4;
 		WHILE i > 0 DO DEC(i); s[k] := d[i]; INC(k) END;
 		s[k] := 0X;
+		IF h.tr # "" THEN
+			s[k] := " "; s[k + 1] := "t"; s[k + 2] := "r"; s[k + 3] := "="; INC(k, 4);
+			i := 0; WHILE h.tr[i] # 0X DO s[k] := h.tr[i]; INC(k); INC(i) END;
+			s[k] := 0X
+		END;
 		c.ReplyStr(200, "text/plain", s)
 	END Serve;
 
@@ -101,6 +109,9 @@ MODULE Web_devH3Serve;
 		ELSIF c.PathIs("/sse") THEN
 			c.BeginStream(200, "text/plain", NIL);
 			NEW(t); t.c := c; t.n := 0; Services.DoLater(t, Services.Ticks() + 200 * Services.resolution DIV 1000)
+		ELSIF c.PathIs("/drain") THEN
+			c.ReplyStr(200, "text/plain", "draining");
+			IF qs # NIL THEN qs.Drain END
 		ELSIF c.PathIs("/hdr") THEN
 			c.AddHeader("x-trace", "abcdefgh"); c.ReplyStr(200, "text/plain", "hdr")
 		ELSIF c.PathIs("/big") THEN

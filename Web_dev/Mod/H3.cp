@@ -3,7 +3,9 @@ MODULE Web_devH3;
 	датаграммами через проход с условным временем. GET, POST с телом, большой ответ (1 МБ) без потерь и с потерями, несколько
 	запросов вместе, 404, HEAD, поток по Source. Потоки (ADR 0139): ответ BeginStream виден клиенту до StreamEnd, тело запроса
 	идёт в Handler.Chunk до конца потока (по Content-Length и chunked), динамическая таблица QPACK наполняется. Сертификат и
-	ключ тестовые (как у Web_devH2Tls). *)
+	ключ тестовые (как у Web_devH2Tls). Заключительные поля запроса доходят до обработчика (при потоковом теле — последним
+	пустым Chunk), GOAWAY (Shutdown: начатый запрос доживает, новый отвергнут), приоритеты (поле priority, PRIORITY_UPDATE,
+	планировщик WebQuic) — с порчами. *)
 
 	IMPORT S := SYSTEM, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS, UnitAssert;
 
@@ -30,6 +32,8 @@ MODULE Web_devH3;
 		lastGuard: INTEGER;
 		sc: WebServer.Conn;			(* поток ответа /sse *)
 		upGot: INTEGER;				(* байт тела /up, отданных в Chunk *)
+		empties, hellos: INTEGER;		(* пустых вызовов Chunk; вызовов /hello *)
+		trChunk, trServe: ARRAY 32 OF SHORTCHAR;	(* поле x-sum, увиденное в пустом Chunk и в Serve *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -76,12 +80,19 @@ MODULE Web_devH3;
 	END BodyLimit;
 
 	PROCEDURE (h: Up) Chunk (c: WebServer.Conn; IN x: ARRAY OF BYTE; beg, end: INTEGER);
+		VAR v: ARRAY 32 OF SHORTCHAR;
 	BEGIN
-		INC(upGot, end - beg)
+		INC(upGot, end - beg);
+		IF beg = end THEN
+			INC(empties);
+			IF c.RequestTrailer("x-sum", v) THEN trChunk := v$ END
+		END
 	END Chunk;
 
 	PROCEDURE (h: Up) Serve (c: WebServer.Conn);
+		VAR v: ARRAY 32 OF SHORTCHAR;
 	BEGIN
+		IF c.RequestTrailer("x-sum", v) THEN trServe := v$ END;
 		c.ReplyStr(200, "text/plain", "ok")
 	END Serve;
 
@@ -90,7 +101,9 @@ MODULE Web_devH3;
 	BEGIN
 		w := c.w;
 		first[0] := ORD("f"); first[1] := ORD("i"); first[2] := ORD("r"); first[3] := ORD("s"); first[4] := ORD("t");
-		IF c.PathIs("/hello") THEN c.ReplyStr(200, "text/plain", "Hello h3")
+		IF c.PathIs("/hello") THEN INC(hellos); c.ReplyStr(200, "text/plain", "Hello h3")
+		ELSIF c.PathIs("/trl") THEN
+			IF c.RequestTrailer("x-sum", trServe) THEN c.ReplyStr(200, "text/plain", trServe) ELSE c.ReplyStr(200, "text/plain", "none") END
 		ELSIF c.PathIs("/echo") THEN
 			IF w.bodyLen = 0 THEN c.ReplyStr(200, "text/plain", "empty")
 			ELSE c.ReplyAt(200, "application/octet-stream", w.in^, w.bodyBeg, w.bodyLen) END
@@ -169,7 +182,8 @@ MODULE Web_devH3;
 		srv := WebServer.NewServer(); NEW(h);
 		NEW(u); srv.Handle("/up", WebServer.allMethods, FALSE, u);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
-		sc := NIL; upGot := 0;
+		sc := NIL; upGot := 0; empties := 0; hellos := 0; trChunk := ""; trServe := "";
+		H3.mutations := {}; Q.mutations := {};
 		srv.SetLimits(1000, 8192, 16384, 1048576);
 		acc := H3.NewAcceptor(srv);
 		Q.DefaultConfig(c);
@@ -403,7 +417,8 @@ MODULE Web_devH3;
 		UnitAssert.True(Run(id, 10000), "ответ");
 		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
 		UnitAssert.EqualInt(200, st, "код");
-		UnitAssert.EqualInt(30000, upGot, "всё тело")
+		UnitAssert.EqualInt(30000, upGot, "всё тело");
+		UnitAssert.EqualInt(0, empties, "без заключительных полей пустого Chunk нет")
 	END StreamUp;
 
 	PROCEDURE TestStreamRequest*;
@@ -477,6 +492,177 @@ MODULE Web_devH3;
 		UnitAssert.EqualInt(ins, hs.PeerInserted(), "повторных вставок нет");
 		UnitAssert.EqualInt(3, n, "тело")
 	END TestQpackDynamic;
+
+	(* --- заключительные поля запроса (ADR 0168 для HTTP/3) --- *)
+
+	PROCEDURE TrStream (cl: INTEGER; m: SET): BOOLEAN;
+		(* POST /up потоком: 10 байт, затем поле x-sum отдельным HEADERS с концом потока; поле видно в одном пустом Chunk *)
+		VAR id: LONGINT; st, n: INTEGER; d: ARRAY 10 OF BYTE; ok: BOOLEAN;
+	BEGIN
+		Setup; H3.mutations := m;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/up", "localhost", cl, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d, 0, 10, FALSE), "тело");
+		Drain;
+		UnitAssert.True(hs.Trailer(id, "x-sum", "abc"), "поле послано");
+		ok := Run(id, 10000) & hs.Response(id, st, resp^, n) & (st = 200);
+		UnitAssert.EqualInt(10, upGot, "тело в обработчике");
+		RETURN ok & (empties = 1) & (trChunk = "abc") & (trServe = "abc")
+	END TrStream;
+
+	PROCEDURE TestTrailersStream*;
+	BEGIN
+		UnitAssert.True(TrStream(10, {}), "Content-Length: поле в пустом Chunk и в Serve")
+	END TestTrailersStream;
+
+	PROCEDURE TestTrailersChunked*;
+	BEGIN
+		UnitAssert.True(TrStream(-1, {}), "без длины: поле в пустом Chunk и в Serve")
+	END TestTrailersChunked;
+
+	PROCEDURE TestTrailersBuffered*;
+		(* тело копится: поле видно в Serve *)
+		VAR id: LONGINT; st, n: INTEGER; d: ARRAY 5 OF BYTE;
+	BEGIN
+		Setup;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/trl", "localhost", 5, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d, 0, 5, FALSE), "тело");
+		UnitAssert.True(hs.Trailer(id, "x-sum", "xyz"), "поле");
+		UnitAssert.True(Run(id, 10000), "ответ");
+		UnitAssert.True(hs.Response(id, st, resp^, n), "ответ");
+		UnitAssert.EqualInt(3, n, "длина");
+		UnitAssert.EqualInt(ORD("x"), resp[0], "поле в Serve")
+	END TestTrailersBuffered;
+
+	PROCEDURE TestTrailerBad*;
+		(* псевдозаголовок в заключительных полях: H3_MESSAGE_ERROR, обработчик не зовётся *)
+		VAR id: LONGINT; st, n: INTEGER; d: ARRAY 5 OF BYTE;
+	BEGIN
+		Setup;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		UnitAssert.True(hs.Open("POST", "/up", "localhost", 5, id), "поток открыт");
+		UnitAssert.True(hs.Send(id, d, 0, 5, FALSE), "тело");
+		UnitAssert.True(hs.Trailer(id, ":path", "/x"), "поле");
+		Drain;
+		UnitAssert.True(~hs.Response(id, st, resp^, n), "ответа нет");
+		UnitAssert.True(trServe = "", "Serve не звался")
+	END TestTrailerBad;
+
+	PROCEDURE TestMutTrailers*;
+	BEGIN
+		UnitAssert.True(~TrStream(10, {H3.mutNoTrailers}), "порча mutNoTrailers видна")
+	END TestMutTrailers;
+
+	PROCEDURE TestMutHold*;
+	BEGIN
+		UnitAssert.True(~TrStream(10, {H3.mutNoHold}), "порча mutNoHold видна")
+	END TestMutHold;
+
+	(* --- GOAWAY --- *)
+
+	PROCEDURE Goaway (m: SET): BOOLEAN;
+		(* идёт /sse; второй запрос послан, но сервер его ещё не видел; Shutdown: GOAWAY 4, второй отвергнут, /sse доживает,
+		   потом соединение закрывается *)
+		VAR id0, id1: LONGINT; st, n, g: INTEGER; none: ARRAY 1 OF BYTE; more: ARRAY 2 OF BYTE; ok: BOOLEAN;
+	BEGIN
+		Setup; H3.mutations := m;
+		UnitAssert.True(Get("/sse", id0), "поток /sse");
+		UnitAssert.True(RunPartial(id0, 5, 10000), "первый кусок");
+		UnitAssert.True(hs.Request("GET", "/hello", "localhost", none, 0, id1), "второй запрос");
+		UnitAssert.EqualInt(1, acc.Count(), "сессия");
+		acc.Shutdown;
+		Drain;
+		UnitAssert.EqualInt(4, SHORT(hs.goaway), "GOAWAY с номером второго запроса");
+		UnitAssert.True(~hs.Request("GET", "/hello", "localhost", none, 0, id1), "после GOAWAY клиент не начинает запросов");
+		ok := (hellos = 0) & ~hs.Response(4, st, resp^, n);
+		UnitAssert.True(cl.IsOpen(), "соединение живо, пока /sse идёт");
+		more[0] := ORD("!"); more[1] := ORD("!");
+		sc.StreamWrite(more, 0, 2); sc.StreamEnd;
+		acc.Tick;		(* конец ответа принят в поток QUIC, запросов нет: закрытие ждёт подтверждения отправленного *)
+		UnitAssert.True(Run(id0, 10000), "начатый ответ дожил");
+		UnitAssert.True(hs.Response(id0, st, resp^, n) & (n = 7), "first!!");
+		g := 0; WHILE cl.IsOpen() & (g < 50) DO Drain; acc.Tick; INC(g) END;
+		UnitAssert.True(~cl.IsOpen(), "соединение закрыто после последнего ответа");
+		UnitAssert.EqualInt(H3.eNoError, SHORT(cl.CloseCode()), "H3_NO_ERROR");
+		RETURN ok
+	END Goaway;
+
+	PROCEDURE TestGoaway*;
+	BEGIN
+		UnitAssert.True(Goaway({}), "запрос после GOAWAY не обработан")
+	END TestGoaway;
+
+	PROCEDURE TestMutReject*;
+	BEGIN
+		UnitAssert.True(~Goaway({H3.mutNoReject}), "порча mutNoReject видна")
+	END TestMutReject;
+
+	(* --- приоритеты (RFC 9218) --- *)
+
+	PROCEDURE Race (IN pa, pb: ARRAY OF SHORTCHAR; IN upd: ARRAY OF SHORTCHAR; m: SET; mq: SET; waitA: BOOLEAN): INTEGER;
+		(* два /big: a с полем priority pa, b с pb (пусто — без поля); upd — PRIORITY_UPDATE для b сразу после запроса. Итог —
+		   сколько байт тела a пришло к концу ответа b (waitA — наоборот: b к концу a) *)
+		VAR a, b, t: LONGINT; st, n: INTEGER; none: ARRAY 1 OF BYTE;
+	BEGIN
+		Setup; H3.mutations := m; Q.mutations := mq;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		IF pa # "" THEN hs.Header("priority", pa) END;
+		UnitAssert.True(hs.Request("GET", "/big", "localhost", none, 0, a), "запрос a");
+		IF pb # "" THEN hs.Header("priority", pb) END;
+		UnitAssert.True(hs.Request("GET", "/big", "localhost", none, 0, b), "запрос b");
+		IF upd # "" THEN UnitAssert.True(hs.PriorityUpdate(b, upd), "PRIORITY_UPDATE") END;
+		IF waitA THEN t := a; a := b; b := t END;
+		UnitAssert.True(Run(b, 1200000), "ответ b");
+		UnitAssert.True(hs.Response(b, st, resp^, n) & (n = bigLen), "b целиком");
+		IF ~hs.Partial(a, st, resp^, n) THEN n := 0 END;
+		RETURN n
+	END Race;
+
+	PROCEDURE TestPriority*;
+		(* a — u=7, b — u=0: b идёт первым, a почти стоит *)
+		VAR n: INTEGER;
+	BEGIN
+		n := Race("u=7", "u=0", "", {}, {}, FALSE);
+		UnitAssert.True(n < bigLen DIV 4, "менее срочный ждёт")
+	END TestPriority;
+
+	PROCEDURE TestPriorityUpdate*;
+		(* a — по умолчанию (u=3), b — u=5, затем PRIORITY_UPDATE b: u=0 *)
+		VAR n: INTEGER;
+	BEGIN
+		n := Race("", "u=5", "u=0", {}, {}, FALSE);
+		UnitAssert.True(n < bigLen DIV 4, "обновлённый b идёт первым")
+	END TestPriorityUpdate;
+
+	PROCEDURE TestPriorityIncremental*;
+		(* оба u=3, i: делят отправку по кругу — к концу a у b тоже много *)
+		VAR n: INTEGER;
+	BEGIN
+		n := Race("u=3, i", "u=3, i", "", {}, {}, TRUE);
+		UnitAssert.True(n > bigLen DIV 2, "инкрементальные по кругу: у b к концу a много")
+	END TestPriorityIncremental;
+
+	PROCEDURE TestPrioritySequential*;
+		(* оба u=3 без i: по одному в порядке номеров — к концу a у b мало *)
+	BEGIN
+		UnitAssert.True(Race("", "", "", {}, {}, TRUE) < bigLen DIV 4, "неинкрементальные одной срочности — по очереди: у b к концу a мало")
+	END TestPrioritySequential;
+
+	PROCEDURE TestMutPriority*;
+	BEGIN
+		UnitAssert.True(Race("u=7", "u=0", "", {H3.mutNoPriority}, {}, FALSE) >= bigLen DIV 4, "порча mutNoPriority видна")
+	END TestMutPriority;
+
+	PROCEDURE TestMutPrioUpdate*;
+	BEGIN
+		UnitAssert.True(Race("", "u=5", "u=0", {H3.mutNoPrioUpdate}, {}, FALSE) >= bigLen DIV 4, "порча mutNoPrioUpdate видна")
+	END TestMutPrioUpdate;
+
+	PROCEDURE TestMutTurn*;
+	BEGIN
+		UnitAssert.True(Race("u=7", "u=0", "", {}, {Q.mutNoTurn}, FALSE) >= bigLen DIV 4, "порча WebQuic.mutNoTurn видна")
+	END TestMutTurn;
 
 BEGIN
 END Web_devH3.

@@ -8,7 +8,12 @@ MODULE WebH3;
 	Тело запроса: если маршрут принимает поток (Handler.BodyLimit > 0, спрашивается Server.BodyLimitFor), виртуальное соединение
 	заводится сразу после HEADERS и DATA идут в Handler.Chunk по мере прихода (без длины — chunked); чтение потока QUIC
 	останавливается, пока обработчик не разобрал принятое (окно потока не возвращается). Иначе тело копится до maxBody.
-	Серверные push не поддержаны.
+	Приоритеты (RFC 9218): поле «priority» запроса и кадр PRIORITY_UPDATE на управляющем потоке задают порядок отправки
+	потока ответа в WebQuic (Conn.SetPriority): данные шлёт планировщик пакетов, менее срочный поток ждёт, пока более
+	срочному есть что слать. Shutdown (сервер) — GOAWAY: новые запросы отвергаются (H3_REQUEST_REJECTED), начатые доживают,
+	потом соединение закрывается. Заключительные поля запроса (второй HEADERS) — обработчику через Conn.RequestTrailer, при
+	потоковом теле — последним пустым вызовом Chunk (как HTTP/1.1 и HTTP/2, ADR 0168).
+	Серверные push не поддержаны (браузеры их убрали).
 	Расширение (Ext, ADR 0137): модуль-надстройка (WebH3Transport) получает SETTINGS, расширенный CONNECT, потоки неизвестных
 	типов, потоки с признаком 0x41, датаграммы QUIC; без Ext поведение прежнее.
 	Одна нить: все вызовы идут из цикла событий соединения QUIC. *)
@@ -18,6 +23,7 @@ MODULE WebH3;
 	CONST
 		(* типы кадров *)
 		tData = 0; tHeaders = 1; tCancelPush = 3; tSettings = 4; tPushPromise = 5; tGoaway = 7; tMaxPush = 0DH;
+		tPrioReq = 0F0700H; tPrioPush = 0F0701H;	(* PRIORITY_UPDATE (RFC 9218, 7.2) *)
 
 		(* коды ошибок (RFC 9114, 8.1; RFC 9204, 6) *)
 		eNoError* = 100H; eProto* = 101H; eInternal* = 102H; eStreamCreation* = 103H; eCritical* = 104H;
@@ -28,6 +34,13 @@ MODULE WebH3;
 
 		(** порчи, mutations *)
 		mutNoGuard* = 0;	(** сторож выгрузки молчит: слушатель приложения на приёмщике не держит модуль (ADR 0163) *)
+		mutNoTrailers* = 1;	(** заключительные поля запроса не доходят до обработчика *)
+		mutNoHold* = 2;		(** последний байт тела с Content-Length не придерживается до конца потока: поля приходят после Feed = done *)
+		mutNoReject* = 3;	(** после GOAWAY новые запросы принимаются *)
+		mutNoPriority* = 4;	(** поле priority не передаётся планировщику WebQuic *)
+		mutNoPrioUpdate* = 5;	(** кадр PRIORITY_UPDATE не меняет порядок *)
+		maxPend = 8;		(* PRIORITY_UPDATE для ещё не открытых потоков *)
+		urgDefault = 3;
 		maxHeaderBlock = 65536;
 		frameChunk = 16384;
 		obMax = 32768 + 64;				(* кадр ответа: HEADERS (заголовок до 16 КБ) или DATA *)
@@ -63,6 +76,9 @@ MODULE WebH3;
 			pumping, again: BOOLEAN;			(* PumpReq идёт; позван ещё раз изнутри *)
 			vc: WebServer.Conn; pipe: Pipe;
 			respDone, abort: BOOLEAN;
+			urg: INTEGER; incr: BOOLEAN;		(* приоритет ответа (RFC 9218) *)
+			gotTr: BOOLEAN;						(* пришли заключительные поля: дальше кадров быть не должно *)
+			rtr: Buf; rtrLen: INTEGER;			(* заключительные поля запроса: «имя: значение» CRLF *)
 			wrote: INTEGER;						(* байт, принятых от виртуального соединения: признак движения *)
 			(* ответ потоком: разбор HTTP/1.1 и один кадр в ob *)
 			phase: INTEGER; left: LONGINT; cs, csz: INTEGER;
@@ -101,7 +117,12 @@ MODULE WebH3;
 			requests-: INTEGER;
 			enc: QP.Enc; dec: QP.Dec;			(* QPACK: наш кодировщик и декодер *)
 			encId-, decId-: LONGINT;			(* наши потоки кодировщика и декодировщика *)
-			nblocked: INTEGER
+			nblocked: INTEGER;
+			goaway-: LONGINT;					(* GOAWAY: сервер — послан с этим номером, клиент — получен; -1 — нет *)
+			maxReq: LONGINT;					(* сервер: наибольший номер принятого потока запроса *)
+			drainOpen: BOOLEAN;					(* сервер: GOAWAY сразу после открытия (приёмщик гасится) *)
+			pp: ARRAY maxPend OF RECORD id: LONGINT; urg: INTEGER; incr: BOOLEAN END; npp: INTEGER;
+			xn: ARRAY 4 OF ARRAY 32 OF SHORTCHAR; xv: ARRAY 4 OF ARRAY 128 OF SHORTCHAR; nx: INTEGER	(* клиент: поля следующего запроса *)
 		END;
 
 		(** Приёмщик соединений QUIC для сервера HTTP/3. *)
@@ -109,7 +130,8 @@ MODULE WebH3;
 			srv: WebServer.Server;
 			proto: Ext;
 			sess: POINTER TO ARRAY OF Session; n: INTEGER;
-			nextAcc: Acceptor; open: BOOLEAN	(* список открытых приёмщиков для сторожа выгрузки *)
+			nextAcc: Acceptor; open: BOOLEAN;	(* список открытых приёмщиков для сторожа выгрузки *)
+			draining: BOOLEAN					(* Shutdown: новые соединения получают GOAWAY сразу *)
 		END;
 
 	VAR
@@ -251,6 +273,7 @@ MODULE WebH3;
 		VAR s: Session;
 	BEGIN
 		NEW(s); s.c := c; s.srv := srv; s.server := srv # NIL; s.ctl := -1; s.encId := -1; s.decId := -1;
+		s.goaway := -1; s.maxReq := -4;
 		s.enc.Init; s.dec.Init(QP.tabMax, QP.blockedMax);
 		NEW(s.reqs, 8); NEW(s.us, 4);
 		c.app := s;
@@ -352,6 +375,49 @@ MODULE WebH3;
 		END
 	END QpackFlush;
 
+	PROCEDURE (s: Session) Prio (r: Req), NEW;
+		(* порядок отправки потока ответа — планировщику WebQuic *)
+	BEGIN
+		IF ~(mutNoPriority IN mutations) THEN s.c.SetPriority(r.id, r.urg, r.incr) END
+	END Prio;
+
+	PROCEDURE (s: Session) PrioUpdate (id: LONGINT; IN b: ARRAY OF BYTE; beg, len: INTEGER), NEW;
+		(* PRIORITY_UPDATE потока запроса id (RFC 9218, 7.2): значение неверное — кадр без действия; поток открыт — порядок
+		   меняется сразу; ещё не открыт — запоминается и вступает в силу при открытии (новее поля priority запроса); закрыт —
+		   без действия *)
+		VAR u, i, k: INTEGER; incr: BOOLEAN; r: Req;
+	BEGIN
+		IF (mutNoPrioUpdate IN mutations) OR ~WebHttp.ParsePriority(b, beg, len, u, incr) THEN RETURN END;
+		r := s.Find(id);
+		IF r # NIL THEN
+			r.urg := u; r.incr := incr;
+			IF r.gotHead THEN s.Prio(r) END
+		ELSIF id > s.maxReq THEN
+			k := -1;
+			FOR i := 0 TO s.npp - 1 DO IF s.pp[i].id = id THEN k := i END END;
+			IF k < 0 THEN
+				IF s.npp < maxPend THEN k := s.npp; INC(s.npp)
+				ELSE		(* мест нет: вытесняется запись с наименьшим номером *)
+					k := 0; FOR i := 1 TO maxPend - 1 DO IF s.pp[i].id < s.pp[k].id THEN k := i END END
+				END
+			END;
+			s.pp[k].id := id; s.pp[k].urg := u; s.pp[k].incr := incr
+		END
+	END PrioUpdate;
+
+	PROCEDURE (s: Session) PendPrio (r: Req), NEW;
+		(* PRIORITY_UPDATE, пришедший до открытия потока r, — вместо поля priority *)
+		VAR i: INTEGER;
+	BEGIN
+		FOR i := 0 TO s.npp - 1 DO
+			IF s.pp[i].id = r.id THEN
+				r.urg := s.pp[i].urg; r.incr := s.pp[i].incr;
+				s.pp[i] := s.pp[s.npp - 1]; DEC(s.npp);
+				RETURN
+			END
+		END
+	END PendPrio;
+
 	PROCEDURE (s: Session) ControlFrames (u: Uni), NEW;
 		(* кадры управляющего потока из u.inb *)
 		VAR pos, end, p, q, e: INTEGER; typ, len, id, v, qcap, qblk: LONGINT;
@@ -382,6 +448,22 @@ MODULE WebH3;
 				s.ConnError(eFrameUnexpected, "frame on control stream"); RETURN
 			ELSIF typ = tSettings THEN
 				s.ConnError(eFrameUnexpected, "second SETTINGS"); RETURN
+			ELSIF typ = tGoaway THEN
+				q := p;
+				IF ~W.GetVar(u.inb^, q, p + SHORT(len), id) OR (q # p + SHORT(len)) THEN s.ConnError(eFrameError, "bad GOAWAY"); RETURN END;
+				IF ~s.server THEN
+					(* номер — поток запроса клиента, не больше прежнего (RFC 9114, 5.2) *)
+					IF (id MOD 4 # 0) OR (s.goaway >= 0) & (id > s.goaway) THEN s.ConnError(eIdError, "bad GOAWAY id"); RETURN END;
+					s.goaway := id
+				END		(* GOAWAY клиента несёт номер push: push не делаем, ничего не меняется *)
+			ELSIF (typ = tPrioReq) OR (typ = tPrioPush) THEN
+				IF ~s.server THEN s.ConnError(eFrameUnexpected, "PRIORITY_UPDATE to client"); RETURN END;
+				q := p;
+				IF ~W.GetVar(u.inb^, q, p + SHORT(len), id) THEN s.ConnError(eFrameError, "bad PRIORITY_UPDATE"); RETURN END;
+				IF typ = tPrioReq THEN
+					IF id MOD 4 # 0 THEN s.ConnError(eIdError, "PRIORITY_UPDATE: not a request stream"); RETURN END;
+					s.PrioUpdate(id, u.inb^, q, p + SHORT(len) - q)
+				END		(* push не делаем: обещанных нет, обновление для push ничего не меняет *)
 			END;
 			pos := p + SHORT(len)
 		END;
@@ -502,6 +584,8 @@ MODULE WebH3;
 					IF (r.clWant >= 0) & (r.clWant # cl) THEN RETURN FALSE END;
 					r.clWant := SHORT(cl)
 				ELSIF Is(fld.buf^, nb, nl, "host") THEN IF ih < 0 THEN ih := i END
+				ELSIF Is(fld.buf^, nb, nl, "priority") THEN
+					IF ~WebHttp.ParsePriority(fld.buf^, vb, vl2, r.urg, r.incr) THEN r.urg := urgDefault; r.incr := FALSE END
 				ELSIF Is(fld.buf^, nb, nl, "cookie") THEN INC(ncookie) END
 			END
 		END;
@@ -580,6 +664,9 @@ MODULE WebH3;
 			x[beg + read] := r.cl[r.clPos]; INC(r.clPos); INC(read)
 		END;
 		k := r.bodyLen - r.bodyPos;
+		IF r.stream & ~r.chunkIn & ~r.done & (r.got = r.clWant) & (k > 0) & ~(mutNoHold IN mutations) THEN
+			DEC(k)		(* последний байт тела — после конца потока: заключительные поля успеют до Feed = done *)
+		END;
 		IF k > len - read THEN k := len - read END;
 		IF k > 0 THEN
 			S.MOVE(S.ADR(r.body[r.bodyPos]), S.ADR(x[beg + read]), k);
@@ -841,6 +928,38 @@ MODULE WebH3;
 		r.pumping := FALSE
 	END PumpReq;
 
+	PROCEDURE (s: Session) GiveTrailers (r: Req), NEW;
+		(* заключительные поля запроса — виртуальному соединению, пока оно не дочитало тело (ADR 0168) *)
+	BEGIN
+		IF (r.rtr # NIL) & (r.vc # NIL) & ~(mutNoTrailers IN mutations) THEN r.vc.SetRequestTrailers(r.rtr^, r.rtrLen) END
+	END GiveTrailers;
+
+	PROCEDURE (s: Session) ReqTrailers (r: Req): BOOLEAN, NEW;
+		(* второй HEADERS запроса в fld — заключительные поля (RFC 9114, 4.1): проверка и «имя: значение» CRLF в r.rtr; поля,
+		   которым нельзя быть заключительными, отброшены. FALSE — поток сброшен (H3_MESSAGE_ERROR) *)
+		VAR i, total, pos, nb, nl, vb, vl: INTEGER;
+	BEGIN
+		total := 0;
+		FOR i := 0 TO fld.n - 1 DO
+			nb := fld.nb[i]; nl := fld.nl[i]; vb := fld.vb[i]; vl := fld.vl[i];
+			IF ~WebHttp.TrailerOk(fld.buf^, nb, nl, vb, vl) THEN s.StreamError(r, eMessage); RETURN FALSE END;
+			IF ~WebHttp.NoTrailer(fld.buf^, nb, nl) THEN INC(total, nl + vl + 4) END
+		END;
+		IF total = 0 THEN RETURN TRUE END;
+		NEW(r.rtr, total); pos := 0;
+		FOR i := 0 TO fld.n - 1 DO
+			nb := fld.nb[i]; nl := fld.nl[i]; vb := fld.vb[i]; vl := fld.vl[i];
+			IF ~WebHttp.NoTrailer(fld.buf^, nb, nl) THEN
+				S.MOVE(S.ADR(fld.buf[nb]), S.ADR(r.rtr[pos]), nl); INC(pos, nl);
+				r.rtr[pos] := 58; r.rtr[pos + 1] := 32; INC(pos, 2);
+				IF vl > 0 THEN S.MOVE(S.ADR(fld.buf[vb]), S.ADR(r.rtr[pos]), vl); INC(pos, vl) END;
+				r.rtr[pos] := 13; r.rtr[pos + 1] := 10; INC(pos, 2)
+			END
+		END;
+		r.rtrLen := pos;
+		RETURN TRUE
+	END ReqTrailers;
+
 	PROCEDURE (s: Session) Run (r: Req), NEW;
 		(* тело целиком принято: запрос в виртуальное соединение *)
 		VAR pos: INTEGER; ok: BOOLEAN;
@@ -853,6 +972,7 @@ MODULE WebH3;
 		ok := WebHttp.PutCrlf(r.cl, pos);
 		r.clLen := pos;
 		s.StartVc(r);
+		s.GiveTrailers(r);
 		s.PumpReq(r)
 	END Run;
 
@@ -896,6 +1016,7 @@ MODULE WebH3;
 			Grow(r.body, r.bodyLen, 8);
 			ok := WebHttp.Put(r.body^, r.bodyLen, "0") & WebHttp.PutCrlf(r.body^, r.bodyLen) & WebHttp.PutCrlf(r.body^, r.bodyLen)
 		END;
+		s.GiveTrailers(r);
 		s.PumpReq(r)
 	END EndBody;
 
@@ -917,7 +1038,7 @@ MODULE WebH3;
 		(* блок заголовков кадра HEADERS; FALSE — блок ждёт вставок QPACK, кадр остаётся в r.inb *)
 		VAR res, i, k: INTEGER;
 	BEGIN
-		fld.Clear;		(* заключительные поля (второй HEADERS) декодируются для проверки, дальше не используются *)
+		fld.Clear;
 		res := s.dec.Decode(r.inb^, beg, len, r.id, fld);
 		IF res = QP.blocked THEN
 			IF ~r.qblocked THEN
@@ -934,14 +1055,22 @@ MODULE WebH3;
 			ELSE s.ConnError(eQpack, "QPACK decompression failed") END;
 			RETURN TRUE
 		END;
-		IF r.gotHead THEN RETURN TRUE END;
+		IF r.gotHead THEN
+			(* заключительные поля — последний кадр потока (RFC 9114, 4.1); у сервера — обработчику *)
+			IF r.gotTr THEN s.ConnError(eFrameUnexpected, "HEADERS after trailers"); RETURN TRUE END;
+			r.gotTr := TRUE;
+			IF s.server & ~r.claimed & ~s.ReqTrailers(r) THEN RETURN TRUE END;
+			RETURN TRUE
+		END;
 		r.gotHead := TRUE;
 		IF s.server THEN
 			IF (s.ext # NIL) & s.IsConnect() THEN
 				r.claimed := TRUE;
 				IF ~s.ext.Connect(s, r.id) THEN r.claimed := FALSE; s.StreamError(r, eMessage) END
 			ELSIF ~s.Synth(r) THEN s.StreamError(r, eMessage)
-			ELSIF (r.clWant > 0) OR ((r.clWant < 0) & r.needCl & ~r.gotFin) THEN s.TryStream(r)
+			ELSE
+				s.PendPrio(r); s.Prio(r);
+				IF (r.clWant > 0) OR ((r.clWant < 0) & r.needCl & ~r.gotFin) THEN s.TryStream(r) END
 			END
 		ELSE
 			(* ответ: :status и остальные поля — строками «имя: значение» *)
@@ -991,7 +1120,7 @@ MODULE WebH3;
 				IF ~W.GetVar(r.inb^, p, r.inLen, typ) THEN EXIT END;
 				IF ~W.GetVar(r.inb^, p, r.inLen, len) THEN EXIT END;
 				IF typ = tData THEN
-					IF ~r.gotHead THEN s.ConnError(eFrameUnexpected, "DATA before HEADERS"); RETURN END;
+					IF ~r.gotHead OR r.gotTr THEN s.ConnError(eFrameUnexpected, "DATA before HEADERS or after trailers"); RETURN END;
 					IF r.stream THEN
 						IF (r.clWant >= 0) & (r.got + len > r.clWant) THEN s.StreamError(r, eMessage); RETURN END
 					ELSIF ~r.claimed & (r.bodyLen + len > maxBody) THEN
@@ -1008,7 +1137,8 @@ MODULE WebH3;
 					IF typ = tHeaders THEN
 						IF ~s.HeadersFrame(r, p, SHORT(len)) THEN EXIT END;
 						IF r.gone THEN RETURN END
-					ELSIF (typ = tSettings) OR (typ = tCancelPush) OR (typ = tGoaway) OR (typ = tMaxPush) OR (typ = tPushPromise) THEN
+					ELSIF (typ = tSettings) OR (typ = tCancelPush) OR (typ = tGoaway) OR (typ = tMaxPush) OR (typ = tPushPromise)
+							OR (typ = tPrioReq) OR (typ = tPrioPush) THEN
 						s.ConnError(eFrameUnexpected, "control frame on request stream"); RETURN
 					END;
 					r.inPos := p + SHORT(len)
@@ -1053,6 +1183,14 @@ MODULE WebH3;
 		END
 	END Settle;
 
+	PROCEDURE (s: Session) Reject (id: LONGINT), NEW;
+		(* поток запроса после GOAWAY: обе половины — H3_REQUEST_REJECTED, принятое отбрасывается *)
+		VAR n: INTEGER; fin: BOOLEAN;
+	BEGIN
+		s.c.StopSending(id, eRejected); s.c.ResetStream(id, eRejected);
+		REPEAT s.c.Read(id, rd, 0, LEN(rd), n, fin) UNTIL n = 0
+	END Reject;
+
 	PROCEDURE (s: Session) ReadReq (id: LONGINT), NEW;
 		VAR r: Req; n: INTEGER; fin, pre: BOOLEAN; f: Q.Stream;
 	BEGIN
@@ -1067,7 +1205,11 @@ MODULE WebH3;
 				IF (n >= 2) & (rd[0] = 40H) & (rd[1] = 41H) & s.ext.BidiStream(s, id, rd, 2, n - 2, fin) THEN RETURN END;
 				pre := TRUE
 			END;
-			NEW(r); r.id := id; r.status := 0; s.Add(r)
+			IF s.server & (s.goaway >= 0) & (id >= s.goaway) & ~(mutNoReject IN mutations) THEN
+				s.Reject(id); RETURN		(* после GOAWAY: запрос не обработан, клиент повторит его (RFC 9114, 5.2) *)
+			END;
+			NEW(r); r.id := id; r.status := 0; r.urg := urgDefault; s.Add(r);
+			IF s.server & (id > s.maxReq) THEN s.maxReq := id END
 		END;
 		IF r.reading THEN RETURN END;
 		r.reading := TRUE;
@@ -1107,10 +1249,30 @@ MODULE WebH3;
 
 	(* --- приложение QUIC --- *)
 
+	(** Сервер: плавная остановка (RFC 9114, 5.2) — GOAWAY с номером следующего ещё не принятого потока запроса: новые
+		запросы отвергаются (H3_REQUEST_REJECTED, клиент может повторить их на другом соединении), начатые доживают; когда их
+		не осталось и всё отправленное подтверждено, соединение закрывается (H3_NO_ERROR). Повторный вызов ничего не делает. *)
+	PROCEDURE (s: Session) Shutdown*, NEW;
+		VAR b: ARRAY 16 OF BYTE; p, n: INTEGER;
+	BEGIN
+		IF ~s.server OR (s.goaway >= 0) THEN RETURN END;
+		IF s.ctl < 0 THEN s.drainOpen := TRUE; RETURN END;		(* управляющего потока ещё нет: GOAWAY после открытия *)
+		s.goaway := s.maxReq + 4;
+		p := 0; PutFrameHead(b, p, tGoaway, W.VarLen(s.goaway)); W.PutVar(b, p, s.goaway);
+		n := s.c.Write(s.ctl, b, 0, p, FALSE)
+	END Shutdown;
+
+	PROCEDURE (s: Session) Drained (), NEW;
+		(* после GOAWAY: запросов нет, всё отправленное (GOAWAY, концы ответов) подтверждено — закрыть соединение *)
+	BEGIN
+		IF s.server & (s.goaway >= 0) & (s.nreq = 0) & s.c.IsOpen() & s.c.Settled() THEN s.c.Close(eNoError, "shutdown") END
+	END Drained;
+
 	PROCEDURE (s: Session) Opened* (c: Q.Conn);
 	BEGIN
 		s.ready := TRUE;
-		s.Start
+		s.Start;
+		IF s.drainOpen THEN s.Shutdown END
 	END Opened;
 
 	PROCEDURE (s: Session) ServerBidi (id: LONGINT), NEW;
@@ -1173,7 +1335,8 @@ MODULE WebH3;
 				IF ~r.claimed & ~r.gone THEN s.PumpReq(r) END
 			ELSE s.CFlush(r) END;
 			IF (i < s.nreq) & (s.reqs[i] = r) THEN INC(i) END
-		END
+		END;
+		s.Drained
 	END Advance;
 
 	PROCEDURE (s: Session) Writable* (c: Q.Conn);
@@ -1201,6 +1364,7 @@ MODULE WebH3;
 	BEGIN
 		s := NewSession(c, a.srv);
 		IF a.proto # NIL THEN s.ext := a.proto.Fork(s) END;
+		s.drainOpen := a.draining;
 		IF a.n = LEN(a.sess^) THEN
 			NEW(ns, 2 * a.n);
 			FOR i := 0 TO a.n - 1 DO ns[i] := a.sess[i] END;
@@ -1261,6 +1425,14 @@ MODULE WebH3;
 		a.proto := proto
 	END SetExt;
 
+	(** Плавная остановка всех сессий (Session.Shutdown); новые соединения получают GOAWAY сразу после открытия. *)
+	PROCEDURE (a: Acceptor) Shutdown*, NEW;
+		VAR i: INTEGER;
+	BEGIN
+		a.draining := TRUE;
+		FOR i := 0 TO a.n - 1 DO a.sess[i].Shutdown END
+	END Shutdown;
+
 	(** Звать периодически: продвигает запросы и убирает закрытые сессии. *)
 	PROCEDURE (a: Acceptor) Tick* (), NEW;
 		VAR i, j: INTEGER;
@@ -1307,11 +1479,14 @@ MODULE WebH3;
 		(* поток и кадр HEADERS запроса в r.out; cl < 0 — без content-length *)
 		VAR b: Buf; p, n, q: INTEGER; ok: BOOLEAN; r: Req; v: ARRAY 16 OF SHORTCHAR; t: ARRAY 16 OF BYTE;
 	BEGIN
+		IF s.goaway >= 0 THEN id := -1; s.nx := 0; RETURN NIL END;		(* после GOAWAY новых запросов нет (RFC 9114, 5.2) *)
 		id := s.c.OpenStream(TRUE);
-		IF id < 0 THEN RETURN NIL END;
+		IF id < 0 THEN s.nx := 0; RETURN NIL END;
 		s.enc.Begin;
 		ok := s.enc.Field(":method", method) & s.enc.Field(":scheme", "https") & s.enc.Field(":authority", authority)
 			& s.enc.Field(":path", path);
+		FOR n := 0 TO s.nx - 1 DO ok := ok & s.enc.Field(s.xn[n], s.xv[n]) END;
+		s.nx := 0;
 		IF cl >= 0 THEN
 			q := 0; ok := ok & WebHttp.PutInt(t, q, cl);
 			FOR n := 0 TO q - 1 DO v[n] := SHORT(CHR(t[n] MOD 256)) END; v[q] := 0X;
@@ -1372,6 +1547,44 @@ MODULE WebH3;
 		s.CFlush(r);
 		RETURN TRUE
 	END Send;
+
+	(** Клиент: поле name: value (имя строчными) в заголовки следующего запроса (Request, Open); до 4. *)
+	PROCEDURE (s: Session) Header* (IN name, value: ARRAY OF SHORTCHAR), NEW;
+	BEGIN
+		IF s.nx < LEN(s.xn) THEN s.xn[s.nx] := name$; s.xv[s.nx] := value$; INC(s.nx) END
+	END Header;
+
+	(** Клиент: заключительное поле name: value запроса id (после тела, Open/Send) — последний кадр, конец потока. *)
+	PROCEDURE (s: Session) Trailer* (id: LONGINT; IN name, value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR r: Req; p: INTEGER; ok: BOOLEAN;
+	BEGIN
+		r := s.Find(id);
+		IF (r = NIL) OR r.outFin THEN RETURN FALSE END;
+		s.enc.Begin;
+		ok := s.enc.Field(name, value);
+		p := 0;
+		ok := ok & s.enc.End(id, blk, p);
+		s.QpackFlush;
+		IF ~ok THEN RETURN FALSE END;
+		Grow(r.out, r.outLen, p + 16);
+		PutFrameHead(r.out^, r.outLen, tHeaders, p);
+		S.MOVE(S.ADR(blk[0]), S.ADR(r.out[r.outLen]), p); INC(r.outLen, p);
+		r.outFin := TRUE;
+		s.CFlush(r);
+		RETURN TRUE
+	END Trailer;
+
+	(** Клиент: кадр PRIORITY_UPDATE (RFC 9218, 7.2) для потока запроса id со значением поля Priority (например "u=0"). *)
+	PROCEDURE (s: Session) PriorityUpdate* (id: LONGINT; IN value: ARRAY OF SHORTCHAR): BOOLEAN, NEW;
+		VAR b: ARRAY 160 OF BYTE; p, n, k, l: INTEGER;
+	BEGIN
+		IF (s.ctl < 0) OR s.server THEN RETURN FALSE END;
+		l := 0; WHILE (l < 128) & (value[l] # 0X) DO INC(l) END;
+		p := 0; PutFrameHead(b, p, tPrioReq, W.VarLen(id) + l); W.PutVar(b, p, id);
+		FOR k := 0 TO l - 1 DO b[p] := S.VAL(BYTE, ORD(value[k])); INC(p) END;
+		n := s.c.Write(s.ctl, b, 0, p, FALSE);
+		RETURN n = p
+	END PriorityUpdate;
 
 	(** Ответ на запрос id: готов ли, код, тело (копия в b). *)
 	PROCEDURE (s: Session) Response* (id: LONGINT; OUT status: INTEGER; VAR b: ARRAY OF BYTE; OUT n: INTEGER): BOOLEAN, NEW;
