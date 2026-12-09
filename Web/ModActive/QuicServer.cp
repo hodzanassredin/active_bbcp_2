@@ -4,7 +4,11 @@ MODULE WebQuicServer;
 	таймеру Services (каждые 10 мс). Одна нить. Контекст TLS обязан быть с ALPN "h3".
 
 	Адрес второй стороны для WebQuic — одно число LONGINT: IPv4 Os (байты в порядке сети, первый — младший) без знака,
-	умноженный на 65536, плюс порт. Приём и отправка не выделяют память: датаграмма — в буфере сервера. *)
+	умноженный на 65536, плюс порт. Приём и отправка не выделяют память: датаграмма — в буфере сервера.
+
+	Prefer — второй сокет предпочтительного адреса (preferred_address, ADR 0183): клиенты переходят на него после рукопожатия;
+	ответ уходит с того сокета, на который пришла датаграмма пути (WebQuic.Endpoint.DatagramAt, Poll). DisableMigration —
+	параметр disable_active_migration. *)
 
 	IMPORT S := SYSTEM, Services, Poller, Os, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS;
 
@@ -18,15 +22,15 @@ MODULE WebQuicServer;
 			ep: Q.Endpoint;
 			srv: WebServer.Server;
 			acc: H3.Acceptor;
-			fd: INTEGER;
-			w: Waiter; tick: Tick;
+			fd, fd2: INTEGER;					(* основной сокет и сокет предпочтительного адреса (-1 — нет) *)
+			w, w2: Waiter; tick: Tick;
 			running: BOOLEAN;
 			buf: ARRAY 2048 OF BYTE;
-			port-: INTEGER;
+			port-, port2-: INTEGER;
 			received-, sent-: LONGINT
 		END;
 
-		Waiter = POINTER TO RECORD (Poller.Waiter) s: Server END;
+		Waiter = POINTER TO RECORD (Poller.Waiter) s: Server; local: INTEGER END;
 		Tick = POINTER TO RECORD (Services.Action) s: Server END;
 
 	PROCEDURE Ip* (a, b, c, d: INTEGER): INTEGER;
@@ -61,26 +65,29 @@ MODULE WebQuicServer;
 
 	PROCEDURE (s: Server) Flush (), NEW;
 		(* отправить всё, что накопили соединения *)
-		VAR n, k: INTEGER; to: LONGINT;
+		VAR n, k, fd: INTEGER; to: LONGINT;
 	BEGIN
 		k := 0;
 		LOOP
 			n := s.ep.Poll(s.buf, to, Services.Ticks());
 			IF (n = 0) OR (k > maxSend) THEN EXIT END;
-			IF Os.hook.UdpSend(s.fd, S.ADR(s.buf[0]), n, PeerIp(to), PeerPort(to)) = n THEN INC(s.sent) END;
+			fd := s.fd; IF (s.ep.local = 1) & (s.fd2 >= 0) THEN fd := s.fd2 END;
+			IF Os.hook.UdpSend(fd, S.ADR(s.buf[0]), n, PeerIp(to), PeerPort(to)) = n THEN INC(s.sent) END;
 			INC(k)
 		END
 	END Flush;
 
-	PROCEDURE (s: Server) Pump (), NEW;
-		VAR n, k, ip, port: INTEGER;
+	PROCEDURE (s: Server) Pump (local: INTEGER), NEW;
+		(* принять с сокета local (0 — основной, 1 — предпочтительного адреса) *)
+		VAR n, k, ip, port, fd: INTEGER;
 	BEGIN
 		k := 0;
+		IF local = 1 THEN fd := s.fd2 ELSE fd := s.fd END;
 		LOOP
-			n := Os.hook.UdpRecv(s.fd, S.ADR(s.buf[0]), LEN(s.buf), ip, port);
+			n := Os.hook.UdpRecv(fd, S.ADR(s.buf[0]), LEN(s.buf), ip, port);
 			IF (n <= 0) OR (k > maxRecv) THEN EXIT END;
 			INC(s.received);
-			s.ep.Datagram(s.buf, 0, n, Peer(ip, port), Services.Ticks());
+			s.ep.DatagramAt(s.buf, 0, n, Peer(ip, port), local, Services.Ticks());
 			INC(k)
 		END;
 		s.Flush
@@ -90,7 +97,8 @@ MODULE WebQuicServer;
 		(** Один шаг без Poller и таймера: принять пришедшее, сроки QUIC, запросы, отправить. Для тестов и своих циклов. *)
 	BEGIN
 		IF ~s.running THEN RETURN END;
-		s.Pump;
+		s.Pump(0);
+		IF s.fd2 >= 0 THEN s.Pump(1) END;
 		s.ep.OnTimer(Services.Ticks());
 		s.acc.Tick;
 		s.Flush
@@ -99,8 +107,8 @@ MODULE WebQuicServer;
 	PROCEDURE (w: Waiter) Ready* (events: SET);
 	BEGIN
 		IF w.s.running THEN
-			w.s.Pump;
-			Poller.Add(w.s.fd, Poller.In, w)
+			w.s.Pump(w.local);
+			IF w.local = 1 THEN Poller.Add(w.s.fd2, Poller.In, w) ELSE Poller.Add(w.s.fd, Poller.In, w) END
 		END
 	END Ready;
 
@@ -127,7 +135,7 @@ MODULE WebQuicServer;
 		NEW(s);
 		s.fd := Os.hook.UdpOpen(ip, port, bound);
 		IF s.fd < 0 THEN s := NIL; RETURN FALSE END;
-		s.port := bound; s.srv := srv;
+		s.port := bound; s.srv := srv; s.fd2 := -1;
 		Q.DefaultConfig(cfg);
 		IF dgram > 0 THEN cfg.dgram := dgram END;
 		s.acc := H3.NewAcceptor(srv);
@@ -154,6 +162,27 @@ MODULE WebQuicServer;
 		s.ep.retry := on
 	END RequireRetry;
 
+	(** Второй сокет ip:port (port 0 — любой, занятый — в port2) — предпочтительный адрес сервера (preferred_address) для
+		соединений, принятых после вызова. ip — конкретный адрес (Ip), не 0. FALSE — сокет не открылся. *)
+	PROCEDURE (s: Server) Prefer* (ip, port: INTEGER): BOOLEAN, NEW;
+		VAR bound: INTEGER; w: Waiter;
+	BEGIN
+		IF ~s.running OR (s.fd2 >= 0) OR (ip = 0) THEN RETURN FALSE END;
+		s.fd2 := Os.hook.UdpOpen(ip, port, bound);
+		IF s.fd2 < 0 THEN RETURN FALSE END;
+		s.port2 := bound;
+		s.ep.cfg.prefAddr := Peer(ip, bound);
+		NEW(w); w.s := s; w.local := 1; s.w2 := w;
+		Poller.Add(s.fd2, Poller.In, w);
+		RETURN TRUE
+	END Prefer;
+
+	(** Объявлять disable_active_migration соединениям, принятым после вызова: клиенты не меняют свой адрес сами. *)
+	PROCEDURE (s: Server) DisableMigration* (), NEW;
+	BEGIN
+		s.ep.cfg.noMigration := TRUE
+	END DisableMigration;
+
 	(** Число открытых соединений QUIC. *)
 	PROCEDURE (s: Server) Count* (): INTEGER, NEW;
 	BEGIN
@@ -176,11 +205,13 @@ MODULE WebQuicServer;
 		s.running := FALSE;
 		s.srv.AdvertiseH3(0);
 		Poller.Remove(s.w);
+		IF s.fd2 >= 0 THEN Poller.Remove(s.w2) END;
 		s.ep.Close;
 		s.acc.Close;	(* сторож выгрузки WebH3 больше не держит слушателей приёмщика *)
 		s.Flush;
 		Services.RemoveAction(s.tick);	(* таймер сервера снимает тот, кто его ставил (ADR 0167) *)
-		Os.hook.NetClose(s.fd); s.fd := -1
+		Os.hook.NetClose(s.fd); s.fd := -1;
+		IF s.fd2 >= 0 THEN Os.hook.NetClose(s.fd2); s.fd2 := -1 END
 	END Stop;
 
 END WebQuicServer.

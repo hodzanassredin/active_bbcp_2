@@ -8,6 +8,7 @@ MODULE Web_devQuic;
 	CONST
 		big = 400000;
 		cliAddr = 7; srvAddr = 9; cliAddr2 = 17; evilAddr = 66;
+		prefSrv = 5 * 65536 + 11;					(* предпочтительный адрес сервера (preferred_address): ip 5, порт 11; второй сокет — local 1 *)
 
 	TYPE
 		SApp = POINTER TO RECORD (Q.App) END;
@@ -35,6 +36,8 @@ MODULE Web_devQuic;
 		lastDcid: ARRAY 8 OF BYTE;							(* DCID последнего короткого пакета сервера *)
 		pathMtu: INTEGER;									(* датаграммы длиннее теряются (0 — без предела); ADR 0185 *)
 		mut: SET;											(* порчи WebQuic, которые ставит Setup *)
+		prefDead: BOOLEAN;									(* предпочтительный адрес сервера недоступен *)
+		prefIn: INTEGER;										(* датаграмм клиента на предпочтительный адрес *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -187,6 +190,8 @@ MODULE Web_devQuic;
 			moved := TRUE;
 			IF spoofNext THEN spoofNext := FALSE; INC(evilIn, n); ep.Datagram(dg, 0, n, evilAddr, now)
 			ELSIF (pathMtu > 0) & (n > pathMtu) THEN
+			ELSIF cl.dest = prefSrv THEN
+				INC(prefIn); IF ~prefDead & ~Lost() THEN ep.DatagramAt(dg, 0, n, cAddr, 1, now) END
 			ELSIF ~Lost() THEN ep.Datagram(dg, 0, n, cAddr, now) END
 		END;
 		n := ep.Poll(dg, to, now);
@@ -194,7 +199,10 @@ MODULE Web_devQuic;
 			moved := TRUE;
 			IF to = evilAddr THEN INC(evilOut, n) END;
 			IF dg[0] MOD 256 < 128 THEN FOR i := 0 TO 7 DO lastDcid[i] := dg[1 + i] END END;
-			IF (to = cAddr) & ((pathMtu = 0) OR (n <= pathMtu)) & ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
+			IF (pathMtu > 0) & (n > pathMtu) THEN (* длиннее пути — потеряна *)
+			ELSIF ep.local = 1 THEN
+				IF (to = cAddr) & ~prefDead & ~Lost() THEN cl.Recv(dg, 0, n, prefSrv, now) END
+			ELSIF (to = cAddr) & ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
 		END;
 		RETURN moved
 	END Exchange;
@@ -255,6 +263,7 @@ MODULE Web_devQuic;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
 		Q.testZeroLen := 0;
+		prefDead := FALSE; prefIn := 0;
 		cAddr := cliAddr; spoofNext := FALSE; evilIn := 0; evilOut := 0; mark := 0;
 		pathMtu := 0; Q.mutations := mut;
 		Q.DefaultConfig(cfgS);
@@ -1259,6 +1268,191 @@ MODULE Web_devQuic;
 		mut := {}; Q.mutations := {};
 		UnitAssert.True(~ok, "порча видна: окно уходит пачкой")
 	END TestMutNoPace;
+	(* --- stateless reset, preferred_address, disable_active_migration (RFC 9000, 10.3, 9.6, 18.2; ADR 0186) --- *)
+
+	PROCEDURE SetKey (e: Q.Endpoint);
+		VAR k: ARRAY 33 OF SHORTCHAR;
+	BEGIN
+		k := "0123456789abcdef0123456789ABCDEF"; e.SetKey(k)
+	END SetKey;
+
+	PROCEDURE ResetScenario (newCid: BOOLEAN);
+		(* сервер перезапущен с тем же ключом и соединения не знает: на короткий пакет клиента отвечает stateless reset
+		   (короче вызвавшего, не короче 21 байта); клиент узнаёт токен — нулевого идентификатора из параметра
+		   stateless_reset_token или выданного NEW_CONNECTION_ID — и замолкает (draining), приложение получает Closed *)
+		VAR c: Q.Config; a: Acc; n, m: INTEGER; to: LONGINT; rb: ARRAY 2048 OF BYTE;
+	BEGIN
+		Setup; SetKey(ep); Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Pump(100);
+		IF newCid THEN UnitAssert.True(cl.Migrate(), "новый идентификатор сервера"); Pump(100) END;
+		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a); SetKey(ep); srv := NIL;
+		cl.ProbePath;
+		n := cl.Send(dg, now);
+		UnitAssert.True(n >= 1200, "пакет клиента");
+		ep.Datagram(dg, 0, n, cliAddr, now);
+		m := ep.Poll(rb, to, now);
+		UnitAssert.EqualInt(1, SHORT(ep.resets), "сервер ответил сбросом");
+		UnitAssert.True((m >= 21) & (m < n), "сброс короче вызвавшего и не короче 21");
+		UnitAssert.EqualInt(cliAddr, to, "сброс — отправителю");
+		UnitAssert.True((rb[0] MOD 256) DIV 64 = 1, "короткий заголовок с фиксированным битом");
+		cl.Recv(rb, 0, m, srvAddr, now);
+		UnitAssert.True(cl.resetRecv, "клиент узнал сброс");
+		UnitAssert.True(cclosed, "приложение клиента закрыто");
+		UnitAssert.EqualInt(-2, cCode, "код закрытия — сброс");
+		cl.ProbePath;
+		UnitAssert.EqualInt(0, cl.Send(dg, now), "после сброса клиент молчит")
+	END ResetScenario;
+
+	PROCEDURE ResetZero; BEGIN ResetScenario(FALSE) END ResetZero;
+	PROCEDURE ResetNew; BEGIN ResetScenario(TRUE) END ResetNew;
+
+	PROCEDURE TestStatelessReset*;
+	BEGIN
+		ResetZero
+	END TestStatelessReset;
+
+	PROCEDURE TestStatelessResetNewCid*;
+	BEGIN
+		ResetNew
+	END TestStatelessResetNewCid;
+
+	PROCEDURE ForgedScenario;
+		(* короткий пакет, который не вскрывается и хвост которого не токен, — не сброс: соединение живо, эхо проходит *)
+		VAR c: Q.Config; i: INTEGER; b: ARRAY 64 OF BYTE;
+	BEGIN
+		Setup; SetKey(ep); Q.DefaultConfig(c); Connect(c); Reload(1000);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		FOR i := 0 TO 63 DO b[i] := S.VAL(BYTE, SHORT((i * 37 + 5) MOD 256)) END;
+		b[0] := 45H;
+		cl.Recv(b, 0, 64, srvAddr, now);
+		UnitAssert.True(~cl.resetRecv & cl.IsOpen(), "соединение живо");
+		UnitAssert.True(Run(3, 5000), "эхо после чужого пакета");
+		UnitAssert.True(SameData(1000), "содержимое")
+	END ForgedScenario;
+
+	PROCEDURE TestResetForgedIgnored*;
+	BEGIN
+		ForgedScenario
+	END TestResetForgedIgnored;
+
+	PROCEDURE TestResetSmallNone*;
+		(* короткий пакет к незнакомому идентификатору длиной 21 байт: сброс был бы не короче — не шлётся; 22 байта — шлётся 21 *)
+		VAR a: Acc; b: ARRAY 64 OF BYTE; i, m: INTEGER; to: LONGINT;
+	BEGIN
+		Setup; NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
+		FOR i := 0 TO 63 DO b[i] := S.VAL(BYTE, SHORT(i + 1)) END; b[0] := 41H;
+		ep.Datagram(b, 0, 21, cliAddr, now);
+		UnitAssert.EqualInt(0, ep.Poll(dg, to, now), "на 21 байт — без ответа");
+		UnitAssert.EqualInt(0, SHORT(ep.resets), "сбросов нет");
+		ep.Datagram(b, 0, 22, cliAddr, now);
+		m := ep.Poll(dg, to, now);
+		UnitAssert.EqualInt(21, m, "на 22 байта — сброс в 21");
+		UnitAssert.EqualInt(1, SHORT(ep.resets), "один сброс")
+	END TestResetSmallNone;
+
+	PROCEDURE PrefConnect (noMig: BOOLEAN);
+		VAR c: Q.Config;
+	BEGIN
+		Setup; ep.cfg.prefAddr := prefSrv; ep.cfg.noMigration := noMig;
+		Q.DefaultConfig(c); Connect(c); Reload(big);
+		UnitAssert.True(Run(0, 5000), "рукопожатие")
+	END PrefConnect;
+
+	PROCEDURE PrefScenario;
+		(* сервер объявил предпочтительный адрес: клиент после подтверждения рукопожатия проверяет путь к нему (PATH_CHALLENGE
+		   с идентификатором из параметра) и переходит; сервер отвечает со второго сокета; эхо 400 КБ цело *)
+	BEGIN
+		PrefConnect(FALSE);
+		UnitAssert.True(Run(1, 120000), "эхо");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.EqualInt(prefSrv, cl.peer, "клиент на предпочтительном адресе");
+		UnitAssert.EqualInt(3, cl.prefState, "переход состоялся");
+		UnitAssert.EqualInt(1, srv.lcl, "сервер отвечает со второго сокета");
+		UnitAssert.True(prefIn > 0, "датаграммы шли на предпочтительный адрес")
+	END PrefScenario;
+
+	PROCEDURE TestPreferredAddress*;
+	BEGIN
+		PrefScenario
+	END TestPreferredAddress;
+
+	PROCEDURE PrefDeadScenario;
+		(* предпочтительный адрес недоступен: проверка пути не проходит, клиент остаётся на прежнем адресе, обмен не страдает *)
+	BEGIN
+		PrefConnect(FALSE); prefDead := TRUE;
+		UnitAssert.True(Run(1, 120000), "эхо");
+		UnitAssert.True(SameData(big), "содержимое");
+		Pump(5000);
+		UnitAssert.EqualInt(srvAddr, cl.peer, "клиент на прежнем адресе");
+		UnitAssert.EqualInt(4, cl.prefState, "переход не удался");
+		UnitAssert.True(prefIn > 0, "зонд уходил")
+	END PrefDeadScenario;
+
+	PROCEDURE TestPreferredDead*;
+	BEGIN
+		PrefDeadScenario
+	END TestPreferredDead;
+
+	PROCEDURE NoMigScenario;
+		(* сервер с disable_active_migration: клиент не мигрирует сам (Migrate отказывает) *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup; ep.cfg.noMigration := TRUE; Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Pump(100);
+		UnitAssert.True(cl.pNoMig, "клиент знает о запрете");
+		UnitAssert.True(~cl.Migrate(), "миграция запрещена")
+	END NoMigScenario;
+
+	PROCEDURE TestNoActiveMigration*;
+	BEGIN
+		NoMigScenario
+	END TestNoActiveMigration;
+
+	PROCEDURE NoMigPrefScenario;
+		(* запрет не мешает переходу на предпочтительный адрес, а после него миграция разрешена (RFC 9000, 18.2) *)
+	BEGIN
+		PrefConnect(TRUE);
+		UnitAssert.True(Run(1, 120000), "эхо");
+		UnitAssert.True(cl.pNoMig, "клиент знает о запрете");
+		UnitAssert.EqualInt(3, cl.prefState, "переход состоялся");
+		UnitAssert.EqualInt(prefSrv, cl.peer, "на предпочтительном адресе, несмотря на запрет");
+		UnitAssert.True(cl.Migrate(), "после перехода миграция разрешена")
+	END NoMigPrefScenario;
+
+	PROCEDURE TestNoMigrationAfterPref*;
+	BEGIN
+		NoMigPrefScenario
+	END TestNoMigrationAfterPref;
+
+	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		mut := {m}; Q.mutations := {m};		(* Setup ставит mut *)
+		sc;
+		mut := {}; Q.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END Red;
+
+	PROCEDURE TestMutations*;
+		(* порчи сброса, предпочтительного адреса и запрета миграции ловятся сценариями выше *)
+	BEGIN
+		UnitAssert.True(Red(Q.mutNoResetRecv, ResetZero), "сброс не узнаётся — ловится");
+		UnitAssert.True(Red(Q.mutResetAnyTail, ForgedScenario), "любой невскрытый пакет — сброс — ловится");
+		UnitAssert.True(Red(Q.mutResetNotSmaller, ResetZero), "сброс не короче вызвавшего — ловится");
+		UnitAssert.True(Red(Q.mutNoResetParam, ResetZero), "нет stateless_reset_token — ловится");
+		UnitAssert.True(Red(Q.mutNoResetParam, ResetZero) & ~Red(Q.mutNoResetParam, ResetNew), "токен NEW_CONNECTION_ID — свой путь");
+		UnitAssert.True(Red(Q.mutResetRandTok, ResetNew), "случайный токен NEW_CONNECTION_ID — ловится");
+		UnitAssert.True(Red(Q.mutPrefNoProbe, PrefDeadScenario), "переход без проверки пути — ловится");
+		UnitAssert.True(Red(Q.mutPrefNoSwitch, PrefScenario), "нет перехода — ловится");
+		UnitAssert.True(Red(Q.mutPrefSameLocal, PrefScenario), "ответ не с того сокета — ловится");
+		UnitAssert.True(Red(Q.mutIgnoreNoMig, NoMigScenario), "запрет миграции не соблюдается — ловится");
+		UnitAssert.True(Red(Q.mutNoMigAfterPref, NoMigPrefScenario), "запрет и после перехода — ловится")
+	END TestMutations;
 
 BEGIN
 END Web_devQuic.

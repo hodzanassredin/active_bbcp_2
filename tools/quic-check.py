@@ -8,8 +8,16 @@
 новый идентификатор сервера (change_connection_id) и новый свой порт, затем смену порта без смены идентификатора (как NAT),
 после каждой — GET /big (1 МБ) побайтно; 0-RTT — второе соединение с тикетом первого: запрос GET уходит в ранних данных и
 сервер их принимает (session_resumed, early_data_accepted). Код возврата 0 — всё прошло.
+
+    quic-check.py <порт> --pref <порт2>      # сервер Web_devH3Serve.ServePref (ADR 0183)
+
+Параметры сервера в разборе aioquic: stateless_reset_token, disable_active_migration, preferred_address 127.0.0.1:<порт2>;
+aioquic сам проверяет путь к предпочтительному адресу и переходит, GET /big там; stateless reset — сырой короткий пакет к
+отозванному идентификатору (из preferred_address и из NEW_CONNECTION_ID): ответ короче, не короче 21 байта, в хвосте токен,
+который aioquic получил для этого идентификатора; на 21 байт — без ответа.
 """
 import os
+import random
 import select
 import socket
 import ssl
@@ -21,6 +29,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import HandshakeCompleted
+import aioquic.quic.connection as qconn
 
 fails = 0
 
@@ -129,6 +138,64 @@ class Client:
 BIG = bytes(i % 251 for i in range(1000000))
 
 
+def reset_probe(port, cid, size):
+    """сырой короткий пакет к идентификатору cid; ответ сервера или None"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    pkt = bytes([0x40 | random.randrange(64)]) + cid + os.urandom(size - 1 - len(cid))
+    s.sendto(pkt, ("127.0.0.1", port))
+    r, _, _ = select.select([s], [], [], 1.0)
+    data = s.recvfrom(65536)[0] if r else None
+    s.close()
+    return data
+
+
+def pref_main(port, pref):
+    cap = []
+    orig = qconn.get_transport_parameters
+
+    def get_tp(ext):
+        p = orig(ext)
+        cap.append(p)
+        return p
+    qconn.get_transport_parameters = get_tp
+    c = Client(port)
+    check("рукопожатие", c.until(lambda: c.hs is not None), "нет HandshakeCompleted")
+    p = cap[-1] if cap else None
+    check("stateless_reset_token в параметрах (16 байт)", p is not None and p.stateless_reset_token is not None
+          and len(p.stateless_reset_token) == 16, repr(p)[:200])
+    check("disable_active_migration в параметрах", p is not None and p.disable_active_migration, repr(p)[:200])
+    pa = p.preferred_address if p is not None else None
+    check("preferred_address 127.0.0.1:%d, идентификатор 8 и токен 16" % pref, pa is not None
+          and pa.ipv4_address == ("127.0.0.1", pref) and len(pa.connection_id) == 8
+          and len(pa.stateless_reset_token) == 16, repr(pa))
+    r = c.get("/hello")
+    check("GET /hello", r["body"] == b"Hello h3", repr(r)[:200])
+    moved = c.until(lambda: c.quic._network_paths[0].addr[1] == pref, 10)
+    check("aioquic проверил путь и перешёл на предпочтительный адрес", moved, repr(c.quic._network_paths[0].addr))
+    r = c.get("/big")
+    check("GET /big 1 МБ на предпочтительном адресе", r["body"] == BIG
+          and c.quic._network_paths[0].addr[1] == pref, "%d байт" % len(r["body"]))
+    for name in ("из preferred_address", "из NEW_CONNECTION_ID"):
+        old = c.quic._peer_cid
+        if not c.quic._peer_cid_available:
+            c.until(lambda: len(c.quic._peer_cid_available) > 0, 3)
+        c.quic.change_connection_id()
+        r = c.get("/hello")
+        c.until(lambda: False, 0.3)
+        data = reset_probe(port, old.cid, 60)
+        check("stateless reset на отозванный идентификатор %s: 21..59 байт, короткий заголовок, токен" % name,
+              data is not None and 21 <= len(data) < 60 and data[0] & 0xC0 == 0x40
+              and data[-16:] == old.stateless_reset_token,
+              "seq %d: %r" % (old.sequence_number, data))
+    check("на 21 байт сброса нет", reset_probe(port, os.urandom(8), 21) is None, "ответ пришёл")
+    r = c.get("/hello")
+    check("соединение живо после сбросов чужим пакетам", r["body"] == b"Hello h3", repr(r)[:200])
+    c.quic.close(); c.flush()
+    print("tests: failed %d" % fails)
+    sys.exit(1 if fails else 0)
+
+
 def main(port):
     c = Client(port)
     check("рукопожатие", c.until(lambda: c.hs is not None), "нет HandshakeCompleted")
@@ -172,4 +239,6 @@ def main(port):
 
 
 if __name__ == "__main__":
+    if "--pref" in sys.argv:
+        pref_main(int(sys.argv[1]), int(sys.argv[sys.argv.index("--pref") + 1]))
     main(int(sys.argv[1]))

@@ -40,10 +40,11 @@ FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
 start() { # $1 — команда Oberon
 	P=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+	P2=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 	case "$WORLD" in
-	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &;;
-	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >"$TMP/srv.log" 2>&1 &;;
-	win64) ( echo "$1"; sleep 120 ) | (cd "$WIN" && WEB_PORT=$P WINEPREFIX="$BB/.work/wine64" WINEARCH=win64 WINEDEBUG=-all \
+	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P WEB_PORT2=$P2 BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &;;
+	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P WEB_PORT2=$P2 LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >"$TMP/srv.log" 2>&1 &;;
+	win64) ( echo "$1"; sleep 120 ) | (cd "$WIN" && WEB_PORT=$P WEB_PORT2=$P2 WINEPREFIX="$BB/.work/wine64" WINEARCH=win64 WINEDEBUG=-all \
 			DISPLAY= WAYLAND_DISPLAY= exec wine ./blackbox-console.exe) >"$TMP/srv.log" 2>&1 &;;
 	esac
 	SPID=$!
@@ -64,6 +65,12 @@ stop
 start Web_devH3Serve.Serve
 out=$("$PY" "$BB/tools/quic-check.py" "$P" ${QUIC_CHECK_ARGS:-} 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [quic] /; s/^FAIL /FAIL [quic] /'
+[ $rc -eq 0 ] || FAILS=$((FAILS+1))
+stop
+# stateless reset, preferred_address, disable_active_migration (ADR 0183) — второй сокет сервера на $P2
+start Web_devH3Serve.ServePref
+out=$("$PY" "$BB/tools/quic-check.py" "$P" --pref "$P2" 2>&1); rc=$?
+echo "$out" | sed 's/^PASS /PASS [pref] /; s/^FAIL /FAIL [pref] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
 stop
 CURL="${CURL:-$HOME/.local/curl-h3/bin/curl}"; [ -x "$CURL" ] || CURL=curl
