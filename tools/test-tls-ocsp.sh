@@ -10,6 +10,8 @@
 # с revoked, чужим ответом, без ответа — отказ; режим 1 без ответа — рукопожатие; режим 0 — не просит.
 # Наш клиент с CRYPTO_TLS_OCSP_AIA=<мс> сам спрашивает ответчика из AIA листа s_server (ADR 0169, мягкий отказ): good —
 # рукопожатие; revoked (TLS 1.3 и 1.2) и чужой nonce — отказ; ответчик недоступен — рукопожатие; выключено — запроса нет.
+# ADR 0192: сервер берёт ответ GET (RFC 6960, A.1) и у https-ответчика (прокси python перед openssl ocsp пишет метод и схему);
+# ответ о центре цепочки (CRYPTO_TLS_OCSP_CA) в записи центра не мешает s_client (лист good, цепочка проверена).
 # Нужен openssl 3.5 (OPENSSL35, по умолчанию ~/.local/bin/openssl35); без него — SKIP.
 set -u
 . "$(dirname "$0")/env.sh"
@@ -237,5 +239,77 @@ sleep $((T0 + 100 - $(date +%s)))
 out=$(sc); echo "$out" | grep -q "no response sent" && check "автообновление: после nextUpdate просроченный ответ не отдаётся" ok || check "автообновление просрочен" bad "$out"
 wait $SPID 2>/dev/null
 grep -q "ocsp auto refreshes= 2 fails= [1-9]" "$TMP/u.log" && check "автообновление: два обновления, повторы после отказа, Stop в конце" ok || check "автообновление журнал" bad "$(cat $TMP/u.log)"
+
+# 6. GET, https-ответчик, ответ о центре цепочки (ADR 0192). Прокси python (http или https) передаёт запрос ответчику openssl
+# как есть (GET — тем же путём, POST — телом) и пишет «метод схема» в mlog
+$O ecparam -name prime256v1 -genkey -noout -out px.key
+$O req -new -key px.key -subj "/CN=127.0.0.1" -out px.csr
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > px.cnf
+$O x509 -req -in px.csr -CA ca.pem -CAkey ca.key -set_serial 4100 -days 30 -extfile px.cnf -out px.pem 2>/dev/null
+proxy() { # $1 — порт; $2 — tls или пусто
+	python3 -I -c '
+import sys, ssl, http.server, urllib.request
+port, up, mlog, tls = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def relay(self, data):
+        open(mlog, "a").write("%s %s\n" % (self.command, "https" if tls else "http"))
+        r = urllib.request.urlopen(urllib.request.Request(up + self.path, data=data,
+            headers={"Content-Type": "application/ocsp-request"} if data is not None else {}), timeout=5)
+        body = r.read()
+        self.send_response(200); self.send_header("Content-Type", "application/ocsp-response")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self): self.relay(None)
+    def do_POST(self): self.relay(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", port), H)
+if tls:
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[5], sys.argv[6])
+    srv.socket = c.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+' "$1" "http://127.0.0.1:$RP" "$TMP/mlog" "$2" "$TMP/px.pem" "$TMP/px.key" &
+	PIDS="$PIDS $!"; sleep 1
+}
+leafaia() { # $1 — URL ответчика; пишет c9chain.pem
+	printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nauthorityInfoAccess=OCSP;URI:%s\n' "$1" > e9.cnf
+	$O x509 -req -in k.csr -CA ca.pem -CAkey ca.key -set_serial 4099 -days 30 -extfile e9.cnf -out c9.pem 2>/dev/null
+	cat c9.pem ca.pem > c9chain.pem
+}
+serve9() { # $1 — лог; остальное — доп. параметры Serve
+	log=$1; shift
+	( cd "$INSTALL" && printf 'Crypto_devTLSWeb.Serve\n' | LD_LIBRARY_PATH="$INSTALL" timeout 60 "$INTERP" \
+		--CRYPTO_TLS_ADDR="127.0.0.1:$P" --CRYPTO_TLS_CERT="$TMP/c9chain.pem" --CRYPTO_TLS_KEY="$TMP/k.pem" \
+		--CRYPTO_TLS_ALPN="http/1.1" --CRYPTO_TLS_N=1 --CRYPTO_TLS_SECS=40 --CRYPTO_TLS_OCSP_AIA=2 "$@" ) >"$log" 2>&1 &
+	PIDS="$PIDS $!"; SPID=$!
+	i=0; while ! grep -q ready "$log" && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done
+}
+PH=$(port); proxy $PH ""
+leafaia "http://127.0.0.1:$PH/"
+: > mlog; P=$(port); serve9 "$TMP/g1.log" --CRYPTO_TLS_OCSP_GET=1
+out=$(sc); echo "$out" | grep -q "Cert Status: good" && echo "$out" | grep -q "OCSP Nonce" && check "GET: ответ взят GET с nonce, s_client видит good" ok || check "GET good" bad "$out $(cat $TMP/g1.log)"
+wait $SPID 2>/dev/null
+[ "$(cat mlog)" = "GET http" ] && check "GET: ответчик получил ровно один GET" ok || check "GET метод" bad "mlog=$(cat mlog)"
+: > mlog; P=$(port); serve9 "$TMP/g2.log"
+out=$(sc); wait $SPID 2>/dev/null
+[ "$(cat mlog)" = "POST http" ] && echo "$out" | grep -q "Cert Status: good" && check "GET выключен: POST, как раньше" ok || check "POST по умолчанию" bad "mlog=$(cat mlog) $out"
+PS=$(port); proxy $PS tls
+leafaia "https://127.0.0.1:$PS/"
+for m in "" "--CRYPTO_TLS_OCSP_GET=1"; do
+	: > mlog; P=$(port); serve9 "$TMP/h1.log" --CRYPTO_TLS_OCSP_TLSCA="$TMP/ca.pem" $m
+	out=$(sc); wait $SPID 2>/dev/null
+	want="POST https"; [ -n "$m" ] && want="GET https"
+	echo "$out" | grep -q "Cert Status: good" && [ "$(cat mlog)" = "$want" ] && check "https-ответчик ($want): good, nonce строго" ok || check "https $want" bad "mlog=$(cat mlog) $out $(cat $TMP/h1.log)"
+done
+: > mlog; P=$(port); serve9 "$TMP/h2.log"
+out=$(sc); wait $SPID 2>/dev/null
+echo "$out" | grep -q "no response sent" && grep -q "ocsp aia FAILED res= *2" "$TMP/h2.log" && check "https-ответчик с чужим корнем — рукопожатие TLS не прошло, ответа нет" ok || check "https чужой корень" bad "$out $(cat $TMP/h2.log)"
+# ответ о центре: лист c3 от ca, центр «ca» в цепочке; ответ о нём — от самого ca (подписан собой, -issuer ca)
+printf 'V\t99991231235959Z\t\t%s\tunknown\t/CN=Ocsp Interop CA\n' "$($O x509 -in ca.pem -noout -serial | cut -d= -f2)" > idx_ca
+$O ocsp -issuer ca.pem -cert ca.pem -reqout rqca.der >/dev/null 2>&1
+$O ocsp -index idx_ca -CA ca.pem -rsigner ca.pem -rkey ca.key -reqin rqca.der -respout ca.der -ndays 1 >/dev/null 2>&1
+cp c3chain.pem c9chain.pem
+P=$(port); serve9 "$TMP/c1.log" --CRYPTO_TLS_OCSP_CA="$TMP/ca.der"
+out=$(sc); wait $SPID 2>/dev/null
+grep -q "ocsp ca loaded" "$TMP/c1.log" && echo "$out" | grep -q "Cert Status: good" && echo "$out" | grep -q "Verify return code: 0 (ok)" && check "ответ о центре в записи центра: s_client — лист good, цепочка проверена" ok || check "ответ о центре" bad "$out $(cat $TMP/c1.log)"
 
 [ $FAILS -eq 0 ] && echo "tests: failed 0" || { echo "tests: failed $FAILS"; exit 1; }

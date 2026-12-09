@@ -14,7 +14,8 @@ MODULE Crypto_devTLSWeb;
 	status_request; Client с CRYPTO_TLS_OCSP=0|1|2 — режим SetOcsp. Serve с CRYPTO_TLS_OCSP_AIA=1 (2 — nonce строго) сам берёт
 	ответ у ответчика из AIA своего сертификата (CryptoOcspFetch.Refresh, ADR 0146); с CRYPTO_TLS_OCSP_AUTO=<промилле> —
 	автообновление (CryptoOcspFetch.Start, доля share, ADR 0174): цикл приёма шагает Services, в конце Stop, в журнал —
-	«ocsp auto refreshes=». Client с CRYPTO_TLS_OCSP_AIA=<мс> сам
+	«ocsp auto refreshes=». Serve (ADR 0192): CRYPTO_TLS_OCSP_CA=<файл DER> — ответ о первом центре цепочки (уходит в TLS 1.3),
+	CRYPTO_TLS_OCSP_GET=1 — запрос к ответчику GET, CRYPTO_TLS_OCSP_TLSCA=<PEM> — корни https-ответчика. Client с CRYPTO_TLS_OCSP_AIA=<мс> сам
 	спрашивает ответчика из AIA листа сервера (Context.SetOcspAia, ADR 0169) и печатает итог «aia=» (-2 — запроса не было).
 
 	Возобновление и ранние данные TLS 1.3 (tools/test-crypto-tls-resume.sh): Serve с CRYPTO_TLS_TICKETS=1 выдаёт тикеты,
@@ -91,7 +92,7 @@ MODULE Crypto_devTLSWeb;
 	END Wait;
 
 	PROCEDURE Serve*;
-		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW, aiaW, autoW: ARRAY 256 OF CHAR;
+		VAR addr, cert, key, cert2, key2, name2, alpnW, hs, nW, secsW, cnsaW, tkW, earlyW, ocspW, slW, tkeyW, aiaW, autoW, ocaW, getW, tlscaW: ARRAY 256 OF CHAR;
 			tkey: ARRAY 32 OF SHORTCHAR; r: INTEGER; next: Dates.DateTime; hasNext: BOOLEAN;
 			alpn, nm2, a, sni, body, resp: ARRAY 512 OF SHORTCHAR;
 			ctx, ctx2: CryptoTLS.Context;
@@ -122,6 +123,17 @@ MODULE Crypto_devTLSWeb;
 		IF ocspW[0] # 0X THEN
 			IF ctx.LoadOcspFile(ocspW) THEN StdLog.String("ocsp loaded") ELSE StdLog.String("ocsp REJECTED") END;
 			StdLog.Ln
+		END;
+		GetPar("CRYPTO_TLS_OCSP_CA", ocaW);
+		IF ocaW[0] # 0X THEN
+			IF ctx.LoadOcspFileAt(1, ocaW) THEN StdLog.String("ocsp ca loaded") ELSE StdLog.String("ocsp ca REJECTED") END;
+			StdLog.Ln
+		END;
+		GetPar("CRYPTO_TLS_OCSP_GET", getW); IF getW[0] # 0X THEN Fetch.method := Fetch.methodGet END;
+		GetPar("CRYPTO_TLS_OCSP_TLSCA", tlscaW);
+		IF tlscaW[0] # 0X THEN
+			Fetch.tlsCtx := CryptoTLS.NewContext();
+			IF ~Fetch.tlsCtx.AddTrustedFile(tlscaW) THEN StdLog.String("ocsp tlsca REJECTED"); StdLog.Ln END
 		END;
 		GetPar("CRYPTO_TLS_OCSP_AIA", aiaW);
 		GetPar("CRYPTO_TLS_OCSP_AUTO", autoW); st := NIL;

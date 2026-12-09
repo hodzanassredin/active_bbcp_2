@@ -237,6 +237,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutAiaIgnore* = 14;	(* клиент: ответ revoked, неверная подпись или nonce по AIA не дают отказа (ADR 0169) *)
 		mutAiaAlways* = 15;	(* клиент спрашивает по AIA, хотя запрос не включён (ADR 0169) *)
 		mutNoEctx* = 16;	(* QUIC: отпечаток контекста ранних данных из тикета не сверяется (ADR 0145, 0189) *)
+		mutNoCaStaple* = 17;	(* клиент не проверяет OCSP-ответы центров цепочки (TLS 1.3, ADR 0192) *)
+		maxStaples* = 5;	(* OCSP-ответов в цепочке сервера TLS 1.3: лист (0) и до 4 центров (ADR 0192) *)
 	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
 		TkVersion = 2X;
@@ -250,6 +252,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		StrikeKeepMs = 2 * AgeWindowMs;	(* повтор старше этого отвергнет проверка возраста *)
 
 	TYPE
+		Staple = POINTER TO ARRAY OF SHORTCHAR;	(* DER OCSPResponse *)
+
 		(* Эфемерная группа ECDHE: открытый ключ в формате TLS и
 		   общий секрет. Реализации: X25519 (шаг 1), P-256/P-384
 		   (шаг 2). *)
@@ -400,7 +404,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			tkMem : MemTicketStore;	(* реализация по умолчанию: в памяти процесса *)
 			ocspMode : INTEGER;	(* клиент: 0 — не просить OCSP-ответ, 1 — просить и проверять, если пришёл, 2 — требовать *)
 			ocspAiaMs : INTEGER;	(* клиент: > 0 — без проверенного степлинга спросить ответчика из AIA листа, предел мс (ADR 0169) *)
-			ocspResp : POINTER TO ARRAY OF SHORTCHAR;	(* сервер: готовый OCSPResponse для вложения в сертификат (степлинг) *)
+			ocspResp : ARRAY maxStaples OF Staple;	(* сервер: готовые OCSPResponse для вложения в записи цепочки (степлинг): 0 — лист, k — k-й центр *)
 			noPqHybrid : BOOLEAN	(* политика: гибрид X25519MLKEM768 выключен (по умолчанию включён и предпочитается) *)
 		END;
 		(* Тикет сервера (запись в памяти, а не зашифрованный тикет): по идентификатору находится PSK. Хранить состояние
@@ -578,6 +582,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			(* запрос OCSP клиентом по AIA листа (ставит CryptoOcspFetch при загрузке): X509.Ok — good; код CryptoX509 — ответ
 			   получен и не принят (ErrRevoked, ErrBadSignature, ErrNonce, ...); -1 — ответа нет (сеть, срок, HTTP, разбор) *)
 		LastOcspAia*: AO.SIGNED32;	(* итог последнего запроса по AIA (как у ocspAia); не трогается, если запроса не было *)
+		LastCaStaples*: AO.SIGNED32;	(* клиент TLS 1.3: сколько OCSP-ответов центров цепочки проверено в последнем Certificate *)
 		clockSkew*: LONGINT;	(* добавка к часам тикетов, мс — для тестов срока и возраста *)
 		(** Размер буферов расшифрованных данных на соединение: труба
 			приложения и буфер записи в неё. Большой буфер дорог сборщику
@@ -1295,7 +1300,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			out, outLen)
 	END TLS13Finished;
 
-	PROCEDURE^ ParseCertificateChain13 (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; VAR staple : POINTER TO ARRAY OF SHORTCHAR;
+	PROCEDURE^ ParseCertificateChain13 (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE; VAR staples : ARRAY OF Staple;
 		VAR chain : X509.Certificate): BOOLEAN;
 
 	PROCEDURE^ CertVerifyContent (IN context : ARRAY OF SHORTCHAR; contextLen : AO.SIZE;
@@ -2803,18 +2808,29 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END SetOcspAia;
 
-	PROCEDURE (SELF: Context) SetOcspResponse* (IN der : ARRAY OF SHORTCHAR; len : AO.SIZE): BOOLEAN, NEW;
-	(** Сервер: готовый DER OCSPResponse, который уходит клиенту в сертификате, если тот просил status_request.
-		len = 0 снимает ответ. Ответ разбирается сразу (ReadOcsp): непригодный не принимается. *)
-		VAR o : X509.Ocsp; res : AO.SIGNED32; i : AO.SIZE;
+	PROCEDURE (SELF: Context) SetOcspResponseAt* (k : INTEGER; IN der : ARRAY OF SHORTCHAR; len : AO.SIZE): BOOLEAN, NEW;
+	(** Сервер: готовый DER OCSPResponse о k-м сертификате собственной цепочки (0 — лист, 1.. — центры, k < maxStaples);
+		уходит клиенту в записи этого сертификата, если клиент просил status_request. Ответы центров — только в TLS 1.3
+		(RFC 8446, 4.4.2.1); в TLS 1.2 (RFC 6066) — только лист. len = 0 снимает ответ. Ответ разбирается сразу (ReadOcsp):
+		непригодный не принимается (ADR 0192). *)
+		VAR o : X509.Ocsp; res : AO.SIGNED32; i : AO.SIZE; st : Staple;
 	BEGIN
-		IF len = 0 THEN SELF.ocspResp := NIL; RETURN TRUE END;
+		IF (k < 0) OR (k >= maxStaples) THEN RETURN FALSE END;
+		IF len = 0 THEN SELF.ocspResp[k] := NIL; RETURN TRUE END;
 		IF (len < 0) OR (len > LEN(der)) OR (len > 16000) THEN RETURN FALSE END;
 		o := X509.ReadOcsp(der, 0, len, res);
 		IF o = NIL THEN RETURN FALSE END;
-		NEW(SELF.ocspResp, len);
-		FOR i := 0 TO len - 1 DO SELF.ocspResp[i] := der[i] END;
+		NEW(st, len);
+		FOR i := 0 TO len - 1 DO st[i] := der[i] END;
+		SELF.ocspResp[k] := st;
 		RETURN TRUE
+	END SetOcspResponseAt;
+
+	PROCEDURE (SELF: Context) SetOcspResponse* (IN der : ARRAY OF SHORTCHAR; len : AO.SIZE): BOOLEAN, NEW;
+	(** Сервер: готовый DER OCSPResponse о листе, который уходит клиенту в сертификате, если тот просил status_request.
+		len = 0 снимает ответ. Ответ разбирается сразу (ReadOcsp): непригодный не принимается. *)
+	BEGIN
+		RETURN SELF.SetOcspResponseAt(0, der, len)
 	END SetOcspResponse;
 
 	PROCEDURE (SELF: Context) OwnChain* (): X509.Certificate, NEW;
@@ -2823,13 +2839,19 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN SELF.certChain
 	END OwnChain;
 
-	PROCEDURE (SELF: Context) LoadOcspFile* (IN path : ARRAY OF CHAR): BOOLEAN, NEW;
-	(** Сервер: ответ OCSP из файла в DER (так его пишет «openssl ocsp -respout»). *)
+	PROCEDURE (SELF: Context) LoadOcspFileAt* (k : INTEGER; IN path : ARRAY OF CHAR): BOOLEAN, NEW;
+	(** Сервер: ответ OCSP о k-м сертификате цепочки из файла в DER (как SetOcspResponseAt). *)
 		VAR buf : POINTER TO ARRAY OF SHORTCHAR; len : INTEGER;
 	BEGIN
 		NEW(buf, 16384);
 		IF ~ReadFile(path, buf^, len) THEN RETURN FALSE END;
-		RETURN SELF.SetOcspResponse(buf^, len)
+		RETURN SELF.SetOcspResponseAt(k, buf^, len)
+	END LoadOcspFileAt;
+
+	PROCEDURE (SELF: Context) LoadOcspFile* (IN path : ARRAY OF CHAR): BOOLEAN, NEW;
+	(** Сервер: ответ OCSP о листе из файла в DER (так его пишет «openssl ocsp -respout»). *)
+	BEGIN
+		RETURN SELF.LoadOcspFileAt(0, path)
 	END LoadOcspFile;
 
 	PROCEDURE (SELF: Context) TicketsIssued* (): INTEGER, NEW;
@@ -4691,7 +4713,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			ofs, len : AO.SIZE): BOOLEAN, NEW;
 		VAR chain : X509.Certificate; err : AO.SIGNED32;
 			emptyHost : ARRAY 1 OF SHORTCHAR;
-			unused : POINTER TO ARRAY OF SHORTCHAR;
+			unused : ARRAY 1 OF Staple;
 	BEGIN
 		IF ~ParseCertificateChain13(data, ofs, len, unused, chain) THEN
 			LastCertError := 200;
@@ -6455,7 +6477,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END
 	END SendClientHello;
 
-	PROCEDURE (SELF: Connection) CheckStaple (staple : POINTER TO ARRAY OF SHORTCHAR; chain : X509.Certificate): BOOLEAN, NEW;
+	PROCEDURE (SELF: Connection) CheckStaple (staple : Staple; chain : X509.Certificate): BOOLEAN, NEW;
 	(** Проверка OCSP-ответа к сертификату сервера (клиент; RFC 6960, RFC 8446, 4.4.2.1). Режим 0 — ничего не проверять;
 		1 — отсутствие ответа допустимо; 2 — нужен. Ответ: разобран, о нашем сертификате, подписан издателем или его
 		ответчиком, в сроке, good. Иначе — тревога bad_certificate_status_response, для отозванного — certificate_revoked. *)
@@ -6522,9 +6544,43 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		RETURN TRUE
 	END AiaCheck;
 
+	PROCEDURE (SELF: Connection) CheckCaStaples (IN staples : ARRAY OF Staple; chain : X509.Certificate): BOOLEAN, NEW;
+	(** Клиент TLS 1.3: OCSP-ответы центров цепочки (staples[k] — о k-м сертификате, RFC 8446, 4.4.2.1; ADR 0192). Только
+		при ocspMode > 0 (status_request послан). Пришедший ответ обязан пройти проверку (издатель — следующий сертификат
+		цепочки или доверенный корень, подпись, срок, good); отсутствие ответа центра не ошибка. FALSE — отказ отправлен:
+		certificate_revoked или bad_certificate_status_response, LastCertError 520 (издатель не найден) или 540 + код. *)
+		VAR c, issuer : X509.Certificate; k : INTEGER; o : X509.Ocsp; res, err : AO.SIGNED32;
+	BEGIN
+		LastCaStaples := 0;
+		IF (SELF.context.ocspMode = 0) OR (chain = NIL) OR (mutNoCaStaple IN mutations) THEN RETURN TRUE END;
+		c := chain.next; k := 1;
+		WHILE (c # NIL) & (k < LEN(staples)) DO
+			IF staples[k] # NIL THEN
+				o := X509.ReadOcsp(staples[k]^, 0, LEN(staples[k]^), res);
+				IF o = NIL THEN
+					LastCertError := 540 + res; SELF.SendError(BadCertificateStatusResponse); RETURN FALSE
+				END;
+				issuer := X509.IssuerOf(c, chain, SELF.context.trustedRoots);
+				IF issuer = NIL THEN
+					LastCertError := 520; SELF.SendError(BadCertificateStatusResponse); RETURN FALSE
+				END;
+				err := X509.CheckOcsp(o, c, issuer, SELF.context.verifyFlags);
+				IF err # X509.Ok THEN
+					LastCertError := 540 + err;
+					IF err = X509.ErrRevoked THEN SELF.SendError(CertificateRevoked)
+					ELSE SELF.SendError(BadCertificateStatusResponse) END;
+					RETURN FALSE
+				END;
+				INC(LastCaStaples)
+			END;
+			c := c.next; INC(k)
+		END;
+		RETURN TRUE
+	END CheckCaStaples;
+
 	PROCEDURE (SELF: Connection) ReceiveCertificateStatus (IN data : ARRAY OF SHORTCHAR; ofs, len : AO.SIZE): BOOLEAN, NEW;
 	(* TLS 1.2: CertificateStatus (RFC 6066, 8) после Certificate; в TLS 1.3 OCSP-ответ едет в записи сертификата. *)
-		VAR staple : POINTER TO ARRAY OF SHORTCHAR; sl, i : AO.SIZE;
+		VAR staple : Staple; sl, i : AO.SIZE;
 	BEGIN
 		IF SELF.context.ocspMode = 0 THEN
 			SELF.SendError(UnexpectedMessage);
@@ -6731,14 +6787,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(* Certificate TLS 1.3: certificate_request_context (1) ||
 	   certificate_list (3) || { cert_data (3) || extensions (2) }. *)
 	PROCEDURE ParseCertificateChain13 (IN data : ARRAY OF SHORTCHAR;
-			ofs, len : AO.SIZE; VAR staple : POINTER TO ARRAY OF SHORTCHAR; VAR chain : X509.Certificate): BOOLEAN;
-		VAR ctxLen, listLen, pos, endPos, certLen, extLen, i, xp, et, el, sl : AO.SIZE;
+			ofs, len : AO.SIZE; VAR staples : ARRAY OF Staple; VAR chain : X509.Certificate): BOOLEAN;
+	(* staples[k] — OCSP-ответ из расширений k-й записи (k < LEN(staples)) или NIL *)
+		VAR ctxLen, listLen, pos, endPos, certLen, extLen, i, xp, et, el, sl, k : AO.SIZE;
 			der : POINTER TO ARRAY OF SHORTCHAR;
 			cert, tail : X509.Certificate;
 			res : AO.SIGNED32;
 	BEGIN
 		chain := NIL;
-		staple := NIL;
+		FOR k := 0 TO LEN(staples) - 1 DO staples[k] := NIL END;
+		k := 0;
 		IF (len < 4) OR (ofs + 4 > LEN(data)) THEN RETURN FALSE END;
 		ctxLen := ORD(data[ofs]);
 		IF 1 + ctxLen + 3 > len THEN RETURN FALSE END;
@@ -6768,8 +6826,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			extLen := 256 * ORD(data[pos]) + ORD(data[pos + 1]);
 			INC(pos, 2);
 			IF pos + extLen > endPos THEN RETURN FALSE END;
-			IF cert = chain THEN
-				(* расширения первой записи: status_request с OCSP-ответом (RFC 8446, 4.4.2.1) *)
+			IF k < LEN(staples) THEN
+				(* расширения записи: status_request с OCSP-ответом (RFC 8446, 4.4.2.1) *)
 				xp := pos;
 				WHILE xp + 4 <= pos + extLen DO
 					et := 256 * ORD(data[xp]) + ORD(data[xp + 1]);
@@ -6779,12 +6837,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						IF (el < 4) OR (data[xp + 4] # 1X) THEN RETURN FALSE END;
 						sl := ORD(data[xp + 5]) * 256 * 256 + ORD(data[xp + 6]) * 256 + ORD(data[xp + 7]);
 						IF (sl = 0) OR (sl + 4 # el) THEN RETURN FALSE END;
-						NEW(staple, sl);
-						FOR i := 0 TO sl - 1 DO staple[i] := data[xp + 8 + i] END
+						NEW(staples[k], sl);
+						FOR i := 0 TO sl - 1 DO staples[k][i] := data[xp + 8 + i] END
 					END;
 					INC(xp, 4 + el)
 				END
 			END;
+			INC(k);
 			INC(pos, extLen)
 		END;
 		RETURN chain # NIL
@@ -6869,9 +6928,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ReceiveCertificate13 (IN data : ARRAY OF SHORTCHAR;
 			ofs, len : AO.SIZE): AO.SIGNED32, NEW;
-		VAR chain : X509.Certificate; err : AO.SIGNED32; staple : POINTER TO ARRAY OF SHORTCHAR;
+		VAR chain : X509.Certificate; err : AO.SIGNED32; staples : ARRAY maxStaples OF Staple;
 	BEGIN
-		IF ~ParseCertificateChain13(data, ofs, len, staple, chain) THEN
+		IF ~ParseCertificateChain13(data, ofs, len, staples, chain) THEN
 			SELF.SendError(BadCertificate);
 			RETURN (-1)
 		END;
@@ -6887,7 +6946,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END;
 			RETURN (-1)
 		END;
-		IF ~SELF.CheckStaple(staple, chain) OR ~SELF.AiaCheck(chain) THEN RETURN (-1) END;
+		IF ~SELF.CheckStaple(staples[0], chain) OR ~SELF.CheckCaStaples(staples, chain) OR ~SELF.AiaCheck(chain) THEN
+			RETURN (-1)
+		END;
 		SELF.peerVerified := TRUE;
 		RETURN AwaitCertificateVerify13
 	END ReceiveCertificate13;
@@ -7003,18 +7064,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) SendCertificateChain13 (chain : X509.Certificate;
 			VAR data : ARRAY OF SHORTCHAR; ofs : AO.SIZE): BOOLEAN, NEW;
-		VAR c : X509.Certificate; listLen, pos, i, n, stl : AO.SIZE;
+		VAR c : X509.Certificate; listLen, pos, i, n, stl, k : AO.SIZE; st : Staple; staple : BOOLEAN;
 	BEGIN
 		listLen := 0;
 		c := chain;
-		stl := 0;
-		IF ~SELF.client & SELF.statusReq & (SELF.context.ocspResp # NIL) THEN stl := 8 + LEN(SELF.context.ocspResp^) END;
+		staple := ~SELF.client & SELF.statusReq;
+		k := 0;
 		WHILE c # NIL DO
 			IF (c.raw = NIL) OR (c.rawLen <= 0) THEN RETURN FALSE END;
 			INC(listLen, 3 + c.rawLen + 2);
-			c := c.next
+			IF staple & (k < maxStaples) & (SELF.context.ocspResp[k] # NIL) THEN INC(listLen, 8 + LEN(SELF.context.ocspResp[k]^)) END;
+			c := c.next; INC(k)
 		END;
-		INC(listLen, stl);
 		IF ofs + 1 + 3 + listLen > LEN(data) THEN RETURN FALSE END;
 		data[ofs] := 0X;
 		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR(listLen DIV (256 * 256)));
@@ -7022,6 +7083,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[ofs + 3] := (*WARN CONV CAST*)SHORT(CHR(listLen MOD 256));
 		pos := ofs + 4;
 		c := chain;
+		k := 0;
 		WHILE c # NIL DO
 			n := c.rawLen;
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV (256 * 256)));
@@ -7032,9 +7094,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				data[pos + i] := c.raw^[i]
 			END;
 			INC(pos, n);
-			IF (c = chain) & (stl > 0) THEN
-				(* status_request листа: status_type ocsp и готовый OCSPResponse *)
-				n := LEN(SELF.context.ocspResp^);
+			st := NIL;
+			IF staple & (k < maxStaples) THEN st := SELF.context.ocspResp[k] END;
+			IF st # NIL THEN
+				(* status_request записи: status_type ocsp и готовый OCSPResponse (лист и центры, RFC 8446, 4.4.2.1) *)
+				n := LEN(st^); stl := 8 + n;
 				data[pos] := (*WARN CONV CAST*)SHORT(CHR(stl DIV 256));
 				data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(stl MOD 256));
 				data[pos + 2] := 0X; data[pos + 3] := 5X;
@@ -7045,14 +7109,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				data[pos + 8] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256 MOD 256));
 				data[pos + 9] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256));
 				INC(pos, 10);
-				FOR i := 0 TO n - 1 DO data[pos + i] := SELF.context.ocspResp[i] END;
+				FOR i := 0 TO n - 1 DO data[pos + i] := st[i] END;
 				INC(pos, n)
 			ELSE
 				data[pos] := 0X;
 				data[pos + 1] := 0X;
 				INC(pos, 2)
 			END;
-			c := c.next
+			c := c.next; INC(k)
 		END;
 		SELF.SendHandshake(data, Certificate, ofs - 4, 4 + listLen);
 		RETURN TRUE
