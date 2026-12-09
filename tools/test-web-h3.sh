@@ -38,18 +38,34 @@ stop() { # сервер и его конвейер (sleep, run64/wine): дети
 }
 FAILS=0
 check() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1: $3"; FAILS=$((FAILS+1)); fi; }
-start() { # $1 — команда Oberon
-	P=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-	P2=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+# Порт, свободный и по UDP, и по TCP (ADR 0187): Web_devH3Alt слушает TCP на том же номере, а порт, свободный по UDP,
+# бывает занят по TCP — например, сервером, оставшимся от чужого прогона.
+freeport() {
+	python3 -c '
+import socket
+while True:
+	u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.bind(("127.0.0.1",0)); p=u.getsockname()[1]
+	t=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+	try: t.bind(("127.0.0.1",p)); print(p); break
+	except OSError: pass
+	finally: t.close(); u.close()'
+}
+N=0
+start() { # $1 — команда Oberon. Журнал каждого запуска — свой файл, созданный здесь, до фона (ADR 0187): перенаправление
+	# `>файл &` выполняет фоновый потомок, и под нагрузкой он обнулял общий журнал позже первой проверки — цикл видел
+	# «ready» прошлого сервера, а проверка после цикла — пустой файл.
+	N=$((N+1)); LOG="$TMP/srv$N.log"; : >"$LOG"
+	P=$(freeport); P2=$(freeport)
 	case "$WORLD" in
-	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P WEB_PORT2=$P2 BB_KERNEL=active "$BB/tools/run64.sh" >"$TMP/srv.log" 2>&1 &;;
-	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P WEB_PORT2=$P2 LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >"$TMP/srv.log" 2>&1 &;;
+	64) ( echo "$1"; sleep 120 ) | WEB_PORT=$P WEB_PORT2=$P2 BB_KERNEL=active "$BB/tools/run64.sh" >>"$LOG" 2>&1 &;;
+	32) ( echo "$1"; sleep 120 ) | (cd "$BB32" && WEB_PORT=$P WEB_PORT2=$P2 LD_LIBRARY_PATH="$BB32" exec ./blackbox-console) >>"$LOG" 2>&1 &;;
 	win64) ( echo "$1"; sleep 120 ) | (cd "$WIN" && WEB_PORT=$P WEB_PORT2=$P2 WINEPREFIX="$BB/.work/wine64" WINEARCH=win64 WINEDEBUG=-all \
-			DISPLAY= WAYLAND_DISPLAY= exec wine ./blackbox-console.exe) >"$TMP/srv.log" 2>&1 &;;
+			DISPLAY= WAYLAND_DISPLAY= exec wine ./blackbox-console.exe) >>"$LOG" 2>&1 &;;
 	esac
 	SPID=$!
-	i=0; while ! grep -q ready "$TMP/srv.log" && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done
-	grep -q ready "$TMP/srv.log" || { echo "FAIL сервер ($WORLD) не поднялся:"; tail -5 "$TMP/srv.log"; }
+	i=0; up=0	# одна проверка решает и выход из цикла, и вердикт; провал запуска входит в итог
+	while [ $i -lt 300 ]; do grep -q ready "$LOG" && { up=1; break; }; sleep 0.2; i=$((i+1)); done
+	[ $up -eq 1 ] || { echo "FAIL сервер ($WORLD) не поднялся за 60 с ($1):"; tail -5 "$LOG"; FAILS=$((FAILS+1)); }
 }
 start Web_devH3Serve.Serve
 out=$("$PY" "$BB/tools/h3-check.py" "$P" 2>&1); rc=$?
@@ -76,7 +92,7 @@ stop
 CURL="${CURL:-$HOME/.local/curl-h3/bin/curl}"; [ -x "$CURL" ] || CURL=curl
 if "$CURL" --version | grep -qi http3; then
 	start Web_devH3Serve.Serve
-	C="$CURL -k -s --http3-only --resolve localhost:$P:127.0.0.1"
+	C="$CURL -k -s -m 60 --http3-only --resolve localhost:$P:127.0.0.1"
 	out=$($C -w ' %{http_version}' "https://localhost:$P/hello" 2>&1)
 	[ "$out" = "Hello h3 3" ] && check "curl --http3 /hello" ok || check "curl --http3" bad "$out"
 	out=$($C "https://localhost:$P/sse" 2>&1 | tr '\n' ' ')
@@ -95,13 +111,13 @@ if "$CURL" --version | grep -qi http3; then
 	if [ "$WORLD" = 64 ]; then
 		BB_KERNEL=active "$BB/tools/go64.sh" WebTls WebH2 Web_devH2Client WebH2Client Web_devH2Tls Web_devH3Alt >>/tmp/web-h3-build.log 2>&1 || { tail -20 /tmp/web-h3-build.log >&2; exit 2; }
 		start Web_devH3Alt.Serve
-		A="$CURL -k -s --alt-svc $TMP/altsvc.txt --resolve localhost:$P:127.0.0.1"
+		A="$CURL -k -s -m 60 --alt-svc $TMP/altsvc.txt --resolve localhost:$P:127.0.0.1"
 		out=$($A -D - -o /dev/null -w 'v%{http_version}' "https://localhost:$P/hello" 2>&1 | tr -d '\r' | grep -i '^alt-svc:\|^v')
 		[ "$(echo $out)" = "Alt-Svc: h3=\":$P\"; ma=86400 v1.1" ] && check "Alt-Svc в ответе HTTP/1.1" ok || check "Alt-Svc HTTP/1.1" bad "$out"
 		out=$($A -w '%{http_version}' -o /dev/null "https://localhost:$P/hello" 2>&1)
 		[ "$out" = "3" ] && check "curl --alt-svc: второй запрос сам по HTTP/3" ok || check "переход на h3 по Alt-Svc" bad "$out"
 		if curl --version | grep -q HTTP2; then
-			out=$(curl -k -s --http2 --resolve localhost:$P:127.0.0.1 -D - -o /dev/null -w 'v%{http_version}' "https://localhost:$P/hello" 2>&1 | tr -d '\r' | grep -i '^alt-svc:\|^v')
+			out=$(curl -k -s -m 60 --http2 --resolve localhost:$P:127.0.0.1 -D - -o /dev/null -w 'v%{http_version}' "https://localhost:$P/hello" 2>&1 | tr -d '\r' | grep -i '^alt-svc:\|^v')
 			[ "$(echo $out)" = "alt-svc: h3=\":$P\"; ma=86400 v2" ] && check "Alt-Svc в ответе HTTP/2 (системный curl)" ok || check "Alt-Svc HTTP/2" bad "$out"
 		fi
 		stop
