@@ -38,6 +38,7 @@ MODULE Web_devQuic;
 		mut: SET;											(* порчи WebQuic, которые ставит Setup *)
 		prefDead: BOOLEAN;									(* предпочтительный адрес сервера недоступен *)
 		prefIn: INTEGER;										(* датаграмм клиента на предпочтительный адрес *)
+		sResetAt: INTEGER; sResetCode: LONGINT;					(* сервер увидел сброс потока: прочитано к тому моменту и код; -1 — не видел *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -91,10 +92,12 @@ MODULE Web_devQuic;
 	BEGIN
 		sid := id;
 		REPEAT
+			IF (sResetAt < 0) & (c.Get(id) # NIL) & c.Get(id).Reset() THEN sResetAt := sn; sResetCode := c.Get(id).ResetCode() END;
 			c.Read(id, sbuf^, sn, LEN(sbuf^) - sn, n, fin);
 			INC(sn, n);
 			IF fin THEN sfin := TRUE END
 		UNTIL n = 0;
+		IF (sResetAt < 0) & (c.Get(id) # NIL) & c.Get(id).Reset() THEN sResetAt := sn; sResetCode := c.Get(id).ResetCode() END;
 		IF oneWay & sfin & ~filled THEN
 			filled := TRUE; sn := 0;
 			WHILE sn < big DO sbuf[sn] := Pat(sn); INC(sn) END
@@ -263,7 +266,7 @@ MODULE Web_devQuic;
 		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
 		Q.testZeroLen := 0;
-		prefDead := FALSE; prefIn := 0;
+		prefDead := FALSE; prefIn := 0; sResetAt := -1; sResetCode := -1;
 		cAddr := cliAddr; spoofNext := FALSE; evilIn := 0; evilOut := 0; mark := 0;
 		pathMtu := 0; Q.mutations := mut;
 		Q.DefaultConfig(cfgS);
@@ -1428,6 +1431,84 @@ MODULE Web_devQuic;
 		NoMigPrefScenario
 	END TestNoMigrationAfterPref;
 
+	(* --- RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset; ADR о п.40) --- *)
+
+	PROCEDURE ResetAtConnect (srvAt, cliAt: BOOLEAN);
+		VAR c: Q.Config;
+	BEGIN
+		Setup; cfgS.resetAt := srvAt; ep.cfg.resetAt := srvAt;
+		Q.DefaultConfig(c); c.resetAt := cliAt; Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие завершено")
+	END ResetAtConnect;
+
+	PROCEDURE ResetAtRun (loss: BOOLEAN);
+		(* клиент пишет 30 000 байт и сразу сбрасывает поток с надёжным размером 20 000 (ничего ещё не отправлено): сервер
+		   читает ровно 20 000 верных байтов и только потом видит сброс с кодом 77 *)
+		VAR id: LONGINT; n, i: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ResetAtConnect(TRUE, TRUE);
+		UnitAssert.True(cl.pResetAt & srv.pResetAt, "параметр reset_stream_at принят обеими сторонами");
+		IF loss THEN dropMod := 7; dropAt := 3 END;
+		Reload(30000);
+		id := cl.OpenStream(TRUE);
+		n := cl.Write(id, src^, 0, 30000, FALSE);
+		UnitAssert.EqualInt(30000, n, "записано");
+		UnitAssert.True(cl.ResetStreamAt(id, 77, 20000), "ResetStreamAt принят");
+		UnitAssert.True(~cl.ResetStreamAt(id, 77, 25000), "рост надёжного размера отвергнут");
+		Pump(20000);
+		UnitAssert.EqualInt(20000, sResetAt, "сброс виден после 20 000 байтов");
+		UnitAssert.EqualInt(20000, sn, "за надёжным размером ничего не прочитано");
+		UnitAssert.EqualInt(77, sResetCode, "код сброса");
+		ok := TRUE; FOR i := 0 TO 19999 DO IF sbuf[i] # Pat(i) THEN ok := FALSE END END;
+		UnitAssert.True(ok, "содержимое надёжной части");
+		UnitAssert.True(cl.Settled(), "отправитель: надёжная часть подтверждена")
+	END ResetAtRun;
+
+	PROCEDURE ResetAtScenario; BEGIN ResetAtRun(FALSE) END ResetAtScenario;
+	PROCEDURE ResetAtLossScenario; BEGIN ResetAtRun(TRUE) END ResetAtLossScenario;
+
+	PROCEDURE TestResetStreamAt*;
+	BEGIN
+		ResetAtScenario
+	END TestResetStreamAt;
+
+	PROCEDURE TestResetStreamAtLoss*;
+		(* каждый седьмой пакет теряется: надёжная часть повторяется и после сброса *)
+	BEGIN
+		ResetAtLossScenario
+	END TestResetStreamAtLoss;
+
+	PROCEDURE TestResetStreamAtNotNegotiated*;
+		(* сервер не объявил reset_stream_at: клиент не может ResetStreamAt; простой сброс работает *)
+		VAR id: LONGINT; n: INTEGER;
+	BEGIN
+		ResetAtConnect(FALSE, TRUE);
+		UnitAssert.True(~cl.pResetAt, "у сервера параметра нет");
+		UnitAssert.True(srv.pResetAt, "у клиента есть");
+		Reload(5000);
+		id := cl.OpenStream(TRUE);
+		n := cl.Write(id, src^, 0, 5000, FALSE);
+		UnitAssert.True(~cl.ResetStreamAt(id, 5, 100), "отвергнут без параметра");
+		cl.ResetStream(id, 5);
+		Pump(2000);
+		UnitAssert.EqualInt(5, sResetCode, "простой сброс дошёл")
+	END TestResetStreamAtNotNegotiated;
+
+	PROCEDURE TestResetStreamAtLowered*;
+		(* после ResetStreamAt(20 000) — ResetStream: надёжный размер 0, код прежний *)
+		VAR id: LONGINT; n: INTEGER;
+	BEGIN
+		ResetAtConnect(TRUE, TRUE);
+		Reload(30000);
+		id := cl.OpenStream(TRUE);
+		n := cl.Write(id, src^, 0, 30000, FALSE);
+		UnitAssert.True(cl.ResetStreamAt(id, 9, 20000), "ResetStreamAt принят");
+		cl.ResetStream(id, 10);
+		Pump(3000);
+		UnitAssert.EqualInt(9, sResetCode, "код первого сброса");
+		UnitAssert.True((sResetAt >= 0) & (sResetAt < 20000), "надёжной части больше нет")
+	END TestResetStreamAtLowered;
+
 	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
 		VAR st: UnitAssert.State; red: BOOLEAN;
 	BEGIN
@@ -1453,7 +1534,10 @@ MODULE Web_devQuic;
 		UnitAssert.True(Red(Q.mutPrefNoSwitch, PrefScenario), "нет перехода — ловится");
 		UnitAssert.True(Red(Q.mutPrefSameLocal, PrefScenario), "ответ не с того сокета — ловится");
 		UnitAssert.True(Red(Q.mutIgnoreNoMig, NoMigScenario), "запрет миграции не соблюдается — ловится");
-		UnitAssert.True(Red(Q.mutNoMigAfterPref, NoMigPrefScenario), "запрет и после перехода — ловится")
+		UnitAssert.True(Red(Q.mutNoMigAfterPref, NoMigPrefScenario), "запрет и после перехода — ловится");
+		UnitAssert.True(Red(Q.mutResetAtEarly, ResetAtScenario), "RESET_STREAM_AT: сброс виден сразу — ловится");
+		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtScenario), "RESET_STREAM_AT: надёжная часть не шлётся — ловится");
+		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtLossScenario), "RESET_STREAM_AT: надёжная часть не повторяется — ловится")
 	END TestMutations;
 
 BEGIN

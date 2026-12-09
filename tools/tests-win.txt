@@ -26,7 +26,7 @@ Actor_devVPar|proc|passed 28|ActorV Os WinOs ActorVOs__Win Actor_devVStressUtil|
 Crypto_devOsRandom||passed 4||active
 Crypto_devPRF||passed 4||active
 # TLS 1.3 (пункт 12 очереди, ADR 0128): ключи RFC 8448, автомат, возобновление и 0-RTT, OCSP, ML-DSA, SLH-DSA, 425 на ранние данные, провод ActorVTls.
-Crypto_devTLS13||passed 7|Crypto_devTLS13Data|active
+Crypto_devTLS13||passed 8|Crypto_devTLS13Data|active
 Crypto_devTlsPush||passed 9||active
 Crypto_devTlsResume||passed 32||active
 Crypto_devOcsp||passed 15|Crypto_devOcspData|active
@@ -60,9 +60,9 @@ Web_devQuicServer|proc|passed 5|WebHttp WebDeflate WebZstd WebBrotliDict WebBrot
 # QUIC и HTTP/3 (ADR 0176): кадры и пакеты QUIC, ключи RFC 9001, автомат QUIC, H3 и WebTransport поверх него.
 Web_devQuicWire||passed 2|WebQuicWire|active
 Web_devQuicCrypto||passed 7|Web_devQuicData WebQuicCrypto|active
-Web_devQuic||passed 65|WebQuicWire WebQuicCrypto WebQuic|active
+Web_devQuic||passed 69|WebQuicWire WebQuicCrypto WebQuic|active
 Web_devH3||passed 30|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3|active
-Web_devH3Transport||passed 30|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
+Web_devH3Transport||passed 33|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
 Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
 Web_devH2Cli|proc|passed 14|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack WebH2 WebWs WebWsDeflate WebWsServer WebH2Client|active
 Web_devH2Up|proc|passed 23|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebUpload WebHpack WebH2 Web_devH2Client|active

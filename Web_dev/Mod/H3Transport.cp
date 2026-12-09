@@ -564,6 +564,63 @@ MODULE Web_devH3Transport;
 		Pump(200)
 	END TestStreamResetAndStop;
 
+	PROCEDURE ResetBeforeData;
+		(* поток открыт, данные записаны и сразу сброшены — ни байта ещё не ушло: RESET_STREAM_AT с надёжным заголовком
+		   (0x41 и номер сессии) даёт серверу узнать сессию потока и код сброса; простой RESET_STREAM поток бы потерял *)
+		VAR b: ARRAY 1000 OF BYTE; k: INTEGER;
+	BEGIN
+		Setup(1);
+		UnitAssert.True(Connect(), "сессия");
+		UnitAssert.True(cl.pResetAt, "сервер объявил reset_stream_at");
+		cStr := cSess.OpenStream(TRUE);
+		FOR k := 0 TO 999 DO b[k] := SHORT(SHORT(k MOD 100)) END;
+		k := cStr.Write(b, 0, 1000, FALSE);
+		cStr.Reset(4321);
+		Pump(500);
+		UnitAssert.EqualInt(1, sIncoming, "сервер узнал поток сессии");
+		UnitAssert.True(sReset, "сервер увидел сброс");
+		UnitAssert.EqualInt(4321, sResetCode, "код сброса")
+	END ResetBeforeData;
+
+	PROCEDURE TestResetBeforeData*;
+	BEGIN
+		ResetBeforeData
+	END TestResetBeforeData;
+
+	PROCEDURE TestResetBeforeDataMutation*;
+		(* порча WebQuic.mutResetAtNoData (надёжный заголовок после сброса не шлётся) ловится сценарием выше *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		Q.mutations := {Q.mutResetAtNoData};
+		ResetBeforeData;
+		Q.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		UnitAssert.True(red, "порча ловится")
+	END TestResetBeforeDataMutation;
+
+	PROCEDURE TestSessionExporter*;
+		(* экспортёр сессии: у клиента и сервера одинаков; другая метка, другой контекст — другое значение; метка длиннее 255 — отказ *)
+		VAR a, b, d: ARRAY 32 OF BYTE; ctx: ARRAY 4 OF BYTE; i: INTEGER; same, diff1, diff2: BOOLEAN;
+			long: ARRAY 300 OF SHORTCHAR;
+	BEGIN
+		Setup(1);
+		UnitAssert.True(Connect(), "сессия");
+		ctx[0] := 1; ctx[1] := 2; ctx[2] := 3;
+		UnitAssert.True(cSess.Export("app", 3, ctx, 3, a, 32), "клиент");
+		UnitAssert.True(sSess.Export("app", 3, ctx, 3, b, 32), "сервер");
+		same := TRUE; FOR i := 0 TO 31 DO IF a[i] # b[i] THEN same := FALSE END END;
+		UnitAssert.True(same, "одинаков на обеих сторонах");
+		UnitAssert.True(sSess.Export("apq", 3, ctx, 3, d, 32), "другая метка");
+		diff1 := FALSE; FOR i := 0 TO 31 DO IF a[i] # d[i] THEN diff1 := TRUE END END;
+		UnitAssert.True(sSess.Export("app", 3, ctx, 2, d, 32), "другой контекст");
+		diff2 := FALSE; FOR i := 0 TO 31 DO IF a[i] # d[i] THEN diff2 := TRUE END END;
+		UnitAssert.True(diff1 & diff2, "метка и контекст входят в значение");
+		FOR i := 0 TO 298 DO long[i] := "a" END; long[299] := 0X;
+		UnitAssert.True(~sSess.Export(long, 256, ctx, 0, d, 32), "метка длиннее 255 — отказ")
+	END TestSessionExporter;
+
 	PROCEDURE TestStopSendingCode*;
 		VAR b: ARRAY 8 OF BYTE; k: INTEGER; srvSide: T.Stream;
 	BEGIN

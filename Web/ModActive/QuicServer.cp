@@ -163,7 +163,8 @@ MODULE WebQuicServer;
 		Services.DoLater(t, Services.Ticks() + next * Services.resolution DIV 1000)
 	END Do;
 
-	(** То же с расширением HTTP/3 (WebH3.Ext: WebTransport — WebH3Transport.NewExt) и датаграммами QUIC размером dgram (0 — без). *)
+	(** То же с расширением HTTP/3 (WebH3.Ext: WebTransport — WebH3Transport.NewExt) и датаграммами QUIC размером dgram (0 — без);
+		с расширением объявляется reset_stream_at (RESET_STREAM_AT). *)
 	PROCEDURE StartExt* (srv: WebServer.Server; ctx: CryptoTLS.Context; ip, port: INTEGER; dgram: INTEGER; ext: H3.Ext;
 			OUT s: Server): BOOLEAN;
 		VAR cfg: Q.Config; w: Waiter; t: Tick; bound: INTEGER;
@@ -174,6 +175,7 @@ MODULE WebQuicServer;
 		s.port := bound; s.srv := srv; s.fd2 := -1; s.any := ip = 0;
 		Q.DefaultConfig(cfg);
 		IF dgram > 0 THEN cfg.dgram := dgram END;
+		cfg.resetAt := ext # NIL;	(* расширение (WebTransport) сбрасывает потоки с надёжным заголовком: RESET_STREAM_AT принимаем *)
 		s.acc := H3.NewAcceptor(srv);
 		IF ext # NIL THEN s.acc.SetExt(ext) END;
 		s.ep := Q.NewEndpoint(cfg, ctx, s.acc);

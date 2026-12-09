@@ -509,6 +509,45 @@ MODULE Web_devTransportH2;
 		Teardown
 	END TestNoCreditNoSend;
 
+	PROCEDURE TestBlockedCapsules*;
+		(* упёрлись в предел второй стороны — капсулы *_BLOCKED с этим пределом, по одной на значение (draft-ietf-webtrans-http2, 5.6) *)
+		VAR st: T.Stream; d: ARRAY 100 OF BYTE; k, b, l, p: INTEGER;
+	BEGIN
+		Setup(0, 0, 0);
+		UnitAssert.True(Open("", FALSE), "сессия");
+		Fill(d, 100);
+		UnitAssert.True(sSess.OpenStream(TRUE) = NIL, "потоков нет: предел 0");
+		UnitAssert.True(sSess.OpenStream(TRUE) = NIL, "и снова");
+		UnitAssert.True(sSess.OpenStream(FALSE) = NIL, "односторонних тоже");
+		UnitAssert.True(UntilCap(T.cStreamsBlockedUni, 3000), "WT_STREAMS_BLOCKED (uni)");
+		UnitAssert.EqualInt(1, Count(T.cStreamsBlockedBidi), "WT_STREAMS_BLOCKED (bidi) один раз на предел");
+		UnitAssert.True(Find(T.cStreamsBlockedBidi, b, l), "bidi"); p := b; UnitAssert.EqualInt(0, Var(p, b + l), "предел 0");
+		CapVars(T.cMaxStreamsBidi, 1, 0, 0, 1);
+		Pump(100);
+		st := sSess.OpenStream(TRUE);
+		UnitAssert.True(st # NIL, "после WT_MAX_STREAMS");
+		UnitAssert.True(sSess.OpenStream(TRUE) = NIL, "второй — сверх предела 1");
+		k := st.Write(d, 0, 100, FALSE);
+		UnitAssert.EqualInt(0, k, "данных нельзя");
+		k := st.Write(d, 0, 100, FALSE);
+		CapVars(T.cMaxData, 60, 0, 0, 1);
+		CapVars(T.cMaxStreamData, 1, 40, 0, 2);
+		Pump(100);
+		k := st.Write(d, 0, 100, FALSE);
+		UnitAssert.EqualInt(40, k, "ровно предел потока");
+		k := st.Write(d, 0, 100, FALSE);
+		UnitAssert.True(UntilCap(T.cDataBlocked, 3000), "WT_DATA_BLOCKED");
+		Pump(50);
+		UnitAssert.EqualInt(2, Count(T.cStreamsBlockedBidi), "WT_STREAMS_BLOCKED (bidi): пределы 0 и 1");
+		UnitAssert.EqualInt(2, Count(T.cDataBlocked), "WT_DATA_BLOCKED: пределы 0 и 60, по разу");
+		UnitAssert.True(Find(T.cDataBlocked, b, l), "data"); p := b; UnitAssert.EqualInt(0, Var(p, b + l), "предел сессии 0");
+		UnitAssert.EqualInt(2, Count(T.cStreamDataBlocked), "WT_STREAM_DATA_BLOCKED: пределы 0 и 40");
+		UnitAssert.True(Find(T.cStreamDataBlocked, b, l), "stream"); p := b;
+		UnitAssert.EqualInt(1, Var(p, b + l), "номер потока");
+		UnitAssert.EqualInt(0, Var(p, b + l), "предел потока 0");
+		Teardown
+	END TestBlockedCapsules;
+
 	PROCEDURE TestInitHeader*;
 		(* WebTransport-Init: u, bl, br — начальные пределы потоков *)
 		VAR st: T.Stream; d: ARRAY 100 OF BYTE; k: INTEGER;

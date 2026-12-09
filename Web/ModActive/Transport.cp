@@ -131,6 +131,15 @@ MODULE WebTransport;
 	PROCEDURE (s: Session) Drain* (), NEW, ABSTRACT;
 		(** Попросить вторую сторону закрыть сессию (капсула DRAIN_WEBTRANSPORT_SESSION). *)
 
+	PROCEDURE (s: Session) Export* (IN label: ARRAY OF SHORTCHAR; labelLen: INTEGER; IN ctx: ARRAY OF BYTE; ctxLen: INTEGER;
+			VAR out: ARRAY OF BYTE; outLen: INTEGER): BOOLEAN, NEW, EXTENSIBLE;
+		(** Экспортёр ключевого материала сессии (draft-ietf-webtrans-http3, «Session-Level Exporter»): outLen байтов по метке
+			приложения label[0, labelLen) и контексту ctx[0, ctxLen) (каждый до 255 байт), разные у разных сессий одного соединения.
+			FALSE — провод не даёт (HTTP/2 — пока нет) или длины неверны. *)
+	BEGIN
+		RETURN FALSE
+	END Export;
+
 	PROCEDURE (s: Session) Active* (): BOOLEAN, NEW;
 	BEGIN
 		RETURN s.state = stOpen

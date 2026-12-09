@@ -13,7 +13,9 @@ MODULE WebTransportH2;
 	приложением. Нарушение предела клиентом — закрытие сессии с кодом WT_FLOW_CONTROL_ERROR.
 
 	Чего нет. Объединения сессий: предел числа сессий на соединение — MAX_CONCURRENT_STREAMS HTTP/2, Endpoint.maxPerConn не
-	действует. Капсулы *_BLOCKED принимаются и игнорируются, сами не шлются. Резерв (WT_RESET_STREAM) шлёт Reliable Size, равный
+	действует. Капсулы *_BLOCKED принимаются и игнорируются; шлются, когда запись или открытие потока упёрлись в предел второй
+	стороны (WT_DATA_BLOCKED, WT_STREAM_DATA_BLOCKED, WT_STREAMS_BLOCKED; draft-ietf-webtrans-http2, 5.6), по одной на значение
+	предела. Резерв (WT_RESET_STREAM) шлёт Reliable Size, равный
 	отправленному. Ключевой материал TLS (экспортёр) не отдаётся. *)
 
 	IMPORT S := SYSTEM, Kernel, WebServer, WebHttp, W := WebQuicWire, T := WebTransport, WebH2;
@@ -34,7 +36,8 @@ MODULE WebTransportH2;
 			txDone, rxDone: BOOLEAN;					(* свои половины закончены *)
 			sent, peerMax: LONGINT;					(* отправлено; предел второй стороны *)
 			got, recvMax, consumed: LONGINT;			(* принято; наш предел; прочитано приложением *)
-			blocked: BOOLEAN						(* запись упёрлась в кредит или в отставание вывода: ждёт Writable *)
+			blocked: BOOLEAN;						(* запись упёрлась в кредит или в отставание вывода: ждёт Writable *)
+			blkAt: LONGINT							(* WT_STREAM_DATA_BLOCKED послана при пределе blkAt - 1; 0 — не слали *)
 		END;
 		StrArr = POINTER TO ARRAY OF Strm;
 		DoneArr = POINTER TO ARRAY OF BOOLEAN;
@@ -60,7 +63,9 @@ MODULE WebTransportH2;
 			gotData, recvData, consumedData: LONGINT;	(* принято; наш предел; прочитано *)
 			ini: ARRAY 8 OF LONGINT;					(* начальные пределы второй стороны: SETTINGS 0x2b61..0x2b66 клиента (1..6) *)
 			iniU, iniBl, iniBr: LONGINT;				(* WebTransport-Init: u, bl, br *)
-			ended, blockedAny: BOOLEAN
+			ended, blockedAny: BOOLEAN;
+			blkData: LONGINT;							(* WT_DATA_BLOCKED послана при пределе blkData - 1; 0 — не слали *)
+			blkStreams: ARRAY 4 OF LONGINT				(* WT_STREAMS_BLOCKED вида k послана при пределе blkStreams[k] - 1 *)
 		END;
 
 	VAR
@@ -202,8 +207,16 @@ MODULE WebTransportH2;
 		s := st.ses;
 		IF st.txDone OR s.ended OR st.stopped THEN RETURN -1 END;
 		n := len; IF n > chunk THEN n := chunk END;
-		room := st.peerMax - st.sent; IF room < n THEN n := SHORT(room) END;
-		room := s.peerData - s.sentData; IF room < n THEN n := SHORT(room) END;
+		room := st.peerMax - st.sent;
+		IF room < n THEN
+			n := SHORT(room);
+			IF st.blkAt # st.peerMax + 1 THEN st.blkAt := st.peerMax + 1; s.PutVars(T.cStreamDataBlocked, st.id, st.peerMax, 0, 2) END
+		END;
+		room := s.peerData - s.sentData;
+		IF (room < n) OR (room < len) & (room < chunk) THEN	(* предел сессии мешает записи, даже если поток стеснён сильнее *)
+			IF room < n THEN n := SHORT(room) END;
+			IF s.blkData # s.peerData + 1 THEN s.blkData := s.peerData + 1; s.PutVars(T.cDataBlocked, s.peerData, 0, 0, 1) END
+		END;
 		IF n < 0 THEN n := 0 END;
 		IF (n < len) OR (s.c.Pending() > hiWater) THEN
 			IF len > 0 THEN
@@ -273,7 +286,14 @@ MODULE WebTransportH2;
 			IF bidi THEN k := 0 ELSE k := 2 END
 		END;
 		i := s.next[k];
-		IF i >= s.peerStreams[k] THEN RETURN NIL END;
+		IF i >= s.peerStreams[k] THEN
+			IF s.blkStreams[k] # s.peerStreams[k] + 1 THEN		(* предел числа потоков: сказать второй стороне один раз *)
+				s.blkStreams[k] := s.peerStreams[k] + 1;
+				IF bidi THEN s.PutVars(T.cStreamsBlockedBidi, s.peerStreams[k], 0, 0, 1)
+				ELSE s.PutVars(T.cStreamsBlockedUni, s.peerStreams[k], 0, 0, 1) END
+			END;
+			RETURN NIL
+		END;
 		INC(s.next[k]);
 		RETURN s.NewStream(k, i, TRUE)
 	END OpenStream;
