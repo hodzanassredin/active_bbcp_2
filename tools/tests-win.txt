@@ -27,7 +27,7 @@ Crypto_devOsRandom||passed 4||active
 Crypto_devPRF||passed 4||active
 # TLS 1.3 (пункт 12 очереди, ADR 0128): ключи RFC 8448, автомат, возобновление и 0-RTT, OCSP, ML-DSA, SLH-DSA, 425 на ранние данные, провод ActorVTls.
 Crypto_devTLS13||passed 7|Crypto_devTLS13Data|active
-Crypto_devTlsPush||passed 8||active
+Crypto_devTlsPush||passed 9||active
 Crypto_devTlsResume||passed 32||active
 Crypto_devOcsp||passed 15|Crypto_devOcspData|active
 Crypto_devOcspAia||passed 25|Crypto_devOcspAiaData Crypto_devOcspCliData Crypto_devOcspChainData|active

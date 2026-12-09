@@ -3,9 +3,10 @@ MODULE Crypto_devTlsPush;
 	его состояние (TrimHandshake: ожидающие состояния записи TLS 1.2, группа ECDHE, хеши транскрипта, сессия), а
 	записи идут дальше, итоги согласования читаются. *)
 
-	IMPORT CryptoTLS, CryptoTLSPush, CryptoCnsa, UnitAssert;
+	IMPORT Kernel, CryptoTLS, CryptoTLSPush, CryptoCnsa, UnitAssert;
 
-	CONST big = 40000;	(* несколько записей TLS (предел записи 16 КиБ) *)
+	CONST big = 40000;
+		connMax = 432;	(* предел записи CryptoTLS.Connection, байт (ADR 0196): поля рукопожатия и QUIC — в отдельных записях *)	(* несколько записей TLS (предел записи 16 КиБ) *)
 
 	VAR cert, key, cert384, key384: ARRAY 2048 OF SHORTCHAR;
 
@@ -155,6 +156,16 @@ MODULE Crypto_devTlsPush;
 		s.Negotiated(ss, sg);
 		UnitAssert.True((ss = cs) & (sg = cg), "итоги согласования те же после обмена")
 	END TestTrimmedSession;
+
+	PROCEDURE TestConnSize*;
+		(* запись соединения без полей рукопожатия, QUIC и счётчиков в куче: не больше connMax байт;
+		   при провале сообщение показывает настоящий размер *)
+		VAR c: CryptoTLS.Connection; size: INTEGER;
+	BEGIN
+		NEW(c); size := Kernel.TypeOf(c^).size;
+		IF size <= connMax THEN size := connMax END;
+		UnitAssert.EqualInt(connMax, size, "размер записи CryptoTLS.Connection не больше предела")
+	END TestConnSize;
 
 	PROCEDURE TestCnsaFlag*;
 		(* по умолчанию соединение не CNSA (TLS_AES_128_GCM_SHA256, гибрид с X25519); флаг и причины видны с обеих сторон *)

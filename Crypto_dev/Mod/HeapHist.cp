@@ -5,7 +5,7 @@ MODULE Crypto_devHeapHist;
 
 	IMPORT S := SYSTEM, Kernel, Console, Strings;
 
-	CONST max = 600;
+	CONST max = 2000;
 
 	TYPE
 		Block = POINTER TO RECORD [untagged]
@@ -81,7 +81,8 @@ MODULE Crypto_devHeapHist;
 					IF ODD(S.VAL(LONGINT, blk.tag) DIV 2) THEN
 						tag := S.VAL(Kernel.Type, S.VAL(LONGINT, blk.tag) DIV 4 * 4);
 						IF (tag.mod.name = "Kernel") & (tag.fields.num = 1) THEN tag := tag.fields.obj[0].struct END;
-						TypeName(tag, nm); Append(nm, "[]")
+						TypeName(tag, nm); Append(nm, "[");
+						Strings.IntToString(SHORT(S.VAL(LONGINT, nx) - S.VAL(LONGINT, blk)), st); Append(nm, st); Append(nm, "]")
 					ELSE
 						tag := S.VAL(Kernel.Type, S.VAL(LONGINT, blk.tag) DIV 4 * 4);
 						TypeName(tag, nm)
