@@ -1453,9 +1453,8 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 ### Возможности: QUIC / HTTP/3
 35. СДЕЛАНО (ADR 0182, ветка q35). Huffman в кодировщике QPACK, индексы после базы, ссылки на имя динамической таблицы — 0139 — заголовки HTTP/3 крупнее — M.
 36. ~~Приоритеты HTTP/3, GOAWAY, push; трейлеры запроса до обработчика — 0132, 0139 — M.~~ — сделано 09.12, ADR 0183 (push не делается: браузеры его убрали).
+37. ~~Приём stateless reset; preferred_address; миграция к серверу с `disable_active_migration` — 0132, 0145 — устойчивость соединения — M.~~ — сделано 09.12, ADR 0186 (ветка q37); не сделано: IPv6 в preferred_address, клиент против чужого сервера с preferred_address.
 38. ~~ECN; PMTUD и pacing (датаграмма 1200 байт) — 0132, 0145 — скорость на больших телах — M–L.~~ — PMTUD и пейсинг сделаны 09.12, ADR 0185; ECN — осталось (нужен `recvmsg` с `IP_TOS` в `Os` трёх миров).
-37. ~~Приём stateless reset; preferred_address; миграция к серверу с `disable_active_migration` — 0132, 0145 — устойчивость соединения — M.~~ — сделано 09.12, ADR 0183 (ветка q37); не сделано: IPv6 в preferred_address, клиент против чужого сервера с preferred_address.
-38. ECN; PMTUD и pacing (датаграмма 1200 байт) — 0132, 0145 — скорость на больших телах — M–L.
 39. IPv6; `IP_PKTINFO`; `sendmmsg`/GSO — 0147 — сервер QUIC только IPv4, ответ не с того адреса при 0.0.0.0 — M.
 40. WebTransport: pooling сессий, приоритеты, RESET_STREAM_AT, BLOCKED-капсулы, экспортёр TLS, сервер для h2 в Chrome — 0137 — S–M каждый, низкая польза.
 41. curl 0-RTT не проверяет (сборка без сохранения сеанса) — 0145 — проверка внешним клиентом, другой клиент (ngtcp2-client) — S.
@@ -1650,12 +1649,12 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   ближайшему сроку (1–10 мс). Счёт PTO сбрасывает только ACK нового пакета (RFC 9002, A.7).
 - `Web_devQuic` 45 → 56 тестов, 4 порчи; `tools/test-web-h3.sh` — 93 PASS.
 - Не сделано: ECN (`recvmsg`/`IP_TOS` в `Os`), повторный поиск вверх по таймеру, замер на пути с потерями.
-## ADR 0183: QUIC — stateless reset, preferred_address, disable_active_migration (09.12.2026, ветка q37)
+## ADR 0186: QUIC — stateless reset, preferred_address, disable_active_migration (09.12.2026, ветка q37)
 
 - Сделано (п. 37 очереди): токены сброса — HMAC ключа конечной точки (`Endpoint.SetKey`), параметр `stateless_reset_token`;
   конечная точка отвечает сбросом на пакет к незнакомому идентификатору; соединение узнаёт сброс и замолкает (код -2).
   `preferred_address`: `Config.prefAddr`, свой сокет датаграммы (`DatagramAt`, `Poll` → `local`), `WebQuicServer.Prefer`;
   клиент проверяет путь зондом и переходит. `disable_active_migration`: `Config.noMigration`, `Migrate` отказывает до перехода.
-- Тесты: `Web_devQuic` 54 (было 45), 10 порч. Внешн.: `test-web-h3.sh` — раздел `[pref]` (aioquic переходит на
+- Тесты: `Web_devQuic` +9 (вместе с п. 38 — 65), 10 порч. Внешн.: `test-web-h3.sh` — раздел `[pref]` (aioquic переходит на
   предпочтительный адрес, сбросы с верными токенами), всего 78 PASS.
 - Не сделано: IPv6 в preferred_address; `Prefer` на `0.0.0.0`; клиент `WebQuic` против чужого сервера с preferred_address.

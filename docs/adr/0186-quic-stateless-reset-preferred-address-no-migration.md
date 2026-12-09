@@ -1,4 +1,4 @@
-# 0183. QUIC: stateless reset, предпочтительный адрес сервера, disable_active_migration
+# 0186. QUIC: stateless reset, предпочтительный адрес сервера, disable_active_migration
 
 Статус: принято (решения исполнителя 09.12.2026; ветка `q37`). Закрывает пункт 37 очереди (`docs/current-tasks.md`) и строку
 «Не сделано» ADR 0145 о миграции к серверу с `disable_active_migration`, preferred_address и приёме stateless reset.
@@ -32,7 +32,7 @@
 5. **disable_active_migration.** `Config.noMigration` — параметр 12; клиент, получивший его, отказывает в `Migrate`, пока не
    перешёл на предпочтительный адрес (после перехода запрет снят, RFC 9000, 18.2). Сервер с запретом смену адреса клиента
    по-прежнему проверяет и принимает (NAT нельзя запретить; 9 разрешает «proceed with path validation»).
-6. **Порчи** (`WebQuic.mutations`, 10): `mutNoResetRecv`, `mutResetAnyTail`, `mutResetNotSmaller`, `mutNoResetParam`,
+6. **Порчи** (`WebQuic.mutations`, 10, номера 5–14 после порч ADR 0183/0185): `mutNoResetRecv`, `mutResetAnyTail`, `mutResetNotSmaller`, `mutNoResetParam`,
    `mutResetRandTok`, `mutPrefNoProbe`, `mutPrefNoSwitch`, `mutPrefSameLocal`, `mutIgnoreNoMig`, `mutNoMigAfterPref`.
 
 Выделения: приём сброса и выбор сокета — без выделений; построение сброса выделяет пакет и HMAC (как Retry и Version
@@ -40,7 +40,7 @@ Negotiation) — только на пакеты к незнакомым иден
 
 ## Проверка
 
-- Тесты до кода (на базе не компилируются: нет `SetKey`, `DatagramAt`, `mutations`, `prefAddr`): `Web_devQuic` 54 (было 45) —
+- Тесты до кода (на базе не компилируются: нет `SetKey`, `DatagramAt`, `mutations`, `prefAddr`): `Web_devQuic` +9 (54 до слияния с ADR 0185; вместе — 65) —
   `TestStatelessReset` (сервер перезапущен с тем же ключом: сброс короче вызвавшего, клиент молчит, код -2),
   `TestStatelessResetNewCid` (токен из NEW_CONNECTION_ID), `TestResetForgedIgnored`, `TestResetSmallNone` (21 байт — без сброса,
   22 — сброс 21), `TestPreferredAddress` (эхо 400 КБ, клиент на адресе, сервер на втором сокете), `TestPreferredDead` (адрес
