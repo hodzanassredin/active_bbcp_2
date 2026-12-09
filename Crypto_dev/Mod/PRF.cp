@@ -33,6 +33,40 @@ MODULE Crypto_devPRF;
 		UnitAssert.True(Same(out, want, 48), "TLS 1.2 PRF P_SHA256 vector")
 	END TestPRF;
 
+	(* Экспортёр TLS 1.2 (RFC 5705): PRF(master_secret, метка, client_random + server_random [+ длина + контекст]).
+	   Ожидаемые значения посчитаны независимо (hmac/hashlib Python, P_SHA256/P_SHA384 и MD5 xor SHA-1 TLS 1.0/1.1):
+	   master = 00..2f, client_random = 32 байта 'A', server_random = 80..9f. Без контекста, пустой контекст и «abc» —
+	   три разных значения (длина контекста входит в seed, только если контекст есть). *)
+	PROCEDURE TestExporter12*;
+		VAR master, rnd, out, want: ARRAY 64 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		FOR i := 0 TO 47 DO master[i] := SHORT(CHR(i)) END;
+		FOR i := 0 TO 31 DO rnd[i] := "A"; rnd[32 + i] := SHORT(CHR(80H + i)) END;
+		UnitAssert.True(TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 13, "", -1, out, 32), "без контекста");
+		Hex("906B17F287AEF2027CCED6281F9DA465FADA7B12C3B11AFCA325B94BEB623FD9", want, 32);
+		UnitAssert.True(Same(out, want, 32), "экспортёр SHA-256 без контекста");
+		UnitAssert.True(TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 13, "", 0, out, 32), "пустой контекст");
+		Hex("882254F399F5DDDB24902404B11F5864EC685517C4222D50F0DADB8BE9662D3A", want, 32);
+		UnitAssert.True(Same(out, want, 32), "экспортёр SHA-256, пустой контекст");
+		UnitAssert.True(TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 13, "abc", 3, out, 32), "abc");
+		Hex("DC9B0019DE40B5895E3501FA3807E21744C54B7932CEE8179CE0160D4F8E52C7", want, 32);
+		UnitAssert.True(Same(out, want, 32), "экспортёр SHA-256, контекст abc");
+		UnitAssert.True(TLS.TLS12Exporter("CryptoSHA384", master, rnd, "EXPORTER-test", 13, "abc", 3, out, 48), "384");
+		Hex("C5F8852E68B5412DA7646647E0CE2F4AEBE23A2F49EAFB5E7B641F351E8030EB" +
+			"EAF3F420AF7F18F8897D2BC54447DE92", want, 48);
+		UnitAssert.True(Same(out, want, 48), "экспортёр SHA-384, контекст abc");
+		UnitAssert.True(TLS.TLS12Exporter("SHA1 XOR MD5", master, rnd, "EXPORTER-test", 13, "", -1, out, 20), "TLS 1.0");
+		Hex("0B13F40441A1690DCD67EA3EB099050B4F19A17B", want, 20);
+		UnitAssert.True(Same(out, want, 20), "экспортёр MD5 xor SHA-1 (TLS 1.0/1.1)");
+		TLS.mutations := {TLS.mutExp12NoCtxLen};
+		UnitAssert.True(TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 13, "", 0, out, 32), "порча");
+		TLS.mutations := {};
+		Hex("882254F399F5DDDB24902404B11F5864EC685517C4222D50F0DADB8BE9662D3A", want, 32);
+		UnitAssert.True(~Same(out, want, 32), "порча mutExp12NoCtxLen: пустой контекст как отсутствующий — тест красный");
+		UnitAssert.True(~TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 13, "", -1, out, 65), "длина больше out");
+		UnitAssert.True(~TLS.TLS12Exporter("CryptoSHA256", master, rnd, "EXPORTER-test", 14, "", -1, out, 32), "метка длиннее массива")
+	END TestExporter12;
+
 	PROCEDURE TestConstantTime*;
 		VAR a, b: ARRAY 32 OF SHORTCHAR; i: INTEGER; allDiff: BOOLEAN;
 	BEGIN

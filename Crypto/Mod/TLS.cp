@@ -238,6 +238,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutAiaAlways* = 15;	(* клиент спрашивает по AIA, хотя запрос не включён (ADR 0169) *)
 		mutNoEctx* = 16;	(* QUIC: отпечаток контекста ранних данных из тикета не сверяется (ADR 0145, 0189) *)
 		mutNoCaStaple* = 17;	(* клиент не проверяет OCSP-ответы центров цепочки (TLS 1.3, ADR 0192) *)
+		mutExp12NoCtxLen* = 18;	(* экспортёр TLS 1.2: пустой контекст как отсутствующий (длина не входит в seed) *)
 		maxStaples* = 5;	(* OCSP-ответов в цепочке сервера TLS 1.3: лист (0) и до 4 центров (ADR 0192) *)
 	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
@@ -520,6 +521,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			readApp, writeApp, resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR;
 			expMaster : ARRAY MaxTLS13Secret OF SHORTCHAR	(* exporter_master_secret (RFC 8446, 7.5): ExportKeyingMaterial *)
 		END;
+		(* Входы экспортёра TLS 1.2 (RFC 5705): master_secret, client_random + server_random и PRF набора. Выделяется
+		   один раз за рукопожатие TLS 1.2 (GenerateKeys), у TLS 1.3 его нет. *)
+		Export12 = POINTER TO RECORD
+			master : ARRAY 48 OF SHORTCHAR;
+			randoms : ARRAY 64 OF SHORTCHAR;
+			prf : ARRAY 16 OF SHORTCHAR
+		END;
 		(* Состояние QUIC (RFC 9001, ADR 0132): только у соединений NewQuic. Сообщения идут по уровням ключей 0 (Initial),
 		   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
 		QuicState = POINTER TO RECORD
@@ -555,6 +563,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			readAEAD, writeAEAD : RecordAEAD13;
 			readSeq, writeSeq : SeqRec;
 			keys : Keys13;
+			exp12 : Export12;	(* TLS 1.2: входы экспортёра; NIL у TLS 1.3 *)
 			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
 			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
 			qs : QuicState;	(* QUIC: NIL у соединений поверх TCP *)
@@ -1986,6 +1995,41 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		prf.Init("CryptoSHA256");
 		prf.GetBytes(secret, seed, out, label, secretLen, seedLen, outLen)
 	END PRFBytes;
+
+	(* Экспортёр TLS 1.2 и ниже (RFC 5705, 4): PRF(master_secret, label, client_random + server_random [+ длина контекста
+	   uint16 + контекст]). randoms — client_random и server_random подряд (64 байта); contextLen < 0 — контекста нет
+	   (длина в seed не входит), 0 — пустой контекст. prfName — PRF набора («CryptoSHA256», «CryptoSHA384» или
+	   «SHA1 XOR MD5»). Метка, контекст и длина ограничены буферами PRF: seed до MaxPHashSeed, выход до 128 байт. *)
+	PROCEDURE TLS12Exporter* (IN prfName : ARRAY OF SHORTCHAR;
+			IN master, randoms : ARRAY OF SHORTCHAR;
+			IN label : ARRAY OF SHORTCHAR; labelLen : AO.SIZE;
+			IN context : ARRAY OF SHORTCHAR; contextLen : AO.SIZE;
+			VAR out : ARRAY OF SHORTCHAR; outLen : AO.SIZE): BOOLEAN;
+		VAR lab : ARRAY MaxPHashSeed + 1 OF SHORTCHAR; seed : ARRAY MaxPHashSeed OF SHORTCHAR;
+			i, seedLen : AO.SIZE; prf : PRF;
+	BEGIN
+		IF (labelLen <= 0) OR (labelLen > LEN(label)) OR (outLen <= 0) OR (outLen > LEN(out)) OR (outLen > 128)
+			OR (LEN(master) < 48) OR (LEN(randoms) < 64) OR (contextLen > LEN(context)) OR (contextLen > 0FFFFH) THEN
+			RETURN FALSE
+		END;
+		seedLen := 64;
+		IF (contextLen = 0) & (mutExp12NoCtxLen IN mutations) THEN contextLen := -1 END;
+		IF contextLen >= 0 THEN INC(seedLen, 2 + contextLen) END;
+		IF labelLen + seedLen > MaxPHashSeed THEN RETURN FALSE END;
+		FOR i := 0 TO labelLen - 1 DO
+			IF label[i] = 0X THEN RETURN FALSE END;	(* PRF берёт длину метки по 0X *)
+			lab[i] := label[i]
+		END;
+		lab[labelLen] := 0X;
+		FOR i := 0 TO 63 DO seed[i] := randoms[i] END;
+		IF contextLen >= 0 THEN
+			seed[64] := SHORT(CHR(contextLen DIV 256)); seed[65] := SHORT(CHR(contextLen MOD 256));
+			FOR i := 0 TO contextLen - 1 DO seed[66 + i] := context[i] END
+		END;
+		NEW(prf); prf.Init(prfName);	(* не горячий путь: раз на экспорт, как при выводе ключей *)
+		prf.GetBytes(master, seed, out, lab, 48, seedLen, outLen);
+		RETURN TRUE
+	END TLS12Exporter;
 
 	PROCEDURE (*WARN CONV NOT SUPPORTED: &*)
 (SELF: Policy) Init* , NEW;
@@ -3624,10 +3668,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) ExportKeyingMaterial* (IN label : ARRAY OF SHORTCHAR; labelLen : AO.SIZE;
 			IN context : ARRAY OF SHORTCHAR; contextLen : AO.SIZE; VAR out : ARRAY OF SHORTCHAR; outLen : AO.SIZE): BOOLEAN, NEW;
-	(** Экспортёр ключевого материала TLS 1.3 (RFC 8446, 7.5; RFC 5705) после рукопожатия: outLen байтов в out по метке
-		label[0, labelLen) и контексту context[0, contextLen). FALSE — не TLS 1.3, рукопожатие не закончено или длины неверны. *)
+	(** Экспортёр ключевого материала (RFC 5705; TLS 1.3 — RFC 8446, 7.5) после рукопожатия: outLen байтов в out по метке
+		label[0, labelLen) и контексту context[0, contextLen). contextLen < 0 — без контекста (в TLS 1.2 это не то же,
+		что пустой контекст; в TLS 1.3 одно и то же). FALSE — рукопожатие не закончено или длины неверны. *)
 	BEGIN
-		IF ~SELF.tls13 OR (SELF.keys = NIL) OR (SELF.hash13[0] = 0X) THEN RETURN FALSE END;
+		IF ~SELF.tls13 THEN
+			IF (SELF.exp12 = NIL) OR (SELF.State() # TCP.Established) THEN RETURN FALSE END;
+			RETURN TLS12Exporter(SELF.exp12.prf, SELF.exp12.master, SELF.exp12.randoms, label, labelLen,
+				context, contextLen, out, outLen)
+		END;
+		IF (SELF.keys = NIL) OR (SELF.hash13[0] = 0X) THEN RETURN FALSE END;
+		IF contextLen < 0 THEN contextLen := 0 END;
 		RETURN TLS13Exporter(SELF.hash13, SELF.keys.expMaster, SELF.HashLen13(), label, labelLen, context, contextLen, out, outLen)
 	END ExportKeyingMaterial;
 
@@ -4243,6 +4294,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		NEW(prf); prf.Init(SELF.hs.pendingSecurityParameters.PRFAlgorithm);
 		prf.GetBytes(SELF.session.masterSecret, seed, keyBlock, "key expansion", 48, 64, keyBlockLen);
+		(* входы экспортёра (RFC 5705): master_secret, client_random + server_random (в seed — наоборот), PRF *)
+		IF SELF.exp12 = NIL THEN NEW(SELF.exp12) END;
+		FOR i := 0 TO 47 DO SELF.exp12.master[i] := SELF.session.masterSecret[i] END;
+		FOR i := 0 TO 31 DO
+			SELF.exp12.randoms[i] := seed[32 + i]; SELF.exp12.randoms[32 + i] := seed[i]
+		END;
+		SELF.exp12.prf := SELF.hs.pendingSecurityParameters.PRFAlgorithm$;
 				(*StdLog.String("Key block key expansion:");StdLog.Ln;U.PrintHex(keyBlock, 0, keyBlockLen); StdLog.Ln;*)
 		FOR i := 0 TO macSecretSize - 1 DO
 			IF SELF.client THEN

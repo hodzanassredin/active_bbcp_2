@@ -28,6 +28,7 @@ MODULE Web_devCompress;
 		inf: WebDeflate.Inflater;
 		codec: WebEncoding.Codec;
 		seed: LONGINT;
+		strictN: INTEGER;	(* запросов к /strict *)
 		base: ARRAY 64 OF SHORTCHAR;
 		cl: WebClient.Client;
 		res: WebClient.Response;
@@ -54,6 +55,7 @@ MODULE Web_devCompress;
 	(* --- обработчик ------------------------------------------------------------------------------------- *)
 
 	PROCEDURE (h: H) Serve (c: WebServer.Conn);
+		VAR b, n: INTEGER;
 	BEGIN
 		IF c.PathIs("/text") THEN c.ReplyAt(200, "text/plain", text^, 0, bodyN)
 		ELSIF c.PathIs("/json") THEN c.ReplyAt(200, "application/json; charset=utf-8", text^, 0, 5000)
@@ -68,6 +70,10 @@ MODULE Web_devCompress;
 		ELSIF c.PathIs("/echo") THEN
 			IF c.decoded THEN c.AddHeader("X-Decoded", "yes") ELSE c.AddHeader("X-Decoded", "no") END;
 			c.ReplyAt(200, "application/octet-stream", c.w.in^, c.w.bodyBeg, c.w.bodyLen)
+		ELSIF c.PathIs("/strict") THEN	(* сервер, не принимающий сжатых тел (RFC 7694, 3): 415 с Accept-Encoding: identity *)
+			INC(strictN);
+			IF c.HeaderValue("content-encoding", b, n) THEN c.AddHeader("Accept-Encoding", "identity"); c.ReplyStr(415, "text/plain", "no")
+			ELSE c.ReplyAt(200, "application/octet-stream", c.w.in^, c.w.bodyBeg, c.w.bodyLen) END
 		ELSIF c.PathIs("/bomb") THEN c.AddHeader("Content-Encoding", "gzip"); c.ReplyAt(200, "application/octet-stream", bomb^, 0, bombLen)
 		ELSE c.ReplyStr(404, "text/plain", "none") END
 	END Serve;
@@ -543,6 +549,7 @@ MODULE Web_devCompress;
 		| 6: u := base + "/text"; res := cl.Do("HEAD", u, "", none, 0)
 		| 7: u := base + "/echo"; res := cl.Do("POST", u, "", text^, bodyN)
 		| 8: u := base + "/echo"; res := cl.Do("POST", u, "Content-Encoding: identity" + crlf, text^, 300)
+		| 9: u := base + "/strict"; res := cl.Do("POST", u, "", text^, bodyN)
 		END;
 		done := TRUE
 	END Run;
@@ -614,6 +621,20 @@ MODULE Web_devCompress;
 		UnitAssert.EqualInt(300, res.bodyLen, "тело как есть");
 		cl.reqEnc := WebEncoding.none
 	END TestClientRequestEncoding;
+
+	PROCEDURE TestClientRequest415*;
+		(* сервер не принимает сжатое тело (415): клиент один раз повторяет запрос без сжатия *)
+	BEGIN
+		srv.SetRequestDecoding(FALSE);	(* обработчик видит Content-Encoding *)
+		cl.reqEnc := WebEncoding.gzip; cl.reqMin := 1000; strictN := 0;
+		UnitAssert.True(RunOp(9), "завершён");
+		cl.reqEnc := WebEncoding.none;
+		UnitAssert.EqualInt(WebClient.ok, res.err, "без ошибки");
+		UnitAssert.EqualInt(200, res.status, "после 415 — повтор без сжатия");
+		UnitAssert.EqualInt(2, strictN, "два запроса: сжатый и несжатый");
+		UnitAssert.EqualInt(bodyN, res.bodyLen, "тело дошло как есть");
+		UnitAssert.True(SameText(res.body^, 0, bodyN), "тело")
+	END TestClientRequest415;
 
 	PROCEDURE TestClientSmall*;
 		(* без сжатия ответ идёт как есть *)

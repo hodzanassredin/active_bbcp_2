@@ -4,7 +4,8 @@ MODULE Web_devH2Compress;
 	распаковывает ответ, свой accept-encoding и compress := FALSE отключают распаковку, «бомба» упирается в maxBody.
 	Сервер и клиентские задачи крутит один насос: Services.actionHook.Step и Poller.Wait. *)
 
-	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, WebHttp, WebServer, WebHpack, WebH2, WebH2Client, WebDeflate, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, Services, Tasks, Poller, WebHttp, WebServer, WebHpack, WebH2, WebH2Client, WebDeflate, WebEncoding,
+		UnitAssert;
 
 	CONST
 		bodyN = 30000;
@@ -24,6 +25,8 @@ MODULE Web_devH2Compress;
 		err: INTEGER;
 		done: BOOLEAN;
 		seed: LONGINT;
+		strictN: INTEGER;
+		encN: INTEGER;	(* кодирование тела запроса для op 6 *)	(* запросов к /strict *)
 
 	PROCEDURE Rnd (): INTEGER;
 	BEGIN
@@ -32,11 +35,19 @@ MODULE Web_devH2Compress;
 	END Rnd;
 
 	PROCEDURE (h: H) Serve (cn: WebServer.Conn);
+		VAR b, n: INTEGER;
 	BEGIN
 		IF cn.PathIs("/text") THEN cn.ReplyAt(200, "text/html", text^, 0, bodyN)
 		ELSIF cn.PathIs("/small") THEN cn.ReplyStr(200, "text/plain", "tiny")
 		ELSIF cn.PathIs("/bomb") THEN cn.AddHeader("Content-Encoding", "gzip"); cn.ReplyAt(200, "application/octet-stream", bomb^, 0, bombLen)
 		ELSIF cn.PathIs("/bad") THEN cn.AddHeader("Content-Encoding", "deflate"); cn.ReplyAt(200, "application/octet-stream", text^, 0, 1000)
+		ELSIF cn.PathIs("/echo") THEN
+			IF cn.decoded THEN cn.AddHeader("X-Decoded", "yes") ELSE cn.AddHeader("X-Decoded", "no") END;
+			cn.ReplyAt(200, "application/octet-stream", cn.w.in^, cn.w.bodyBeg, cn.w.bodyLen)
+		ELSIF cn.PathIs("/strict") THEN	(* не принимает сжатых тел (RFC 7694, 3): 415 с Accept-Encoding: identity *)
+			INC(strictN);
+			IF cn.HeaderValue("content-encoding", b, n) THEN cn.AddHeader("Accept-Encoding", "identity"); cn.ReplyStr(415, "text/plain", "no")
+			ELSE cn.ReplyAt(200, "application/octet-stream", cn.w.in^, cn.w.bodyBeg, cn.w.bodyLen) END
 		ELSE cn.ReplyStr(404, "text/plain", "none") END
 	END Serve;
 
@@ -70,6 +81,7 @@ MODULE Web_devH2Compress;
 		srv := WebServer.NewServer(); NEW(h);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetCompression(256, 6);
+		srv.SetRequestDecoding(TRUE);
 		WebH2.Install(srv);
 		WebH2.EnableH2c(srv, TRUE, TRUE);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
@@ -98,6 +110,11 @@ MODULE Web_devH2Compress;
 				r2 := c.Do("GET", "/text", "Accept-Encoding: deflate" + 0DX + 0AX, none, 0)
 			| 4: c.maxBody := 1000000; r1 := c.Get("/bomb"); c.maxBody := 16 * 1024 * 1024; r2 := c.Get("/bomb")
 			| 5: r1 := c.Get("/bad")
+			| 6: c.reqEnc := encN; c.reqMin := 1000; r1 := c.Do("POST", "/echo", "", text^, bodyN);
+				c.reqMin := bodyN + 1; r2 := c.Do("POST", "/echo", "", text^, bodyN)
+			| 7: c.reqEnc := WebEncoding.gzip; c.reqMin := 1000; r1 := c.Do("POST", "/strict", "", text^, bodyN)
+			| 8: c.reqEnc := WebEncoding.gzip; c.reqMin := 0;
+				r1 := c.Do("POST", "/echo", "Content-Encoding: identity" + 0DX + 0AX, text^, 300)
 			END
 		END;
 		done := TRUE
@@ -173,5 +190,42 @@ MODULE Web_devH2Compress;
 		UnitAssert.True(RunOp(5), "завершён");
 		UnitAssert.EqualInt(WebH2Client.errEncoding, r1.err, "заявлен deflate, тело не сжато")
 	END TestBadBody;
+
+	PROCEDURE TestRequestEncoding*;
+		(* тело запроса сжимается клиентом (reqEnc, ADR 0202) — сервер распаковывает его и на потоке h2; короче reqMin — как есть *)
+		VAR b, n: INTEGER; name: ARRAY 16 OF SHORTCHAR;
+	BEGIN
+		FOR encN := WebEncoding.gzip TO WebEncoding.zstd DO
+			WebEncoding.Name(encN, name);
+			UnitAssert.True(RunOp(6), "завершён");
+			UnitAssert.EqualInt(WebH2Client.ok, r1.err, "без ошибки");
+			UnitAssert.EqualInt(200, r1.status, "200");
+			UnitAssert.True(r1.Header("x-decoded", b, n) & (r1.head[b] = ORD("y")), "сервер распаковал тело " + name);
+			UnitAssert.True(SameText(r1), "тело эхом");
+			UnitAssert.True(r2.Header("x-decoded", b, n) & (r2.head[b] = ORD("n")), "короче reqMin — без сжатия");
+			UnitAssert.True(SameText(r2), "тело эхом без сжатия")
+		END
+	END TestRequestEncoding;
+
+	PROCEDURE TestRequestOwnEncoding*;
+		(* свой Content-Encoding в headers: тело уже закодировано, клиент его не сжимает *)
+		VAR b, n: INTEGER;
+	BEGIN
+		UnitAssert.True(RunOp(8), "завершён");
+		UnitAssert.EqualInt(WebH2Client.ok, r1.err, "без ошибки");
+		UnitAssert.True(r1.Header("x-decoded", b, n) & (r1.head[b] = ORD("n")), "свой Content-Encoding — без сжатия");
+		UnitAssert.EqualInt(300, r1.bodyLen, "тело как есть")
+	END TestRequestOwnEncoding;
+
+	PROCEDURE TestRequest415*;
+		(* сервер не принимает сжатое тело (415): клиент один раз повторяет запрос без сжатия *)
+	BEGIN
+		strictN := 0; srv.SetRequestDecoding(FALSE);	(* обработчик видит Content-Encoding *)
+		UnitAssert.True(RunOp(7), "завершён");
+		UnitAssert.EqualInt(WebH2Client.ok, r1.err, "без ошибки");
+		UnitAssert.EqualInt(200, r1.status, "после 415 — повтор без сжатия");
+		UnitAssert.EqualInt(2, strictN, "два запроса: сжатый и несжатый");
+		UnitAssert.True(SameText(r1), "тело дошло как есть")
+	END TestRequest415;
 
 END Web_devH2Compress.

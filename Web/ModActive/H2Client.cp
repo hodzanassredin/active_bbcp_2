@@ -8,6 +8,8 @@ MODULE WebH2Client;
 	  Response.trailers; Server Push выключен (SETTINGS_ENABLE_PUSH = 0);
 	- расширенный CONNECT (RFC 8441): OpenTunnel открывает поток «CONNECT :protocol websocket», байты потока — Stream.Write и
 	  Stream.Read; кадры WebSocket собирает вызывающий (WebWs);
+	- сжатие (ADR 0202): ответ с Content-Encoding распаковывается; тело запроса сжимается по reqEnc/reqMin (как WebClient),
+	  ответ 415 на сжатое тело — один повтор без сжатия;
 	- три срока: соединение (connectMs), ожидание данных (readMs), весь запрос (totalMs).
 
 	Вызывать только из задачи (Tasks). Один поток запроса за раз; туннели можно держать открытыми рядом с запросами. *)
@@ -71,6 +73,7 @@ MODULE WebH2Client;
 			readMs*, totalMs*: LONGINT;
 			maxBody*: INTEGER;
 			compress*: BOOLEAN;							(* просить gzip, deflate, br и zstd и распаковывать ответ; по умолчанию да (ADR 0128, 0202) *)
+			reqEnc*, reqMin*: INTEGER;				(* сжатие тела запроса: кодирование (WebEncoding, none — нет) и наименьшая длина тела *)
 			codec: WebEncoding.Codec;
 			connectProto-: BOOLEAN;			(* сервер объявил SETTINGS_ENABLE_CONNECT_PROTOCOL *)
 			gotSettings: BOOLEAN;
@@ -490,7 +493,7 @@ MODULE WebH2Client;
 		RETURN FALSE
 	END HasField;
 
-	PROCEDURE (c: Conn) EncodeHead1 (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
+	PROCEDURE (c: Conn) EncodeHead1 (IN method, path, protocol, extra, cenc: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
 			OUT hl: INTEGER): BOOLEAN, NEW;
 		(* :method :scheme :path :authority [:protocol], user-agent и строки extra «Имя: значение» CRLF в c.enc *)
 		VAR ok1: BOOLEAN; i, ns, ne, vs, ve: INTEGER; nm, vl: ARRAY 256 OF SHORTCHAR; k: INTEGER; num: ARRAY 16 OF SHORTCHAR;
@@ -505,6 +508,7 @@ MODULE WebH2Client;
 		IF c.compress & ~HasField(extra, "accept-encoding") THEN
 			ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "accept-encoding", "gzip, deflate, br, zstd")
 		END;
+		IF cenc # "" THEN ok1 := ok1 & c.he.EncodeStr(c.enc^, hl, "content-encoding", cenc) END;
 		IF (bodyLen > 0) OR (method = "POST") OR (method = "PUT") THEN
 			k := 0; i := bodyLen;
 			REPEAT num[k] := SHORT(CHR(48 + i MOD 10)); i := i DIV 10; INC(k) UNTIL i = 0;
@@ -538,14 +542,14 @@ MODULE WebH2Client;
 		RETURN ok1
 	END EncodeHead1;
 
-	PROCEDURE (c: Conn) EncodeHead (IN method, path, protocol, extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
+	PROCEDURE (c: Conn) EncodeHead (IN method, path, protocol, extra, cenc: ARRAY OF SHORTCHAR; bodyLen: INTEGER;
 			OUT hl: INTEGER): BOOLEAN, NEW;
 		(* Блок оборван посередине (заголовок не поместился), его поля уже могли лечь в таблицу, а до сервера блок не
 		   дойдёт: таблицей больше не пользуемся. Блоки уходят по порядку кодирования: запрос после EncodeHead сразу
 		   отправляется (SendBlock), соединение — на одну задачу. *)
 		VAR ok: BOOLEAN;
 	BEGIN
-		ok := c.EncodeHead1(method, path, protocol, extra, bodyLen, hl);
+		ok := c.EncodeHead1(method, path, protocol, extra, cenc, bodyLen, hl);
 		IF ok THEN c.headBlock := hl ELSE c.he.Poison END;
 		RETURN ok
 	END EncodeHead;
@@ -636,23 +640,36 @@ MODULE WebH2Client;
 		RETURN ok
 	END Decode;
 
-	PROCEDURE (c: Conn) Do* (IN method, path, headers: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE;
-			bodyLen: INTEGER): Response, NEW;
-		(** Запрос по пути path («/…», с запросом) на этом соединении; headers — строки «Имя: значение» CRLF (можно "").
-			Всегда возвращает ответ; смотреть r.err (ok — ответ получен). *)
-		VAR st: Stream; r: Response; hl, res: INTEGER; deadline: LONGINT; head: BOOLEAN;
+	PROCEDURE (c: Conn) Zips (IN headers: ARRAY OF SHORTCHAR; bodyLen: INTEGER): BOOLEAN, NEW;
+		(* тело запроса сжимается: задано reqEnc, тело не короче reqMin, своего Content-Encoding нет (как WebClient) *)
 	BEGIN
-		ASSERT(Tasks.InTask(), 20);
+		RETURN (c.reqEnc > WebEncoding.none) & (bodyLen > 0) & (bodyLen >= c.reqMin) & ~HasField(headers, "content-encoding")
+	END Zips;
+
+	PROCEDURE (c: Conn) Do1 (IN method, path, headers: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE;
+			bodyLen: INTEGER; zip: BOOLEAN): Response, NEW;
+		(* один обмен; zip — тело сжимается reqEnc (буфер кодека, тот же, что распаковывает ответ: тело уходит раньше) *)
+		VAR st: Stream; r: Response; hl, res, sendLen: INTEGER; deadline: LONGINT; ename: ARRAY 16 OF SHORTCHAR;
+	BEGIN
 		NEW(r);
 		IF c.closed THEN r.err := errClosed; RETURN r END;
 		IF c.goaway >= 0 THEN r.err := errGoaway; RETURN r END;
 		deadline := Kernel.Time() + c.totalMs;
-		IF ~c.EncodeHead(method, path, "", headers, bodyLen, hl) THEN r.err := errUrl; RETURN r END;
+		sendLen := bodyLen; ename := "";
+		IF zip THEN
+			IF c.codec = NIL THEN c.codec := WebEncoding.NewCodec() END;
+			c.codec.Encode(c.reqEnc, 6, body, 0, bodyLen);
+			sendLen := c.codec.outLen; WebEncoding.Name(c.reqEnc, ename)
+		END;
+		IF ~c.EncodeHead(method, path, "", headers, ename, sendLen, hl) THEN r.err := errUrl; RETURN r END;
 		st := c.NewStream(FALSE);
 		INC(c.requests);
-		res := c.SendBlock(st.id, hl, bodyLen = 0, deadline);
+		res := c.SendBlock(st.id, hl, sendLen = 0, deadline);
 		IF res # ok THEN c.he.Poison END;	(* блок мог уйти не весь: таблица собеседника отстала *)
-		IF (res = ok) & (bodyLen > 0) THEN res := c.SendBody(st, body, bodyLen, deadline) END;
+		IF (res = ok) & (sendLen > 0) THEN
+			IF zip THEN res := c.SendBody(st, c.codec.out^, sendLen, deadline)
+			ELSE res := c.SendBody(st, body, bodyLen, deadline) END
+		END;
 		WHILE (res = ok) & (st.state = stOpen) DO res := c.Step(Min(deadline, Kernel.Time() + c.readMs)) END;
 		res := c.Fin(st, res);
 		c.Unlist(st);
@@ -663,6 +680,20 @@ MODULE WebH2Client;
 		r.err := res;
 		IF (res = ok) & ~st.gotFinal THEN r.err := errProto END;
 		IF r.err = ok THEN r.err := c.Decode(r, headers, method$ = "HEAD") END;
+		RETURN r
+	END Do1;
+
+	PROCEDURE (c: Conn) Do* (IN method, path, headers: ARRAY OF SHORTCHAR; IN body: ARRAY OF BYTE;
+			bodyLen: INTEGER): Response, NEW;
+		(** Запрос по пути path («/…», с запросом) на этом соединении; headers — строки «Имя: значение» CRLF (можно "").
+			Тело сжимается по reqEnc/reqMin (как WebClient); ответ 415 на сжатое тело — один повтор без сжатия (RFC 7694, 3).
+			Всегда возвращает ответ; смотреть r.err (ok — ответ получен). *)
+		VAR r: Response; zip: BOOLEAN;
+	BEGIN
+		ASSERT(Tasks.InTask(), 20);
+		zip := c.Zips(headers, bodyLen);
+		r := c.Do1(method, path, headers, body, bodyLen, zip);
+		IF zip & (r.err = ok) & (r.status = 415) THEN r := c.Do1(method, path, headers, body, bodyLen, FALSE) END;
 		RETURN r
 	END Do;
 
@@ -695,7 +726,7 @@ MODULE WebH2Client;
 		deadline := Kernel.Time() + c.totalMs;
 		extra := headers$;
 		IF protocol = "websocket" THEN extra := extra + ("Sec-WebSocket-Version: 13" + 0DX + 0AX) END;
-		IF ~c.EncodeHead("CONNECT", path, protocol, extra, 0, hl) THEN RETURN errUrl END;
+		IF ~c.EncodeHead("CONNECT", path, protocol, extra, "", 0, hl) THEN RETURN errUrl END;
 		t := c.NewStream(TRUE);
 		res := c.SendBlock(t.id, hl, FALSE, deadline);
 		IF res # ok THEN c.he.Poison END;
