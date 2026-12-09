@@ -98,6 +98,67 @@ MODULE Crypto_devTlsMem;
 		Kernel.Collect; Kernel.Collect; Kernel.Collect; Done("handshakesdrop")
 	END HandshakesDrop;
 
+	PROCEDURE WriteNum (IN what: ARRAY OF CHAR; x: LONGINT);
+		VAR st: ARRAY 24 OF CHAR;
+	BEGIN
+		Strings.IntToString(x, st); Console.WriteStr(what); Console.WriteStr(st); Console.WriteLn
+	END WriteNum;
+
+	PROCEDURE Allocs*;
+		(** Выделений на пару «сервер + клиент» от создания до конца рукопожатия (Kernel.AllocCount), среднее по n парам. *)
+		VAR i, k: INTEGER; ok: BOOLEAN; a0: LONGINT; s, c: CryptoTLSPush.Session;
+	BEGIN
+		a0 := Kernel.AllocCount();
+		FOR i := 0 TO n - 1 DO
+			s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+			k := 0;
+			WHILE ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) & (k < 50) DO
+				ok := Pump(c, s); ok := Pump(s, c); INC(k)
+			END
+		END;
+		WriteNum("выделений на пару соединений: ", (Kernel.AllocCount() - a0) DIV n);
+		Console.WriteStr("OK allocs"); Console.WriteLn
+	END Allocs;
+
+	PROCEDURE Bulk*;
+		(** 100 МБ от клиента к серверу в памяти записями по 16 КиБ (после Keep — без выделений): МБ/с и выделения
+			на этапе данных. Число мегабайт — TLS_MB (по умолчанию 100). *)
+		VAR s, c: CryptoTLSPush.Session; buf, dst: POINTER TO ARRAY OF BYTE; ob: ARRAY 4096 OF BYTE;
+			i, k, m, got, total, chunk, mb, res: INTEGER; ok: BOOLEAN; t0, a0: LONGINT; ms: ARRAY 24 OF CHAR;
+	BEGIN
+		Env("TLS_MB", ms); Strings.StringToInt(ms, mb, res); IF (res # 0) OR (mb < 1) THEN mb := 100 END;
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		k := 0;
+		WHILE ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) & (k < 50) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		s.Keep; c.Keep;
+		chunk := 16384; NEW(buf, chunk); NEW(dst, chunk);
+		FOR i := 0 TO chunk - 1 DO buf[i] := SHORT(SHORT(i MOD 100)) END;
+		total := mb * 1024 * 1024 DIV chunk;
+		(* прогрев: очереди сессий доходят до рабочего размера *)
+		FOR i := 0 TO 3 DO
+			ok := c.Write(buf, 0, chunk); ok := Pump(c, s); s.Step;
+			REPEAT s.ReadPlain(dst, 0, chunk, got) UNTIL got = 0
+		END;
+		a0 := Kernel.AllocCount(); t0 := Kernel.Time();
+		FOR i := 1 TO total DO
+			ok := c.Write(buf, 0, chunk);
+			LOOP
+				c.Output(ob, 0, LEN(ob), m);
+				IF m <= 0 THEN EXIT END;
+				c.Consumed(m); s.Feed(ob, 0, m)
+			END;
+			s.Step;
+			REPEAT s.ReadPlain(dst, 0, chunk, got) UNTIL got = 0
+		END;
+		t0 := Kernel.Time() - t0; IF t0 = 0 THEN t0 := 1 END;
+		WriteNum("мс: ", t0);
+		WriteNum("МБ/с: ", LONG(total) * chunk * 1000 DIV t0 DIV (1024 * 1024));
+		WriteNum("выделений на этапе данных: ", Kernel.AllocCount() - a0);
+		Console.WriteStr("OK bulk"); Console.WriteLn
+	END Bulk;
+
 	PROCEDURE DropClients*;
 	BEGIN
 		clis := NIL; Kernel.Collect; Kernel.Collect; Kernel.Collect; Done("dropped")

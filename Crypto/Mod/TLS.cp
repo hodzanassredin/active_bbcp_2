@@ -330,9 +330,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			iv : ARRAY 16 OF SHORTCHAR;
 			macSecret : ARRAY 32 OF SHORTCHAR
 		END;
-		DoubleLong = POINTER TO EXTENSIBLE RECORD
+		(* Номер записи (64 бита двумя половинами): значением в Connection (TLS 1.3) и в ConnectionState (TLS 1.2). *)
+		SeqRec = RECORD
 			numH, numL : AO.SIGNED32
 		END;
+		DoubleLong = POINTER TO SeqRec;
 		PHash = POINTER TO EXTENSIBLE RECORD
 			hMac : HMAC.HMac
 		END;
@@ -494,8 +496,42 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			pskSel, pskBindersAt, pskBinderPos, pskBinderLen : AO.SIZE;
 			pskAgeObf : LONGINT;
 			earlyTraffic : ARRAY MaxTLS13Secret OF SHORTCHAR;
-			hsReadAEAD : RecordAEAD13	(* сервер: ключи рукопожатия клиента, пока чтение идёт ранними ключами *)
+			hsReadAEAD : RecordAEAD13;	(* сервер: ключи рукопожатия клиента, пока чтение идёт ранними ключами *)
+			(* Перенесены из Connection (ADR 0196): нужны только рукопожатию. *)
+			hsMD5send, hsMD5verify : CryptoMD5.Hash;	(* хеши транскрипта TLS 1.0/1.1 *)
+			hsSHAsend, hsSHAverify : CryptoSHA1.Hash;
+			hsHashSend, hsHashVerify : CryptoHashes.Hash;	(* хеши транскрипта TLS 1.2/1.3 *)
+			pendingSecurityParameters : SecurityParameters;	(* итог — Connection.Suite() *)
+			pendingWriteState, pendingReadState : ConnectionState;
+			group : Group;	(* эфемерная группа ECDHE; итог — doneGroup *)
+			group2 : Group;	(* клиент: вторая доля ClientHello (X25519 рядом с гибридом) *)
+			(* Копия транскрипта рукопожатия: нужна, чтобы подписать CertificateVerify в середине, не разрушая текущий хеш
+			   (GetHash дописывает паддинг). *)
+			transcript : POINTER TO ARRAY OF SHORTCHAR;
+			transcriptLen, transcriptCap : AO.SIZE;
+			clientOffered13, hrrSeen, clientRandomSet : BOOLEAN;
+			appReadAEAD, appWriteAEAD : RecordAEAD13;	(* ключи эпохи приложения, пока запись идёт ключами рукопожатия *)
+			earlyAEAD : RecordAEAD13; earlySeq : SeqRec;	(* клиент: ключи ранних данных *)
+			earlyBuf : POINTER TO ARRAY OF SHORTCHAR; earlyLen : AO.SIZE	(* клиент: ранние данные к отправке *)
 		END;
+		(* Секреты трафика TLS 1.3 обоих направлений и resumption_master_secret одним блоком (ADR 0196): нужны только
+		   KeyUpdate и тикетам, не записи; выделяется при выводе секретов приложения, у TLS 1.2 его нет. *)
+		Keys13 = POINTER TO RECORD
+			readApp, writeApp, resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR
+		END;
+		(* Состояние QUIC (RFC 9001, ADR 0132): только у соединений NewQuic. Сообщения идут по уровням ключей 0 (Initial),
+		   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
+		QuicState = POINTER TO RECORD
+			quicLocal, quicPeer : POINTER TO ARRAY OF SHORTCHAR;	(* quic_transport_parameters: свои и второй стороны *)
+			quicBuf : ARRAY 3 OF POINTER TO ARRAY OF SHORTCHAR;
+			quicLen : ARRAY 3 OF INTEGER;
+			quicAlert : INTEGER;
+			quicHave : SET;	(* 0 c hs, 1 s hs, 2 c ap, 3 s ap, 4 c early: секрет выведен *)
+			quicEctx : ARRAY EctxLen OF SHORTCHAR;	(* отпечаток контекста ранних данных (QuicEarlyContext) *)
+			quicRemembered : POINTER TO ARRAY OF SHORTCHAR	(* клиент: параметры сервера из тикета, по которым идёт 0-RTT *)
+		END;
+		(* Запись соединения (ADR 0196): только то, что живёт всё соединение; поля рукопожатия — в hs (отпускается
+		   TrimHandshake), QUIC — в qs, секреты TLS 1.3 — в keys. Булевы поля вместе — без дыр выравнивания. *)
 		Connection* = POINTER TO EXTENSIBLE RECORD(TCP.Connection)
 			conn : TCP.Connection;
 			(* "in", "out" are tcp stream reader writers, decoded data from "in" stream pushes into appdatawriter and finaly to applicationDataPipe, cosumers read decoded data directly from  applicationDataPipe, appDataReader unused, consumers send raw data by Send and write encoded data into out *)
@@ -505,63 +541,38 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			applicationDataPipe : Pipes.Pipe; 
 			context : Context;
 			session : Session;
-			tlsErrorCause : AO.SIGNED32;
-			handshakeState : AO.SIGNED32;
 			outbuf, inbuf : POINTER TO ARRAY OF SHORTCHAR;	(* свои на соединение; у автомата (push) — общие на процесс *)
 			hs : HsState;
-			push : BOOLEAN;	(* автомат: без трубы открытого текста, буферы общие, открытый текст — в sink *)
 			sink : PlainSink;
-			hsMD5send, hsMD5verify : CryptoMD5.Hash;
-			hsSHAsend, hsSHAverify : CryptoSHA1.Hash;
-			hsHashSend, hsHashVerify : CryptoHashes.Hash;
-			pendingSecurityParameters : SecurityParameters;
-			currentWriteState, pendingWriteState, currentReadState, pendingReadState : ConnectionState;
-			version : ARRAY 2 OF SHORTCHAR;
-			client, trapped : BOOLEAN;
+			currentWriteState, currentReadState : ConnectionState;
 			asyncWriter : AsyncWriter;
 			serverName : POINTER TO ARRAY OF SHORTCHAR;	(* точная длина; пусто — без имени *)
-			serverNameSet : BOOLEAN;	(* имя задано SetServerName: не брать из адреса *)
 			clientName : POINTER TO ARRAY OF SHORTCHAR;	(* SNI, присланное клиентом (сторона сервера); NIL — не прислано *)
+			(* Результаты проверки сертификатов. *)
+			serverCert, clientCert : X509.Certificate;
+			(* TLS 1.3 (RFC 8446): эпохи ключей записи. *)
+			readAEAD, writeAEAD : RecordAEAD13;
+			readSeq, writeSeq : SeqRec;
+			keys : Keys13;
+			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
+			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
+			qs : QuicState;	(* QUIC: NIL у соединений поверх TCP *)
+			tlsErrorCause : AO.SIGNED32;
+			handshakeState : AO.SIGNED32;
+			doneSuite, doneGroup, doneScheme : AO.SIGNED32;	(* набор и группа, согласованные рукопожатием (после TrimHandshake объекты отпущены) *)
+			alpnChosen : ARRAY 32 OF SHORTCHAR;	(* согласованный протокол ALPN; пусто — не согласован *)
+			hash13 : ARRAY 32 OF SHORTCHAR;	(* имя хеша набора TLS 1.3 *)
+			version : ARRAY 2 OF SHORTCHAR;
+			push : BOOLEAN;	(* автомат: без трубы открытого текста, буферы общие, открытый текст — в sink *)
+			client, trapped : BOOLEAN;
+			serverNameSet : BOOLEAN;	(* имя задано SetServerName: не брать из адреса *)
 			statusReq : BOOLEAN;	(* сервер: клиент прислал status_request *)
 			stapleOk : BOOLEAN;	(* клиент: OCSP-ответ проверен *)
 			aiaDone : BOOLEAN;	(* клиент: ответчик из AIA уже спрошен (TLS 1.2 проверяет дважды) *)
-			alpnChosen : ARRAY 32 OF SHORTCHAR;	(* согласованный протокол ALPN; пусто — не согласован *)
-			group : Group;
-			group2 : Group;	(* клиент: вторая доля ClientHello (X25519 рядом с гибридом) *)
-			(* Выбор второй стороны из ClientHello. *)
-			(* Результаты проверки сертификатов. *)
-			serverCert, clientCert : X509.Certificate;
 			peerVerified, certificateRequested, ownsContext, clientCertVerified : BOOLEAN;
-			(* Копия транскрипта рукопожатия: нужна, чтобы подписать
-			   CertificateVerify в середине, не разрушая текущий хеш
-			   (GetHash дописывает паддинг). *)
-			transcript : POINTER TO ARRAY OF SHORTCHAR;
-			transcriptLen, transcriptCap : AO.SIZE;
-			(* TLS 1.3 (RFC 8446): ключевое расписание HKDF, эпохи
-			   ключей записи и выбор второй стороны. *)
-			tls13, clientOffered13, hrrSeen, clientRandomSet : BOOLEAN;
-			doneSuite, doneGroup, doneScheme : AO.SIGNED32;	(* набор и группа, согласованные рукопожатием (после TrimHandshake объекты отпущены) *)
-			hash13 : ARRAY 32 OF SHORTCHAR;
-			readAEAD, writeAEAD, appReadAEAD, appWriteAEAD : RecordAEAD13;
-			readSeq, writeSeq : DoubleLong;
-			readAppSecret, writeAppSecret : ARRAY MaxTLS13Secret OF SHORTCHAR;
-			resMaster : ARRAY MaxTLS13Secret OF SHORTCHAR;	(* resumption_master_secret: из него выводятся PSK тикетов *)
+			tls13 : BOOLEAN;
 			resumed, earlyAcc, earlyPhase : BOOLEAN;	(* возобновлено по PSK; ранние данные приняты; чтение идёт ранними ключами *)
-			earlyAEAD : RecordAEAD13; earlySeq : DoubleLong;	(* клиент: ключи ранних данных *)
-			earlyBuf : POINTER TO ARRAY OF SHORTCHAR; earlyLen : AO.SIZE;	(* клиент: ранние данные к отправке *)
-			earlyBytes, earlyLimit : LONGINT;	(* сервер: принято в ранней фазе и предел *)
-			earlySkip : LONGINT;	(* сервер: сколько байтов отвергнутых ранних данных ещё можно пропустить *)
-			(* key_share из ClientHello: до MaxTLS13Shares штук. *)
-			(* QUIC (RFC 9001, ADR 0132): рукопожатие без записей TLS; сообщения идут по уровням ключей 0 (Initial),
-			   1 (Handshake), 2 (1-RTT) в очереди quicBuf, секреты забирает транспорт (QuicSecret). *)
-			quic : BOOLEAN;
-			quicLocal, quicPeer : POINTER TO ARRAY OF SHORTCHAR;	(* quic_transport_parameters: свои и второй стороны *)
-			quicBuf : ARRAY 3 OF POINTER TO ARRAY OF SHORTCHAR;
-			quicLen : ARRAY 3 OF INTEGER;
-			quicAlert : INTEGER;
-			quicHave : SET;	(* 0 c hs, 1 s hs, 2 c ap, 3 s ap, 4 c early: секрет выведен *)
-			quicEctx : ARRAY EctxLen OF SHORTCHAR;	(* отпечаток контекста ранних данных (QuicEarlyContext) *)
-			quicRemembered : POINTER TO ARRAY OF SHORTCHAR	(* клиент: параметры сервера из тикета, по которым идёт 0-RTT *)
+			quic : BOOLEAN	(* QUIC: qs # NIL *)
 		END;
 		
 		ConnectionReceiver = POINTER TO RECORD(Streams.Receiver) conn: Connection END;
@@ -1818,7 +1829,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 
 	PROCEDURE (*WARN CONV NOT SUPPORTED: &*)
-(SELF: DoubleLong) Init , NEW;
+(VAR SELF: SeqRec) Init , NEW;
 	BEGIN
 		SELF.numH := (-1);
 		SELF.numL := (-1)
@@ -1831,7 +1842,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		NEW(SELF.recordSeq);SELF.recordSeq.Init();
 	END Init;
 
-	PROCEDURE (SELF: DoubleLong) Inc , NEW;
+	PROCEDURE (VAR SELF: SeqRec) Inc , NEW;
 
 	BEGIN
 		IF SELF.numL # (-1) THEN
@@ -1845,7 +1856,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END
 	END Inc;
 
-	PROCEDURE (SELF: DoubleLong) GetBytes (VAR buf : ARRAY OF SHORTCHAR; ofs : AO.SIZE), NEW;
+	PROCEDURE (VAR SELF: SeqRec) GetBytes (VAR buf : ARRAY OF SHORTCHAR; ofs : AO.SIZE), NEW;
 		VAR
 			p: AO.SIZE;
 			val: AO.SIGNED32;
@@ -2675,34 +2686,25 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.appDataWriter.InitWriter(SELF.applicationDataPipe.sender, AppBufferSize);
 			Streams.OpenReader(SELF.appDataReader, SELF.applicationDataPipe.receiver)
 		END;
-		NEW(SELF.pendingWriteState);SELF.pendingWriteState.Init();
+		NEW(SELF.hs.pendingWriteState);SELF.hs.pendingWriteState.Init();
 		NEW(SELF.currentWriteState);SELF.currentWriteState.Init();
-		NEW(SELF.pendingReadState);SELF.pendingReadState.Init();
+		NEW(SELF.hs.pendingReadState);SELF.hs.pendingReadState.Init();
 		NEW(SELF.currentReadState);SELF.currentReadState.Init();
-		NEW(SELF.pendingSecurityParameters);
-		SELF.group := NIL;	(* группа рождается при согласовании (ClientHello или выбор сервера) *)
+		NEW(SELF.hs.pendingSecurityParameters);
+		SELF.hs.group := NIL;	(* группа рождается при согласовании (ClientHello или выбор сервера) *)
 		SELF.hs.sharedLen := 0;
 		SELF.ownsContext := FALSE;
-		SELF.transcript := NIL;
-		SELF.transcriptLen := 0;
-		SELF.transcriptCap := 0;
 		SELF.tls13 := FALSE;
-		SELF.clientOffered13 := FALSE;
-		SELF.hrrSeen := FALSE;
-		SELF.clientRandomSet := FALSE;
 		SELF.readAEAD := NIL;
 		SELF.writeAEAD := NIL;
-		SELF.appReadAEAD := NIL;
-		SELF.appWriteAEAD := NIL;
-		NEW(SELF.readSeq); SELF.readSeq.Init;
-		NEW(SELF.writeSeq); SELF.writeSeq.Init;
+		SELF.readSeq.Init;
+		SELF.writeSeq.Init;
 		SELF.hs.shareCount := 0;
 		SELF.hs.targetGroup := 0;
 		SELF.hs.appDigestLen := 0;
 		SELF.hs.pskLen := 0; SELF.hs.pskAccepted := FALSE; SELF.hs.earlyOffered := FALSE; SELF.hs.earlyAccepted := FALSE;
 		SELF.hs.ticket := NIL; SELF.hs.pskTix := -1; SELF.hs.hsReadAEAD := NIL;
 		SELF.resumed := FALSE; SELF.earlyAcc := FALSE; SELF.earlyPhase := FALSE;
-		SELF.earlyAEAD := NIL; SELF.earlySeq := NIL; SELF.earlyBuf := NIL; SELF.earlyLen := 0;
 		SELF.earlyBytes := 0; SELF.earlyLimit := 0; SELF.earlySkip := 0;
 		SELF.hash13[0] := 0X
 	END Init;
@@ -3160,28 +3162,28 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR buf : POINTER TO ARRAY OF SHORTCHAR; cap, i : AO.SIZE;
 	BEGIN
 		IF len <= 0 THEN RETURN END;
-		IF SELF.transcript = NIL THEN
+		IF SELF.hs.transcript = NIL THEN
 			cap := 2048;
-			NEW(SELF.transcript, cap);
-			SELF.transcriptCap := cap;
-			SELF.transcriptLen := 0
+			NEW(SELF.hs.transcript, cap);
+			SELF.hs.transcriptCap := cap;
+			SELF.hs.transcriptLen := 0
 		END;
-		IF SELF.transcriptLen + len > SELF.transcriptCap THEN
-			cap := SELF.transcriptCap;
-			WHILE cap < SELF.transcriptLen + len DO
+		IF SELF.hs.transcriptLen + len > SELF.hs.transcriptCap THEN
+			cap := SELF.hs.transcriptCap;
+			WHILE cap < SELF.hs.transcriptLen + len DO
 				cap := cap * 2
 			END;
 			NEW(buf, cap);
-			FOR i := 0 TO SELF.transcriptLen - 1 DO
-				buf^[i] := SELF.transcript^[i]
+			FOR i := 0 TO SELF.hs.transcriptLen - 1 DO
+				buf^[i] := SELF.hs.transcript^[i]
 			END;
-			SELF.transcript := buf;
-			SELF.transcriptCap := cap
+			SELF.hs.transcript := buf;
+			SELF.hs.transcriptCap := cap
 		END;
 		FOR i := 0 TO len - 1 DO
-			SELF.transcript^[SELF.transcriptLen + i] := data[ofs + i]
+			SELF.hs.transcript^[SELF.hs.transcriptLen + i] := data[ofs + i]
 		END;
-		INC(SELF.transcriptLen, len)
+		INC(SELF.hs.transcriptLen, len)
 	END AppendTranscript;
 
 	PROCEDURE (SELF: Connection) TranscriptDigestAt (len : AO.SIZE; VAR digest : ARRAY OF SHORTCHAR), NEW;
@@ -3192,7 +3194,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.tls13 THEN
 			h := CryptoHashes.NewHash(SELF.hash13)
 		ELSIF SELF.version[1] >= 3X THEN
-			h := CryptoHashes.NewHash(SELF.pendingSecurityParameters.PRFAlgorithm)
+			h := CryptoHashes.NewHash(SELF.hs.pendingSecurityParameters.PRFAlgorithm)
 		ELSE
 			h := CryptoHashes.NewHash("CryptoSHA256")
 		END;
@@ -3200,9 +3202,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			h := CryptoHashes.NewHash("CryptoSHA256")
 		END;
 		h.Initialize;
-		IF (SELF.transcript # NIL) & (len > 0) THEN
-			IF len > SELF.transcriptLen THEN len := SELF.transcriptLen END;
-			h.Update(SELF.transcript^, 0, len)
+		IF (SELF.hs.transcript # NIL) & (len > 0) THEN
+			IF len > SELF.hs.transcriptLen THEN len := SELF.hs.transcriptLen END;
+			h.Update(SELF.hs.transcript^, 0, len)
 		END;
 		h.GetHash(digest, 0)
 	END TranscriptDigestAt;
@@ -3210,7 +3212,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) PrfDigestLen (): AO.SIZE, NEW;
 	BEGIN
 		IF (SELF.version[1] >= 3X)
-			& (SELF.pendingSecurityParameters.PRFAlgorithm = "CryptoSHA384") THEN
+			& (SELF.hs.pendingSecurityParameters.PRFAlgorithm = "CryptoSHA384") THEN
 			RETURN 48
 		END;
 		RETURN 32
@@ -3218,7 +3220,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) TranscriptDigest (VAR digest : ARRAY OF SHORTCHAR), NEW;
 	BEGIN
-		SELF.TranscriptDigestAt(SELF.transcriptLen, digest)
+		SELF.TranscriptDigestAt(SELF.hs.transcriptLen, digest)
 	END TranscriptDigest;
 
 	(* Хеш транскрипта хешем схемы подписи (CertificateVerify TLS 1.2). *)
@@ -3230,8 +3232,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		h := TLSNewHash(scheme);
 		IF h = NIL THEN RETURN FALSE END;
 		h.Initialize;
-		IF (SELF.transcript # NIL) & (SELF.transcriptLen > 0) THEN
-			h.Update(SELF.transcript^, 0, SELF.transcriptLen)
+		IF (SELF.hs.transcript # NIL) & (SELF.hs.transcriptLen > 0) THEN
+			h.Update(SELF.hs.transcript^, 0, SELF.hs.transcriptLen)
 		END;
 		h.GetHash(digest, 0);
 		digestLen := h.size;
@@ -3245,10 +3247,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR ok : BOOLEAN; empty : ARRAY 1 OF SHORTCHAR;
 	BEGIN
 		empty[0] := 0X;
-		IF SELF.transcript = NIL THEN
+		IF SELF.hs.transcript = NIL THEN
 			ok := TranscriptHashWith(SELF.hash13, empty, 0, digest, digestLen)
 		ELSE
-			ok := TranscriptHashWith(SELF.hash13, SELF.transcript^, SELF.transcriptLen, digest, digestLen)
+			ok := TranscriptHashWith(SELF.hash13, SELF.hs.transcript^, SELF.hs.transcriptLen, digest, digestLen)
 		END;
 		IF ~ok THEN digestLen := 0 END
 	END TranscriptHash13;
@@ -3263,7 +3265,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			IN secret : ARRAY OF SHORTCHAR; secretLen, keyLen : AO.SIZE), NEW;
 		VAR key, iv, empty : ARRAY 32 OF SHORTCHAR;
 	BEGIN
-		a := NewRecordAEAD13(SELF.pendingSecurityParameters.cipherSuite);
+		a := NewRecordAEAD13(SELF.hs.pendingSecurityParameters.cipherSuite);
 		IF a = NIL THEN RETURN END;
 		empty[0] := 0X;
 		IF ~HKDFExpandLabel(SELF.hash13, secret, secretLen, "key", 3,
@@ -3306,24 +3308,24 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		h := CryptoHashes.NewHash(SELF.hash13);
 		IF h = NIL THEN RETURN END;
 		h.Initialize;
-		IF SELF.transcript # NIL THEN
-			h.Update(SELF.transcript^, 0, SELF.transcriptLen)
+		IF SELF.hs.transcript # NIL THEN
+			h.Update(SELF.hs.transcript^, 0, SELF.hs.transcriptLen)
 		END;
 		h.GetHash(digest, 0);
 		hlen := h.size;
 		total := 4 + hlen;
-		IF (SELF.transcript = NIL) OR (SELF.transcriptCap < total) THEN
-			NEW(SELF.transcript, total);
-			SELF.transcriptCap := total
+		IF (SELF.hs.transcript = NIL) OR (SELF.hs.transcriptCap < total) THEN
+			NEW(SELF.hs.transcript, total);
+			SELF.hs.transcriptCap := total
 		END;
-		SELF.transcript^[0] := 0FEX;
-		SELF.transcript^[1] := 0X;
-		SELF.transcript^[2] := 0X;
-		SELF.transcript^[3] := (*WARN CONV CAST*)SHORT(CHR(hlen));
+		SELF.hs.transcript^[0] := 0FEX;
+		SELF.hs.transcript^[1] := 0X;
+		SELF.hs.transcript^[2] := 0X;
+		SELF.hs.transcript^[3] := (*WARN CONV CAST*)SHORT(CHR(hlen));
 		FOR i := 0 TO hlen - 1 DO
-			SELF.transcript^[4 + i] := digest[i]
+			SELF.hs.transcript^[4 + i] := digest[i]
 		END;
-		SELF.transcriptLen := total
+		SELF.hs.transcriptLen := total
 	END ReplaceClientHelloWithHash13;
 
 	(* Готовит handshake- и master-секреты по ClientHello..ServerHello.
@@ -3334,7 +3336,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			digestLen, hl, keyLen, i, emptyHashLen : AO.SIZE;
 	BEGIN
 		hl := SELF.HashLen13();
-		keyLen := TLS13KeyLen(SELF.pendingSecurityParameters.cipherSuite);
+		keyLen := TLS13KeyLen(SELF.hs.pendingSecurityParameters.cipherSuite);
 		FOR i := 0 TO hl - 1 DO zeros[i] := 0X END;
 		empty[0] := 0X;
 		(* early_secret = HKDF-Extract(0, PSK); без PSK — от нулей. *)
@@ -3365,7 +3367,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		SELF.readSeq.Init;
 		SELF.writeSeq.Init;
-		SELF.quicHave := SELF.quicHave + {0, 1}
+		IF SELF.qs # NIL THEN SELF.qs.quicHave := SELF.qs.quicHave + {0, 1} END
 	END DeriveHandshakeSecrets13;
 
 	(* resumption_master_secret по транскрипту до клиентского Finished включительно (RFC 8446, 7.1). *)
@@ -3373,7 +3375,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR digest : ARRAY 64 OF SHORTCHAR; dl : AO.SIZE;
 	BEGIN
 		SELF.TranscriptHash13(digest, dl);
-		SELF.DeriveSecret13(SELF.hs.masterSecret13, SELF.HashLen13(), "res master", 10, digest, dl, SELF.resMaster)
+		IF SELF.keys = NIL THEN NEW(SELF.keys) END;
+		SELF.DeriveSecret13(SELF.hs.masterSecret13, SELF.HashLen13(), "res master", 10, digest, dl, SELF.keys.resMaster)
 	END DeriveResumption13;
 
 	(* application-секреты по ClientHello..server Finished. appDigest
@@ -3383,23 +3386,24 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR hl, keyLen : AO.SIZE;
 	BEGIN
 		hl := SELF.HashLen13();
-		keyLen := TLS13KeyLen(SELF.pendingSecurityParameters.cipherSuite);
+		keyLen := TLS13KeyLen(SELF.hs.pendingSecurityParameters.cipherSuite);
 		SELF.DeriveSecret13(SELF.hs.masterSecret13, hl, "c ap traffic", 12,
 			SELF.hs.appDigest, SELF.hs.appDigestLen, SELF.hs.clientAppSecret);
 		SELF.DeriveSecret13(SELF.hs.masterSecret13, hl, "s ap traffic", 12,
 			SELF.hs.appDigest, SELF.hs.appDigestLen, SELF.hs.serverAppSecret);
+		IF SELF.keys = NIL THEN NEW(SELF.keys) END;
 		IF SELF.client THEN
-			SELF.InitAEAD13(SELF.appReadAEAD, SELF.hs.serverAppSecret, hl, keyLen);
-			SELF.InitAEAD13(SELF.appWriteAEAD, SELF.hs.clientAppSecret, hl, keyLen);
-			CopySecret(SELF.hs.serverAppSecret, SELF.readAppSecret);
-			CopySecret(SELF.hs.clientAppSecret, SELF.writeAppSecret)
+			SELF.InitAEAD13(SELF.hs.appReadAEAD, SELF.hs.serverAppSecret, hl, keyLen);
+			SELF.InitAEAD13(SELF.hs.appWriteAEAD, SELF.hs.clientAppSecret, hl, keyLen);
+			CopySecret(SELF.hs.serverAppSecret, SELF.keys.readApp);
+			CopySecret(SELF.hs.clientAppSecret, SELF.keys.writeApp)
 		ELSE
-			SELF.InitAEAD13(SELF.appReadAEAD, SELF.hs.clientAppSecret, hl, keyLen);
-			SELF.InitAEAD13(SELF.appWriteAEAD, SELF.hs.serverAppSecret, hl, keyLen);
-			CopySecret(SELF.hs.clientAppSecret, SELF.readAppSecret);
-			CopySecret(SELF.hs.serverAppSecret, SELF.writeAppSecret)
+			SELF.InitAEAD13(SELF.hs.appReadAEAD, SELF.hs.clientAppSecret, hl, keyLen);
+			SELF.InitAEAD13(SELF.hs.appWriteAEAD, SELF.hs.serverAppSecret, hl, keyLen);
+			CopySecret(SELF.hs.clientAppSecret, SELF.keys.readApp);
+			CopySecret(SELF.hs.serverAppSecret, SELF.keys.writeApp)
 		END;
-		SELF.quicHave := SELF.quicHave + {2, 3}
+		IF SELF.qs # NIL THEN SELF.qs.quicHave := SELF.qs.quicHave + {2, 3} END
 	END DeriveAppSecrets13;
 
 	PROCEDURE (SELF: Connection) NextTrafficSecret13 (IN cur : ARRAY OF SHORTCHAR;
@@ -3411,23 +3415,32 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			empty, 0, next)
 	END NextTrafficSecret13;
 
+	PROCEDURE (SELF: Connection) Suite (): AO.SIGNED32, NEW;
+	(* Набор шифров: выбранный в рукопожатии, после TrimHandshake — запомненный итог. *)
+	BEGIN
+		IF (SELF.hs # NIL) & (SELF.hs.pendingSecurityParameters # NIL) THEN
+			RETURN SELF.hs.pendingSecurityParameters.cipherSuite
+		END;
+		RETURN SELF.doneSuite
+	END Suite;
+
 	PROCEDURE (SELF: Connection) UpdateReadKeys13 , NEW;
 		VAR next : ARRAY MaxTLS13Secret OF SHORTCHAR;
 	BEGIN
-		SELF.NextTrafficSecret13(SELF.readAppSecret, next);
-		CopySecret(next, SELF.readAppSecret);
+		SELF.NextTrafficSecret13(SELF.keys.readApp, next);
+		CopySecret(next, SELF.keys.readApp);
 		SELF.InitAEAD13(SELF.readAEAD, next, SELF.HashLen13(),
-			TLS13KeyLen(SELF.pendingSecurityParameters.cipherSuite));
+			TLS13KeyLen(SELF.Suite()));
 		SELF.readSeq.Init
 	END UpdateReadKeys13;
 
 	PROCEDURE (SELF: Connection) UpdateWriteKeys13 , NEW;
 		VAR next : ARRAY MaxTLS13Secret OF SHORTCHAR;
 	BEGIN
-		SELF.NextTrafficSecret13(SELF.writeAppSecret, next);
-		CopySecret(next, SELF.writeAppSecret);
+		SELF.NextTrafficSecret13(SELF.keys.writeApp, next);
+		CopySecret(next, SELF.keys.writeApp);
 		SELF.InitAEAD13(SELF.writeAEAD, next, SELF.HashLen13(),
-			TLS13KeyLen(SELF.pendingSecurityParameters.cipherSuite));
+			TLS13KeyLen(SELF.Suite()));
 		SELF.writeSeq.Init
 	END UpdateWriteKeys13;
 
@@ -3513,15 +3526,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) ChangeWriteState , NEW;
 
 	BEGIN
-		SELF.currentWriteState := SELF.pendingWriteState;
-		NEW(SELF.pendingWriteState); SELF.pendingWriteState.Init();
+		SELF.currentWriteState := SELF.hs.pendingWriteState;
+		NEW(SELF.hs.pendingWriteState); SELF.hs.pendingWriteState.Init();
 	END ChangeWriteState;
 
 	PROCEDURE (SELF: Connection) ChangeReadState , NEW;
 
 	BEGIN
-		SELF.currentReadState := SELF.pendingReadState;
-		NEW(SELF.pendingReadState);SELF.pendingReadState.Init();
+		SELF.currentReadState := SELF.hs.pendingReadState;
+		NEW(SELF.hs.pendingReadState);SELF.hs.pendingReadState.Init();
 	END ChangeReadState;
 
 	PROCEDURE (SELF: Connection) SetServerName* (IN name : ARRAY OF SHORTCHAR), NEW;
@@ -3682,23 +3695,31 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[lenPos + 2] := SHORT(CHR(listLen DIV 256)); data[lenPos + 3] := SHORT(CHR(listLen MOD 256))
 	END PutAlpn;
 
+	PROCEDURE (SELF: Connection) EctxAt (i : INTEGER): SHORTCHAR, NEW;
+	(* Байт отпечатка контекста ранних данных; вне QUIC — нули. *)
+	BEGIN
+		IF SELF.qs = NIL THEN RETURN 0X END;
+		RETURN SELF.qs.quicEctx[i]
+	END EctxAt;
+
 	PROCEDURE (SELF: Connection) TakeQuicParams (IN data : ARRAY OF SHORTCHAR; pos, len : AO.SIZE), NEW;
 		VAR i : INTEGER;
 	BEGIN
-		NEW(SELF.quicPeer, len);
-		FOR i := 0 TO SHORT(len) - 1 DO SELF.quicPeer[i] := data[pos + i] END
+		IF SELF.qs = NIL THEN RETURN END;	(* параметры QUIC поверх TCP не нужны *)
+		NEW(SELF.qs.quicPeer, len);
+		FOR i := 0 TO SHORT(len) - 1 DO SELF.qs.quicPeer[i] := data[pos + i] END
 	END TakeQuicParams;
 
 	PROCEDURE (SELF: Connection) PutQuicParams (VAR data : ARRAY OF SHORTCHAR; VAR pos : AO.SIZE), NEW;
 		(* расширение quic_transport_parameters (57) со своими параметрами *)
 		VAR i, n : AO.SIZE;
 	BEGIN
-		IF SELF.quic & (SELF.quicLocal # NIL) THEN
-			n := LEN(SELF.quicLocal^);
+		IF SELF.quic & (SELF.qs.quicLocal # NIL) THEN
+			n := LEN(SELF.qs.quicLocal^);
 			data[pos] := 0X; data[pos + 1] := 39X;
 			data[pos + 2] := SHORT(CHR(n DIV 256)); data[pos + 3] := SHORT(CHR(n MOD 256));
 			INC(pos, 4);
-			FOR i := 0 TO n - 1 DO data[pos + i] := SELF.quicLocal[i] END;
+			FOR i := 0 TO n - 1 DO data[pos + i] := SELF.qs.quicLocal[i] END;
 			INC(pos, n)
 		END
 	END PutQuicParams;
@@ -3751,20 +3772,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.version[0] := ctx.policy.version[0];
 		SELF.version[1] := ctx.policy.version[1];
 		IF SELF.version[1] < 3X THEN
-			NEW(SELF.hsMD5send);
-			NEW(SELF.hsSHAsend);
-			NEW(SELF.hsMD5verify);
-			NEW(SELF.hsSHAverify);
-			SELF.hsMD5send.Initialize;
-			SELF.hsSHAsend.Initialize;
-			SELF.hsMD5verify.Initialize;
-			SELF.hsSHAverify.Initialize
+			NEW(SELF.hs.hsMD5send);
+			NEW(SELF.hs.hsSHAsend);
+			NEW(SELF.hs.hsMD5verify);
+			NEW(SELF.hs.hsSHAverify);
+			SELF.hs.hsMD5send.Initialize;
+			SELF.hs.hsSHAsend.Initialize;
+			SELF.hs.hsMD5verify.Initialize;
+			SELF.hs.hsSHAverify.Initialize
 		ELSE
-			SELF.hsHashSend := CryptoHashes.NewHash("CryptoSHA256");
-			SELF.hsHashVerify := CryptoHashes.NewHash("CryptoSHA256");
-			IF SELF.hsHashSend = SELF.hsHashVerify THEN HALT(20) END;
-			SELF.hsHashSend.Initialize;
-			SELF.hsHashVerify.Initialize
+			SELF.hs.hsHashSend := CryptoHashes.NewHash("CryptoSHA256");
+			SELF.hs.hsHashVerify := CryptoHashes.NewHash("CryptoSHA256");
+			IF SELF.hs.hsHashSend = SELF.hs.hsHashVerify THEN HALT(20) END;
+			SELF.hs.hsHashSend.Initialize;
+			SELF.hs.hsHashVerify.Initialize
 		END
 	END SetContext;
 
@@ -3800,16 +3821,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) NegotiatedSuite* (): AO.SIGNED32, NEW;
 	BEGIN
-		IF SELF.pendingSecurityParameters # NIL THEN
-			RETURN SELF.pendingSecurityParameters.cipherSuite
-		END;
-		RETURN SELF.doneSuite
+		RETURN SELF.Suite()
 	END NegotiatedSuite;
 
 	PROCEDURE (SELF: Connection) NegotiatedGroup* (): AO.SIGNED32, NEW;
 	BEGIN
-		IF SELF.group # NIL THEN
-			RETURN SELF.group.id
+		IF (SELF.hs # NIL) & (SELF.hs.group # NIL) THEN
+			RETURN SELF.hs.group.id
 		END;
 		RETURN SELF.doneGroup
 	END NegotiatedGroup;
@@ -4147,11 +4165,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	BEGIN
 		FOR i := 0 TO 31 DO
-			seed[i] := SELF.pendingSecurityParameters.clientRandom[i];
-			seed[i + 32] := SELF.pendingSecurityParameters.serverRandom[i]
+			seed[i] := SELF.hs.pendingSecurityParameters.clientRandom[i];
+			seed[i + 32] := SELF.hs.pendingSecurityParameters.serverRandom[i]
 		END;
 				ASSERT(SELF.session.preMasterSecretLen # 0);
-		NEW(prf); prf.Init(SELF.pendingSecurityParameters.PRFAlgorithm);
+		NEW(prf); prf.Init(SELF.hs.pendingSecurityParameters.PRFAlgorithm);
 		prf.GetBytes(SELF.session.preMasterSecret, seed, SELF.session.masterSecret, "master secret", SELF.session.preMasterSecretLen, 64, 48);
 		FOR i := 0 TO 47 DO
 			SELF.session.preMasterSecret[i] := SHORT(CHR(0))
@@ -4169,17 +4187,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 				
 		macSecretSize := 0;
-		IF SELF.pendingWriteState.mac # NIL THEN
-			macSecretSize := SELF.pendingWriteState.mac.size
+		IF SELF.hs.pendingWriteState.mac # NIL THEN
+			macSecretSize := SELF.hs.pendingWriteState.mac.size
 		END;
-				IF SELF.pendingWriteState.aead # NIL THEN
+				IF SELF.hs.pendingWriteState.aead # NIL THEN
 					macSecretSize := 0;
 				END;
-		cipherKeySize := SELF.pendingSecurityParameters.cipherKeySize;
-		IF SELF.pendingWriteState.aead # NIL THEN
-			cipherBlockSize := SELF.pendingWriteState.aead.saltLen
-		ELSIF SELF.pendingWriteState.cipher # NIL THEN
-			cipherBlockSize := SELF.pendingWriteState.cipher.blockSize
+		cipherKeySize := SELF.hs.pendingSecurityParameters.cipherKeySize;
+		IF SELF.hs.pendingWriteState.aead # NIL THEN
+			cipherBlockSize := SELF.hs.pendingWriteState.aead.saltLen
+		ELSIF SELF.hs.pendingWriteState.cipher # NIL THEN
+			cipherBlockSize := SELF.hs.pendingWriteState.cipher.blockSize
 		ELSE
 			cipherBlockSize := 0
 		END;
@@ -4190,29 +4208,29 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				(*StdLog.String("keyBlockLen=");StdLog.Int(keyBlockLen);StdLog.Ln;*)
 		ASSERT(keyBlockLen <= 136);
 		FOR i := 0 TO 31 DO
-			seed[i] := SELF.pendingSecurityParameters.serverRandom[i];
-			seed[i + 32] := SELF.pendingSecurityParameters.clientRandom[i]
+			seed[i] := SELF.hs.pendingSecurityParameters.serverRandom[i];
+			seed[i + 32] := SELF.hs.pendingSecurityParameters.clientRandom[i]
 		END;
-		NEW(prf); prf.Init(SELF.pendingSecurityParameters.PRFAlgorithm);
+		NEW(prf); prf.Init(SELF.hs.pendingSecurityParameters.PRFAlgorithm);
 		prf.GetBytes(SELF.session.masterSecret, seed, keyBlock, "key expansion", 48, 64, keyBlockLen);
 				(*StdLog.String("Key block key expansion:");StdLog.Ln;U.PrintHex(keyBlock, 0, keyBlockLen); StdLog.Ln;*)
 		FOR i := 0 TO macSecretSize - 1 DO
 			IF SELF.client THEN
-				SELF.pendingWriteState.macSecret[i] := keyBlock[i];
-				SELF.pendingReadState.macSecret[i] := keyBlock[macSecretSize + i]
+				SELF.hs.pendingWriteState.macSecret[i] := keyBlock[i];
+				SELF.hs.pendingReadState.macSecret[i] := keyBlock[macSecretSize + i]
 			ELSE
-				SELF.pendingReadState.macSecret[i] := keyBlock[i];
-				SELF.pendingWriteState.macSecret[i] := keyBlock[macSecretSize + i]
+				SELF.hs.pendingReadState.macSecret[i] := keyBlock[i];
+				SELF.hs.pendingWriteState.macSecret[i] := keyBlock[macSecretSize + i]
 			END
 		END;
 		ofs := 2 * macSecretSize;
 		FOR i := 0 TO cipherKeySize - 1 DO
 			IF SELF.client THEN
-				SELF.pendingWriteState.cipherKey[i] := keyBlock[ofs + i];
-				SELF.pendingReadState.cipherKey[i] := keyBlock[ofs + cipherKeySize + i]
+				SELF.hs.pendingWriteState.cipherKey[i] := keyBlock[ofs + i];
+				SELF.hs.pendingReadState.cipherKey[i] := keyBlock[ofs + cipherKeySize + i]
 			ELSE
-				SELF.pendingReadState.cipherKey[i] := keyBlock[ofs + i];
-				SELF.pendingWriteState.cipherKey[i] := keyBlock[ofs + cipherKeySize + i]
+				SELF.hs.pendingReadState.cipherKey[i] := keyBlock[ofs + i];
+				SELF.hs.pendingWriteState.cipherKey[i] := keyBlock[ofs + cipherKeySize + i]
 			END
 		END;
 		IF cipherBlockSize > 1 THEN
@@ -4220,15 +4238,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			ofs := 2 * macSecretSize + 2 * cipherKeySize;
 			FOR i := 0 TO cipherBlockSize - 1 DO
 				IF SELF.client THEN
-					SELF.pendingWriteState.iv[i] := keyBlock[ofs + i];
-					SELF.pendingReadState.iv[i] := keyBlock[ofs + cipherBlockSize + i]
+					SELF.hs.pendingWriteState.iv[i] := keyBlock[ofs + i];
+					SELF.hs.pendingReadState.iv[i] := keyBlock[ofs + cipherBlockSize + i]
 				ELSE
-					SELF.pendingReadState.iv[i] := keyBlock[ofs + i];
-					SELF.pendingWriteState.iv[i] := keyBlock[ofs + cipherBlockSize + i]
+					SELF.hs.pendingReadState.iv[i] := keyBlock[ofs + i];
+					SELF.hs.pendingWriteState.iv[i] := keyBlock[ofs + cipherBlockSize + i]
 				END
 			END;
-						(*StdLog.String("Created iv for writing:");StdLog.Ln;U.PrintHex(SELF.pendingWriteState.iv, 0, cipherBlockSize); StdLog.Ln;*)
-						(*StdLog.String("Created iv for reading:");StdLog.Ln;U.PrintHex(SELF.pendingReadState.iv, 0, cipherBlockSize); StdLog.Ln;*)
+						(*StdLog.String("Created iv for writing:");StdLog.Ln;U.PrintHex(SELF.hs.pendingWriteState.iv, 0, cipherBlockSize); StdLog.Ln;*)
+						(*StdLog.String("Created iv for reading:");StdLog.Ln;U.PrintHex(SELF.hs.pendingReadState.iv, 0, cipherBlockSize); StdLog.Ln;*)
 
 		END
 	END GenerateKeys;
@@ -4353,7 +4371,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		IF SELF.quic THEN
 			(* QUIC: тревоги TLS нет, транспорт закроет соединение кодом 0x100 + alertType (RFC 9001, 4.8) *)
-			SELF.quicAlert := alertType;
+			SELF.qs.quicAlert := alertType;
 			SELF.handshakeState := NotAValidHandshakeState;
 			SELF.SetState(TCP.Closed);
 			RETURN
@@ -4392,13 +4410,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF (hsType = ClientHello) OR (hsType = ServerHello) THEN lv := 0
 		ELSIF hsType = NewSessionTicket THEN lv := 2
 		ELSE lv := 1 END;
-		IF (SELF.quicBuf[lv] = NIL) OR (SELF.quicLen[lv] + len > LEN(SELF.quicBuf[lv]^)) THEN
-			NEW(nb, 2 * (SELF.quicLen[lv] + SHORT(len)) + 256);
-			FOR i := 0 TO SELF.quicLen[lv] - 1 DO nb[i] := SELF.quicBuf[lv][i] END;
-			SELF.quicBuf[lv] := nb
+		IF (SELF.qs.quicBuf[lv] = NIL) OR (SELF.qs.quicLen[lv] + len > LEN(SELF.qs.quicBuf[lv]^)) THEN
+			NEW(nb, 2 * (SELF.qs.quicLen[lv] + SHORT(len)) + 256);
+			FOR i := 0 TO SELF.qs.quicLen[lv] - 1 DO nb[i] := SELF.qs.quicBuf[lv][i] END;
+			SELF.qs.quicBuf[lv] := nb
 		END;
-		FOR i := 0 TO SHORT(len) - 1 DO SELF.quicBuf[lv][SELF.quicLen[lv] + i] := data[ofs + i] END;
-		INC(SELF.quicLen[lv], SHORT(len))
+		FOR i := 0 TO SHORT(len) - 1 DO SELF.qs.quicBuf[lv][SELF.qs.quicLen[lv] + i] := data[ofs + i] END;
+		INC(SELF.qs.quicLen[lv], SHORT(len))
 	END QuicEmit;
 
 	PROCEDURE (SELF: Connection) SendHandshake (VAR data : ARRAY OF SHORTCHAR; hsType : AO.SIGNED32; ofs, len : AO.SIZE), NEW;
@@ -4415,19 +4433,19 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[ofs + 2] := (*WARN CONV CAST*)SHORT(CHR(l MOD 256));
 		l := l DIV 256;
 		data[ofs + 1] := (*WARN CONV CAST*)SHORT(CHR(l MOD 256));
-		IF hsType # HelloRequest THEN
+		IF (hsType # HelloRequest) & (SELF.hs # NIL) THEN	(* после TrimHandshake хешей нет *)
 			IF SELF.version[1] < 03X THEN
 				IF (hsType # Finished) OR (hsType # ClientHello) THEN
-					SELF.hsMD5send.Update(data, ofs, len + 4);
-					SELF.hsSHAsend.Update(data, ofs, len + 4)
+					SELF.hs.hsMD5send.Update(data, ofs, len + 4);
+					SELF.hs.hsSHAsend.Update(data, ofs, len + 4)
 				END;
-				SELF.hsMD5verify.Update(data, ofs, len + 4);
-				SELF.hsSHAverify.Update(data, ofs, len + 4)
-			ELSIF SELF.hsHashSend # NIL THEN
+				SELF.hs.hsMD5verify.Update(data, ofs, len + 4);
+				SELF.hs.hsSHAverify.Update(data, ofs, len + 4)
+			ELSIF SELF.hs.hsHashSend # NIL THEN
 				IF (hsType # Finished) OR (hsType # ClientHello) THEN
-					SELF.hsHashSend.Update(data, ofs, len + 4)
+					SELF.hs.hsHashSend.Update(data, ofs, len + 4)
 				END;
-				SELF.hsHashVerify.Update(data, ofs, len + 4)
+				SELF.hs.hsHashVerify.Update(data, ofs, len + 4)
 			END
 		END;
 		IF SELF.hs # NIL THEN SELF.AppendTranscript(data, ofs, len + 4) END;
@@ -4508,17 +4526,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		params[0] := 3X;	(* named_curve *)
 		params[1] := 0X;
-		params[2] := (*WARN CONV CAST*)SHORT(CHR(SELF.group.id));
-		params[3] := (*WARN CONV CAST*)SHORT(CHR(SELF.group.publicLen));
-		FOR i := 0 TO SELF.group.publicLen - 1 DO
-			params[4 + i] := SELF.group.publicKey[i]
+		params[2] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.group.id));
+		params[3] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.group.publicLen));
+		FOR i := 0 TO SELF.hs.group.publicLen - 1 DO
+			params[4 + i] := SELF.hs.group.publicKey[i]
 		END;
 		FOR i := 0 TO 31 DO
-			signedData[i] := SELF.pendingSecurityParameters.clientRandom[i];
-			signedData[i + 32] := SELF.pendingSecurityParameters.serverRandom[i]
+			signedData[i] := SELF.hs.pendingSecurityParameters.clientRandom[i];
+			signedData[i + 32] := SELF.hs.pendingSecurityParameters.serverRandom[i]
 		END;
-		signedLen := 64 + 4 + SELF.group.publicLen;
-		FOR i := 0 TO 4 + SELF.group.publicLen - 1 DO
+		signedLen := 64 + 4 + SELF.hs.group.publicLen;
+		FOR i := 0 TO 4 + SELF.hs.group.publicLen - 1 DO
 			signedData[64 + i] := params[i]
 		END;
 		scheme := SELF.hs.serverScheme;
@@ -4529,18 +4547,18 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		sigLen := 0;
 		IF ~TLSSign(scheme, SELF.context.rsaPrivateKey, SELF.context.ecCurve,
 				SELF.context.ecPrivate, signedData, signedLen,
-				data, ofs + 4 + SELF.group.publicLen + 4, sigLen) THEN
+				data, ofs + 4 + SELF.hs.group.publicLen + 4, sigLen) THEN
 			SELF.SendError(InternalError);
 			RETURN FALSE
 		END;
-		FOR i := 0 TO 4 + SELF.group.publicLen - 1 DO
+		FOR i := 0 TO 4 + SELF.hs.group.publicLen - 1 DO
 			data[ofs + i] := params[i]
 		END;
-		data[ofs + 4 + SELF.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(scheme DIV 256));
-		data[ofs + 5 + SELF.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(scheme MOD 256));
-		data[ofs + 6 + SELF.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(sigLen DIV 256));
-		data[ofs + 7 + SELF.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(sigLen MOD 256));
-		SELF.SendHandshake(data, ServerKeyExchange, ofs - 4, 8 + SELF.group.publicLen + sigLen);
+		data[ofs + 4 + SELF.hs.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(scheme DIV 256));
+		data[ofs + 5 + SELF.hs.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(scheme MOD 256));
+		data[ofs + 6 + SELF.hs.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(sigLen DIV 256));
+		data[ofs + 7 + SELF.hs.group.publicLen] := (*WARN CONV CAST*)SHORT(CHR(sigLen MOD 256));
+		SELF.SendHandshake(data, ServerKeyExchange, ofs - 4, 8 + SELF.hs.group.publicLen + sigLen);
 		RETURN TRUE
 	END SendServerKeyExchange;
 
@@ -4688,9 +4706,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN FALSE
 		END;
 		IF scheme = SigEd25519 THEN
-			IF SELF.transcript # NIL THEN
-				ok := TLSVerify(scheme, SELF.clientCert, SELF.transcript^,
-					SELF.transcriptLen, data, ofs + 4, sigLen)
+			IF SELF.hs.transcript # NIL THEN
+				ok := TLSVerify(scheme, SELF.clientCert, SELF.hs.transcript^,
+					SELF.hs.transcriptLen, data, ofs + 4, sigLen)
 			ELSE
 				ok := TLSVerify(scheme, SELF.clientCert, dummy, 0,
 					data, ofs + 4, sigLen)
@@ -4807,7 +4825,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					IF 256 * ORD(data[sufPos + 2 * k]) + ORD(data[sufPos + 2 * k + 1]) = suite THEN offered := TRUE END
 				END;
 				IF offered & IsTLS13Suite(suite) & c.policy.IsSupported(suite)
-					& (~SELF.hrrSeen OR (suite = SELF.pendingSecurityParameters.cipherSuite))
+					& (~SELF.hs.hrrSeen OR (suite = SELF.hs.pendingSecurityParameters.cipherSuite))
 					& ((mutNoExpiry IN mutations) OR (NowMs() - SELF.hs.tk.issued <= SELF.hs.tk.lifetime * 1000)) THEN
 					SELF.hs.pskSel := i; SELF.hs.pskTix := t;
 					IF t < 0 THEN	(* отпечаток для реестра повторов — начало binder: он покрывает весь ClientHello *)
@@ -4833,7 +4851,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF mutNoBinder IN mutations THEN RETURN TRUE END;
 		t := SELF.hs.pskTix; hl := SELF.HashLen13();
 		IF (hl = 0) OR (SELF.hs.pskBinderLen # hl) THEN RETURN FALSE END;
-		SELF.TranscriptDigestAt(SELF.transcriptLen - (ofs + len - SELF.hs.pskBindersAt), digest);
+		SELF.TranscriptDigestAt(SELF.hs.transcriptLen - (ofs + len - SELF.hs.pskBindersAt), digest);
 		IF ~BinderOf(SELF.hash13, SELF.hs.tk.psk, SELF.hs.tk.pskLen, digest, calc, cl) THEN
 			RETURN FALSE
 		END;
@@ -4851,12 +4869,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 0 TO SELF.hs.pskLen - 1 DO SELF.hs.psk[i] := SELF.hs.tk.psk[i] END;
 		SELF.hs.pskAccepted := TRUE; SELF.resumed := TRUE;
 		IF SELF.hs.earlyOffered THEN
-			ok := ((c.earlyMax > 0) OR (mutEarlyOff IN mutations)) & ~SELF.hrrSeen & (SELF.hs.pskSel = 0)
+			ok := ((c.earlyMax > 0) OR (mutEarlyOff IN mutations)) & ~SELF.hs.hrrSeen & (SELF.hs.pskSel = 0)
 				& (SELF.hs.tk.earlyOk OR (mutEarlyOff IN mutations))
 				& ((t < 0) OR ~c.srvTickets[t].earlyUsed OR (mutReplay IN mutations))
 				& NamesEq(SELF.hs.tk.alpn, SELF.alpnChosen);
 			(* QUIC: ранние данные — только при том же контексте (параметры транспорта не уменьшены, RFC 9000, 7.4.1) *)
-			i := 0; WHILE ok & (i < EctxLen) & ~(mutNoEctx IN mutations) DO ok := SELF.hs.tk.ectx[i] = SELF.quicEctx[i]; INC(i) END;
+			i := 0; WHILE ok & (i < EctxLen) & ~(mutNoEctx IN mutations) DO ok := SELF.hs.tk.ectx[i] = SELF.EctxAt(i); INC(i) END;
 			IF ok & ~(mutNoAge IN mutations) THEN
 				age := (SELF.hs.pskAgeObf - SELF.hs.tk.ageAdd) MOD 4294967296;
 				d := age - (NowMs() - SELF.hs.tk.issued);
@@ -4872,7 +4890,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				SELF.TranscriptHash13(digest, dl);
 				EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
 				SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic);
-				INCL(SELF.quicHave, 4)
+				IF SELF.qs # NIL THEN INCL(SELF.qs.quicHave, 4) END
 			END
 		END
 	END AcceptPsk;
@@ -4880,7 +4898,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) SendNewSessionTicket , NEW;
 	(* Сервер, после клиентского Finished: один тикет; PSK выводится из resumption_master_secret и nonce (RFC 8446, 4.6.1). *)
 		VAR id, psk, nonce, ab : ARRAY 64 OF SHORTCHAR; ageAdd, maxE : LONGINT; pos, i, hl, tl : AO.SIZE; data : POINTER TO ARRAY OF SHORTCHAR;
-			st : ServerTicket; c : Context; key : TicketKey;
+			st : ServerTicket; c : Context; key : TicketKey; ectx : ARRAY EctxLen OF SHORTCHAR;
 	BEGIN
 		c := SELF.context;
 		hl := SELF.HashLen13();
@@ -4888,16 +4906,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		Rng.Generate(ab, 0, 4);
 		ageAdd := U32(ab, 0);
 		nonce[0] := 0X;
-		IF ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, 1, psk, hl) THEN RETURN END;
+		IF (SELF.keys = NIL) OR ~HKDFExpandLabel(SELF.hash13, SELF.keys.resMaster, hl, "resumption", 10, nonce, 1, psk, hl) THEN RETURN END;
 		data := SELF.outbuf;
 		pos := 4;
 		d4(data, pos, c.ticketLifetime); INC(pos, 4);
 		d4(data, pos, ageAdd); INC(pos, 4);
 		data[pos] := 1X; data[pos + 1] := 0X; INC(pos, 2);	(* nonce: один байт 0 *)
 		IF c.stateless & c.tkStore.SealKey(key) THEN	(* состояние — в тикет, сервер ничего не хранит *)
-			st.suite := SELF.pendingSecurityParameters.cipherSuite; st.issued := NowMs(); st.lifetime := c.ticketLifetime;
+			st.suite := SELF.Suite(); st.issued := NowMs(); st.lifetime := c.ticketLifetime;
 			st.ageAdd := ageAdd; st.earlyOk := c.earlyMax > 0; st.pskLen := hl;
-			FOR i := 0 TO EctxLen - 1 DO st.ectx[i] := SELF.quicEctx[i] END;
+			FOR i := 0 TO EctxLen - 1 DO st.ectx[i] := SELF.EctxAt(i) END;
 			FOR i := 0 TO hl - 1 DO st.psk[i] := psk[i] END;
 			i := 0; WHILE (i < 31) & (i < LEN(SELF.alpnChosen)) & (SELF.alpnChosen[i] # 0X) DO st.alpn[i] := SELF.alpnChosen[i]; INC(i) END;
 			st.alpn[i] := 0X;
@@ -4905,8 +4923,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			FOR i := 0 TO hl - 1 DO st.psk[i] := 0X END;
 			INC(c.issued)
 		ELSE
-			c.AddServerTicket(id, psk, hl, SELF.pendingSecurityParameters.cipherSuite, ageAdd, c.earlyMax > 0, SELF.alpnChosen,
-				SELF.quicEctx);
+			FOR i := 0 TO EctxLen - 1 DO ectx[i] := SELF.EctxAt(i) END;
+			c.AddServerTicket(id, psk, hl, SELF.Suite(), ageAdd, c.earlyMax > 0, SELF.alpnChosen, ectx);
 			tl := TicketIdLen;
 			FOR i := 0 TO TicketIdLen - 1 DO data[pos + 2 + i] := id[i] END
 		END;
@@ -4952,9 +4970,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF (lifetime = 0) OR (tl > MaxTicketLen) THEN RETURN END;
 		IF lifetime > MaxTicketLifetime THEN lifetime := MaxTicketLifetime END;
 		hl := SELF.HashLen13();
-		IF (hl = 0) OR ~HKDFExpandLabel(SELF.hash13, SELF.resMaster, hl, "resumption", 10, nonce, nl, psk, hl) THEN RETURN END;
-		IF SELF.pendingSecurityParameters # NIL THEN suite := SELF.pendingSecurityParameters.cipherSuite ELSE suite := SELF.doneSuite END;
-		IF SELF.quic THEN SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly, SELF.quicPeer)
+		IF (hl = 0) OR (SELF.keys = NIL) OR ~HKDFExpandLabel(SELF.hash13, SELF.keys.resMaster, hl, "resumption", 10, nonce, nl, psk, hl) THEN RETURN END;
+		suite := SELF.Suite();
+		IF SELF.quic THEN SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly, SELF.qs.quicPeer)
 		ELSE SELF.context.AddClientTicket(SELF.serverName^, data, p, tl, psk, hl, suite, ageAdd, lifetime, maxEarly, NIL) END
 	END ReceiveNewSessionTicket;
 
@@ -4975,7 +4993,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					SELF.hs.ticket := c.cliTickets[i].ticket; SELF.hs.ticketLen := c.cliTickets[i].ticketLen;
 					SELF.hs.pskAgeAdd := c.cliTickets[i].ageAdd; SELF.hs.pskReceived := c.cliTickets[i].received;
 					SELF.hs.pskMaxEarly := c.cliTickets[i].maxEarly;
-					SELF.quicRemembered := c.cliTickets[i].qp;
+					IF SELF.qs # NIL THEN SELF.qs.quicRemembered := c.cliTickets[i].qp END;
 					c.cliTickets[i].ticket := NIL; c.cliTickets[i].qp := NIL
 				END
 			END
@@ -4984,28 +5002,28 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) SendEarlyRecords , NEW;
 	(* Клиент: ранние данные записями под ранними ключами сразу за ClientHello. *)
-		VAR n, k, i : AO.SIZE; wa : RecordAEAD13; ws : DoubleLong;
+		VAR n, k, i : AO.SIZE; wa : RecordAEAD13; ws : SeqRec;
 	BEGIN
 		wa := SELF.writeAEAD; ws := SELF.writeSeq;
-		SELF.writeAEAD := SELF.earlyAEAD; SELF.writeSeq := SELF.earlySeq;
+		SELF.writeAEAD := SELF.hs.earlyAEAD; SELF.writeSeq := SELF.hs.earlySeq;
 		n := 0;
-		WHILE n < SELF.earlyLen DO
-			k := SELF.earlyLen - n; IF k > 16000 THEN k := 16000 END;
-			FOR i := 0 TO k - 1 DO SELF.outbuf[4 + i] := SELF.earlyBuf[n + i] END;
+		WHILE n < SELF.hs.earlyLen DO
+			k := SELF.hs.earlyLen - n; IF k > 16000 THEN k := 16000 END;
+			FOR i := 0 TO k - 1 DO SELF.outbuf[4 + i] := SELF.hs.earlyBuf[n + i] END;
 			SELF.SendRecord13(SELF.outbuf, ApplicationData, 4, k);
 			INC(n, k)
 		END;
-		SELF.writeAEAD := wa; SELF.writeSeq := ws
+		SELF.hs.earlySeq := SELF.writeSeq; SELF.writeAEAD := wa; SELF.writeSeq := ws
 	END SendEarlyRecords;
 
 	PROCEDURE (SELF: Connection) SendEndOfEarlyData , NEW;
 	(* Клиент: EndOfEarlyData под ранними ключами, затем запись переходит на ключи рукопожатия (RFC 8446, 4.5). *)
-		VAR wa : RecordAEAD13; ws : DoubleLong;
+		VAR wa : RecordAEAD13; ws : SeqRec;
 	BEGIN
 		wa := SELF.writeAEAD; ws := SELF.writeSeq;
-		SELF.writeAEAD := SELF.earlyAEAD; SELF.writeSeq := SELF.earlySeq;
+		SELF.writeAEAD := SELF.hs.earlyAEAD; SELF.writeSeq := SELF.hs.earlySeq;
 		SELF.SendHandshake(SELF.outbuf, EndOfEarlyData, 0, 0);
-		SELF.writeAEAD := wa; SELF.writeSeq := ws
+		SELF.hs.earlySeq := SELF.writeSeq; SELF.writeAEAD := wa; SELF.writeSeq := ws
 	END SendEndOfEarlyData;
 
 	PROCEDURE (SELF: Connection) SetEarlyData* (IN data : ARRAY OF SHORTCHAR; len : AO.SIZE), NEW;
@@ -5014,10 +5032,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		переиграть: только то, что безопасно повторить. *)
 		VAR i : AO.SIZE;
 	BEGIN
-		IF len <= 0 THEN SELF.earlyBuf := NIL; SELF.earlyLen := 0; RETURN END;
-		NEW(SELF.earlyBuf, len);
-		FOR i := 0 TO len - 1 DO SELF.earlyBuf[i] := data[i] END;
-		SELF.earlyLen := len
+		IF len <= 0 THEN SELF.hs.earlyBuf := NIL; SELF.hs.earlyLen := 0; RETURN END;
+		NEW(SELF.hs.earlyBuf, len);
+		FOR i := 0 TO len - 1 DO SELF.hs.earlyBuf[i] := data[i] END;
+		SELF.hs.earlyLen := len
 	END SetEarlyData;
 
 	PROCEDURE (SELF: Connection) Resumed* (): BOOLEAN, NEW;
@@ -5076,7 +5094,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		INC(pos, 2);
 		FOR i := 0 TO 31 DO
-			SELF.pendingSecurityParameters.clientRandom[i] := data[pos + i]
+			SELF.hs.pendingSecurityParameters.clientRandom[i] := data[pos + i]
 		END;
 		INC(pos, 32);
 		idLen := ORD(data[pos]);
@@ -5095,7 +5113,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR i := 0 TO idLen - 1 DO
 			SELF.hs.compatSessionId[i] := data[idPos + i]
 		END;
-		SELF.clientOffered13 := FALSE;
+		SELF.hs.clientOffered13 := FALSE;
 		SELF.hs.shareCount := 0;
 		SELF.hs.earlyOffered := FALSE; SELF.hs.pskAccepted := FALSE; SELF.hs.earlyAccepted := FALSE;
 		SELF.hs.pskLen := 0; SELF.hs.pskTix := -1;
@@ -5114,7 +5132,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				FOR i := 0 TO nofSuites - 1 DO
 					cipherSuite := 256 * ORD(data[pos + 2 * i]) + ORD(data[pos + 2 * i + 1]);
 					IF cipherSuite = SELF.session.cipherSuite THEN
-						SELF.pendingSecurityParameters.cipherSuite := SELF.session.cipherSuite;
+						SELF.hs.pendingSecurityParameters.cipherSuite := SELF.session.cipherSuite;
 						RETURN GenerateHelloWithResumption
 					END
 				END
@@ -5203,7 +5221,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 							ipos := epos + 5;
 							WHILE ipos + 2 <= epos + 5 + listLen DO
 								IF (ORD(data[ipos]) = 3) & (ORD(data[ipos + 1]) = 4) THEN
-									SELF.clientOffered13 := TRUE
+									SELF.hs.clientOffered13 := TRUE
 								END;
 								INC(ipos, 2)
 							END
@@ -5279,11 +5297,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		(* TLS 1.3: если клиент прислал supported_versions с 0304 и в
 		   политике разрешён 1.3. *)
-		IF SELF.clientOffered13 & (ORD(SELF.context.policy.version[1]) >= 4) THEN
+		IF SELF.hs.clientOffered13 & (ORD(SELF.context.policy.version[1]) >= 4) THEN
 			chosen := 0;
-			IF SELF.hrrSeen THEN
+			IF SELF.hs.hrrSeen THEN
 				(* Второй ClientHello: набор и группа уже названы в HRR. *)
-				chosen := SELF.pendingSecurityParameters.cipherSuite;
+				chosen := SELF.hs.pendingSecurityParameters.cipherSuite;
 				found := FALSE;
 				FOR i := 0 TO nofSuites - 1 DO
 					cipherSuite := 256 * ORD(data[pos + 2 * i]) + ORD(data[pos + 2 * i + 1]);
@@ -5314,15 +5332,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				END
 			END;
 			IF chosen # 0 THEN
-				SELF.pendingSecurityParameters.cipherSuite := chosen;
-				SELF.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(chosen);
+				SELF.hs.pendingSecurityParameters.cipherSuite := chosen;
+				SELF.hs.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(chosen);
 				SELF.SetupHash13(chosen);
 				SELF.tls13 := TRUE;
 				SELF.version[0] := 3X;
 				SELF.version[1] := 4X;
 				haveShare := FALSE;
 				g := 0;
-				IF SELF.hrrSeen THEN
+				IF SELF.hs.hrrSeen THEN
 					g := SELF.hs.targetGroup;
 					haveShare := SELF.FindShare(g, pub, pubLen)
 				ELSE
@@ -5360,23 +5378,23 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						g := GroupSecp384r1
 					END
 				END;
-				IF (g = 0) OR (SELF.hrrSeen & ~haveShare) THEN
+				IF (g = 0) OR (SELF.hs.hrrSeen & ~haveShare) THEN
 					SELF.SendError(HandshakeFailure);
 					RETURN (-1)
 				END;
 				SELF.hs.targetGroup := g;
-				SELF.group := NewGroup(g);
-				IF SELF.group = NIL THEN
+				SELF.hs.group := NewGroup(g);
+				IF SELF.hs.group = NIL THEN
 					SELF.SendError(HandshakeFailure);
 					RETURN (-1)
 				END;
-				SELF.group.Generate;
+				SELF.hs.group.Generate;
 				IF ~haveShare THEN
 					(* Нет подходящего key_share: HelloRetryRequest. *)
-					SELF.hrrSeen := TRUE;
+					SELF.hs.hrrSeen := TRUE;
 					RETURN GenerateHelloRetryRequest
 				END;
-				IF ~SELF.group.Shared(pub, pubLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
+				IF ~SELF.hs.group.Shared(pub, pubLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
 					SELF.SendError(IllegalParameter);
 					RETURN (-1)
 				END;
@@ -5413,27 +5431,27 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.group := NewGroup(gid);
-		IF SELF.group = NIL THEN
+		SELF.hs.group := NewGroup(gid);
+		IF SELF.hs.group = NIL THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.group.Generate;
+		SELF.hs.group.Generate;
 		IF Trace THEN
 			StdLog.String("cipherSuite:");AO.LogHex(cipherSuite, -4);StdLog.Ln
 		END;
 		SELF.session.cipherSuite := cipherSuite;
-		SELF.PrepareSecurityParameters(SELF.pendingSecurityParameters, cipherSuite, res);
+		SELF.PrepareSecurityParameters(SELF.hs.pendingSecurityParameters, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.PrepareConnectionState(SELF.pendingWriteState, cipherSuite, res);
+		SELF.PrepareConnectionState(SELF.hs.pendingWriteState, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.PrepareConnectionState(SELF.pendingReadState, cipherSuite, res);
+		SELF.PrepareConnectionState(SELF.hs.pendingReadState, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
@@ -5493,25 +5511,25 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := SELF.version[0];
 		data[pos + 1] := SELF.version[1];
 		INC(pos, 2);
-		SELF.Create32RandomBytes(SELF.pendingSecurityParameters.serverRandom);
+		SELF.Create32RandomBytes(SELF.hs.pendingSecurityParameters.serverRandom);
 		(* Сигнал понижения RFC 8446, 4.1.3: сервер, умеющий 1.3,
 		   но согласовавший 1.2, обязан пометить random. *)
 		IF ~SELF.tls13 & (ORD(SELF.context.policy.version[1]) >= 4) THEN
-			SELF.pendingSecurityParameters.serverRandom[24] := 44X;	(* D *)
-			SELF.pendingSecurityParameters.serverRandom[25] := 4FX;	(* O *)
-			SELF.pendingSecurityParameters.serverRandom[26] := 57X;	(* W *)
-			SELF.pendingSecurityParameters.serverRandom[27] := 4EX;	(* N *)
-			SELF.pendingSecurityParameters.serverRandom[28] := 47X;	(* G *)
-			SELF.pendingSecurityParameters.serverRandom[29] := 52X;	(* R *)
-			SELF.pendingSecurityParameters.serverRandom[30] := 44X;	(* D *)
+			SELF.hs.pendingSecurityParameters.serverRandom[24] := 44X;	(* D *)
+			SELF.hs.pendingSecurityParameters.serverRandom[25] := 4FX;	(* O *)
+			SELF.hs.pendingSecurityParameters.serverRandom[26] := 57X;	(* W *)
+			SELF.hs.pendingSecurityParameters.serverRandom[27] := 4EX;	(* N *)
+			SELF.hs.pendingSecurityParameters.serverRandom[28] := 47X;	(* G *)
+			SELF.hs.pendingSecurityParameters.serverRandom[29] := 52X;	(* R *)
+			SELF.hs.pendingSecurityParameters.serverRandom[30] := 44X;	(* D *)
 			IF ORD(SELF.version[1]) = 3 THEN
-				SELF.pendingSecurityParameters.serverRandom[31] := 01X
+				SELF.hs.pendingSecurityParameters.serverRandom[31] := 01X
 			ELSE
-				SELF.pendingSecurityParameters.serverRandom[31] := 00X
+				SELF.hs.pendingSecurityParameters.serverRandom[31] := 00X
 			END
 		END;
 		FOR i := 0 TO 31 DO
-			data[pos + i] := SELF.pendingSecurityParameters.serverRandom[i]
+			data[pos + i] := SELF.hs.pendingSecurityParameters.serverRandom[i]
 		END;
 		INC(pos, 32);
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.session.idLength));
@@ -5520,8 +5538,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + i] := SELF.session.id[i]
 		END;
 		INC(pos, SELF.session.idLength);
-		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite DIV 256));
-		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite MOD 256));
+		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite DIV 256));
+		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite MOD 256));
 		INC(pos, 2);
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(0));
 		INC(pos);
@@ -5549,9 +5567,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		pos := ofs;
 		data[pos] := 3X; data[pos + 1] := 3X;
 		INC(pos, 2);
-		SELF.Create32RandomBytes(SELF.pendingSecurityParameters.serverRandom);
+		SELF.Create32RandomBytes(SELF.hs.pendingSecurityParameters.serverRandom);
 		FOR i := 0 TO 31 DO
-			data[pos + i] := SELF.pendingSecurityParameters.serverRandom[i]
+			data[pos + i] := SELF.hs.pendingSecurityParameters.serverRandom[i]
 		END;
 		INC(pos, 32);
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.compatSessionLen));
@@ -5560,12 +5578,12 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + i] := SELF.hs.compatSessionId[i]
 		END;
 		INC(pos, SELF.hs.compatSessionLen);
-		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite DIV 256));
-		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite MOD 256));
+		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite DIV 256));
+		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite MOD 256));
 		INC(pos, 2);
 		data[pos] := 0X;
 		INC(pos);
-		pubLen := SELF.group.publicLen;
+		pubLen := SELF.hs.group.publicLen;
 		extLen := 6 + (4 + 4 + pubLen);
 		IF SELF.hs.pskAccepted THEN INC(extLen, 6) END;
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(extLen DIV 256));
@@ -5580,13 +5598,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 0X; data[pos + 1] := 33X;
 		data[pos + 2] := (*WARN CONV CAST*)SHORT(CHR((4 + pubLen) DIV 256));
 		data[pos + 3] := (*WARN CONV CAST*)SHORT(CHR((4 + pubLen) MOD 256));
-		data[pos + 4] := (*WARN CONV CAST*)SHORT(CHR(SELF.group.id DIV 256));
-		data[pos + 5] := (*WARN CONV CAST*)SHORT(CHR(SELF.group.id MOD 256));
+		data[pos + 4] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.group.id DIV 256));
+		data[pos + 5] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.group.id MOD 256));
 		data[pos + 6] := (*WARN CONV CAST*)SHORT(CHR(pubLen DIV 256));
 		data[pos + 7] := (*WARN CONV CAST*)SHORT(CHR(pubLen MOD 256));
 		INC(pos, 8);
 		FOR i := 0 TO pubLen - 1 DO
-			data[pos + i] := SELF.group.publicKey[i]
+			data[pos + i] := SELF.hs.group.publicKey[i]
 		END;
 		INC(pos, pubLen);
 		IF SELF.hs.pskAccepted THEN
@@ -5618,7 +5636,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos + 24] := 07X; data[pos + 25] := 9EX; data[pos + 26] := 09X; data[pos + 27] := 0E2X;
 		data[pos + 28] := 0C8X; data[pos + 29] := 0A8X; data[pos + 30] := 33X; data[pos + 31] := 9CX;
 		FOR i := 0 TO 31 DO
-			SELF.pendingSecurityParameters.serverRandom[i] := data[pos + i]
+			SELF.hs.pendingSecurityParameters.serverRandom[i] := data[pos + i]
 		END;
 		INC(pos, 32);
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.compatSessionLen));
@@ -5627,8 +5645,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + i] := SELF.hs.compatSessionId[i]
 		END;
 		INC(pos, SELF.hs.compatSessionLen);
-		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite DIV 256));
-		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.pendingSecurityParameters.cipherSuite MOD 256));
+		data[pos] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite DIV 256));
+		data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.pendingSecurityParameters.cipherSuite MOD 256));
 		INC(pos, 2);
 		data[pos] := 0X;
 		INC(pos);
@@ -5727,15 +5745,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.SendError(DecodeError);
 			RETURN FALSE
 		END;
-		IF IsEcdheSuite(SELF.pendingSecurityParameters.cipherSuite) THEN
-			IF (len # 1 + SELF.group.publicLen) OR (ORD(data[ofs]) # SELF.group.publicLen) THEN
+		IF IsEcdheSuite(SELF.hs.pendingSecurityParameters.cipherSuite) THEN
+			IF (len # 1 + SELF.hs.group.publicLen) OR (ORD(data[ofs]) # SELF.hs.group.publicLen) THEN
 				SELF.SendError(DecodeError);
 				RETURN FALSE
 			END;
-			FOR i := 0 TO SELF.group.publicLen - 1 DO
+			FOR i := 0 TO SELF.hs.group.publicLen - 1 DO
 				remotePubKey[i] := data[ofs + 1 + i]
 			END;
-			ok := SELF.group.Shared(remotePubKey, SELF.group.publicLen,
+			ok := SELF.hs.group.Shared(remotePubKey, SELF.hs.group.publicLen,
 				SELF.hs.sharedSecret, SELF.hs.sharedLen);
 			IF ~ok THEN
 				SELF.SendError(IllegalParameter);
@@ -5765,8 +5783,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		SELF.GenerateMasterSecret();
 		SELF.GenerateKeys();
-		SELF.InitializeConnectionState(SELF.pendingWriteState, SELF.pendingSecurityParameters);
-		SELF.InitializeConnectionState(SELF.pendingReadState, SELF.pendingSecurityParameters);
+		SELF.InitializeConnectionState(SELF.hs.pendingWriteState, SELF.hs.pendingSecurityParameters);
+		SELF.InitializeConnectionState(SELF.hs.pendingReadState, SELF.hs.pendingSecurityParameters);
 		RETURN TRUE
 	END ReceiveClientKeyExchange;
 
@@ -5813,8 +5831,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN FALSE
 		END;
 		IF SELF.version[1] < 03X THEN
-			SELF.hsMD5verify.GetHash(seed, 0);
-			SELF.hsSHAverify.GetHash(seed, 16);
+			SELF.hs.hsMD5verify.GetHash(seed, 0);
+			SELF.hs.hsSHAverify.GetHash(seed, 16);
 			seedSize := 36
 		ELSE
 			seedSize := SELF.PrfDigestLen();
@@ -5822,7 +5840,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				seed[i] := SELF.hs.finishedDigest[i]
 			END
 		END;
-		NEW(prf); prf.Init(SELF.pendingSecurityParameters.PRFAlgorithm);
+		NEW(prf); prf.Init(SELF.hs.pendingSecurityParameters.PRFAlgorithm);
 		IF SELF.client THEN
 			prf.GetBytes(SELF.session.masterSecret, seed, verifyData, "server finished", 48, seedSize, 12)
 		ELSE
@@ -5866,13 +5884,13 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.tls13 THEN
 			IF SELF.client THEN
 				IF ~TLS13Finished(SELF.hash13, SELF.hs.clientHsSecret, SELF.HashLen13(),
-						SELF.transcript^, SELF.transcriptLen, verifyData, seedSize) THEN
+						SELF.hs.transcript^, SELF.hs.transcriptLen, verifyData, seedSize) THEN
 					SELF.SendError(InternalError);
 					RETURN
 				END
 			ELSE
 				IF ~TLS13Finished(SELF.hash13, SELF.hs.serverHsSecret, SELF.HashLen13(),
-						SELF.transcript^, SELF.transcriptLen, verifyData, seedSize) THEN
+						SELF.hs.transcript^, SELF.hs.transcriptLen, verifyData, seedSize) THEN
 					SELF.SendError(InternalError);
 					RETURN
 				END
@@ -5884,14 +5902,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN
 		END;
 		IF SELF.version[1] < 03X THEN
-			SELF.hsMD5send.GetHash(seed, 0);
-			SELF.hsSHAsend.GetHash(seed, 16);
+			SELF.hs.hsMD5send.GetHash(seed, 0);
+			SELF.hs.hsSHAsend.GetHash(seed, 16);
 			seedSize := 36
 		ELSE
 			seedSize := SELF.PrfDigestLen();
 			SELF.TranscriptDigest(seed)
 		END;
-		NEW(prf); prf.Init(SELF.pendingSecurityParameters.PRFAlgorithm);
+		NEW(prf); prf.Init(SELF.hs.pendingSecurityParameters.PRFAlgorithm);
 		IF SELF.client THEN
 			prf.GetBytes(SELF.session.masterSecret, seed, verifyData, "client finished", 48, seedSize, 12)
 		ELSE
@@ -5968,7 +5986,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		INC(pos, 2);
 		FOR i := 0 TO 31 DO
-			SELF.pendingSecurityParameters.serverRandom[i] := data[pos + i]
+			SELF.hs.pendingSecurityParameters.serverRandom[i] := data[pos + i]
 		END;
 		INC(pos, 32);
 		idLen := ORD(data[pos]);
@@ -6041,10 +6059,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			SELF.SendError(InsufficientSecurity);
 			RETURN (-1)
 		END;
-		hrr := IsHrrRandom(SELF.pendingSecurityParameters.serverRandom);
+		hrr := IsHrrRandom(SELF.hs.pendingSecurityParameters.serverRandom);
 		IF hrr THEN
 			(* HelloRetryRequest: выбрать группу и повторить ClientHello. *)
-			IF SELF.hrrSeen THEN
+			IF SELF.hs.hrrSeen THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
@@ -6067,7 +6085,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
-			SELF.hrrSeen := TRUE;
+			SELF.hs.hrrSeen := TRUE;
 			SELF.hs.targetGroup := ksGroup;
 			RETURN GenerateClientHello13Retry
 		END;
@@ -6094,11 +6112,11 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				RETURN (-1)
 			END;
 			(* Без HRR сервер обязан взять группу из нашего key_share (из первой или из второй доли). *)
-			IF (SELF.group2 # NIL) & (ksGroup = SELF.group2.id) & (SELF.group # NIL) & (ksGroup # SELF.group.id) THEN
-				SELF.group := SELF.group2
+			IF (SELF.hs.group2 # NIL) & (ksGroup = SELF.hs.group2.id) & (SELF.hs.group # NIL) & (ksGroup # SELF.hs.group.id) THEN
+				SELF.hs.group := SELF.hs.group2
 			END;
-			SELF.group2 := NIL;
-			IF (SELF.group = NIL) OR (ksGroup # SELF.group.id) THEN
+			SELF.hs.group2 := NIL;
+			IF (SELF.hs.group = NIL) OR (ksGroup # SELF.hs.group.id) THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
@@ -6110,15 +6128,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			FOR i := 0 TO ksLen - 1 DO
 				SELF.hs.sharePub[i] := data[ksPos + i]
 			END;
-			IF ~SELF.group.Shared(SELF.hs.sharePub^, ksLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
+			IF ~SELF.hs.group.Shared(SELF.hs.sharePub^, ksLen, SELF.hs.sharedSecret, SELF.hs.sharedLen) THEN
 				SELF.SendError(IllegalParameter);
 				RETURN (-1)
 			END;
 			SELF.tls13 := TRUE;
 			SELF.version[0] := 3X;
 			SELF.version[1] := 4X;
-			SELF.pendingSecurityParameters.cipherSuite := cipherSuite;
-			SELF.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(cipherSuite);
+			SELF.hs.pendingSecurityParameters.cipherSuite := cipherSuite;
+			SELF.hs.pendingSecurityParameters.cipherKeySize := TLS13KeyLen(cipherSuite);
 			SELF.SetupHash13(cipherSuite);
 			IF pskSeen THEN
 				(* сервер принял тикет: выбран первый (и единственный) идентификатор, хеш набора — хеш PSK *)
@@ -6140,8 +6158,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		(* TLS 1.2 или ниже: если предлагали 1.3, метка DOWNGRD в random
 		   означает, что сервер умеет 1.3, но его понизили. *)
-		IF SELF.clientOffered13
-			& HasDowngradeSentinel(SELF.pendingSecurityParameters.serverRandom) THEN
+		IF SELF.hs.clientOffered13
+			& HasDowngradeSentinel(SELF.hs.pendingSecurityParameters.serverRandom) THEN
 			SELF.SendError(IllegalParameter);
 			RETURN (-1)
 		END;
@@ -6157,17 +6175,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			NEW(SELF.session); SELF.session.Init(FALSE, empty, 0, 0, SELF.context.policy.sessionLifetime)
 		END;
 		SELF.session.cipherSuite := cipherSuite;
-		SELF.PrepareSecurityParameters(SELF.pendingSecurityParameters, cipherSuite, res);
+		SELF.PrepareSecurityParameters(SELF.hs.pendingSecurityParameters, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.PrepareConnectionState(SELF.pendingWriteState, cipherSuite, res);
+		SELF.PrepareConnectionState(SELF.hs.pendingWriteState, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
 		END;
-		SELF.PrepareConnectionState(SELF.pendingReadState, cipherSuite, res);
+		SELF.PrepareConnectionState(SELF.hs.pendingReadState, cipherSuite, res);
 		IF res < 0 THEN
 			SELF.SendError(HandshakeFailure);
 			RETURN (-1)
@@ -6193,16 +6211,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		data[pos] := 3X;
 		data[pos + 1] := 3X;
 		INC(pos, 2);
-		IF ~SELF.clientRandomSet THEN
-			SELF.Create32RandomBytes(SELF.pendingSecurityParameters.clientRandom);
-			SELF.clientRandomSet := TRUE
+		IF ~SELF.hs.clientRandomSet THEN
+			SELF.Create32RandomBytes(SELF.hs.pendingSecurityParameters.clientRandom);
+			SELF.hs.clientRandomSet := TRUE
 		END;
 		FOR i := 0 TO 31 DO
-			data[pos + i] := SELF.pendingSecurityParameters.clientRandom[i]
+			data[pos + i] := SELF.hs.pendingSecurityParameters.clientRandom[i]
 		END;
 		INC(pos, 32);
-		SELF.clientOffered13 := ORD(SELF.context.policy.version[1]) >= 4;
-		IF SELF.clientOffered13 THEN
+		SELF.hs.clientOffered13 := ORD(SELF.context.policy.version[1]) >= 4;
+		IF SELF.hs.clientOffered13 THEN
 			(* legacy_session_id для совместимости с middlebox;
 			   при повторном ClientHello после HRR он тот же. *)
 			IF (SELF.hs.compatSessionLen = 0) & ~SELF.quic THEN
@@ -6275,7 +6293,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		SELF.PutQuicParams(data, pos);
 		(* supported_groups: гибрид X25519MLKEM768 (если не выключен), x25519, secp256r1, secp384r1. *)
 		IF SELF.CnsaOn() THEN ng := 2; shift := 0
-		ELSIF SELF.PqOn() & SELF.clientOffered13 THEN ng := 4; shift := 1 ELSE ng := 3; shift := 0 END;
+		ELSIF SELF.PqOn() & SELF.hs.clientOffered13 THEN ng := 4; shift := 1 ELSE ng := 3; shift := 0 END;
 		data[pos] := 0X; data[pos + 1] := 0AX; INC(pos, 2);
 		n := 2 + 2 * ng;
 		data[pos] := (*WARN CONV CAST*)SHORT(CHR(n DIV 256)); data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256)); INC(pos, 2);
@@ -6331,7 +6349,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(n MOD 256));
 			INC(pos, 2)
 		END;
-		IF SELF.clientOffered13 THEN
+		IF SELF.hs.clientOffered13 THEN
 			(* supported_versions: 1.3, затем 1.2 (в режиме CNSA — только 1.3). *)
 			data[pos] := 0X; data[pos + 1] := 2BX; INC(pos, 2);
 			IF SELF.CnsaOn() THEN
@@ -6346,29 +6364,29 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END;
 			(* key_share: гибрид и x25519 (две доли, как у браузеров; X25519 отдельно — на случай сервера без гибрида),
 			   либо одна группа из HelloRetryRequest. *)
-			SELF.group2 := NIL;
-			IF SELF.hrrSeen THEN
-				SELF.group := NewGroupFor(SELF.hs.targetGroup, TRUE);
-				IF SELF.group # NIL THEN SELF.group.Generate END
+			SELF.hs.group2 := NIL;
+			IF SELF.hs.hrrSeen THEN
+				SELF.hs.group := NewGroupFor(SELF.hs.targetGroup, TRUE);
+				IF SELF.hs.group # NIL THEN SELF.hs.group.Generate END
 			ELSIF SELF.CnsaOn() THEN
-				SELF.group := NewGroupFor(GroupSecp384r1MLKEM1024, TRUE);
-				IF SELF.group # NIL THEN SELF.group.Generate END
+				SELF.hs.group := NewGroupFor(GroupSecp384r1MLKEM1024, TRUE);
+				IF SELF.hs.group # NIL THEN SELF.hs.group.Generate END
 			ELSIF SELF.PqOn() THEN
-				SELF.group := NewGroupFor(GroupX25519MLKEM768, TRUE);
-				IF SELF.group # NIL THEN SELF.group.Generate END;
-				SELF.group2 := NewGroupFor(GroupX25519, TRUE);
-				IF SELF.group2 # NIL THEN SELF.group2.Generate END
-			ELSIF (SELF.group = NIL) OR (SELF.group.id # GroupX25519) THEN
-				SELF.group := NewGroupFor(GroupX25519, TRUE);
-				IF SELF.group # NIL THEN SELF.group.Generate END
+				SELF.hs.group := NewGroupFor(GroupX25519MLKEM768, TRUE);
+				IF SELF.hs.group # NIL THEN SELF.hs.group.Generate END;
+				SELF.hs.group2 := NewGroupFor(GroupX25519, TRUE);
+				IF SELF.hs.group2 # NIL THEN SELF.hs.group2.Generate END
+			ELSIF (SELF.hs.group = NIL) OR (SELF.hs.group.id # GroupX25519) THEN
+				SELF.hs.group := NewGroupFor(GroupX25519, TRUE);
+				IF SELF.hs.group # NIL THEN SELF.hs.group.Generate END
 			END;
-			IF (SELF.group = NIL) OR (SELF.group.publicLen = 0)
-				OR (SELF.PqOn() & ~SELF.CnsaOn() & ~SELF.hrrSeen & ((SELF.group2 = NIL) OR (SELF.group2.publicLen = 0))) THEN
+			IF (SELF.hs.group = NIL) OR (SELF.hs.group.publicLen = 0)
+				OR (SELF.PqOn() & ~SELF.CnsaOn() & ~SELF.hs.hrrSeen & ((SELF.hs.group2 = NIL) OR (SELF.hs.group2.publicLen = 0))) THEN
 				SELF.SendError(InternalError);
 				RETURN
 			END;
-			totalBody := 4 + SELF.group.publicLen;
-			IF SELF.group2 # NIL THEN INC(totalBody, 4 + SELF.group2.publicLen) END;
+			totalBody := 4 + SELF.hs.group.publicLen;
+			IF SELF.hs.group2 # NIL THEN INC(totalBody, 4 + SELF.hs.group2.publicLen) END;
 			bodyLen := 2 + totalBody;
 			data[pos] := 0X; data[pos + 1] := 33X; INC(pos, 2);
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(bodyLen DIV 256));
@@ -6377,7 +6395,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			data[pos] := (*WARN CONV CAST*)SHORT(CHR(totalBody DIV 256));
 			data[pos + 1] := (*WARN CONV CAST*)SHORT(CHR(totalBody MOD 256));
 			INC(pos, 2);
-			g := SELF.group;
+			g := SELF.hs.group;
 			WHILE g # NIL DO
 				id := g.id; pubLen := g.publicLen;
 				data[pos] := (*WARN CONV CAST*)SHORT(CHR(id DIV 256));
@@ -6390,7 +6408,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 					data[pos + i] := g.publicKey[i]
 				END;
 				INC(pos, pubLen);
-				IF g = SELF.group THEN g := SELF.group2 ELSE g := NIL END
+				IF g = SELF.hs.group THEN g := SELF.hs.group2 ELSE g := NIL END
 			END
 		ELSE
 			(* renegotiation_info (RFC 5746), пустая связка. *)
@@ -6401,8 +6419,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		(* Возобновление по тикету (RFC 8446, 4.2.9, 4.2.10, 4.2.11): psk_key_exchange_modes (psk_dhe_ke) и последним — pre_shared_key.
 		   После HelloRetryRequest тикет не предъявляется. *)
 		pskOn := FALSE; hl := 0;
-		IF SELF.clientOffered13 THEN
-			IF SELF.hrrSeen THEN SELF.hs.pskLen := 0; SELF.hs.earlyOffered := FALSE
+		IF SELF.hs.clientOffered13 THEN
+			IF SELF.hs.hrrSeen THEN SELF.hs.pskLen := 0; SELF.hs.earlyOffered := FALSE
 			ELSE SELF.TakeTicket END;
 			IF SELF.hs.pskLen > 0 THEN
 				TLS13HashName(SELF.hs.pskSuite, hn); hl := HashSize(hn);
@@ -6410,8 +6428,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			END
 		END;
 		IF pskOn THEN
-			SELF.hs.earlyOffered := (SELF.earlyBuf # NIL) & (SELF.earlyLen > 0) & ((SELF.hs.pskMaxEarly >= SELF.earlyLen) OR (mutClientEarlyForce IN mutations))
-				OR SELF.quic & SELF.context.quicEarly & (SELF.hs.pskMaxEarly = 4294967295) & (SELF.quicRemembered # NIL);
+			SELF.hs.earlyOffered := (SELF.hs.earlyBuf # NIL) & (SELF.hs.earlyLen > 0) & ((SELF.hs.pskMaxEarly >= SELF.hs.earlyLen) OR (mutClientEarlyForce IN mutations))
+				OR SELF.quic & SELF.context.quicEarly & (SELF.hs.pskMaxEarly = 4294967295) & (SELF.qs.quicRemembered # NIL);
 			IF SELF.hs.earlyOffered THEN
 				data[pos] := 0X; data[pos + 1] := 2AX; data[pos + 2] := 0X; data[pos + 3] := 0X; INC(pos, 4)
 			END;
@@ -6463,17 +6481,17 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF pskOn & SELF.hs.earlyOffered THEN
 			(* ранние данные: ключи от PSK и хеша ClientHello, записи уходят сразу *)
 			SELF.SetupHash13(SELF.hs.pskSuite);
-			SELF.pendingSecurityParameters.cipherSuite := SELF.hs.pskSuite;
+			SELF.hs.pendingSecurityParameters.cipherSuite := SELF.hs.pskSuite;
 			EarlySecret(SELF.hash13, SELF.hs.psk, SELF.hs.pskLen, early);
 			SELF.TranscriptHash13(digest, dl);
 			SELF.DeriveSecret13(early, hl, "c e traffic", 11, digest, dl, SELF.hs.earlyTraffic);
-			SELF.InitAEAD13(SELF.earlyAEAD, SELF.hs.earlyTraffic, hl, TLS13KeyLen(SELF.hs.pskSuite));
-			IF SELF.earlyAEAD = NIL THEN
+			SELF.InitAEAD13(SELF.hs.earlyAEAD, SELF.hs.earlyTraffic, hl, TLS13KeyLen(SELF.hs.pskSuite));
+			IF SELF.hs.earlyAEAD = NIL THEN
 				SELF.SendError(InternalError);
 				RETURN
 			END;
-			NEW(SELF.earlySeq); SELF.earlySeq.Init;
-			IF SELF.quic THEN INCL(SELF.quicHave, 4) ELSE SELF.SendEarlyRecords END
+			SELF.hs.earlySeq.Init;
+			IF SELF.quic THEN INCL(SELF.qs.quicHave, 4) ELSE SELF.SendEarlyRecords END
 		END
 	END SendClientHello;
 
@@ -6680,7 +6698,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			RETURN (-1)
 		END;
 		SELF.peerVerified := TRUE;
-		IF IsEcdheSuite(SELF.pendingSecurityParameters.cipherSuite) THEN
+		IF IsEcdheSuite(SELF.hs.pendingSecurityParameters.cipherSuite) THEN
 			RETURN AwaitServerKeyExchange
 		END;
 		RETURN AwaitServerHelloDone
@@ -6715,14 +6733,14 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		   генерируем под неё. *)
 		IF (curveId = GroupX25519) OR (curveId = GroupSecp256r1)
 			OR (curveId = GroupSecp384r1) THEN
-			IF (SELF.group = NIL) OR (SELF.group.id # curveId) THEN
-				SELF.group := NewGroup(curveId);
-				IF SELF.group # NIL THEN SELF.group.Generate END
+			IF (SELF.hs.group = NIL) OR (SELF.hs.group.id # curveId) THEN
+				SELF.hs.group := NewGroup(curveId);
+				IF SELF.hs.group # NIL THEN SELF.hs.group.Generate END
 			END
 		ELSE
-			SELF.group := NIL
+			SELF.hs.group := NIL
 		END;
-		IF (SELF.group = NIL) OR (pubLen # SELF.group.publicLen)
+		IF (SELF.hs.group = NIL) OR (pubLen # SELF.hs.group.publicLen)
 			OR (4 + pubLen + 4 > len) THEN
 			SELF.SendError(IllegalParameter);
 			RETURN (-1)
@@ -6740,8 +6758,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		(* Подпись покрывает client_random || server_random || params. *)
 		FOR pos := 0 TO 31 DO
-			signedData[pos] := SELF.pendingSecurityParameters.clientRandom[pos];
-			signedData[pos + 32] := SELF.pendingSecurityParameters.serverRandom[pos]
+			signedData[pos] := SELF.hs.pendingSecurityParameters.clientRandom[pos];
+			signedData[pos + 32] := SELF.hs.pendingSecurityParameters.serverRandom[pos]
 		END;
 		signedLen := 64 + paramsLen;
 		FOR pos := 0 TO paramsLen - 1 DO
@@ -6763,7 +6781,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		FOR pos := 0 TO pubLen - 1 DO
 			remotePubKey[pos] := data[ofs + 4 + pos]
 		END;
-		ok := SELF.group.Shared(remotePubKey, pubLen, SELF.hs.sharedSecret, SELF.hs.sharedLen);
+		ok := SELF.hs.group.Shared(remotePubKey, pubLen, SELF.hs.sharedSecret, SELF.hs.sharedLen);
 		IF ~ok THEN
 			SELF.SendError(IllegalParameter);
 			RETURN (-1)
@@ -7319,16 +7337,16 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		IF SELF.certificateRequested & (SELF.context.clientCertChain # NIL) THEN
 			SELF.SendCertificate(data, ofs)
 		END;
-		IF IsEcdheSuite(SELF.pendingSecurityParameters.cipherSuite) THEN
+		IF IsEcdheSuite(SELF.hs.pendingSecurityParameters.cipherSuite) THEN
 			SELF.session.preMasterSecretLen := SELF.hs.sharedLen;
-			data[ofs] := (*WARN CONV CAST*)SHORT(CHR(SELF.group.publicLen));
+			data[ofs] := (*WARN CONV CAST*)SHORT(CHR(SELF.hs.group.publicLen));
 			FOR i := 0 TO SELF.hs.sharedLen - 1 DO
 				SELF.session.preMasterSecret[i] := SELF.hs.sharedSecret[i]
 			END;
-			FOR i := 0 TO SELF.group.publicLen - 1 DO
-				data[ofs + 1 + i] := SELF.group.publicKey[i]
+			FOR i := 0 TO SELF.hs.group.publicLen - 1 DO
+				data[ofs + 1 + i] := SELF.hs.group.publicKey[i]
 			END;
-			bodyLen := 1 + SELF.group.publicLen
+			bodyLen := 1 + SELF.hs.group.publicLen
 		ELSE
 			SELF.context.GetRsaPublicKey;
 			IF SELF.context.rsaPublicKey = NIL THEN
@@ -7361,8 +7379,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		END;
 		SELF.GenerateMasterSecret;
 		SELF.GenerateKeys;
-		SELF.InitializeConnectionState(SELF.pendingWriteState, SELF.pendingSecurityParameters);
-		SELF.InitializeConnectionState(SELF.pendingReadState, SELF.pendingSecurityParameters);
+		SELF.InitializeConnectionState(SELF.hs.pendingWriteState, SELF.hs.pendingSecurityParameters);
+		SELF.InitializeConnectionState(SELF.hs.pendingReadState, SELF.hs.pendingSecurityParameters);
 		RETURN GenerateChangeCipherSpec
 	END SendClientKeyExchange;
 
@@ -7422,7 +7440,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						   отправленным server Finished. *)
 						SELF.TranscriptHash13(SELF.hs.appDigest, SELF.hs.appDigestLen);
 						SELF.DeriveAppSecrets13();
-						SELF.writeAEAD := SELF.appWriteAEAD;
+						SELF.writeAEAD := SELF.hs.appWriteAEAD;
 						SELF.writeSeq.Init;
 						IF SELF.hs.earlyAccepted & ~SELF.quic THEN	(* в QUIC EndOfEarlyData нет (RFC 9001, 8.3) *)
 							SELF.handshakeState := AwaitEndOfEarlyData13
@@ -7464,7 +7482,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 							IF ~SELF.ReceiveFinished(data, ofs, len) THEN
 								RETURN
 							END;
-							SELF.readAEAD := SELF.appReadAEAD;
+							SELF.readAEAD := SELF.hs.appReadAEAD;
 							SELF.readSeq.Init;
 							SELF.handshakeState := HandshakeFinished;
 							SELF.earlySkip := 0;
@@ -7476,7 +7494,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						END
 				|       GenerateServerHello :			   SELF.SendServerHello(SELF.outbuf, 4);
 				SELF.SendCertificate(SELF.outbuf, 4);
-					IF IsEcdheSuite(SELF.pendingSecurityParameters.cipherSuite) THEN
+					IF IsEcdheSuite(SELF.hs.pendingSecurityParameters.cipherSuite) THEN
 						IF ~SELF.SendServerKeyExchange(SELF.outbuf, 4) THEN
 							RETURN
 						END
@@ -7536,21 +7554,21 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						END
 				|       GenerateHelloWithResumption :			   			
 										SELF.SendServerHello(SELF.outbuf, 4);
-						SELF.PrepareSecurityParameters(SELF.pendingSecurityParameters, 			SELF.pendingSecurityParameters.cipherSuite, res);
+						SELF.PrepareSecurityParameters(SELF.hs.pendingSecurityParameters, 			SELF.hs.pendingSecurityParameters.cipherSuite, res);
 						IF res < 0 THEN
 						SELF.SendError(UnexpectedMessage)
 	    				    END;
-		    			    SELF.PrepareConnectionState(SELF.pendingWriteState, SELF.pendingSecurityParameters.cipherSuite, res);
+		    			    SELF.PrepareConnectionState(SELF.hs.pendingWriteState, SELF.hs.pendingSecurityParameters.cipherSuite, res);
 			    		    IF res < 0 THEN
 				    	    SELF.SendError(HandshakeFailure)
 						END;
-						SELF.PrepareConnectionState(SELF.pendingReadState, SELF.pendingSecurityParameters.cipherSuite, res);
+						SELF.PrepareConnectionState(SELF.hs.pendingReadState, SELF.hs.pendingSecurityParameters.cipherSuite, res);
 						IF res < 0 THEN
 						SELF.SendError(HandshakeFailure)
 						END;
 						SELF.GenerateKeys();
-						SELF.InitializeConnectionState(SELF.pendingWriteState, SELF.pendingSecurityParameters);
-						SELF.InitializeConnectionState(SELF.pendingReadState, SELF.pendingSecurityParameters);
+						SELF.InitializeConnectionState(SELF.hs.pendingWriteState, SELF.hs.pendingSecurityParameters);
+						SELF.InitializeConnectionState(SELF.hs.pendingReadState, SELF.hs.pendingSecurityParameters);
 						SELF.SendChangeCipherSpec;
 						SELF.SendFinished(SELF.outbuf, 4);
 						SELF.handshakeState := AwaitChangeSpecWithResumption
@@ -7613,21 +7631,21 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						SELF.DeriveAppSecrets13();
 						(* Сервер переключил ключи записи сразу после своего
 						   Finished; клиент — после отправки своего. *)
-						SELF.readAEAD := SELF.appReadAEAD;
+						SELF.readAEAD := SELF.hs.appReadAEAD;
 						SELF.readSeq.Init;
 						IF SELF.hs.earlyAccepted & ~SELF.quic THEN SELF.SendEndOfEarlyData END;
 						SELF.SendClientFlight13;
-						SELF.writeAEAD := SELF.appWriteAEAD;
+						SELF.writeAEAD := SELF.hs.appWriteAEAD;
 						SELF.writeSeq.Init;
 						SELF.DeriveResumption13;
 						SELF.handshakeState := HandshakeFinished;
 						SELF.SetState(TCP.Established);
-						IF SELF.earlyBuf # NIL THEN
+						IF SELF.hs.earlyBuf # NIL THEN
 							IF ~SELF.hs.earlyAccepted THEN
 								(* ранние данные не ушли или сервер их отверг: обычным путём сразу после рукопожатия *)
-								SELF.Send(SELF.earlyBuf^, 0, SELF.earlyLen, TRUE, res)
+								SELF.Send(SELF.hs.earlyBuf^, 0, SELF.hs.earlyLen, TRUE, res)
 							END;
-							SELF.earlyBuf := NIL
+							SELF.hs.earlyBuf := NIL
 						END
 					ELSE
 						SELF.SendError(UnexpectedMessage)
@@ -7730,7 +7748,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				SELF.SendError(DecodeError);
 				RETURN
 			END;
-			IF (hsType = ServerHello) & ~SELF.hrrSeen & (msgLen >= 38) THEN
+			IF (hsType = ServerHello) & ~SELF.hs.hrrSeen & (msgLen >= 38) THEN
 				FOR i := 0 TO 31 DO
 					rnd[i] := data[ptr + 6 + i]
 				END;
@@ -7743,7 +7761,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 						cipher := 256 * ORD(data[ptr + 4 + 35 + sidLen])
 							+ ORD(data[ptr + 4 + 36 + sidLen]);
 						SELF.SetupHash13(cipher);
-						SELF.pendingSecurityParameters.cipherSuite := cipher;
+						SELF.hs.pendingSecurityParameters.cipherSuite := cipher;
 						SELF.ReplaceClientHelloWithHash13()
 					END
 				END
@@ -7751,19 +7769,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			IF hsType = Finished THEN
 				(* Снимок транскрипта до этого Finished: он и есть
 				   вход PRF для проверки verify_data. *)
-				SELF.TranscriptDigestAt(SELF.transcriptLen, SELF.hs.finishedDigest)
+				SELF.TranscriptDigestAt(SELF.hs.transcriptLen, SELF.hs.finishedDigest)
 			END;
-			IF SELF.version[1] < 3X THEN
-				SELF.hsMD5send.Update(data, ptr, msgLen + 4);
-				SELF.hsSHAsend.Update(data, ptr, msgLen + 4);
+			IF SELF.hs = NIL THEN	(* после TrimHandshake хешей нет: сообщения после рукопожатия в них не входят *)
+			ELSIF SELF.version[1] < 3X THEN
+				SELF.hs.hsMD5send.Update(data, ptr, msgLen + 4);
+				SELF.hs.hsSHAsend.Update(data, ptr, msgLen + 4);
 				IF hsType # Finished THEN
-					SELF.hsMD5verify.Update(data, ptr, msgLen + 4);
-					SELF.hsSHAverify.Update(data, ptr, msgLen + 4)
+					SELF.hs.hsMD5verify.Update(data, ptr, msgLen + 4);
+					SELF.hs.hsSHAverify.Update(data, ptr, msgLen + 4)
 				END
-			ELSIF SELF.hsHashSend # NIL THEN	(* после TrimHandshake хешей нет: сообщения после рукопожатия в них не входят *)
-				SELF.hsHashSend.Update(data, ptr, msgLen + 4);
+			ELSIF SELF.hs.hsHashSend # NIL THEN
+				SELF.hs.hsHashSend.Update(data, ptr, msgLen + 4);
 				IF hsType # Finished THEN
-					SELF.hsHashVerify.Update(data, ptr, msgLen + 4)
+					SELF.hs.hsHashVerify.Update(data, ptr, msgLen + 4)
 				END
 			END;
 			IF (hsType # CertificateVerify) & (SELF.hs # NIL) THEN
@@ -7773,14 +7792,15 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			IF hsType = CertificateVerify THEN
 				(* CertificateVerify подписывает транскрипт без себя;
 				   в хеш он входит только после проверки. *)
-				IF SELF.version[1] < 3X THEN
-					SELF.hsMD5send.Update(data, ptr, msgLen + 4);
-					SELF.hsSHAsend.Update(data, ptr, msgLen + 4);
-					SELF.hsMD5verify.Update(data, ptr, msgLen + 4);
-					SELF.hsSHAverify.Update(data, ptr, msgLen + 4)
-				ELSIF SELF.hsHashSend # NIL THEN
-					SELF.hsHashSend.Update(data, ptr, msgLen + 4);
-					SELF.hsHashVerify.Update(data, ptr, msgLen + 4)
+				IF SELF.hs = NIL THEN
+				ELSIF SELF.version[1] < 3X THEN
+					SELF.hs.hsMD5send.Update(data, ptr, msgLen + 4);
+					SELF.hs.hsSHAsend.Update(data, ptr, msgLen + 4);
+					SELF.hs.hsMD5verify.Update(data, ptr, msgLen + 4);
+					SELF.hs.hsSHAverify.Update(data, ptr, msgLen + 4)
+				ELSIF SELF.hs.hsHashSend # NIL THEN
+					SELF.hs.hsHashSend.Update(data, ptr, msgLen + 4);
+					SELF.hs.hsHashVerify.Update(data, ptr, msgLen + 4)
 				END;
 				IF SELF.hs # NIL THEN SELF.AppendTranscript(data, ptr, msgLen + 4) END
 			END;
@@ -7933,7 +7953,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		   До первого ClientHello tls13 ещё не выставлен, и CCS проходит
 		   обычный путь 1.2, где состояние AwaitClientHello отвергает его
 		   как unexpected_message. *)
-		IF (type = ChangeCipherSpec) & (SELF.tls13 OR SELF.hrrSeen) THEN
+		IF (type = ChangeCipherSpec) & (SELF.tls13 OR SELF.hs.hrrSeen) THEN
 			SELF.ReceiveRecord13(type, len);
 			RETURN
 		END;
@@ -8098,26 +8118,23 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) TrimHandshake* , NEW;
 	(** После рукопожатия: отпустить то, что нужно только ему (запись транскрипта — килобайты на соединение). *)
 	BEGIN
-		SELF.transcript := NIL; SELF.transcriptLen := 0; SELF.transcriptCap := 0;
-		SELF.earlyAEAD := NIL; SELF.earlySeq := NIL; SELF.earlyBuf := NIL;
 		SELF.NoteCnsa();
-		IF SELF.hs # NIL THEN SELF.doneScheme := SELF.hs.negotiatedSigScheme END;
+		(* Итоги согласования для NegotiatedSuite/NegotiatedGroup — до того, как состояние рукопожатия отпущено. *)
+		IF SELF.hs # NIL THEN
+			SELF.doneScheme := SELF.hs.negotiatedSigScheme;
+			IF SELF.hs.pendingSecurityParameters # NIL THEN SELF.doneSuite := SELF.hs.pendingSecurityParameters.cipherSuite END;
+			IF SELF.hs.group # NIL THEN SELF.doneGroup := SELF.hs.group.id END
+		END;
+		(* Транскрипт, хеши транскрипта, параметры и ожидающие состояния записи TLS 1.2, группа ECDHE, ранние ключи —
+		   всё в hs. *)
 		SELF.hs := NIL;
-		(* Итоги согласования для NegotiatedSuite/NegotiatedGroup — до того, как объекты отпущены. *)
-		IF SELF.pendingSecurityParameters # NIL THEN SELF.doneSuite := SELF.pendingSecurityParameters.cipherSuite END;
-		IF SELF.group # NIL THEN SELF.doneGroup := SELF.group.id END;
-		(* Нужны только рукопожатию: параметры и ожидающие состояния записи TLS 1.2, эфемерная группа ECDHE. *)
-		SELF.pendingSecurityParameters := NIL; SELF.group := NIL; SELF.group2 := NIL;
-		SELF.pendingWriteState := NIL; SELF.pendingReadState := NIL;
 		IF SELF.tls13 & (SELF.session # NIL) THEN
 			(* TLS 1.3: возобновления по идентификатору сессии нет; запись и таймер её срока не нужны. *)
 			Services.RemoveAction(SELF.session.sessionInvalidator); SELF.session := NIL
 		END;
 		IF SELF.tls13 & (SELF.readAEAD # NIL) & (SELF.writeAEAD # NIL) THEN
-			(* TLS 1.3: записи ведут AEAD эпохи приложения; состояния записи и хеши транскрипта TLS 1.2 не читаются. *)
-			SELF.currentWriteState := NIL; SELF.currentReadState := NIL;
-			SELF.hsMD5send := NIL; SELF.hsMD5verify := NIL; SELF.hsSHAsend := NIL; SELF.hsSHAverify := NIL;
-			SELF.hsHashSend := NIL; SELF.hsHashVerify := NIL
+			(* TLS 1.3: записи ведут AEAD эпохи приложения; состояния записи TLS 1.2 не читаются. *)
+			SELF.currentWriteState := NIL; SELF.currentReadState := NIL
 		END
 	END TrimHandshake;
 
@@ -8152,9 +8169,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR con: Connection; tcp: TCP.Connection; r: QuicRecv; w: QuicSend; i: INTEGER;
 	BEGIN
 		NEW(con); con.push := TRUE; con.Init();
-		con.quic := TRUE;
-		NEW(con.quicLocal, plen);
-		FOR i := 0 TO plen - 1 DO con.quicLocal[i] := params[i] END;
+		con.quic := TRUE; NEW(con.qs);
+		NEW(con.qs.quicLocal, plen);
+		FOR i := 0 TO plen - 1 DO con.qs.quicLocal[i] := params[i] END;
 		NEW(tcp); tcp.Init();
 		NEW(r); NEW(w);
 		tcp.receiver := r; tcp.sender := w; tcp.state := TCP.Established;
@@ -8172,19 +8189,20 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 	PROCEDURE (SELF: Connection) QuicPending* (level : INTEGER): INTEGER, NEW;
 	BEGIN
-		RETURN SELF.quicLen[level]
+		IF SELF.qs = NIL THEN RETURN 0 END;
+		RETURN SELF.qs.quicLen[level]
 	END QuicPending;
 
 	PROCEDURE (SELF: Connection) QuicTake* (level : INTEGER; VAR buf : ARRAY OF SHORTCHAR; OUT n : INTEGER), NEW;
 	(** Забрать накопленные сообщения уровня (не больше LEN(buf); остаток остаётся). *)
 		VAR i, k : INTEGER;
 	BEGIN
-		n := SELF.quicLen[level];
+		n := SELF.qs.quicLen[level];
 		IF n > LEN(buf) THEN n := SHORT(LEN(buf)) END;
-		FOR i := 0 TO n - 1 DO buf[i] := SELF.quicBuf[level][i] END;
-		k := SELF.quicLen[level] - n;
-		FOR i := 0 TO k - 1 DO SELF.quicBuf[level][i] := SELF.quicBuf[level][n + i] END;
-		SELF.quicLen[level] := k
+		FOR i := 0 TO n - 1 DO buf[i] := SELF.qs.quicBuf[level][i] END;
+		k := SELF.qs.quicLen[level] - n;
+		FOR i := 0 TO k - 1 DO SELF.qs.quicBuf[level][i] := SELF.qs.quicBuf[level][n + i] END;
+		SELF.qs.quicLen[level] := k
 	END QuicTake;
 
 	PROCEDURE (SELF: Connection) QuicSecret* (which : INTEGER; VAR s : ARRAY OF SHORTCHAR): INTEGER, NEW;
@@ -8192,7 +8210,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		или 0, если ещё не выведен (или после QuicTrim). *)
 		VAR i, n : INTEGER;
 	BEGIN
-		IF (SELF.hs = NIL) OR ~(which IN SELF.quicHave) THEN RETURN 0 END;
+		IF (SELF.hs = NIL) OR (SELF.qs = NIL) OR ~(which IN SELF.qs.quicHave) THEN RETURN 0 END;
 		n := SHORT(SELF.HashLen13());
 		FOR i := 0 TO n - 1 DO
 			CASE which OF
@@ -8210,10 +8228,10 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(** quic_transport_parameters второй стороны: длина; -1 — не прислала. *)
 		VAR i : INTEGER;
 	BEGIN
-		IF SELF.quicPeer = NIL THEN RETURN -1 END;
-		IF LEN(SELF.quicPeer^) > LEN(buf) THEN RETURN -1 END;
-		FOR i := 0 TO SHORT(LEN(SELF.quicPeer^)) - 1 DO buf[i] := SELF.quicPeer[i] END;
-		RETURN SHORT(LEN(SELF.quicPeer^))
+		IF (SELF.qs = NIL) OR (SELF.qs.quicPeer = NIL) THEN RETURN -1 END;
+		IF LEN(SELF.qs.quicPeer^) > LEN(buf) THEN RETURN -1 END;
+		FOR i := 0 TO SHORT(LEN(SELF.qs.quicPeer^)) - 1 DO buf[i] := SELF.qs.quicPeer[i] END;
+		RETURN SHORT(LEN(SELF.qs.quicPeer^))
 	END QuicParams;
 
 	PROCEDURE (SELF: Connection) QuicEarlyContext* (IN ctx : ARRAY OF SHORTCHAR; n : INTEGER), NEW;
@@ -8221,8 +8239,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		Отпечаток уходит в тикет; 0-RTT принимается только с тикетом того же отпечатка (RFC 9000, 7.4.1). *)
 		VAR d : ARRAY 64 OF SHORTCHAR; dl : AO.SIZE; i : INTEGER;
 	BEGIN
-		IF TranscriptHashWith("CryptoSHA256", ctx, n, d, dl) THEN
-			FOR i := 0 TO EctxLen - 1 DO SELF.quicEctx[i] := d[i] END
+		IF (SELF.qs # NIL) & TranscriptHashWith("CryptoSHA256", ctx, n, d, dl) THEN
+			FOR i := 0 TO EctxLen - 1 DO SELF.qs.quicEctx[i] := d[i] END
 		END
 	END QuicEarlyContext;
 
@@ -8242,9 +8260,9 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	(** Клиент с 0-RTT: параметры транспорта сервера, запомненные с тикетом; длина или -1. *)
 		VAR i : INTEGER;
 	BEGIN
-		IF (SELF.quicRemembered = NIL) OR (LEN(SELF.quicRemembered^) > LEN(buf)) THEN RETURN -1 END;
-		FOR i := 0 TO LEN(SELF.quicRemembered^) - 1 DO buf[i] := SELF.quicRemembered[i] END;
-		RETURN LEN(SELF.quicRemembered^)
+		IF (SELF.qs = NIL) OR (SELF.qs.quicRemembered = NIL) OR (LEN(SELF.qs.quicRemembered^) > LEN(buf)) THEN RETURN -1 END;
+		FOR i := 0 TO LEN(SELF.qs.quicRemembered^) - 1 DO buf[i] := SELF.qs.quicRemembered[i] END;
+		RETURN LEN(SELF.qs.quicRemembered^)
 	END QuicRemembered;
 
 	PROCEDURE (SELF: Context) SetQuicEarly* (on : BOOLEAN), NEW;
@@ -8256,7 +8274,8 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) QuicAlert* (): INTEGER, NEW;
 	(** Код тревоги TLS, по которому рукопожатие оборвано (0 — не оборвано); QUIC закрывает соединение кодом 0x100 + код. *)
 	BEGIN
-		RETURN SELF.quicAlert
+		IF SELF.qs = NIL THEN RETURN 0 END;
+		RETURN SELF.qs.quicAlert
 	END QuicAlert;
 
 	PROCEDURE (SELF: Connection) QuicComplete* (): BOOLEAN, NEW;
@@ -8267,8 +8286,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	PROCEDURE (SELF: Connection) QuicSuite* (): INTEGER, NEW;
 	(** Согласованный набор (после выбора сервером; 0 — ещё нет). *)
 	BEGIN
-		IF SELF.pendingSecurityParameters # NIL THEN RETURN SHORT(SELF.pendingSecurityParameters.cipherSuite) END;
-		RETURN SHORT(SELF.doneSuite)
+		RETURN SHORT(SELF.Suite())
 	END QuicSuite;
 
 	PROCEDURE (SELF: Connection) QuicTrim* , NEW;
