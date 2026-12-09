@@ -1756,3 +1756,15 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   в `tools/test-crypto-tls-web.sh`); `WebH2Client.reqEnc`/`reqMin`; 415 на сжатое тело — один повтор без сжатия
   (`WebClient` и `WebH2Client`).
 - Не сделано: экспортёр сессии WebTransport по HTTP/2 — `draft-ietf-webtrans-http2-16` его не задаёт (путь описан в ADR).
+## ADR 0207: QUIC — потеря каждого второго пакета (09.12.2026, ветка qloss2)
+
+- Трассой найдены четыре дефекта `WebQuic`, каждый навсегда останавливал обмен при потере 1/2: сервер не отбрасывал Initial,
+  если первым пакетом Handshake был Finished клиента (или после Retry) — окно занято навсегда; ACK, потерянный один раз,
+  не повторялся и в зондах PTO (RFC 9000, 13.2.4); PTO повторял пакеты из одного ACK, а не пакет с HANDSHAKE_DONE; простой
+  не учитывал PTO (RFC 9000, 10.1; теперь до 10 × max_idle_timeout).
+- RETIRE_CONNECTION_ID: подтверждённый не повторяется (кольцо `retAcked`, порча `mutRequeueAcked`).
+- Остаток — фазовая привязка детерминированной сети к ACK-часам: 400 КБ при `at = 0` — 278 857 мс, при `at = 1` не кончается;
+  aioquic 1.9.3 на той же схеме не кончает ни при одной фазе.
+- Тесты `Web_devQuic` 70 → 73 (`TestLossEvery2`, `TestLossEvery2Idle`, `TestRetireAckedNoRepeat`), порчи `mutKeepInitial`,
+  `mutProbeNoAck`, `mutPtoOldestAny`, `mutIdleNoPto`. 1/3 — 1412 мс, 1/7 — 779 мс.
+- Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5); `tools/test-web-h3.sh` — 109 PASS, 0 FAIL.

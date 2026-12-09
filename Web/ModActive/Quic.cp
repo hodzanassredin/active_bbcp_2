@@ -126,8 +126,12 @@ MODULE WebQuic;
 		mutNoMigAfterPref* = 14;				(** запрет миграции и после перехода на предпочтительный адрес *)
 		mutResetAtEarly* = 15;				(** RESET_STREAM_AT: сброс виден приложению сразу, данные до надёжного размера не ждутся *)
 		mutResetAtNoData* = 16;				(** RESET_STREAM_AT: данные до надёжного размера после сброса не шлются и не повторяются *)
-		mutRequeueAcked* = 17;				(** потеря пакета снова ставит HANDSHAKE_DONE, NEW_CONNECTION_ID и пределы MAX_*, уже подтверждённые в другом пакете *)
+		mutRequeueAcked* = 17;				(** потеря пакета снова ставит HANDSHAKE_DONE, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID и пределы MAX_*, уже подтверждённые в другом пакете *)
 		mutProbeAfterAck* = 18;				(** ACK нового пакета не отменяет зонды PTO, ещё не ушедшие *)
+		mutKeepInitial* = 19;				(** сервер отбрасывает Initial, только если пакет Handshake пришёл до проверки адреса *)
+		mutProbeNoAck* = 20;				(** зонд PTO без ACK, когда вторая сторона нашего последнего ACK не получила *)
+		mutIdleNoPto* = 21;				(** срок простоя не растёт до трёх PTO *)
+		mutPtoOldestAny* = 22;				(** PTO повторяет два самых старых пакета, даже если в них только ACK или зонд размера *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -198,6 +202,7 @@ MODULE WebQuic;
 			elicit, inflight: BOOLEAN;
 			zero: BOOLEAN;						(* пакет 0-RTT *)
 			mtu: INTEGER;						(* зонд размера: длина датаграммы; 0 — не зонд *)
+			ackL: LONGINT;						(* кадр ACK в пакете: наибольший подтверждённый им номер + 1; 0 — ACK нет *)
 			ni: INTEGER;
 			ik: ARRAY maxItems OF INTEGER;
 			ia, ib, ic: ARRAY maxItems OF LONGINT
@@ -210,6 +215,7 @@ MODULE WebQuic;
 			nextPn, largestAcked, largestRecv, largestRecvTime: LONGINT;
 			recvd: W.Ranges;
 			ackPending, ackNow: BOOLEAN; ackDue: LONGINT; elicitSince: INTEGER;
+			ackSeen: LONGINT;					(* вторая сторона получила наш ACK до этого номера (наибольший + 1; RFC 9000, 13.2.4) *)
 			sent: SentArr; ns: INTEGER;
 			lossTime, lastElicit: LONGINT;
 			cr: Stream
@@ -278,6 +284,8 @@ MODULE WebQuic;
 			pcSeq: LONGINT;					(* номер текущего DCID (из pc) *)
 			pAcl: LONGINT;						(* active_connection_id_limit второй стороны *)
 			retireQ: ARRAY 8 OF LONGINT; nRetire: INTEGER;
+			retAcked: ARRAY 8 OF LONGINT; nRetAcked: INTEGER;	(* подтверждённые RETIRE_CONNECTION_ID: последние номера, кольцо *)
+			retireSent-: INTEGER;				(* сколько кадров RETIRE_CONNECTION_ID отправлено *)
 			from: LONGINT;						(* адрес обрабатываемой датаграммы *)
 			nonProbe, largest: BOOLEAN;		(* пакет: есть кадры кроме зондирующих; номер — наибольший *)
 			pktSeq, peerSeq: LONGINT;			(* номер своего идентификатора в пакете и в последнем наибольшем *)
@@ -829,6 +837,16 @@ MODULE WebQuic;
 		IF c.nRetire < LEN(c.retireQ) THEN c.retireQ[c.nRetire] := seq; INC(c.nRetire) END
 	END QueueRetire;
 
+	PROCEDURE (c: Conn) RetireAcked (seq: LONGINT): BOOLEAN, NEW;
+		(* RETIRE_CONNECTION_ID с номером seq уже подтверждён (из последних LEN(retAcked); забытый повторится — это лишь
+		   лишний кадр, RFC 9000, 19.16) *)
+		VAR i, n: INTEGER;
+	BEGIN
+		n := c.nRetAcked; IF n > LEN(c.retAcked) THEN n := LEN(c.retAcked) END;
+		FOR i := 0 TO n - 1 DO IF c.retAcked[i] = seq THEN RETURN TRUE END END;
+		RETURN FALSE
+	END RetireAcked;
+
 	PROCEDURE (c: Conn) SwitchCid (): BOOLEAN, NEW;
 		(* DCID — следующий из полученных, текущий отозвать (RETIRE_CONNECTION_ID); FALSE — запасного нет *)
 		VAR i, k: INTEGER;
@@ -1114,7 +1132,7 @@ MODULE WebQuic;
 							c.own[k].sent := FALSE
 						END
 					END
-			| kRetireCid: c.QueueRetire(s.ia[i])
+			| kRetireCid: IF ~c.RetireAcked(s.ia[i]) OR (mutRequeueAcked IN mutations) THEN c.QueueRetire(s.ia[i]) END
 			| kPathChal: IF c.prefState = 2 THEN c.prefChalQ := TRUE ELSIF c.chalAt > 0 THEN c.chalQ := TRUE END
 			ELSE
 			END
@@ -1142,6 +1160,10 @@ MODULE WebQuic;
 			| kMaxStream: f := c.Find(s.ia[i]); IF (f # NIL) & (s.ib[i] > f.msdAcked) THEN f.msdAcked := s.ib[i] END
 			| kMaxStreams: k := SHORT(s.ia[i]); IF s.ib[i] > c.maxStreamsAcked[k] THEN c.maxStreamsAcked[k] := s.ib[i] END
 			| kNewCid: FOR k := 0 TO maxCids - 1 DO IF c.own[k].live & (c.own[k].seq = s.ia[i]) THEN c.own[k].acked := TRUE END END
+			| kRetireCid:
+					IF ~c.RetireAcked(s.ia[i]) THEN
+						c.retAcked[c.nRetAcked MOD LEN(c.retAcked)] := s.ia[i]; INC(c.nRetAcked)
+					END
 			ELSE
 			END
 		END
@@ -1247,7 +1269,7 @@ MODULE WebQuic;
 	END DetectLost;
 
 	PROCEDURE (c: Conn) OnLossTimeout (), NEW;
-		VAR lv, i, k: INTEGER; sp: Space; best: LONGINT; t, pto: LONGINT; any, found: BOOLEAN; s: Sent;
+		VAR lv, i, k, n: INTEGER; sp: Space; best: LONGINT; t, pto: LONGINT; any, found: BOOLEAN; s: Sent;
 	BEGIN
 		(* потеря по времени *)
 		best := -1; found := FALSE;
@@ -1288,11 +1310,15 @@ MODULE WebQuic;
 			c.MtuReset(c.mtu - 1)
 		END;
 		c.probeLv := k; c.probes := 2;
-		(* два самых старых пакета уровня идут на повтор, их кадры уйдут в зонде *)
-		sp := c.sp[k]; i := 0;
-		WHILE (i < sp.ns) & (i < 2) DO
+		(* два самых старых пакета уровня с кадрами на повтор идут на повтор, их кадры уйдут в зонде. Пакеты из одного ACK
+		   и зонды размера пропускаются: иначе, пока они старше всех, повтора нет вовсе — HANDSHAKE_DONE из потерянного
+		   пакета не уходил ни в одном зонде, и клиент без подтверждения рукопожатия не слал зондов 1-RTT (ADR 0207) *)
+		sp := c.sp[k]; i := 0; n := 0;
+		WHILE (i < sp.ns) & (n < 2) DO
 			s := sp.sent[i];
-			IF s.elicit THEN c.Requeue(k, s) END;
+			IF s.elicit & ((s.mtu = 0) OR (mutPtoOldestAny IN mutations)) THEN c.Requeue(k, s); INC(n)
+			ELSIF mutPtoOldestAny IN mutations THEN INC(n)
+			END;
 			INC(i)
 		END;
 		c.SetLossTimer()
@@ -1333,6 +1359,7 @@ MODULE WebQuic;
 				IF s.elicit THEN elicitNew := TRUE END;
 				IF s.mtu > 0 THEN c.MtuAcked(s.mtu) END;
 				IF s.size > minInitial THEN c.bigLost := 0 END;
+				IF s.ackL > sp.ackSeen THEN sp.ackSeen := s.ackL END;
 				c.ItemsAcked(lv, s);
 				c.OnAcked(s)
 			ELSE
@@ -1445,6 +1472,19 @@ MODULE WebQuic;
 		d := c.PtoBase(lvApp);
 		RETURN 3 * d
 	END PtoTotal;
+
+	PROCEDURE (c: Conn) IdleDue (): LONGINT, NEW;
+		(* срок простоя: idleAt — начало простоя плюс max_idle_timeout; не раньше трёх текущих PTO (с удвоениями) от начала
+		   (RFC 9000, 10.1), но не дальше десяти max_idle_timeout (иначе с пропавшей второй стороной удвоения PTO держали бы
+		   соединение без конца). На пути с потерями RTT и PTO растут, и простой иначе закрывал бы соединение, пока стороны
+		   ждут зонда (ADR 0207). Считается при каждой проверке: PTO растёт и после начала простоя *)
+		VAR d: LONGINT; i: INTEGER;
+	BEGIN
+		IF mutIdleNoPto IN mutations THEN RETURN c.idleAt END;
+		d := 3 * c.PtoBase(lvApp); i := 0;
+		WHILE (i < c.ptoCount) & (d < 10 * c.idleMs) DO d := 2 * d; INC(i) END;
+		RETURN c.idleAt - c.idleMs + Max(c.idleMs, Min(d, 10 * c.idleMs))
+	END IdleDue;
 
 	PROCEDURE (c: Conn) Enter (st: INTEGER), NEW;
 		(* closing: свой CONNECTION_CLOSE ушёл; draining: получен чужой — молчим; оба ждут 3 × PTO *)
@@ -1938,7 +1978,12 @@ MODULE WebQuic;
 				ELSIF sp.ackDue = 0 THEN sp.ackDue := c.now + c.cfg.maxAckDelay END
 			END
 		END;
-		IF ok & ~c.client & (lv = lvHs) & ~c.validated THEN c.validated := TRUE; c.DropSpace(lvInit) END;
+		(* RFC 9001, 4.9.1: сервер отбрасывает ключи Initial, впервые разобрав пакет Handshake, — и тогда, когда адрес уже
+		   проверен (Retry) или этот пакет сам завершил рукопожатие (Finished проверяет адрес раньше этой строки). Иначе
+		   пакеты Initial сервера, которые клиент уже не подтвердит, вечно занимают окно перегрузки (ADR 0207) *)
+		IF ok & ~c.client & (lv = lvHs) & (~c.sp[lvInit].gone & ~(mutKeepInitial IN mutations) OR ~c.validated) THEN
+			c.validated := TRUE; c.DropSpace(lvInit)
+		END;
 		IF ok & (lv = lvApp) & c.largest & c.nonProbe THEN c.moveCand := TRUE END;
 		RETURN size
 	END RecvPacket;
@@ -2123,7 +2168,7 @@ MODULE WebQuic;
 		WHILE (c.nRetire > 0) & (pend - p >= 10) & (s.ni < maxItems) DO
 			DEC(c.nRetire);
 			b[p] := fRetireCid; INC(p); W.PutVar(b, p, c.retireQ[c.nRetire]);
-			s.ik[s.ni] := kRetireCid; s.ia[s.ni] := c.retireQ[c.nRetire]; INC(s.ni); elicit := TRUE
+			s.ik[s.ni] := kRetireCid; s.ia[s.ni] := c.retireQ[c.nRetire]; INC(s.ni); elicit := TRUE; INC(c.retireSent)
 		END;
 		IF c.needMaxData & (pend - p >= 12) & (s.ni < maxItems) THEN
 			b[p] := fMaxData; INC(p); W.PutVar(b, p, c.recvMax); c.needMaxData := FALSE;
@@ -2163,9 +2208,9 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Build (lv: INTEGER; VAR out: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER; closing: BOOLEAN): BOOLEAN, NEW;
 		VAR sp: Space; hl, p0, p, pend, i, typ, pnOfs: INTEGER; s: Sent; elicit, probe, room: BOOLEAN; pn: LONGINT; n: INTEGER;
-			ns: SentArr; a: Sent; rl: INTEGER; zero: BOOLEAN;
+			ns: SentArr; a: Sent; rl: INTEGER; zero: BOOLEAN; ackW: BOOLEAN;
 	BEGIN
-		sp := c.sp[lv];
+		sp := c.sp[lv]; ackW := FALSE;
 		zero := c.zeroPkt;
 		IF zero THEN hl := c.HdrSize(lvHs) ELSE hl := c.HdrSize(lv) END;
 		IF pos + hl + 1 + C.tagLen + 16 > limit THEN RETURN FALSE END;
@@ -2196,7 +2241,7 @@ MODULE WebQuic;
 		ELSIF c.mtuPkt THEN
 			(* зонд размера: ACK, PING и PADDING до конца датаграммы (RFC 9000, 14.4) *)
 			IF sp.ackPending & c.WriteAck(sp, out, p, pend) THEN
-				sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0
+				ackW := TRUE; sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0
 			END;
 			out[p] := fPing; INC(p); elicit := TRUE;
 			WHILE p < pend DO out[p] := 0; INC(p) END;
@@ -2208,14 +2253,17 @@ MODULE WebQuic;
 				FOR i := 0 TO testZeroLen - 1 DO out[p] := testZero[i]; INC(p) END
 			END
 		ELSE
-			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now))) THEN
-				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
+			(* зонд PTO несёт ACK, пока вторая сторона не подтвердила пакет с нашим последним ACK (RFC 9000, 13.2.4): ACK, ушедший
+			   один раз отдельным пакетом и потерянный, иначе не повторяется, и обе стороны стоят на PTO (ADR 0207) *)
+			IF sp.ackPending & (sp.ackNow OR ((sp.ackDue > 0) & (sp.ackDue <= c.now)))
+					OR probe & (sp.recvd.n > 0) & (sp.recvd.Hi(sp.recvd.n - 1) >= sp.ackSeen) & ~(mutProbeNoAck IN mutations) THEN
+				IF c.WriteAck(sp, out, p, pend) THEN ackW := TRUE; sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
 			END;
 			c.WriteCrypto(lv, out, p, pend, s, elicit, room);
 			IF (lv = lvApp) & c.hsDone THEN c.WriteApp(out, p, pend, s, elicit, room) END;
 			IF probe & ~elicit & (pend - p >= 1) THEN out[p] := fPing; INC(p); elicit := TRUE END;
 			IF (p > p0) & sp.ackPending THEN
-				IF c.WriteAck(sp, out, p, pend) THEN sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
+				IF c.WriteAck(sp, out, p, pend) THEN ackW := TRUE; sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
 			END
 		END;
 		IF p = p0 THEN RETURN FALSE END;
@@ -2255,6 +2303,7 @@ MODULE WebQuic;
 		pk[npk].pn := pn; pk[npk].sent := s; pk[npk].long := (lv # lvApp) OR zero;
 		IF zero THEN pk[npk].key := c.zTx; s.zero := TRUE; INC(c.zeroPkts) ELSE pk[npk].key := sp.tx END;
 		INC(npk);
+		IF ackW THEN s.ackL := sp.recvd.Hi(sp.recvd.n - 1) + 1 END;
 		s.pn := pn; s.time := c.now; s.elicit := elicit; s.inflight := elicit; s.size := p - pos + C.tagLen;
 		IF sp.ns = LEN(sp.sent^) THEN
 			NEW(ns, 2 * sp.ns);
@@ -2488,7 +2537,7 @@ MODULE WebQuic;
 		IF c.state = stClosed THEN RETURN -1 END;
 		IF c.state >= stClosing THEN RETURN c.closeAt END;
 		Upd(c.lossTimer);
-		IF c.idleMs > 0 THEN Upd(c.idleAt) END;
+		IF c.idleMs > 0 THEN Upd(c.IdleDue()) END;
 		IF c.chalAt > 0 THEN Upd(c.chalAt) END;
 		Upd(c.paceAt);
 		FOR lv := 0 TO 2 DO
@@ -2507,7 +2556,7 @@ MODULE WebQuic;
 			IF now >= c.closeAt THEN c.state := stClosed END;
 			RETURN
 		END;
-		IF (c.idleMs > 0) & (now >= c.idleAt) THEN
+		IF (c.idleMs > 0) & (now >= c.IdleDue()) THEN
 			(* простой: тихое закрытие *)
 			c.state := stClosed; c.closeCode := -1;
 			a := c.app; c.app := NIL;

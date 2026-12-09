@@ -630,11 +630,12 @@ MODULE Web_devQuic;
 	END TestDatagramQueueFull;
 
 	PROCEDURE TestDatagramLossNoRetransmit*;
-		(* потерянная датаграмма не повторяется: из 20 по одной в пакете при потере каждого второго пакета дошло меньше 20 и не больше 20 *)
+		(* потерянная датаграмма не повторяется: из 20 по одной в пакете при потере каждого второго пакета дошло меньше 20 и не больше 20.
+		   Теряется нечётная датаграмма сети: при чётной (cnt MOD 2 = 0) после ADR 0207 ритм обмена отдаёт потери серверу *)
 		VAR i: INTEGER;
 	BEGIN
 		DgConnect(1200, 1200);
-		dropMod := 2; dropAt := 0;
+		dropMod := 2; dropAt := 1;
 		FOR i := 1 TO 20 DO
 			UnitAssert.True(DgSend(100 + i, cl), "поставлена");
 			Pump(60)
@@ -1526,6 +1527,64 @@ MODULE Web_devQuic;
 		UnitAssert.True((sResetAt >= 0) & (sResetAt < 20000), "надёжной части больше нет")
 	END TestResetStreamAtLowered;
 
+	(* --- потеря каждого второго пакета (ADR 0207) --- *)
+
+	PROCEDURE Loss2Run (at: INTEGER; idle: LONGINT);
+		(* эхо 1000 байтов, теряется каждая вторая датаграмма (cnt MOD 2 = at). Пока шлют обе стороны, вторая в шаге теряет
+		   всё; доходят одиночные датаграммы. idle > 0 — max_idle_timeout клиента *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); IF idle > 0 THEN c.idleMs := idle END; Connect(c); Reload(1000);
+		dropMod := 2; dropAt := at;
+		UnitAssert.True(Run(3, 40000), "эхо при потере каждого второго");
+		UnitAssert.EqualInt(1000, cn, "длина эха");
+		UnitAssert.True(SameData(1000), "содержимое эха")
+	END Loss2Run;
+
+	PROCEDURE Loss2At0Scenario; BEGIN Loss2Run(0, 0) END Loss2At0Scenario;
+	PROCEDURE Loss2At1Scenario; BEGIN Loss2Run(1, 0) END Loss2At1Scenario;
+	PROCEDURE Loss2IdleScenario; BEGIN Loss2Run(1, 3000) END Loss2IdleScenario;
+
+	PROCEDURE TestLossEvery2*;
+		(* ADR 0207: прежде обмен стоял без конца. Сервер не отбрасывал ключи Initial, если первым разобранным пакетом
+		   Handshake был Finished клиента, — его пакеты Initial навсегда занимали окно перегрузки; ACK, ушедший один раз и
+		   потерянный, не повторялся и в зондах PTO; PTO повторял пакеты из одного ACK вместо пакета с HANDSHAKE_DONE.
+		   Теперь — около 10 и 25 с условного времени *)
+	BEGIN
+		Loss2At0Scenario;
+		Loss2At1Scenario
+	END TestLossEvery2;
+
+	PROCEDURE TestLossEvery2Idle*;
+		(* max_idle_timeout клиента 3 с, а PTO при потере каждого второго — секунды и десятки секунд: простой не короче
+		   трёх текущих PTO (RFC 9000, 10.1), иначе клиент закрывается, не дождавшись зонда *)
+	BEGIN
+		Loss2IdleScenario
+	END TestLossEvery2Idle;
+
+	PROCEDURE RetireScenario;
+		(* RETIRE_CONNECTION_ID: первая копия потеряна, повтор в зонде PTO подтверждён; потеря первой копии, найденная после
+		   этого подтверждения, не ставит кадр снова: всего два кадра *)
+		VAR c: Q.Config; n: INTEGER; t: LONGINT;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Pump(200);
+		UnitAssert.True(cl.Migrate(), "новый идентификатор сервера");
+		n := cl.Send(dg, now);											(* PING и RETIRE_CONNECTION_ID — потеряна *)
+		UnitAssert.True(n > 0, "датаграмма с отзывом");
+		UnitAssert.EqualInt(1, cl.retireSent, "первый кадр отзыва");
+		t := cl.NextTimer(); IF t > now THEN now := t END;
+		cl.OnTimer(now);												(* PTO: повтор в зонде *)
+		Pump(3000);
+		UnitAssert.EqualInt(2, cl.retireSent, "отзыв повторён один раз")
+	END RetireScenario;
+
+	PROCEDURE TestRetireAckedNoRepeat*;
+	BEGIN
+		RetireScenario
+	END TestRetireAckedNoRepeat;
+
 	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
 		VAR st: UnitAssert.State; red: BOOLEAN;
 	BEGIN
@@ -1555,9 +1614,12 @@ MODULE Web_devQuic;
 		UnitAssert.True(Red(Q.mutResetAtEarly, ResetAtScenario), "RESET_STREAM_AT: сброс виден сразу — ловится");
 		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtScenario), "RESET_STREAM_AT: надёжная часть не шлётся — ловится");
 		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtLossScenario), "RESET_STREAM_AT: надёжная часть не повторяется — ловится");
-		UnitAssert.True(Red(Q.mutRequeueAcked, ResetAtLoss3Scenario), "повтор подтверждённых кадров — ловится");
-		UnitAssert.True(Red(Q.mutProbeAfterAck, ResetAtLoss3Scenario), "зонд PTO после ACK (сброс) — ловится");
-		UnitAssert.True(Red(Q.mutProbeAfterAck, Loss3Scenario), "зонд PTO после ACK (каждый третий) — ловится")
+		UnitAssert.True(Red(Q.mutProbeAfterAck, Loss3Scenario), "зонд PTO после ACK (каждый третий) — ловится");
+		UnitAssert.True(Red(Q.mutRequeueAcked, RetireScenario), "повтор подтверждённого RETIRE_CONNECTION_ID — ловится");
+		UnitAssert.True(Red(Q.mutKeepInitial, Loss2At0Scenario), "Initial сервера не отброшен — ловится");
+		UnitAssert.True(Red(Q.mutProbeNoAck, Loss2At0Scenario), "зонд PTO без ACK — ловится");
+		UnitAssert.True(Red(Q.mutPtoOldestAny, Loss2At1Scenario), "PTO повторяет пакеты из одного ACK — ловится");
+		UnitAssert.True(Red(Q.mutIdleNoPto, Loss2IdleScenario), "простой короче трёх PTO — ловится")
 	END TestMutations;
 
 BEGIN
