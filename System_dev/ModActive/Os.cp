@@ -302,4 +302,37 @@ MODULE System_devOs;
 		Os.hook.NetClose(u); Os.hook.NetClose(v)
 	END TestProcUdpLoopback;
 
+	PROCEDURE TestProcUdpPktInfo*;
+		(* ADR 0188: сокет на 0.0.0.0 узнаёт, на какой адрес пришла датаграмма (127.0.0.2), и отвечает с него же; src = 0 —
+			адрес выбирает ОС (127.0.0.1). На Windows IP_PKTINFO нет: dst = 0, ответ уходит обычным UdpSend. *)
+		CONST second = 33554559;	(* 127.0.0.2 *)
+		VAR u, c, pu, pc, ip, port, dst, n: INTEGER; it: ARRAY 2 OF Os.PollItem; a, b: ARRAY 64 OF BYTE; lin: BOOLEAN;
+	BEGIN
+		lin := Dialog.platform # Dialog.windows;
+		u := Os.hook.UdpOpen(0, 0, pu); c := Os.hook.UdpOpen(loopbackIp, 0, pc);
+		UnitAssert.True((u >= 0) & (c >= 0), "two UDP sockets, one on 0.0.0.0");
+		Fill(a, 40, 3);
+		UnitAssert.EqualInt(40, Os.hook.UdpSend(c, S.ADR(a[0]), 40, second, pu), "send to 127.0.0.2");
+		UnitAssert.True(Wait1(it, u, Os.evIn), "the any-address socket becomes readable");
+		n := Os.hook.UdpRecvTo(u, S.ADR(b[0]), 64, ip, port, dst);
+		UnitAssert.EqualInt(40, n, "datagram length");
+		UnitAssert.True(b[39] = a[39], "datagram content");
+		UnitAssert.EqualInt(loopbackIp, ip, "sender address");
+		UnitAssert.EqualInt(pc, port, "sender port");
+		IF lin THEN UnitAssert.EqualInt(second, dst, "destination address 127.0.0.2")
+		ELSE UnitAssert.EqualInt(0, dst, "no IP_PKTINFO on Windows")
+		END;
+		UnitAssert.EqualInt(5, Os.hook.UdpSendFrom(u, S.ADR(a[0]), 5, ip, port, dst), "reply from the destination address");
+		UnitAssert.True(Wait1(it, c, Os.evIn), "the client gets the reply");
+		UnitAssert.EqualInt(5, Os.hook.UdpRecv(c, S.ADR(b[0]), 64, ip, port), "reply length");
+		UnitAssert.EqualInt(pu, port, "reply port");
+		IF lin THEN UnitAssert.EqualInt(second, ip, "reply comes from 127.0.0.2") END;
+		UnitAssert.EqualInt(6, Os.hook.UdpSendFrom(u, S.ADR(a[0]), 6, loopbackIp, pc, 0), "src = 0");
+		UnitAssert.True(Wait1(it, c, Os.evIn), "readable again");
+		UnitAssert.EqualInt(6, Os.hook.UdpRecv(c, S.ADR(b[0]), 64, ip, port), "second reply length");
+		UnitAssert.EqualInt(loopbackIp, ip, "src = 0: the OS picks 127.0.0.1");
+		UnitAssert.EqualInt(-1, Os.hook.UdpRecvTo(u, S.ADR(b[0]), 64, ip, port, dst), "nothing more: -1");
+		Os.hook.NetClose(u); Os.hook.NetClose(c)
+	END TestProcUdpPktInfo;
+
 END System_devOs.

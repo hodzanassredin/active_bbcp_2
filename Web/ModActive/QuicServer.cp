@@ -8,7 +8,12 @@ MODULE WebQuicServer;
 
 	Prefer — второй сокет предпочтительного адреса (preferred_address, ADR 0186): клиенты переходят на него после рукопожатия;
 	ответ уходит с того сокета, на который пришла датаграмма пути (WebQuic.Endpoint.DatagramAt, Poll). DisableMigration —
-	параметр disable_active_migration. *)
+	параметр disable_active_migration.
+
+	Сервер на 0.0.0.0 (ADR 0188), основной сокет: адрес, на который пришла датаграмма (Os.UdpRecvTo, IP_PKTINFO), запоминается для её
+	отправителя в таблице постоянного размера, и ответ ему уходит с этого адреса (Os.UdpSendFrom). Иначе ОС выбрала бы
+	источник по маршруту, и клиент, спросивший другой адрес машины, отбросил бы ответ. Запись вытесняется по кругу в
+	своей группе гнёзд; нет записи — источник выбирает ОС. *)
 
 	IMPORT S := SYSTEM, Services, Poller, Os, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS;
 
@@ -16,6 +21,8 @@ MODULE WebQuicServer;
 		tickMs = 10;
 		maxRecv = 256;		(* датаграмм за один приём *)
 		maxSend = 4096;	(* датаграмм за одну отправку *)
+		slots = 1024;		(* таблица «отправитель -> наш адрес» сервера на 0.0.0.0 *)
+		probe = 8;		(* гнёзд в группе *)
 
 	TYPE
 		Server* = POINTER TO RECORD
@@ -26,6 +33,10 @@ MODULE WebQuicServer;
 			w, w2: Waiter; tick: Tick;
 			running: BOOLEAN;
 			buf: ARRAY 2048 OF BYTE;
+			any: BOOLEAN;	(* привязан к 0.0.0.0: ответ с адреса назначения *)
+			peers: ARRAY slots OF LONGINT;	(* отправитель; 0 — пусто *)
+			locals: ARRAY slots OF INTEGER;	(* адрес, на который он прислал *)
+			evict: INTEGER;
 			port-, port2-: INTEGER;
 			received-, sent-: LONGINT
 		END;
@@ -63,31 +74,56 @@ MODULE WebQuicServer;
 		RETURN SHORT(peer MOD 65536)
 	END PeerPort;
 
+	PROCEDURE Slot (peer: LONGINT): INTEGER;
+	BEGIN
+		RETURN SHORT((peer * 40503 + peer DIV 65536 * 2654435) MOD (slots DIV probe)) * probe
+	END Slot;
+
+	PROCEDURE (s: Server) Remember (peer: LONGINT; local: INTEGER), NEW;
+		VAR b, i: INTEGER;
+	BEGIN
+		b := Slot(peer); i := 0;
+		WHILE (i < probe) & (s.peers[b + i] # peer) & (s.peers[b + i] # 0) DO INC(i) END;
+		IF i = probe THEN i := s.evict; s.evict := (s.evict + 1) MOD probe END;
+		s.peers[b + i] := peer; s.locals[b + i] := local
+	END Remember;
+
+	PROCEDURE (s: Server) Local (peer: LONGINT): INTEGER, NEW;
+		VAR b, i: INTEGER;
+	BEGIN
+		b := Slot(peer);
+		FOR i := 0 TO probe - 1 DO IF s.peers[b + i] = peer THEN RETURN s.locals[b + i] END END;
+		RETURN 0
+	END Local;
+
 	PROCEDURE (s: Server) Flush (), NEW;
 		(* отправить всё, что накопили соединения *)
-		VAR n, k, fd: INTEGER; to: LONGINT;
+		VAR n, k, fd, src: INTEGER; to: LONGINT;
 	BEGIN
 		k := 0;
 		LOOP
 			n := s.ep.Poll(s.buf, to, Services.Ticks());
 			IF (n = 0) OR (k > maxSend) THEN EXIT END;
 			fd := s.fd; IF (s.ep.local = 1) & (s.fd2 >= 0) THEN fd := s.fd2 END;
-			IF Os.hook.UdpSend(fd, S.ADR(s.buf[0]), n, PeerIp(to), PeerPort(to)) = n THEN INC(s.sent) END;
+			IF s.any & (fd = s.fd) THEN src := s.Local(to) ELSE src := 0 END;
+			IF Os.hook.UdpSendFrom(fd, S.ADR(s.buf[0]), n, PeerIp(to), PeerPort(to), src) = n THEN INC(s.sent) END;
 			INC(k)
 		END
 	END Flush;
 
 	PROCEDURE (s: Server) Pump (local: INTEGER), NEW;
 		(* принять с сокета local (0 — основной, 1 — предпочтительного адреса) *)
-		VAR n, k, ip, port, fd: INTEGER;
+		VAR n, k, ip, port, fd, dst: INTEGER; peer: LONGINT;
 	BEGIN
 		k := 0;
 		IF local = 1 THEN fd := s.fd2 ELSE fd := s.fd END;
 		LOOP
-			n := Os.hook.UdpRecv(fd, S.ADR(s.buf[0]), LEN(s.buf), ip, port);
+			n := Os.hook.UdpRecvTo(fd, S.ADR(s.buf[0]), LEN(s.buf), ip, port, dst);
 			IF (n <= 0) OR (k > maxRecv) THEN EXIT END;
 			INC(s.received);
-			s.ep.DatagramAt(s.buf, 0, n, Peer(ip, port), local, Services.Ticks());
+			peer := Peer(ip, port);
+			IF s.any & (local = 0) & (dst # 0) & (s.Local(peer) # dst) THEN s.Remember(peer, dst) END;
+			s.ep.DatagramAt(s.buf, 0, n, peer, local, Services.Ticks());
 			INC(k)
 		END;
 		s.Flush
@@ -135,7 +171,7 @@ MODULE WebQuicServer;
 		NEW(s);
 		s.fd := Os.hook.UdpOpen(ip, port, bound);
 		IF s.fd < 0 THEN s := NIL; RETURN FALSE END;
-		s.port := bound; s.srv := srv; s.fd2 := -1;
+		s.port := bound; s.srv := srv; s.fd2 := -1; s.any := ip = 0;
 		Q.DefaultConfig(cfg);
 		IF dgram > 0 THEN cfg.dgram := dgram END;
 		s.acc := H3.NewAcceptor(srv);
