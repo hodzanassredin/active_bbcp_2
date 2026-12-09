@@ -1285,7 +1285,9 @@ MODULE Web_devQuic;
 		Setup; SetKey(ep); Q.DefaultConfig(c); Connect(c);
 		UnitAssert.True(Run(0, 5000), "рукопожатие");
 		Pump(100);
-		IF newCid THEN UnitAssert.True(cl.Migrate(), "новый идентификатор сервера"); Pump(100) END;
+		IF newCid THEN
+			UnitAssert.True(~cl.pNoMig, "без запрета миграции (поля Config заданы DefaultConfig)");
+			UnitAssert.True(cl.Migrate(), "новый идентификатор сервера"); Pump(100) END;
 		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a); SetKey(ep); srv := NIL;
 		cl.ProbePath;
 		n := cl.Send(dg, now);
