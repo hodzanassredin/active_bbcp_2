@@ -1455,7 +1455,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 36. ~~Приоритеты HTTP/3, GOAWAY, push; трейлеры запроса до обработчика — 0132, 0139 — M.~~ — сделано 09.12, ADR 0183 (push не делается: браузеры его убрали).
 37. ~~Приём stateless reset; preferred_address; миграция к серверу с `disable_active_migration` — 0132, 0145 — устойчивость соединения — M.~~ — сделано 09.12, ADR 0186 (ветка q37); не сделано: IPv6 в preferred_address, клиент против чужого сервера с preferred_address.
 38. ~~ECN; PMTUD и pacing (датаграмма 1200 байт) — 0132, 0145 — скорость на больших телах — M–L.~~ — PMTUD и пейсинг сделаны 09.12, ADR 0185; ECN — осталось (нужен `recvmsg` с `IP_TOS` в `Os` трёх миров).
-39. IPv6; `IP_PKTINFO`; `sendmmsg`/GSO — 0147 — сервер QUIC только IPv4, ответ не с того адреса при 0.0.0.0 — M.
+39. ~~IPv6; `IP_PKTINFO`; `sendmmsg`/GSO — 0147 — сервер QUIC только IPv4, ответ не с того адреса при 0.0.0.0 — M.~~ — `IP_PKTINFO` сделано 09.12, ADR 0188 (Linux amd64/i386; сервер QUIC на 0.0.0.0 отвечает с адреса, на который спросили). Не сделано: IPv6, `sendmmsg`/GSO, `IP_PKTINFO` на Windows.
 40. WebTransport: pooling сессий, приоритеты, RESET_STREAM_AT, BLOCKED-капсулы, экспортёр TLS, сервер для h2 в Chrome — 0137 — S–M каждый, низкая польза.
 41. curl 0-RTT не проверяет (сборка без сохранения сеанса) — 0145 — проверка внешним клиентом, другой клиент (ngtcp2-client) — S.
 
@@ -1665,3 +1665,7 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   за ~70 мс и при load 42. Доказано копией с печатью шага цикла: 7 провалов из 7 — `i=0 size=0`.
 - Провал запуска теперь в итоге; порт свободен и по TCP (чужой оставшийся сервер q20 держал TCP-порт); curl `-m 60`.
 - До: 4/10 прогонов с провалом (1 с итогом `failed 0`). После: 0/10, 0/5 под нагрузкой 24×`yes`.
+
+## ADR 0188: UDP на 0.0.0.0 отвечает с адреса, на который спросили (09.12.2026, ветка q39)
+
+`Os.UdpRecvTo`/`UdpSendFrom`, `LinOs` — `recvmsg`/`sendmsg` с `IP_PKTINFO`, `WebQuicServer` — таблица «отправитель → наш адрес». Тесты `System_devOs.TestProcUdpPktInfo`, `Web_devQuicServer.TestProcAnyAddress`; порчи 3. Прогоны: test.sh std 63/63, active 193/193; test32 std 57/57, active 155/155; test-win64 active 91/91. Не сделано — раздел ADR 0188.

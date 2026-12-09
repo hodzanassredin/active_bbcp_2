@@ -4,7 +4,7 @@ MODULE Web_devQuicServer;
 	POST с телом больше датаграммы, два соединения. Одни и те же проверки на Linux amd64, i386 и Windows (wine). Сертификат и
 	ключ тестовые (как у Web_devH3). *)
 
-	IMPORT S := SYSTEM, Os, Q := WebQuic, H3 := WebH3, QS := WebQuicServer, WebServer, CryptoTLS, UnitAssert;
+	IMPORT S := SYSTEM, Dialog, Os, Q := WebQuic, H3 := WebH3, QS := WebQuicServer, WebServer, CryptoTLS, UnitAssert;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
@@ -18,6 +18,7 @@ MODULE Web_devQuicServer;
 		dg: ARRAY 2048 OF BYTE;
 		resp: ARRAY 20000 OF BYTE;
 		loopback: INTEGER;
+		target: INTEGER;	(* адрес, на который клиент шлёт серверу; ответы обязаны прийти с него (ADR 0186) *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -59,11 +60,11 @@ MODULE Web_devQuicServer;
 		ELSE c.ReplyStr(404, "text/plain", "none") END
 	END Serve;
 
-	PROCEDURE Setup;
+	PROCEDURE SetupAt (bind, to: INTEGER);
 		VAR h: Hd; ok: BOOLEAN;
 	BEGIN
 		Pems;
-		loopback := QS.Ip(127, 0, 0, 1);
+		target := to;
 		sctx := CryptoTLS.NewContext();
 		ok := sctx.LoadCertificatePem(cert);
 		IF ~sctx.LoadPrivateKeyPem(key) THEN ok := sctx.LoadEcPrivateKeyPem(key) END;
@@ -74,8 +75,14 @@ MODULE Web_devQuicServer;
 		srv := WebServer.NewServer(); NEW(h);
 		srv.Handle("/", WebServer.allMethods, FALSE, h);
 		srv.SetLimits(1000, 8192, 16384, 1048576);
-		UnitAssert.True(QS.Start(srv, sctx, loopback, 0, qs), "сервер на UDP 127.0.0.1, порт 0");
+		UnitAssert.True(QS.Start(srv, sctx, bind, 0, qs), "сервер на UDP, порт 0");
 		UnitAssert.True((qs.port > 0) & (qs.port < 65536), "порт назначен")
+	END SetupAt;
+
+	PROCEDURE Setup;
+	BEGIN
+		loopback := QS.Ip(127, 0, 0, 1);
+		SetupAt(loopback, loopback)
 	END Setup;
 
 	PROCEDURE Open (VAR c: Cli);
@@ -84,7 +91,7 @@ MODULE Web_devQuicServer;
 		c.fd := Os.hook.UdpOpen(loopback, 0, c.port);
 		UnitAssert.True(c.fd >= 0, "сокет клиента");
 		Q.DefaultConfig(cfg);
-		c.cl := Q.NewClient(cfg, cctx, "localhost", QS.Peer(loopback, qs.port), Os.hook.NowMs());
+		c.cl := Q.NewClient(cfg, cctx, "localhost", QS.Peer(target, qs.port), Os.hook.NowMs());
 		c.hs := H3.NewClient(c.cl)
 	END Open;
 
@@ -96,7 +103,7 @@ MODULE Web_devQuicServer;
 		LOOP
 			n := c.cl.Send(dg, now);
 			IF n <= 0 THEN EXIT END;
-			UnitAssert.EqualInt(n, Os.hook.UdpSend(c.fd, S.ADR(dg[0]), n, loopback, qs.port), "датаграмма клиента ушла");
+			UnitAssert.EqualInt(n, Os.hook.UdpSend(c.fd, S.ADR(dg[0]), n, target, qs.port), "датаграмма клиента ушла");
 			moved := TRUE
 		END;
 		qs.Step;
@@ -104,6 +111,7 @@ MODULE Web_devQuicServer;
 			n := Os.hook.UdpRecv(c.fd, S.ADR(dg[0]), LEN(dg), ip, port);
 			IF n <= 0 THEN EXIT END;
 			UnitAssert.EqualInt(qs.port, port, "ответ с порта сервера");
+			IF Dialog.platform # Dialog.windows THEN UnitAssert.EqualInt(target, ip, "ответ с адреса, на который спросили") END;
 			c.cl.Recv(dg, 0, n, QS.Peer(ip, port), Os.hook.NowMs());
 			moved := TRUE
 		END;
@@ -224,5 +232,22 @@ MODULE Web_devQuicServer;
 		Close(c); qs.Stop;
 		UnitAssert.EqualInt(0, srv.altLen, "h3 остановлен — Alt-Svc снят")
 	END TestProcAltSvc;
+
+	PROCEDURE TestProcAnyAddress*;
+		(* сервер на 0.0.0.0, клиент спрашивает 127.0.0.2: ответы идут с 127.0.0.2, а не с адреса, который выбрала бы ОС
+			(127.0.0.1) — иначе клиент QUIC их отбросит (ADR 0188, IP_PKTINFO). На Windows IP_PKTINFO нет: клиент спрашивает 127.0.0.1 — проверяется только сервер на 0.0.0.0 *)
+		VAR c: Cli; id: LONGINT; st, n: INTEGER; none: ARRAY 1 OF BYTE;
+	BEGIN
+		loopback := QS.Ip(127, 0, 0, 1);
+		IF Dialog.platform = Dialog.windows THEN SetupAt(0, loopback)	(* без IP_PKTINFO ответ с 127.0.0.2 не выйдет *)
+		ELSE SetupAt(0, QS.Ip(127, 0, 0, 2))
+		END;
+		Open(c);
+		UnitAssert.True(Ready(c), "сессия через 127.0.0.2");
+		UnitAssert.True(c.hs.Request("GET", "/hello", "localhost", none, 0, id), "запрос открыт");
+		UnitAssert.True(Wait(c, id, st, n), "ответ получен");
+		UnitAssert.EqualInt(200, st, "код");
+		Close(c); qs.Stop
+	END TestProcAnyAddress;
 
 END Web_devQuicServer.

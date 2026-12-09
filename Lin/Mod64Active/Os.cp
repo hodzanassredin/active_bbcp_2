@@ -1,5 +1,5 @@
 MODULE LinOs;
-(** Linux-делегат Os для amd64 (ADR 0093): clock_gettime, time, stat, open, pread через lseek64, fork и execv, poll, UDP (sendto/recvfrom).
+(** Linux-делегат Os для amd64 (ADR 0093): clock_gettime, time, stat, open, pread через lseek64, fork и execv, poll, UDP (sendto/recvfrom, recvmsg/sendmsg с IP_PKTINFO).
 	Вариант i386 — Lin/ModActive/Os.cp: там time_t — INTEGER, а stat в LinLibc нет (__xstat64); остальное то же. *)
 
 	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Net := LinNet, Thr := LinThreads, LinNative, Os;
@@ -430,6 +430,7 @@ MODULE LinOs;
 		   подбор размера QUIC (ADR 0185) видит путь как есть *)
 		one := 3; r := Net.setsockopt(fd, Net.IPPROTO_IP, {1, 3}, S.ADR(one), 4);
 		IF Net.bind(fd, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0 THEN r := Libc.close(fd); RETURN -3 END;
+		r := Net.setsockopt(fd, Net.IPPROTO_IP, S.VAL(SET, Net.IP_PKTINFO), S.ADR(one), 4);	(* адрес назначения в UdpRecvTo *)
 		al := SIZE(Net.sockaddr_in);
 		r := Net.getsockname(fd, S.VAL(Net.sockaddr, a), al);
 		bound := Net.htons(a.sin_port) MOD 65536;
@@ -459,6 +460,67 @@ MODULE LinOs;
 		IF Errno() = Libc.EAGAIN THEN RETURN -1 END;
 		RETURN -2
 	END UdpRecv;
+
+	(* IP_PKTINFO (ADR 0188): заголовок cmsghdr — size_t длины и два int, данные выровнены до size_t *)
+	PROCEDURE CmsgAlign (n: INTEGER): INTEGER;
+	BEGIN
+		RETURN (n + SIZE(S.ADDRESS) - 1) DIV SIZE(S.ADDRESS) * SIZE(S.ADDRESS)
+	END CmsgAlign;
+
+	PROCEDURE (h: Impl) UdpRecvTo (fd: INTEGER; a: S.ADDRESS; n: INTEGER; OUT ip, port, dst: INTEGER): INTEGER;
+		VAR from: Net.sockaddr_in; io: Net.iovec; m: Net.msghdr; ctl: ARRAY 128 OF BYTE; k, len: S.ADDRESS;
+			hdr, off, level, type: INTEGER; info: Net.in_pktinfo;
+	BEGIN
+		ip := 0; port := 0; dst := 0;
+		hdr := CmsgAlign(SIZE(S.ADDRESS) + 8);
+		io.iov_base := a; io.iov_len := n;
+		m.msg_name := S.ADR(from); m.msg_namelen := SIZE(Net.sockaddr_in);
+		m.msg_iov := S.ADR(io); m.msg_iovlen := 1;
+		m.msg_control := S.ADR(ctl[0]); m.msg_controllen := LEN(ctl); m.msg_flags := 0;
+		k := Net.recvmsg(fd, m, dontWait);
+		IF k < 0 THEN
+			IF Errno() = Libc.EAGAIN THEN RETURN -1 END;
+			RETURN -2
+		END;
+		ip := from.sin_addr.S_un.S_addr; port := Net.htons(from.sin_port) MOD 65536;
+		off := 0;
+		WHILE off + hdr <= m.msg_controllen DO
+			S.GET(S.ADR(ctl[off]), len);
+			S.GET(S.ADR(ctl[off]) + SIZE(S.ADDRESS), level); S.GET(S.ADR(ctl[off]) + SIZE(S.ADDRESS) + 4, type);
+			IF (len < hdr) OR (off + len > m.msg_controllen) THEN off := LEN(ctl)
+			ELSE
+				IF (level = Net.IPPROTO_IP) & (type = Net.IP_PKTINFO) & (len >= hdr + SIZE(Net.in_pktinfo)) THEN
+					S.MOVE(S.ADR(ctl[off + hdr]), S.ADR(info), SIZE(Net.in_pktinfo));
+					dst := info.ipi_addr
+				END;
+				off := off + CmsgAlign(S.VAL(INTEGER, len))
+			END
+		END;
+		RETURN S.VAL(INTEGER, k)
+	END UdpRecvTo;
+
+	PROCEDURE (h: Impl) UdpSendFrom (fd: INTEGER; a: S.ADDRESS; n, ip, port, src: INTEGER): INTEGER;
+		VAR to: Net.sockaddr_in; io: Net.iovec; m: Net.msghdr; ctl: ARRAY 64 OF BYTE; k, len: S.ADDRESS;
+			hdr, i: INTEGER; info: Net.in_pktinfo;
+	BEGIN
+		IF src = 0 THEN RETURN h.UdpSend(fd, a, n, ip, port) END;
+		hdr := CmsgAlign(SIZE(S.ADDRESS) + 8);
+		FOR i := 0 TO LEN(ctl) - 1 DO ctl[i] := 0 END;
+		len := hdr + SIZE(Net.in_pktinfo);
+		S.PUT(S.ADR(ctl[0]), len);
+		S.PUT(S.ADR(ctl[0]) + SIZE(S.ADDRESS), Net.IPPROTO_IP); S.PUT(S.ADR(ctl[0]) + SIZE(S.ADDRESS) + 4, Net.IP_PKTINFO);
+		info.ipi_ifindex := 0; info.ipi_spec_dst := src; info.ipi_addr := 0;
+		S.MOVE(S.ADR(info), S.ADR(ctl[hdr]), SIZE(Net.in_pktinfo));
+		Addr(ip, port, to);
+		io.iov_base := a; io.iov_len := n;
+		m.msg_name := S.ADR(to); m.msg_namelen := SIZE(Net.sockaddr_in);
+		m.msg_iov := S.ADR(io); m.msg_iovlen := 1;
+		m.msg_control := S.ADR(ctl[0]); m.msg_controllen := CmsgAlign(S.VAL(INTEGER, len)); m.msg_flags := 0;
+		k := Net.sendmsg(fd, m, dontWait + noSignal);
+		IF k = n THEN RETURN n END;
+		IF (k < 0) & (Errno() = Libc.EAGAIN) THEN RETURN 0 END;
+		RETURN -1
+	END UdpSendFrom;
 
 	PROCEDURE Init;
 		VAR h: Impl;

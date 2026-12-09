@@ -133,6 +133,20 @@ MODULE Os;
 	(** Одна датаграмма не длиннее n байт. Пост: длина (> 0) и адрес отправителя; -1 — сейчас нечего; -2 — ошибка.
 		Длинная датаграмма обрезается до n. *)
 
+	PROCEDURE (h: Hook) UdpRecvTo* (fd: INTEGER; a: S.ADDRESS; n: INTEGER; OUT ip, port, dst: INTEGER): INTEGER, NEW, EXTENSIBLE;
+	(** То же, что UdpRecv, и dst — адрес, на который пришла датаграмма (IP_PKTINFO; нужен сокету на 0.0.0.0, ADR 0188).
+		dst = 0 — адрес неизвестен (делегат без IP_PKTINFO, здесь — Windows). *)
+	BEGIN
+		dst := 0;
+		RETURN h.UdpRecv(fd, a, n, ip, port)
+	END UdpRecvTo;
+	PROCEDURE (h: Hook) UdpSendFrom* (fd: INTEGER; a: S.ADDRESS; n, ip, port, src: INTEGER): INTEGER, NEW, EXTENSIBLE;
+	(** То же, что UdpSend, с адреса источника src (ответ с того адреса, на который спросили); src = 0 — адрес выбирает ОС.
+		Делегат без IP_PKTINFO адрес src не учитывает. *)
+	BEGIN
+		RETURN h.UdpSend(fd, a, n, ip, port)
+	END UdpSendFrom;
+
 	PROCEDURE Set* (h: Hook);
 	BEGIN
 		hook := h
