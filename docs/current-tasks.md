@@ -1437,7 +1437,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 22. ~~Alt-Svc из HTTP/1.1/2 на h3 не выставляется — 0132 — клиенты не переходят на HTTP/3 сами — S.~~ Сделано 08.12 (ADR 0171): поле `Alt-Svc` в HTTP/1.1 и HTTP/2, кадр ALTSVC, настройка `SetAltSvc`; curl переходит на h3 сам.
 23. СДЕЛАНО (ADR 0172, ветка q23). Ротация ключей тикетов в `WebServer` не выведена в настройки — 0140 — оператор не может ротировать без кода — S.
 24. Сжатие br и zstd; сжатие тел запросов клиента — 0128 — нет сжатия, которое просят браузеры — L (br: словарь 120 КБ).
-25. Autobahn 12–13 на нашем сервере — 0131 — нет внешней проверки permessage-deflate — S.
+25. СДЕЛАНО (ADR 0200, ветка q25; 216/216 OK, `tools/test-ws-autobahn.sh`). Autobahn 12–13 на нашем сервере — 0131 — нет внешней проверки permessage-deflate — S.
 26. ~~WebForm: пользовательский проверяльщик как тип, повторяемые строки (список записей), JSON → `State`; привязка `LONGINT`, `REAL`, SHORTCHAR-массивов, записи по указателю — 0126, 0143 — формы не охватывают типичные данные — M.~~ — сделано 09.12, ADR 0183 (ветка q26); не сделано: второй уровень указателей, строки сверх `maxField`.
 27. ~~Страница WebElm не отправляет файл сама (fetch+FormData) — 0126 — загрузку пишет приложение — S.~~ — сделано 09.12, ADR 0183: `Form.SetUpload`, `data-upload`; живая проверка в браузере — нет.
 28. Живой показ окон WebForm под `gtk4-broadwayd` — 0126, 0108 — внешн. (экран) — см. «Ждёт среды».
@@ -1709,3 +1709,8 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Порчи: `mut2ProfTypeAsKind` (52), `VGrain.mutProfKeyCell0` (`PROF_MUT=127`), `RaftCore.mutVoteLeaseForever` — красные.
 - Не сделано: п.49 целиком; из п.50 — профиль ожидания (нужен `timer_create` на нить: `ITIMER_REAL` рвёт `usleep`),
   `tools/prof.sh`, отладчик `ActorDense`, стойкая память `ActorReliable`.
+
+## ADR 0200: Autobahn 12–13 (permessage-deflate) на нашем сервере (09.12.2026, ветка q25; п.25 очереди)
+
+- docker `crossbario/autobahn-testsuite`, `tools/test-ws-autobahn.sh` (SKIP без docker/образа): 12.* 90 OK, 13.* 126 OK, с переносом окна и `WS_TAKEOVER=0`.
+- Правок кода не понадобилось. Не сделано: скрипт не в `tools/accept.sh` (≈7 мин, docker).
