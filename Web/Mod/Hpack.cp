@@ -508,19 +508,27 @@ MODULE WebHpack;
 		END
 	END GetInt;
 
-	PROCEDURE PutString (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+	PROCEDURE PutStr* (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; prefix, flags: INTEGER; IN x: ARRAY OF BYTE;
+			beg, len: INTEGER): BOOLEAN;
+		(** Строка x[beg, beg+len): длина — целое с префиксом prefix бит, флаг Huffman — бит над ним, flags — биты выше
+			(HPACK: 7, 0; QPACK — ещё 5 и 3, ADR 0139). Huffman, если короче. FALSE — нет места. *)
 		VAR hl, i: INTEGER;
 	BEGIN
 		hl := HuffLen(x, beg, len);
 		IF hl < len THEN
-			IF ~PutInt(out, pos, 7, 128, hl) OR (pos + hl > LEN(out)) THEN RETURN FALSE END;
+			IF ~PutInt(out, pos, prefix, flags + ASH(1, prefix), hl) OR (pos + hl > LEN(out)) THEN RETURN FALSE END;
 			HuffPut(out, pos, x, beg, len)
 		ELSE
-			IF ~PutInt(out, pos, 7, 0, len) OR (pos + len > LEN(out)) THEN RETURN FALSE END;
+			IF ~PutInt(out, pos, prefix, flags, len) OR (pos + len > LEN(out)) THEN RETURN FALSE END;
 			FOR i := 0 TO len - 1 DO out[pos + i] := x[beg + i] END;
 			INC(pos, len)
 		END;
 		RETURN TRUE
+	END PutStr;
+
+	PROCEDURE PutString (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+	BEGIN
+		RETURN PutStr(out, pos, 7, 0, x, beg, len)
 	END PutString;
 
 	(* --- кодировщик ------------------------------------------------------------------------ *)

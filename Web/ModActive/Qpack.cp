@@ -5,7 +5,9 @@ MODULE WebQpack;
 	собеседника (Feed), декодирует блоки со ссылками (Decode; blocked — вставки ещё не пришли, блок ждёт) и копит инструкции
 	своего потока декодировщика (out: Section Acknowledgment, Insert Count Increment, Stream Cancellation). Enc — кодировщик:
 	вставляет поля в таблицу инструкциями своего потока кодировщика (out), ссылается на подтверждённые записи, а на
-	неподтверждённые — только пока блокированных потоков у собеседника не больше его SETTINGS_QPACK_BLOCKED_STREAMS;
+	неподтверждённые — только пока блокированных потоков у собеседника не больше его SETTINGS_QPACK_BLOCKED_STREAMS (из равных
+	записей — подтверждённую); строки — Huffman (WebHpack.PutStr), записи этого же блока — индексами после базы, имя без
+	статической записи — по динамической (ADR 0182);
 	запись, на которую ссылается неподтверждённый блок или которую декодер ещё не подтвердил, не вытесняется. Huffman — код
 	HPACK. Поля — в WebHpack.Fields. Всё в записях: в горячем пути нет выделений. *)
 
@@ -20,6 +22,12 @@ MODULE WebQpack;
 		maxSec = 64;					(* неподтверждённых блоков со ссылками у кодировщика *)
 		maxSecFields = 64;
 		rOk = 0; rNeed = 1; rBad = 2; rBig = 3;
+		(* порчи кодировщика (для тестов, ADR 0182) *)
+		mutNoHuff* = 0;			(** строки литералами, без Huffman *)
+		mutNoPostBase* = 1;		(** Base — после вставок блока (без индексов после базы) *)
+		mutNoDynName* = 2;		(** без ссылок на имя динамической таблицы *)
+		mutNewestRef* = 3;		(** ссылка на новейшую запись, даже если есть подтверждённая *)
+		mutNameBlocks* = 4;		(** ссылка на имя неподтверждённой записи без предела блокированных собеседника *)
 
 	TYPE
 		(* динамическая таблица: кольцо байтов и записей; номера записей абсолютные (RFC 9204, 3.2.4), живые — [drop, ins) *)
@@ -54,6 +62,7 @@ MODULE WebQpack;
 		END;
 
 	VAR
+		mutations*: SET;				(** порчи для тестов *)
 		tmp: WebHpack.Fields;			(* имя и значение разбираемой инструкции кодировщика *)
 		eb: ARRAY tabMax OF BYTE;		(* копия записи таблицы *)
 		lb: ARRAY 65536 OF BYTE;		(* строки блока до префикса *)
@@ -363,11 +372,11 @@ MODULE WebQpack;
 		RETURN TRUE
 	END Same;
 
-	PROCEDURE (VAR t: Table) Find (IN n: ARRAY OF BYTE; nb, nl: INTEGER; IN v: ARRAY OF BYTE; vb, vl: INTEGER): INTEGER, NEW;
-		(* абсолютный номер самой новой записи с тем же именем и значением; -1 — нет *)
+	PROCEDURE (VAR t: Table) Find (IN n: ARRAY OF BYTE; nb, nl: INTEGER; IN v: ARRAY OF BYTE; vb, vl, top: INTEGER): INTEGER, NEW;
+		(* абсолютный номер самой новой записи с номером меньше top с тем же именем и значением; -1 — нет *)
 		VAR a, e: INTEGER;
 	BEGIN
-		a := t.ins - 1;
+		a := top - 1; IF a >= t.ins THEN a := t.ins - 1 END;
 		WHILE a >= t.drop DO
 			e := a MOD entMax;
 			IF (t.enl[e] = nl) & (t.evl[e] = vl) & t.Same(a, 0, n, nb, nl) & t.Same(a, nl, v, vb, vl) THEN RETURN a END;
@@ -375,6 +384,19 @@ MODULE WebQpack;
 		END;
 		RETURN -1
 	END Find;
+
+	PROCEDURE (VAR t: Table) FindName (IN n: ARRAY OF BYTE; nb, nl, top: INTEGER): INTEGER, NEW;
+		(* то же по имени *)
+		VAR a, e: INTEGER;
+	BEGIN
+		a := top - 1; IF a >= t.ins THEN a := t.ins - 1 END;
+		WHILE a >= t.drop DO
+			e := a MOD entMax;
+			IF (t.enl[e] = nl) & t.Same(a, 0, n, nb, nl) THEN RETURN a END;
+			DEC(a)
+		END;
+		RETURN -1
+	END FindName;
 
 	PROCEDURE (VAR t: Table) Put (a: INTEGER; name: BOOLEAN; VAR f: WebHpack.Fields): BOOLEAN, NEW;
 		(* имя или значение записи a в конец f.buf *)
@@ -432,6 +454,16 @@ MODULE WebQpack;
 		p := len;
 		IF WebHpack.PutInt(out, p, prefix, flags, v) THEN len := p END
 	END Put;
+
+	PROCEDURE PutS (VAR out: ARRAY OF BYTE; VAR pos: INTEGER; prefix, flags: INTEGER; IN x: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+		(* строка кодировщика: Huffman WebHpack, если короче (флаг H — бит над длиной в prefix бит) *)
+	BEGIN
+		IF ~(mutNoHuff IN mutations) THEN RETURN WebHpack.PutStr(out, pos, prefix, flags, x, beg, len) END;
+		IF ~WebHpack.PutInt(out, pos, prefix, flags, len) OR (pos + len > LEN(out)) THEN RETURN FALSE END;
+		IF len > 0 THEN S.MOVE(S.ADR(x[beg]), S.ADR(out[pos]), len) END;
+		INC(pos, len);
+		RETURN TRUE
+	END PutS;
 
 	PROCEDURE Drain (VAR out: ARRAY OF BYTE; VAR len: INTEGER; n: INTEGER);
 	BEGIN
@@ -811,28 +843,36 @@ MODULE WebQpack;
 	END Keep;
 
 	PROCEDURE (VAR e: Enc) TryInsert (i, nameAt: INTEGER), NEW;
-		(* вставка поля i, если влезает в таблицу и в очередь потока кодировщика *)
-		VAR nb, nl, vb, vl, p: INTEGER; ok: BOOLEAN;
+		(* вставка поля i, если влезает в таблицу и в очередь потока кодировщика; имя — по статической записи nameAt, иначе по
+		   динамической записи с тем же именем (поток кодировщика упорядочен: ссылка на любую живую запись не блокирует), иначе
+		   литералом; строки — Huffman, если короче *)
+		VAR nb, nl, vb, vl, p, na: INTEGER; ok: BOOLEAN;
 	BEGIN
 		nb := e.fnb[i]; nl := e.fnl[i]; vb := e.fvb[i]; vl := e.fvl[i];
 		IF (32 + nl + vl > e.t.cap) OR ~e.t.CanFit(32 + nl + vl, e.Keep()) THEN RETURN END;
 		IF e.outLen + nl + vl + 16 > LEN(e.out) THEN RETURN END;
-		p := e.outLen;
+		p := e.outLen; na := -1;
+		IF (nameAt < 0) & ~(mutNoDynName IN mutations) THEN na := e.t.FindName(e.fb, nb, nl, e.t.ins) END;
 		IF nameAt >= 0 THEN ok := WebHpack.PutInt(e.out, p, 6, 0C0H, nameAt)
-		ELSE
-			ok := WebHpack.PutInt(e.out, p, 5, 40H, nl);
-			S.MOVE(S.ADR(e.fb[nb]), S.ADR(e.out[p]), nl); INC(p, nl)
-		END;
-		ok := ok & WebHpack.PutInt(e.out, p, 7, 0, vl);
-		IF ~ok OR (p + vl > LEN(e.out)) THEN RETURN END;
-		IF vl > 0 THEN S.MOVE(S.ADR(e.fb[vb]), S.ADR(e.out[p]), vl) END;
-		e.outLen := p + vl;
+		ELSIF na >= 0 THEN ok := WebHpack.PutInt(e.out, p, 6, 080H, e.t.ins - 1 - na)
+		ELSE ok := PutS(e.out, p, 5, 40H, e.fb, nb, nl) END;
+		ok := ok & PutS(e.out, p, 7, 0, e.fb, vb, vl);
+		IF ~ok THEN RETURN END;
+		e.outLen := p;
 		e.t.Insert(e.fb, nb, nl, vb, vl)
 	END TryInsert;
 
-	(** Закончить блок: префикс и строки в out[pos...] (для кадра HEADERS потока sid); вставки — в e.out. FALSE — нет места. *)
+	PROCEDURE (VAR e: Enc) Ref (a: INTEGER; VAR ric, minA: INTEGER), NEW;
+	BEGIN
+		IF a + 1 > ric THEN ric := a + 1 END;
+		IF a < minA THEN minA := a END
+	END Ref;
+
+	(** Закончить блок: префикс и строки в out[pos...] (для кадра HEADERS потока sid); вставки — в e.out. FALSE — нет места.
+		Base — число вставок до блока: записи, вставленные этим блоком, — индексами после базы. Для поля и для имени берётся
+		подтверждённая запись, если есть, неподтверждённая — только пока собеседник разрешает ещё один блокированный поток. *)
 	PROCEDURE (VAR e: Enc) End* (sid: LONGINT; VAR out: ARRAY OF BYTE; VAR pos: INTEGER): BOOLEAN, NEW;
-		VAR i, c, si, nameAt, a, base, ric, minA, lp, nb, nl, vb, vl, p: INTEGER; canRef, blockOk, ok: BOOLEAN;
+		VAR i, c, si, nameAt, a, na, base, ric, minA, lp, nb, nl, vb, vl, p: INTEGER; canRef, blockOk, nameOk, never, ok: BOOLEAN;
 	BEGIN
 		IF ~e.capSet & (e.peerMax > 0) & (e.outLen + 4 <= LEN(e.out)) THEN
 			c := e.peerMax;
@@ -840,52 +880,74 @@ MODULE WebQpack;
 		END;
 		canRef := e.capSet & (e.ns < maxSec);
 		blockOk := canRef & (e.Blocking(sid) < e.peerBlocked);
+		nameOk := canRef & ~(mutNoDynName IN mutations);
+		base := e.t.ins;
 		(* проход 1: вставки *)
 		IF canRef THEN
 			FOR i := 0 TO e.fn - 1 DO
 				nb := e.fnb[i]; nl := e.fnl[i]; vb := e.fvb[i]; vl := e.fvl[i];
 				si := StaticFind(e.fb, nb, nl, e.fb, vb, vl, nameAt);
-				IF (si < 0) & ~Never(e.fb, nb, nl) & ~Volatile(e.fb, nb, nl) & (e.t.Find(e.fb, nb, nl, e.fb, vb, vl) < 0) THEN
+				IF (si < 0) & ~Never(e.fb, nb, nl) & ~Volatile(e.fb, nb, nl) & (e.t.Find(e.fb, nb, nl, e.fb, vb, vl, e.t.ins) < 0) THEN
 					e.TryInsert(i, nameAt)
 				END
 			END
 		END;
+		IF mutNoPostBase IN mutations THEN base := e.t.ins END;
 		(* проход 2: строки по таблице после вставок *)
-		base := e.t.ins; ric := 0; minA := MAX(INTEGER); lp := 0; ok := TRUE;
+		ric := 0; minA := MAX(INTEGER); lp := 0; ok := TRUE;
 		FOR i := 0 TO e.fn - 1 DO
 			nb := e.fnb[i]; nl := e.fnl[i]; vb := e.fvb[i]; vl := e.fvl[i];
 			si := StaticFind(e.fb, nb, nl, e.fb, vb, vl, nameAt);
-			a := -1;
+			never := Never(e.fb, nb, nl);
+			a := -1; na := -1;
 			IF (si < 0) & canRef THEN
-				a := e.t.Find(e.fb, nb, nl, e.fb, vb, vl);
-				IF (a >= e.krc) & ~blockOk THEN a := -1 END
+				IF mutNewestRef IN mutations THEN
+					a := e.t.Find(e.fb, nb, nl, e.fb, vb, vl, e.t.ins);
+					IF (a >= e.krc) & ~blockOk THEN a := -1 END
+				ELSE
+					a := e.t.Find(e.fb, nb, nl, e.fb, vb, vl, e.krc);
+					IF (a < 0) & blockOk THEN a := e.t.Find(e.fb, nb, nl, e.fb, vb, vl, e.t.ins) END
+				END
+			END;
+			IF (si < 0) & (a < 0) & (nameAt < 0) & nameOk THEN
+				IF mutNewestRef IN mutations THEN
+					na := e.t.FindName(e.fb, nb, nl, e.t.ins);
+					IF (na >= e.krc) & ~blockOk & ~(mutNameBlocks IN mutations) THEN na := -1 END
+				ELSE
+					na := e.t.FindName(e.fb, nb, nl, e.krc);
+					IF (na < 0) & (blockOk OR (mutNameBlocks IN mutations)) THEN na := e.t.FindName(e.fb, nb, nl, e.t.ins) END
+				END
 			END;
 			IF si >= 0 THEN ok := ok & WebHpack.PutInt(lb, lp, 6, 0C0H, si)
 			ELSIF a >= 0 THEN
-				ok := ok & WebHpack.PutInt(lb, lp, 6, 080H, base - 1 - a);
-				IF a + 1 > ric THEN ric := a + 1 END;
-				IF a < minA THEN minA := a END
+				IF a < base THEN ok := ok & WebHpack.PutInt(lb, lp, 6, 080H, base - 1 - a)		(* 1 T=0 индекс *)
+				ELSE ok := ok & WebHpack.PutInt(lb, lp, 4, 010H, a - base) END;					(* 0001 индекс после базы *)
+				e.Ref(a, ric, minA)
 			ELSE
 				IF nameAt >= 0 THEN
-					IF Never(e.fb, nb, nl) THEN ok := ok & WebHpack.PutInt(lb, lp, 4, 070H, nameAt)
+					IF never THEN ok := ok & WebHpack.PutInt(lb, lp, 4, 070H, nameAt)
 					ELSE ok := ok & WebHpack.PutInt(lb, lp, 4, 050H, nameAt) END
-				ELSE
-					IF Never(e.fb, nb, nl) THEN ok := ok & WebHpack.PutInt(lb, lp, 3, 030H, nl)
-					ELSE ok := ok & WebHpack.PutInt(lb, lp, 3, 020H, nl) END;
-					IF ok & (lp + nl <= LEN(lb)) THEN S.MOVE(S.ADR(e.fb[nb]), S.ADR(lb[lp]), nl); INC(lp, nl) ELSE ok := FALSE END
-				END;
-				ok := ok & WebHpack.PutInt(lb, lp, 7, 0, vl);
-				IF ok & (lp + vl <= LEN(lb)) THEN
-					IF vl > 0 THEN S.MOVE(S.ADR(e.fb[vb]), S.ADR(lb[lp]), vl) END;
-					INC(lp, vl)
-				ELSE ok := FALSE END
+				ELSIF na >= 0 THEN
+					IF na < base THEN														(* 01 N T=0 индекс *)
+						IF never THEN ok := ok & WebHpack.PutInt(lb, lp, 4, 060H, base - 1 - na)
+						ELSE ok := ok & WebHpack.PutInt(lb, lp, 4, 040H, base - 1 - na) END
+					ELSE																		(* 0000 N индекс после базы *)
+						IF never THEN ok := ok & WebHpack.PutInt(lb, lp, 3, 008H, na - base)
+						ELSE ok := ok & WebHpack.PutInt(lb, lp, 3, 0, na - base) END
+					END;
+					e.Ref(na, ric, minA)
+				ELSIF never THEN ok := ok & PutS(lb, lp, 3, 030H, e.fb, nb, nl)
+				ELSE ok := ok & PutS(lb, lp, 3, 020H, e.fb, nb, nl) END;
+				ok := ok & PutS(lb, lp, 7, 0, e.fb, vb, vl)
 			END
 		END;
 		IF ~ok THEN RETURN FALSE END;
 		p := pos;
 		IF ric = 0 THEN ok := WebHpack.PutInt(out, p, 8, 0, 0) & WebHpack.PutInt(out, p, 7, 0, 0)
 		ELSE
-			ok := WebHpack.PutInt(out, p, 8, 0, SHORT(ric MOD (2 * (e.peerSet DIV 32)) + 1)) & WebHpack.PutInt(out, p, 7, 0, base - ric)
+			ok := WebHpack.PutInt(out, p, 8, 0, SHORT(ric MOD (2 * (e.peerSet DIV 32)) + 1));
+			IF base >= ric THEN ok := ok & WebHpack.PutInt(out, p, 7, 0, base - ric)
+			ELSE ok := ok & WebHpack.PutInt(out, p, 7, 080H, ric - base - 1) END
 		END;
 		IF ~ok OR (p + lp > LEN(out)) THEN RETURN FALSE END;
 		IF lp > 0 THEN S.MOVE(S.ADR(lb[0]), S.ADR(out[p]), lp) END;
