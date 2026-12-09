@@ -6,7 +6,7 @@ MODULE Actor_devVNet;
 	VGRAIN_MUT (ActorVGrain.mutations). Кластер по TCP — tools/test-vcluster.sh. *)
 
 	IMPORT SYSTEM, Kernel, Console, Strings, Libc := LinLibc,
-		ActorV, VG := ActorVGrain, VN := ActorVNet, ActorVHash, UnitAssert;
+		ActorV, VG := ActorVGrain, VN := ActorVNet, ActorVHash, Services, UnitAssert;
 
 	CONST maxCap = 64;
 
@@ -444,5 +444,29 @@ MODULE Actor_devVNet;
 		a1 := Kernel.AllocCount();
 		UnitAssert.EqualInt(0, SHORT(a1 - a0), "приём без выделений")
 	END TestProcNoAllocationsOnHotPath;
+
+	PROCEDURE TestProcBenchHotPath*;
+	(* замер горячего пути (ADR 0202): письма чужому ключу и Flush, затем приём кадра; печать нс на письмо *)
+		CONST n = 10000; passes = 300;
+		VAR i, j, f: INTEGER; t0, t1: LONGINT; m: Add; id: VG.Id; key: LONGINT; ok: BOOLEAN;
+	BEGIN
+		Be("A", "B");
+		key := KeyOn("B", 700000); VG.IdOf(accs, key, id); m.x := 1;
+		t0 := Services.Ticks();
+		FOR j := 1 TO passes DO
+			cap.n := 0;
+			FOR i := 0 TO n - 1 DO ok := VG.Tell(id, m) END;
+			f := VN.Flush()
+		END;
+		t1 := Services.Ticks();
+		Num("BENCH vnet send ns/letter=", (t1 - t0) * 1000000 DIV (LONG(n) * passes));
+		Be("B", "A");
+		VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain;
+		t0 := Services.Ticks();
+		FOR j := 1 TO passes DO VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain END;
+		t1 := Services.Ticks();
+		Num("BENCH vnet recv ns/letter=", (t1 - t0) * 1000000 DIV (LONG(n) * passes));
+		UnitAssert.True(VN.received >= LONG(n) * passes, "письма приняты")
+	END TestProcBenchHotPath;
 
 END Actor_devVNet.

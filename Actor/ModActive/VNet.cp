@@ -2,7 +2,8 @@ MODULE ActorVNet;
 (** Интерфейс одобрен владельцем 03.12.2026.
 
 	Сеть и кластер виртуальных акторов ActorVGrain (docs/vactors-plan.md,
-	шаг 5; ADR 0049). Один узел на процесс (ActorVGrain — один на процесс).
+	шаг 5; ADR 0049). Узел — объект Node (ADR 0202); процедуры модуля без узла — узел
+	по умолчанию. Таблица акторов ActorVGrain одна на процесс.
 
 	Маршрут. Ключ попадает в корзину (диапазон хеша ключа, buckets
 	корзин); корзина принадлежит живому члену с наибольшим весом
@@ -80,13 +81,13 @@ MODULE ActorVNet;
 		mutNoDowngrade* = 12;	(** отправка не переводит новый тип письма в старый *)
 		mutFingerNew* = 13;	(** отпечаток берёт новый тип, а не старый, при Downgrade *)
 
+		helloMagic* = 564E4831H;	(** "VNH1": первые 4 байта HelloFrame *)
 		maxUpgrades* = 16;	(** переводов в каждой таблице и подряд в одной цепочке *)
 		(** итог Upgrade, Downgrade *)
 		upOk* = 0; upBadType* = 1; upFull* = 2;
 
 		fHead = 16; recHead = 16;
 		frameMagic = 564E4631H;	(* "VNF1" *)
-		helloMagic = 564E4831H;	(* "VNH1" *)
 		opKind = 1; opType = 2;
 		maxBt = 250; maxBk = 64;
 
@@ -117,15 +118,26 @@ MODULE ActorVNet;
 			p, s, r: Pack	(* письма, снимки, напоминания *)
 		END;
 
-		Router = POINTER TO RECORD (ActorVGrain.Router) END;
+		(** Узел сети (ADR 0202): имя, провод, состав, таблица корзин и пачки. Узел и есть маршрутизатор ActorVGrain
+			(Use). Процедуры модуля без узла работают с узлом по умолчанию (один узел на процесс, как раньше);
+			NewNode — ещё узлы в том же процессе (модельная сеть, ActorVSimNet). Таблица акторов ActorVGrain
+			у узлов процесса общая: ключи узлов не пересекаются, пока их составы согласованы. *)
+		Node* = POINTER TO RECORD (ActorVGrain.Router)
+			self-: Name;	(** имя узла *)
+			wire-: Wire;
+			m: ARRAY maxNodes OF Member; n, me: INTEGER;
+			owner: ARRAY buckets OF BYTE;	(* номер члена; при n = 0 — всё здесь *)
+			inDeliver: BOOLEAN
+		END;
 
 		Declared = POINTER TO RECORD t: Kernel.Type; next: Declared END;
 
 		Keys = POINTER TO ARRAY OF LONGINT;
 
 	VAR
-		self-: Name;	(** имя этого узла *)
-		wire-: Wire;
+		self-: Name;	(** имя узла по умолчанию *)
+		wire-: Wire;	(** провод узла по умолчанию *)
+		def: Node;	(* узел по умолчанию: процедуры модуля без узла *)
 		mutations*: SET;
 		(** счётчики *)
 		sent-, received-: LONGINT;	(** писем ушло в кадры; принято и отдано ActorVGrain *)
@@ -140,9 +152,6 @@ MODULE ActorVNet;
 		badUpgrade-: LONGINT;	(** писем не доставлено: перевод отказал или зациклился *)
 		rebalances-: INTEGER;
 
-		m: ARRAY maxNodes OF Member; n, me: INTEGER;
-		owner: ARRAY buckets OF BYTE;	(* номер члена; при n = 0 — всё здесь *)
-		router: Router;
 		declared: Declared;
 		rkinds: ARRAY maxBk + 1 OF ActorVGrain.Kind;
 		rtypes: ARRAY maxBt + 1 OF Kernel.Type;
@@ -152,7 +161,6 @@ MODULE ActorVNet;
 		snap, rbuf: Bytes;
 		keys: Keys;
 		msgBase: Kernel.Type; startedSample: ActorV.Started;
-		inDeliver: BOOLEAN;
 
 	PROCEDURE (w: Wire) Send* (IN to: ARRAY OF CHAR; IN b: ARRAY OF BYTE; len: INTEGER): BOOLEAN, NEW, ABSTRACT;
 	(** Пост: TRUE — кадр b[0 .. len-1] принят к отправке узлу to. *)
@@ -182,76 +190,97 @@ MODULE ActorVNet;
 		j := 0; WHILE i > 0 DO DEC(i); s[j] := d[i]; INC(j) END; s[j] := 0X
 	END IntStr;
 
-	PROCEDURE Recompute;
+	PROCEDURE Recompute (nd: Node);
 		VAR b, i, best: INTEGER; w, bw: LONGINT; key: ARRAY 12 OF CHAR;
 	BEGIN
 		FOR b := 0 TO buckets - 1 DO
 			IntStr(b, key); best := -1; bw := 0;
-			FOR i := 0 TO n - 1 DO
-				IF m[i].alive OR (mutIgnoreDead IN mutations) THEN
-					w := ActorVHash.Weight(m[i].name, "vgrain", key);
-					IF (best < 0) OR ~(mutMinWeight IN mutations) & ((w > bw) OR (w = bw) & (m[i].name < m[best].name))
+			FOR i := 0 TO nd.n - 1 DO
+				IF nd.m[i].alive OR (mutIgnoreDead IN mutations) THEN
+					w := ActorVHash.Weight(nd.m[i].name, "vgrain", key);
+					IF (best < 0) OR ~(mutMinWeight IN mutations) & ((w > bw) OR (w = bw) & (nd.m[i].name < nd.m[best].name))
 						OR (mutMinWeight IN mutations) & (w < bw) THEN
 						best := i; bw := w
 					END
 				END
 			END;
-			IF best < 0 THEN best := me END;
-			owner[b] := SHORT(SHORT(best))
+			IF best < 0 THEN best := nd.me END;
+			nd.owner[b] := SHORT(SHORT(best))
 		END
 	END Recompute;
 
-	PROCEDURE Find (IN name: ARRAY OF CHAR): INTEGER;
+	PROCEDURE Find (nd: Node; IN name: ARRAY OF CHAR): INTEGER;
 		VAR i: INTEGER;
 	BEGIN
-		i := 0; WHILE (i < n) & (m[i].name # name) DO INC(i) END;
-		IF i = n THEN RETURN -1 END;
+		i := 0; WHILE (i < nd.n) & (nd.m[i].name # name) DO INC(i) END;
+		IF i = nd.n THEN RETURN -1 END;
 		RETURN i
 	END Find;
 
-	PROCEDURE AddMember (IN name: ARRAY OF CHAR): INTEGER;
+	PROCEDURE AddMember (nd: Node; IN name: ARRAY OF CHAR): INTEGER;
 	BEGIN
-		ASSERT(n < maxNodes, 21);
-		m[n].name := name$; m[n].alive := TRUE;
-		m[n].p.b := NIL; m[n].s.b := NIL; m[n].r.b := NIL; INC(n);
-		RETURN n - 1
+		ASSERT(nd.n < maxNodes, 21);
+		nd.m[nd.n].name := name$; nd.m[nd.n].alive := TRUE;
+		nd.m[nd.n].p.b := NIL; nd.m[nd.n].s.b := NIL; nd.m[nd.n].r.b := NIL; INC(nd.n);
+		RETURN nd.n - 1
 	END AddMember;
+
+	PROCEDURE (nd: Node) OwnerOf* (key: LONGINT; OUT node: ARRAY OF CHAR), NEW;
+	(** Пост: имя узла-владельца ключа по таблице корзин узла nd. *)
+	BEGIN
+		IF nd.n = 0 THEN node := nd.self$ ELSE node := nd.m[nd.owner[Bucket(key)] MOD 256].name$ END
+	END OwnerOf;
+
+	PROCEDURE (nd: Node) Owns* (key: LONGINT): BOOLEAN, NEW;
+	(** Пост: ключ живёт на узле nd. *)
+	BEGIN
+		RETURN (nd.n = 0) OR (nd.owner[Bucket(key)] MOD 256 = nd.me)
+	END Owns;
+
+	PROCEDURE (nd: Node) Members* (): INTEGER, NEW;
+	BEGIN
+		RETURN nd.n
+	END Members;
+
+	PROCEDURE (nd: Node) MemberName* (i: INTEGER; OUT name: ARRAY OF CHAR), NEW;
+	BEGIN
+		IF (i < 0) OR (i >= nd.n) THEN name := "" ELSE name := nd.m[i].name$ END
+	END MemberName;
+
+	PROCEDURE (nd: Node) Alive* (IN name: ARRAY OF CHAR): BOOLEAN, NEW;
+		VAR i: INTEGER;
+	BEGIN
+		i := Find(nd, name); RETURN (i >= 0) & nd.m[i].alive
+	END Alive;
+
+	PROCEDURE (nd: Node) Owned* (): INTEGER, NEW;
+	(** Пост: корзин у узла nd. *)
+		VAR b, c: INTEGER;
+	BEGIN
+		c := 0; FOR b := 0 TO buckets - 1 DO IF nd.owner[b] MOD 256 = nd.me THEN INC(c) END END;
+		RETURN c
+	END Owned;
 
 	PROCEDURE OwnerOf* (key: LONGINT; OUT node: ARRAY OF CHAR);
 	(** Пост: имя узла-владельца ключа по таблице корзин этого узла. *)
-	BEGIN
-		IF n = 0 THEN node := self$ ELSE node := m[owner[Bucket(key)] MOD 256].name$ END
-	END OwnerOf;
+	BEGIN def.OwnerOf(key, node) END OwnerOf;
 
 	PROCEDURE Here* (key: LONGINT): BOOLEAN;
 	(** Пост: ключ живёт на этом узле. *)
-	BEGIN
-		RETURN (n = 0) OR (owner[Bucket(key)] MOD 256 = me)
-	END Here;
+	BEGIN RETURN def.Owns(key) END Here;
 
 	PROCEDURE Members* (): INTEGER;
-	BEGIN
-		RETURN n
-	END Members;
+	BEGIN RETURN def.n END Members;
 
 	PROCEDURE MemberName* (i: INTEGER; OUT name: ARRAY OF CHAR);
-	BEGIN
-		IF (i < 0) OR (i >= n) THEN name := "" ELSE name := m[i].name$ END
-	END MemberName;
+	BEGIN def.MemberName(i, name) END MemberName;
 
 	PROCEDURE Alive* (IN name: ARRAY OF CHAR): BOOLEAN;
-		VAR i: INTEGER;
-	BEGIN
-		i := Find(name); RETURN (i >= 0) & m[i].alive
-	END Alive;
+	BEGIN RETURN def.Alive(name) END Alive;
 
 	PROCEDURE Owned* (): INTEGER;
 	(** Пост: корзин у этого узла. *)
-		VAR b, c: INTEGER;
-	BEGIN
-		c := 0; FOR b := 0 TO buckets - 1 DO IF owner[b] MOD 256 = me THEN INC(c) END END;
-		RETURN c
-	END Owned;
+	BEGIN RETURN def.Owned() END Owned;
 
 	(* --- пачки ------------------------------------------------------------------------ *)
 
@@ -319,33 +348,33 @@ MODULE ActorVNet;
 		RETURN p.lastTi
 	END TypeIdx;
 
-	PROCEDURE Ship (j: INTEGER; VAR p: Pack): BOOLEAN;
+	PROCEDURE Ship (nd: Node; j: INTEGER; VAR p: Pack): BOOLEAN;
 		VAR a: S.ADDRESS; cnt: INTEGER; okw: BOOLEAN;
 	BEGIN
 		IF p.count = 0 THEN RETURN TRUE END;
 		a := S.ADR(p.b[0]); cnt := p.count; IF mutCountOff IN mutations THEN DEC(cnt) END;
 		S.PUT(a, frameMagic); S.PUT(a + 4, cnt); S.PUT(a + 8, p.kindOf); S.PUT(a + 12, 0);
-		okw := (wire # NIL) & wire.Send(m[j].name, p.b^, p.n);
+		okw := (nd.wire # NIL) & nd.wire.Send(nd.m[j].name, p.b^, p.n);
 		IF okw THEN INC(framesOut); INC(bytesOut, p.n) ELSE INC(dropped, p.count) END;
 		Reset(p);
 		RETURN okw
 	END Ship;
 
-	PROCEDURE Room (j: INTEGER; VAR p: Pack; need: INTEGER);
+	PROCEDURE Room (nd: Node; j: INTEGER; VAR p: Pack; need: INTEGER);
 		VAR okw: BOOLEAN;
 	BEGIN
-		IF p.n + need > frameCap THEN okw := Ship(j, p) END
+		IF p.n + need > frameCap THEN okw := Ship(nd, j, p) END
 	END Room;
 
-	PROCEDURE^ Put (j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
+	PROCEDURE^ Put (nd: Node; j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
 	PROCEDURE^ Zero (a: S.ADDRESS; c: INTEGER);
 
-	PROCEDURE Forward (j: INTEGER; IN to: ActorVGrain.Id; IN msg: ActorV.Msg): BOOLEAN;
+	PROCEDURE Forward (nd: Node; j: INTEGER; IN to: ActorVGrain.Id; IN msg: ActorV.Msg): BOOLEAN;
 		VAR k: ActorVGrain.Kind; t: Kernel.Type; i: INTEGER;
 	BEGIN
 		k := ActorVGrain.KindAt(to.kind);
 		IF (k = NIL) OR (k.id >= maxBk) THEN INC(dropped); RETURN FALSE END;
-		Ensure(m[j].p); m[j].p.kindOf := letters;
+		Ensure(nd.m[j].p); nd.m[j].p.kindOf := letters;
 		t := Kernel.TypeOf(msg);
 		IF (nDown > 0) & ~(mutNoDowngrade IN mutations) THEN
 			i := 0; WHILE (i < nDown) & (downFrom[i] # t) DO INC(i) END;
@@ -353,50 +382,55 @@ MODULE ActorVNet;
 				Zero(rdown, downTo[i].size);
 				IF ~downConv[i](msg, S.THISRECORD(rdown, S.VAL(S.ADDRESS, downTo[i]))) THEN INC(badUpgrade); RETURN FALSE END;
 				INC(downgraded);
-				RETURN Put(j, to, k, downTo[i], S.THISRECORD(rdown, S.VAL(S.ADDRESS, downTo[i])))
+				RETURN Put(nd, j, to, k, downTo[i], S.THISRECORD(rdown, S.VAL(S.ADDRESS, downTo[i])))
 			END
 		END;
-		RETURN Put(j, to, k, t, msg)
+		RETURN Put(nd, j, to, k, t, msg)
 	END Forward;
 
-	PROCEDURE Put (j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
+	PROCEDURE Put (nd: Node; j: INTEGER; IN to: ActorVGrain.Id; k: ActorVGrain.Kind; t: Kernel.Type; IN msg: ActorV.Msg): BOOLEAN;
 		VAR len, ki, ti: INTEGER; okw: BOOLEAN;
 	BEGIN
-		Room(j, m[j].p, recHead + t.size + 2 * (recHead + 4 + 4 * Kernel.nameLen) + 8);
-		IF m[j].p.nbt = maxBt THEN okw := Ship(j, m[j].p) END;
-		ki := KindIdx(m[j].p, k); ti := TypeIdx(m[j].p, t);
+		Room(nd, j, nd.m[j].p, recHead + t.size + 2 * (recHead + 4 + 4 * Kernel.nameLen) + 8);
+		IF nd.m[j].p.nbt = maxBt THEN okw := Ship(nd, j, nd.m[j].p) END;
+		ki := KindIdx(nd.m[j].p, k); ti := TypeIdx(nd.m[j].p, t);
 		IF mutRawCopy IN mutations THEN
-			len := t.size; S.MOVE(S.ADR(msg), S.ADR(m[j].p.b[m[j].p.n + recHead]), len)
-		ELSIF ~ActorV.Pack(msg, m[j].p.b^, m[j].p.n + recHead, len) THEN INC(dropped); RETURN FALSE
+			len := t.size; S.MOVE(S.ADR(msg), S.ADR(nd.m[j].p.b[nd.m[j].p.n + recHead]), len)
+		ELSIF ~ActorV.Pack(msg, nd.m[j].p.b^, nd.m[j].p.n + recHead, len) THEN INC(dropped); RETURN FALSE
 		END;
-		PutRec(m[j].p, to.key, ki * 65536 + ti, len);
-		INC(m[j].p.count); INC(sent);
-		IF inDeliver THEN INC(forwarded) END;
-		IF mutNoBatch IN mutations THEN okw := Ship(j, m[j].p) END;
+		PutRec(nd.m[j].p, to.key, ki * 65536 + ti, len);
+		INC(nd.m[j].p.count); INC(sent);
+		IF nd.inDeliver THEN INC(forwarded) END;
+		IF mutNoBatch IN mutations THEN okw := Ship(nd, j, nd.m[j].p) END;
 		RETURN TRUE
 	END Put;
 
-	PROCEDURE (r: Router) Here (IN to: ActorVGrain.Id): BOOLEAN;
+	PROCEDURE (nd: Node) Here* (IN to: ActorVGrain.Id): BOOLEAN;
 	BEGIN
-		RETURN (n = 0) OR (owner[Bucket(to.key)] MOD 256 = me)
+		RETURN (nd.n = 0) OR (nd.owner[Bucket(to.key)] MOD 256 = nd.me)
 	END Here;
 
-	PROCEDURE (r: Router) Forward (IN to: ActorVGrain.Id; IN msg: ActorV.Msg): BOOLEAN;
+	PROCEDURE (nd: Node) Forward* (IN to: ActorVGrain.Id; IN msg: ActorV.Msg): BOOLEAN;
 	BEGIN
-		RETURN Forward(owner[Bucket(to.key)] MOD 256, to, msg)
+		RETURN Forward(nd, nd.owner[Bucket(to.key)] MOD 256, to, msg)
 	END Forward;
+
+	PROCEDURE (nd: Node) Flush* (): INTEGER, NEW;
+	(** Конец прохода: пачка каждого члена — одним кадром на провод узла nd. Звать после ActorV.Run (и
+		ActorVGrain.Flush). Пост: кадров отдано. *)
+		VAR j, c: INTEGER;
+	BEGIN
+		c := 0;
+		FOR j := 0 TO nd.n - 1 DO
+			IF (nd.m[j].p.b # NIL) & (nd.m[j].p.count > 0) THEN IF Ship(nd, j, nd.m[j].p) THEN INC(c) END END
+		END;
+		RETURN c
+	END Flush;
 
 	PROCEDURE Flush* (): INTEGER;
 	(** Конец прохода: пачка каждого узла — одним кадром на провод. Звать
 		после ActorV.Run (и ActorVGrain.Flush). Пост: кадров отдано. *)
-		VAR j, c: INTEGER;
-	BEGIN
-		c := 0;
-		FOR j := 0 TO n - 1 DO
-			IF (m[j].p.b # NIL) & (m[j].p.count > 0) THEN IF Ship(j, m[j].p) THEN INC(c) END END
-		END;
-		RETURN c
-	END Flush;
+	BEGIN RETURN def.Flush() END Flush;
 
 	(* --- приём ------------------------------------------------------------------------ *)
 
@@ -445,8 +479,8 @@ MODULE ActorVNet;
 		END
 	END Upgraded;
 
-	PROCEDURE Deliver* (IN b: ARRAY OF BYTE; at, len: INTEGER);
-	(** Кадр от провода. Письма — ActorVGrain.Tell (ключ, ушедший дальше по
+	PROCEDURE (nd: Node) Deliver* (IN b: ARRAY OF BYTE; at, len: INTEGER), NEW;
+	(** Кадр от провода узлу nd (nd должен быть маршрутизатором ActorVGrain — Use; для узла по умолчанию это Join). Письма — ActorVGrain.Tell (ключ, ушедший дальше по
 		составу этого узла, пересылается); снимки — ActorVGrain.PutIn.
 		Кадр — b[at .. at+len-1]. Испорченный кадр — остаток отбрасывается
 		(dropped). Пред: 0 <= at, at + len <= LEN(b) — 20; не из обработчика. *)
@@ -460,7 +494,7 @@ MODULE ActorVNet;
 		INC(framesIn); INC(bytesIn, len);
 		FOR ki := 0 TO maxBk DO rkinds[ki] := NIL END;
 		FOR ti := 0 TO maxBt DO rtypes[ti] := NIL END;
-		pos := fHead; got := 0; inDeliver := TRUE;
+		pos := fHead; got := 0; nd.inDeliver := TRUE;
 		WHILE (pos + recHead <= len) & (got < cnt) DO
 			S.GET(a + pos, key); S.GET(a + pos + 8, kt); S.GET(a + pos + 12, ln);
 			IF (ln < 0) OR (pos + recHead + ln > len) THEN INC(dropped, cnt - got); pos := len
@@ -509,8 +543,12 @@ MODULE ActorVNet;
 			END
 		END;
 		IF got < cnt THEN INC(dropped, cnt - got) END;
-		inDeliver := FALSE
+		nd.inDeliver := FALSE
 	END Deliver;
+
+	PROCEDURE Deliver* (IN b: ARRAY OF BYTE; at, len: INTEGER);
+	(** Кадр от провода узлу по умолчанию (как Node.Deliver). *)
+	BEGIN def.Deliver(b, at, len) END Deliver;
 
 	(* --- рукопожатие ------------------------------------------------------------------- *)
 
@@ -606,17 +644,21 @@ MODULE ActorVNet;
 		перевод снят (старых узлов в кластере не осталось). Итог — как у Upgrade. Звать до отправки писем. *)
 	BEGIN Enter(downFrom, downTo, downConv, nDown, new, old, conv, res) END Downgrade;
 
-	PROCEDURE HelloFrame* (VAR b: ARRAY OF BYTE; OUT len: INTEGER);
-	(** Первое сообщение соединения: метка, ширина адреса, отпечаток, имя.
+	PROCEDURE (nd: Node) HelloFrame* (VAR b: ARRAY OF BYTE; OUT len: INTEGER), NEW;
+	(** Первое сообщение соединения узла nd: метка, ширина адреса, отпечаток, имя.
 		Пред: LEN(b) >= 16 + 2 * nameLen — 20. *)
 		VAR a: S.ADDRESS; l: INTEGER;
 	BEGIN
 		ASSERT(LEN(b) >= 16 + 2 * nameLen, 20);
-		a := S.ADR(b[0]); l := LEN(self$);
+		a := S.ADR(b[0]); l := LEN(nd.self$);
 		S.PUT(a, helloMagic); S.PUT(a + 4, SIZE(S.ADDRESS)); S.PUT(a + 8, Fingerprint()); S.PUT(a + 12, l);
-		S.MOVE(S.ADR(self[0]), a + 16, 2 * l);
+		S.MOVE(S.ADR(nd.self[0]), a + 16, 2 * l);
 		len := 16 + 2 * l
 	END HelloFrame;
+
+	PROCEDURE HelloFrame* (VAR b: ARRAY OF BYTE; OUT len: INTEGER);
+	(** Первое сообщение соединения узла по умолчанию (как Node.HelloFrame). *)
+	BEGIN def.HelloFrame(b, len) END HelloFrame;
 
 	PROCEDURE Accept* (IN b: ARRAY OF BYTE; len: INTEGER; OUT peer: ARRAY OF CHAR; OUT width: INTEGER): BOOLEAN;
 	(** Сверка рукопожатия: TRUE — узел peer (ширина адреса width) с тем же
@@ -634,39 +676,73 @@ MODULE ActorVNet;
 
 	(* --- состав и переезд ------------------------------------------------------------- *)
 
+	PROCEDURE NewNode* (): Node;
+	(** Ещё один узел в процессе (вне сети, пока не Join). Выделяет. *)
+		VAR nd: Node;
+	BEGIN
+		NEW(nd); RETURN nd
+	END NewNode;
+
+	PROCEDURE Default* (): Node;
+	(** Пост: узел по умолчанию — тот, с которым работают процедуры модуля без узла. *)
+	BEGIN RETURN def END Default;
+
+	PROCEDURE (nd: Node) Use*, NEW;
+	(** Узел nd — маршрутизатор ActorVGrain: Tell чужому для nd ключу уходит в его пачки. Пред: узел в сети (Join) — 20. *)
+	BEGIN
+		ASSERT(nd.n > 0, 20);
+		ActorVGrain.SetRouter(nd)
+	END Use;
+
+	PROCEDURE (nd: Node) Join* (IN name: ARRAY OF CHAR; w: Wire), NEW;
+	(** Узел nd зовётся name, провод w; состав — только он сам. Ставит nd
+		маршрутизатором ActorVGrain (Use). Пред: name # "", короче nameLen — 20. *)
+	BEGIN
+		ASSERT((name # "") & (LEN(name$) < nameLen), 20);
+		nd.self := name$; nd.wire := w; nd.n := 0; nd.me := AddMember(nd, name);
+		IF nd = def THEN self := nd.self$; wire := w END;
+		Recompute(nd);
+		ActorVGrain.SetRouter(nd)
+	END Join;
+
+	PROCEDURE (nd: Node) Leave*, NEW;
+	(** Узел nd выходит из сети; маршрутизатора у ActorVGrain нет. *)
+	BEGIN
+		ActorVGrain.SetRouter(NIL); nd.n := 0; nd.wire := NIL;
+		IF nd = def THEN wire := NIL END
+	END Leave;
+
+	PROCEDURE (nd: Node) SetAlive* (IN name: ARRAY OF CHAR; alive: BOOLEAN): BOOLEAN, NEW;
+	(** Член name (новый — добавляется) жив или нет по сведениям узла nd. Таблица корзин
+		пересчитывается; ключи переезжают на Rebalance.
+		Пред: узел в сети (Join) — 20. Пост: TRUE — состав изменился. *)
+		VAR i: INTEGER;
+	BEGIN
+		ASSERT(nd.n > 0, 20);
+		i := Find(nd, name);
+		IF i < 0 THEN i := AddMember(nd, name); nd.m[i].alive := alive
+		ELSIF nd.m[i].alive = alive THEN RETURN FALSE
+		ELSE nd.m[i].alive := alive
+		END;
+		IF i = nd.me THEN nd.m[i].alive := TRUE END;
+		IF ~(mutStaleRoute IN mutations) THEN Recompute(nd) END;
+		RETURN TRUE
+	END SetAlive;
+
 	PROCEDURE Join* (IN name: ARRAY OF CHAR; w: Wire);
 	(** Узел name с проводом w; состав — только он сам. Ставит модуль
 		маршрутизатором ActorVGrain. Пред: name # "", короче nameLen — 20. *)
-	BEGIN
-		ASSERT((name # "") & (LEN(name$) < nameLen), 20);
-		self := name$; wire := w; n := 0; me := AddMember(name);
-		Recompute;
-		IF router = NIL THEN NEW(router) END;
-		ActorVGrain.SetRouter(router)
-	END Join;
+	BEGIN def.Join(name, w) END Join;
 
 	PROCEDURE Leave*;
 	(** Узел выходит из сети: один узел, маршрутизатора нет. *)
-	BEGIN
-		ActorVGrain.SetRouter(NIL); n := 0; wire := NIL
-	END Leave;
+	BEGIN def.Leave END Leave;
 
 	PROCEDURE SetAlive* (IN name: ARRAY OF CHAR; alive: BOOLEAN): BOOLEAN;
 	(** Член name (новый — добавляется) жив или нет. Таблица корзин
 		пересчитывается; ключи переезжают на Rebalance.
 		Пред: узел в сети (Join) — 20. Пост: TRUE — состав изменился. *)
-		VAR i: INTEGER;
-	BEGIN
-		ASSERT(n > 0, 20);
-		i := Find(name);
-		IF i < 0 THEN i := AddMember(name); m[i].alive := alive
-		ELSIF m[i].alive = alive THEN RETURN FALSE
-		ELSE m[i].alive := alive
-		END;
-		IF i = me THEN m[i].alive := TRUE END;
-		IF ~(mutStaleRoute IN mutations) THEN Recompute END;
-		RETURN TRUE
-	END SetAlive;
+	BEGIN RETURN def.SetAlive(name, alive) END SetAlive;
 
 	PROCEDURE AddKey (key: LONGINT; VAR c: INTEGER);
 		VAR nk: Keys; i: INTEGER;
@@ -675,39 +751,40 @@ MODULE ActorVNet;
 		keys[c] := key; INC(c)
 	END AddKey;
 
-	PROCEDURE Collect (k: ActorVGrain.Kind; OUT c: INTEGER);
+	PROCEDURE Collect (nd: Node; k: ActorVGrain.Kind; OUT c: INTEGER);
 	(* ключи вида k, корзина которых не у этого узла: в keys[0 .. c-1] *)
 		VAR pos: INTEGER; key: LONGINT;
 	BEGIN
 		c := 0;
-		pos := 0; WHILE ActorVGrain.NextActive(k, pos, key) DO IF ~Here(key) THEN AddKey(key, c) END END;
+		pos := 0; WHILE ActorVGrain.NextActive(k, pos, key) DO IF ~nd.Owns(key) THEN AddKey(key, c) END END;
 		pos := 0;	(* поднятый ключ попадёт и сюда: второй TakeOut снимка уже не найдёт *)
-		WHILE ActorVGrain.NextStored(k, pos, key) DO IF ~Here(key) THEN AddKey(key, c) END END
+		WHILE ActorVGrain.NextStored(k, pos, key) DO IF ~nd.Owns(key) THEN AddKey(key, c) END END
 	END Collect;
 
-	PROCEDURE Rebalance* (): INTEGER;
-	(** После смены состава: таблица корзин пересчитывается, ключи этого
+	PROCEDURE (nd: Node) Rebalance* (): INTEGER, NEW;
+	(** Узел nd после смены состава (у узлов процесса таблица акторов общая: Rebalance — для узла,
+		одного в процессе, иначе он заберёт и чужие ключи): таблица корзин пересчитывается, ключи этого
 		узла, ушедшие к другим членам, выгружаются, их снимки уходят новому
 		владельцу кадрами снимков (диапазоны ключей — копией байтов).
 		Пред: не из обработчика — 20. Пост: ключей отдано. *)
 		VAR i, c, j, len, ver, ki, kx, moved, pos: INTEGER; k: ActorVGrain.Kind; okw: BOOLEAN; key: LONGINT;
 	BEGIN
 		ASSERT(~ActorV.Running(), 20);
-		IF ~(mutStaleRoute IN mutations) THEN Recompute END;
+		IF ~(mutStaleRoute IN mutations) THEN Recompute(nd) END;
 		INC(rebalances); moved := 0;
 		okw := ActorVGrain.Flush();	(* сначала данные: пачка журнала *)
 		FOR i := 1 TO ActorVGrain.KindCount() DO
 			k := ActorVGrain.KindAt(i);
-			Collect(k, c);
+			Collect(nd, k, c);
 			FOR j := 0 TO c - 1 DO
 				IF ActorVGrain.TakeOut(k, keys[j], snap^, len, ver) & ~(mutNoMove IN mutations) THEN
-					ki := owner[Bucket(keys[j])] MOD 256;
-					Ensure(m[ki].s); m[ki].s.kindOf := snapshots;
-					Room(ki, m[ki].s, recHead + len + recHead + 4 + 512 + 8);
-					kx := KindIdx(m[ki].s, k);	(* словарь — до байтов записи: он пишется на место p.n *)
-					IF len > 0 THEN S.MOVE(S.ADR(snap[0]), S.ADR(m[ki].s.b[m[ki].s.n + recHead]), len) END;
-					PutRec(m[ki].s, keys[j], kx * 65536 + ver, len);
-					INC(m[ki].s.count); INC(movedOut); INC(moved)
+					ki := nd.owner[Bucket(keys[j])] MOD 256;
+					Ensure(nd.m[ki].s); nd.m[ki].s.kindOf := snapshots;
+					Room(nd, ki, nd.m[ki].s, recHead + len + recHead + 4 + 512 + 8);
+					kx := KindIdx(nd.m[ki].s, k);	(* словарь — до байтов записи: он пишется на место p.n *)
+					IF len > 0 THEN S.MOVE(S.ADR(snap[0]), S.ADR(nd.m[ki].s.b[nd.m[ki].s.n + recHead]), len) END;
+					PutRec(nd.m[ki].s, keys[j], kx * 65536 + ver, len);
+					INC(nd.m[ki].s.count); INC(movedOut); INC(moved)
 				END
 			END
 		END;
@@ -716,32 +793,34 @@ MODULE ActorVNet;
 			FOR i := 1 TO ActorVGrain.KindCount() DO
 				k := ActorVGrain.KindAt(i);
 				c := 0; pos := 0;
-				WHILE ActorVRemind.NextKey(k, pos, key) DO IF ~Here(key) THEN AddKey(key, c) END END;
+				WHILE ActorVRemind.NextKey(k, pos, key) DO IF ~nd.Owns(key) THEN AddKey(key, c) END END;
 				FOR j := 0 TO c - 1 DO
 					IF ActorVRemind.TakeOut(k, keys[j], rbuf^, len) THEN
-						ki := owner[Bucket(keys[j])] MOD 256;
-						Ensure(m[ki].r); m[ki].r.kindOf := reminders;
-						Room(ki, m[ki].r, recHead + len + recHead + 4 + 512 + 8);
-						kx := KindIdx(m[ki].r, k);
-						IF len > 0 THEN S.MOVE(S.ADR(rbuf[0]), S.ADR(m[ki].r.b[m[ki].r.n + recHead]), len) END;
-						PutRec(m[ki].r, keys[j], kx * 65536, len);
-						INC(m[ki].r.count); INC(remindOut)
+						ki := nd.owner[Bucket(keys[j])] MOD 256;
+						Ensure(nd.m[ki].r); nd.m[ki].r.kindOf := reminders;
+						Room(nd, ki, nd.m[ki].r, recHead + len + recHead + 4 + 512 + 8);
+						kx := KindIdx(nd.m[ki].r, k);
+						IF len > 0 THEN S.MOVE(S.ADR(rbuf[0]), S.ADR(nd.m[ki].r.b[nd.m[ki].r.n + recHead]), len) END;
+						PutRec(nd.m[ki].r, keys[j], kx * 65536, len);
+						INC(nd.m[ki].r.count); INC(remindOut)
 					END
 				END
 			END
 		END;
-		FOR j := 0 TO n - 1 DO
-			IF (m[j].s.b # NIL) & (m[j].s.count > 0) THEN okw := Ship(j, m[j].s) END;
-			IF (m[j].r.b # NIL) & (m[j].r.count > 0) THEN okw := Ship(j, m[j].r) END
+		FOR j := 0 TO nd.n - 1 DO
+			IF (nd.m[j].s.b # NIL) & (nd.m[j].s.count > 0) THEN okw := Ship(nd, j, nd.m[j].s) END;
+			IF (nd.m[j].r.b # NIL) & (nd.m[j].r.count > 0) THEN okw := Ship(nd, j, nd.m[j].r) END
 		END;
 		RETURN moved
 	END Rebalance;
 
+	PROCEDURE Rebalance* (): INTEGER;
+	(** Узел по умолчанию после смены состава (как Node.Rebalance). Пред: не из обработчика — 20. Пост: ключей отдано. *)
+	BEGIN RETURN def.Rebalance() END Rebalance;
+
 	PROCEDURE Init;
-		VAR i: INTEGER;
 	BEGIN
-		n := 0; me := 0;
-		FOR i := 0 TO buckets - 1 DO owner[i] := 0 END;
+		NEW(def);
 		rscr := Os.hook.Map(3 * ActorV.maxMsg + 4096);
 		ASSERT(rscr # 0, 100);
 		rup := rscr + (ActorV.maxMsg + 15) DIV 16 * 16; rdown := rup + (ActorV.maxMsg + 15) DIV 16 * 16;
