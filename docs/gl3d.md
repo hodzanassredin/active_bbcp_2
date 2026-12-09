@@ -189,6 +189,13 @@ Linux 7.0, `nice`. Три прогона каждой команды.
 GLX. На NVIDIA 580 первый способ отказывает: SDL 2.30 просит у поверхности EGL атрибут `EGL_PRESENT_OPAQUE_EXT`, драйвер заявляет
 расширение на платформе X11, но отвечает `EGL_BAD_ATTRIBUTE` («Could not create GLES window surface»). Свой EGL этот атрибут не передаёт.
 
+Переменная `GL3D_PATH=sdl-egl|egl|glx` оставляет только один способ (проверка на других картах; иное значение — отказ с причиной);
+`Gl3dWin.path` — каким способом открыто. HiDPI в своём EGL (ADR 0210): при `Gl3dWin.HiDpi(TRUE)` масштаб s — `GDK_SCALE` (целое),
+иначе `Xft.dpi DIV 96` из ресурсов X, от 1 до 4; окно создаётся w·s × h·s пикселей экрана, `width`/`height` — они же, `winWidth`/
+`winHeight` — логические, `scale` = s. Смещения мыши — в пикселях экрана. Путь SDL+EGL на X11 HiDPI не знает (SDL2), масштаб там 1.
+`tools/test-gl3d-egl.sh` гоняет `Gl3dTest.Info` и `Gl3dTest.HiDpi` своим EGL на карте экрана, на каждой карте через Mesa
+(`__EGL_VENDOR_LIBRARY_FILENAMES=50_mesa.json`, `DRI_PRIME=pci-…`; на NVIDIA Mesa даёт llvmpipe) и на второй NVIDIA (`NVIDIA-G0`).
+
 ## 9. Windows x64 (ADR 0127)
 
 Каталог `Gl3d/ModWin` — те же модули с теми же именами: `Gl3dGl`, `Gl3dGlRaw`, `Gl3dGlf`, `Gl3dGlx` (`Opengl32.dll`, `[ms64]`, `wglGetProcAddress`), `Gl3dWin`
