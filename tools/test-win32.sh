@@ -48,9 +48,9 @@ if [ "$mode" != run ]; then
 	for m in $(echo "$TESTS" | awk -F'|' '{ print $4, $1 }'); do CMDS="${CMDS}DevCompiler.CompileThis $m\n"; done
 	if [ "$rebuild" -eq 1 ] || [ ! -f "$OUT/System/Code/Kernel.ocf" ]; then
 		find "$OUT" \( -name '*.ocf' -o -name '*.osf' \) -delete
-		# WinApi — первым (его импортирует WinKernel, а подсистему Win целиком не обойти); из Dev нужен только DevCommanders
-		# (UnitRunner): обход Dev останавливается на DevProfiler__Win (x64-вариант); из Cons — без ConsCompiler (ему нужен Dev целиком).
-		SUBS="DevCompiler.CompileThis WinApi WinOle\nDevCompiler.CompileSubs @Win System Std Text Fig Form\nDevCompiler.CompileThis WinKernel WinEnv WinFiles DevCommanders ConsFonts ConsWindows ConsLog ConsInterp\nDevCompiler.CompileSubs @Win Unit\n"
+		# WinApi — первым (его импортирует WinKernel, а подсистему Win целиком не обойти); из Dev нужны DevCommanders
+		# (UnitRunner) и DevLibrarian (System_devHooks, ADR 0194, 0197): обход Dev останавливается на DevProfiler__Win (x64-вариант); из Cons — без ConsCompiler (ему нужен Dev целиком).
+		SUBS="DevCompiler.CompileThis WinApi WinOle\nDevCompiler.CompileSubs @Win System Std Text Fig Form\nDevCompiler.CompileThis WinKernel WinEnv WinFiles DevCommanders DevLibrarian ConsFonts ConsWindows ConsLog ConsInterp\nDevCompiler.CompileSubs @Win Unit\n"
 	else
 		SUBS=""
 	fi
