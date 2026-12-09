@@ -3,9 +3,10 @@ MODULE Crypto_devLMS;
 	верхнего уровня, порча каждой области подписи, ключа и сообщения, подписи не той длины, неизвестные типы;
 	подпись по закрытому ключу примера 2 (совпадение с подписью RFC байт в байт), состояние счётчика листьев
 	(сохранение до выдачи подписи, невозможность повторного использования листа, отказ при потерянном, испорченном
-	и чужом состоянии, восстановление после сбоя, переполнение уровня, исчерпание ключа), хранилище в файле. *)
+	и чужом состоянии, восстановление после сбоя, переполнение уровня, исчерпание ключа), хранилище в файле. Наборы SP 800-208 (RFC 9858): SHA-256/192 и SHAKE256 с n = 24 и 32 — примеры
+	приложения A (проверка, порча, подпись байт в байт), смешение семейств и длин уровней. *)
 
-	IMPORT CryptoLMS, CryptoUtils, Cnsa := CryptoCnsa, SigState := CryptoSigState, Files, D := Crypto_devLMSData,
+	IMPORT CryptoLMS, CryptoUtils, Cnsa := CryptoCnsa, SigState := CryptoSigState, Files, D := Crypto_devLMSData, M := Crypto_devLMSMoreData,
 		UnitAssert, UnitRunner;
 
 	TYPE Bytes = POINTER TO ARRAY OF SHORTCHAR;
@@ -399,6 +400,123 @@ MODULE Crypto_devLMS;
 		Files.dir.Delete(Files.dir.This(path), name);
 		Files.dir.Delete(Files.dir.This(path), tmp)
 	END TestFileStore;
+
+	(* ---- наборы SP 800-208 (RFC 9858) ---- *)
+
+	PROCEDURE More (IN seed, i0, pub, msg, sig: ARRAY OF SHORTCHAR; n: INTEGER; sign: BOOLEAN; IN nm: ARRAY OF CHAR);
+		(* одноуровневый HSS примера RFC 9858: проверка, порча; при sign — подпись по SEED и I совпадает байт в байт *)
+		VAR p, m, s, t, a, b, got: Bytes; plen, ml, sl, i, o, q, res, slen, pl: INTEGER;
+			lms, ots: ARRAY 1 OF INTEGER; priv: ARRAY 128 OF SHORTCHAR; store: SigState.MemStore;
+			sg: CryptoLMS.Signer; pk: ARRAY 60 OF SHORTCHAR;
+	BEGIN
+		p := Hex(pub); m := Hex(msg); s := Hex(sig); plen := LEN(p^); ml := StrLen(msg) DIV 2; sl := LEN(s^);
+		UnitAssert.EqualInt(28 + n, plen, nm + ": длина ключа HSS");
+		UnitAssert.True(CryptoLMS.Verify(p^, plen, m^, ml, s^, sl), nm + ": подпись из RFC годна");
+		lms[0] := Rd32(p^, 4); ots[0] := Rd32(p^, 8);
+		UnitAssert.EqualInt(sl - 4, CryptoLMS.SigLenOf(lms[0], ots[0]), nm + ": длина подписи LMS по типам");
+		FOR i := 0 TO 5 DO
+			CASE i OF
+				0: o := 7	(* q *)
+			| 1: o := 11	(* тип LM-OTS *)
+			| 2: o := 12 + n - 1	(* последний байт C *)
+			| 3: o := 12 + n + 3	(* y[0] *)
+			| 4: o := sl - 1	(* путь *)
+			| 5: o := sl - 4 * n - 2	(* перед путём: тип LMS или y *)
+			END;
+			t := Flip(s, o);
+			UnitAssert.True(~CryptoLMS.Verify(p^, plen, m^, ml, t^, sl), nm + ": порча подписи")
+		END;
+		t := Flip(m, ml - 1);
+		UnitAssert.True(~CryptoLMS.Verify(p^, plen, t^, ml, s^, sl), nm + ": порча сообщения");
+		t := Flip(p, plen - 1);
+		UnitAssert.True(~CryptoLMS.Verify(t^, plen, m^, ml, s^, sl), nm + ": порча последнего байта K");
+		UnitAssert.True(~CryptoLMS.Verify(p^, plen - 1, m^, ml, s^, sl), nm + ": ключ короче");
+		UnitAssert.True(~CryptoLMS.Verify(p^, plen, m^, ml, s^, sl - 1), nm + ": подпись короче");
+		IF sign THEN
+			a := Hex(i0); b := Hex(seed); q := Rd32(s^, 4);
+			UnitAssert.True(CryptoLMS.KeyFromSeed(1, lms, ots, a^, b^, priv, pl), nm + ": закрытый ключ из SEED и I");
+			UnitAssert.EqualInt(sl, CryptoLMS.HssSigLen(priv, pl), nm + ": длина подписи по ключу");
+			store := SigState.NewMemStore();
+			UnitAssert.EqualInt(CryptoLMS.Ok, CryptoLMS.InitState(priv, pl, store), nm + ": состояние");
+			sg := CryptoLMS.NewSigner(priv, pl, store, res);
+			UnitAssert.EqualInt(CryptoLMS.Ok, res, nm + ": подписывающий");
+			UnitAssert.True(sg.PublicKey(pk, i), nm + ": открытый ключ");
+			UnitAssert.True(Same(p, pk, i), nm + ": открытый ключ совпадает с RFC");
+			UnitAssert.EqualInt(CryptoLMS.Ok, sg.Reserve(q), nm + ": листья до q сожжены");
+			NEW(got, sl);
+			UnitAssert.EqualInt(CryptoLMS.Ok, sg.Sign(m^, ml, "", 0, got^, slen), nm + ": подпись выдана");
+			UnitAssert.True(Same(s, got^, slen), nm + ": подпись совпадает с RFC байт в байт")
+		END
+	END More;
+
+	PROCEDURE TestRfc9858*;
+		(** примеры приложения A RFC 9858; подпись — кроме H20 (2^20 листьев) *)
+	BEGIN
+		More(M.M1_seed, M.M1_I, M.M1_pub, M.M1_msg, M.M1_sig, 24, TRUE, "SHA-256/192 H5 W8");
+		More(M.M2_seed, M.M2_I, M.M2_pub, M.M2_msg, M.M2_sig, 24, TRUE, "SHAKE256/192 H5 W8");
+		More(M.M3_seed, M.M3_I, M.M3_pub, M.M3_msg, M.M3_sig, 32, TRUE, "SHAKE256/256 H5 W8");
+		More(M.M4_seed, M.M4_I, M.M4_pub, M.M4_msg, M.M4_sig, 24, FALSE, "SHA-256/192 H20 W4")
+	END TestRfc9858;
+
+	PROCEDURE TestMoreRoundtrip*;
+		(** два уровня SHAKE256/192 (H5 + W4) и SHA-256/192 (H5 + W2): подпись с явной C (n байт на уровень) и с
+			выводом, проверка, порча; смешение семейств и длин в ключе — отказ *)
+		VAR priv: ARRAY 128 OF SHORTCHAR; plen, pubLen, res, slen, k, i: INTEGER; lms, ots: ARRAY 2 OF INTEGER;
+			store: SigState.MemStore; s: CryptoLMS.Signer; pub: ARRAY 60 OF SHORTCHAR; seed, i0: ARRAY 32 OF SHORTCHAR;
+			msg: ARRAY 16 OF SHORTCHAR; rnd: ARRAY 64 OF SHORTCHAR; sig, bad: Bytes;
+	BEGIN
+		FOR i := 0 TO 31 DO seed[i] := SHORT(CHR(i * 5 + 1)); i0[i] := SHORT(CHR(200 - i)) END;
+		FOR i := 0 TO 15 DO msg[i] := SHORT(CHR(97 + i)) END;
+		FOR i := 0 TO 63 DO rnd[i] := SHORT(CHR((i * 11 + 5) MOD 256)) END;
+		FOR k := 0 TO 1 DO
+			IF k = 0 THEN lms[0] := 14H; lms[1] := 14H; ots[0] := 0FH; ots[1] := 0FH
+			ELSE lms[0] := 0AH; lms[1] := 0AH; ots[0] := 6; ots[1] := 6
+			END;
+			FOR i := 0 TO LEN(priv) - 1 DO priv[i] := 0FFX END;
+			UnitAssert.True(CryptoLMS.KeyFromSeed(2, lms, ots, i0, seed, priv, plen), "ключ из SEED и I");
+			FOR i := plen - 8 TO plen - 1 DO UnitAssert.True(priv[i] = 0X, "хвост поля SEED при n = 24 — нули") END;
+			store := SigState.NewMemStore();
+			UnitAssert.EqualInt(CryptoLMS.Ok, CryptoLMS.InitState(priv, plen, store), "состояние");
+			s := CryptoLMS.NewSigner(priv, plen, store, res);
+			UnitAssert.EqualInt(CryptoLMS.Ok, res, "подписывающий");
+			UnitAssert.True(s.PublicKey(pub, pubLen), "открытый ключ");
+			UnitAssert.EqualInt(52, pubLen, "ключ HSS с n = 24 — 52 байта");
+			NEW(sig, 6000);
+			UnitAssert.EqualInt(CryptoLMS.BadArg, s.Sign(msg, 16, rnd, 64, sig^, slen), "C по 32 байта при n = 24 — отказ");
+			UnitAssert.EqualInt(CryptoLMS.Ok, s.Sign(msg, 16, rnd, 48, sig^, slen), "подпись с явной C");
+			UnitAssert.EqualInt(CryptoLMS.HssSigLen(priv, plen), slen, "длина подписи");
+			UnitAssert.True(CryptoLMS.Verify(pub, pubLen, msg, 16, sig^, slen), "подпись с явной C проверяется");
+			UnitAssert.True(sig[12] = rnd[0], "C верхнего уровня — первые n байт случайности");
+			UnitAssert.True(sig[4 + CryptoLMS.SigLenOf(lms[0], ots[0]) + 48 + 8] = rnd[24],
+				"C нижнего уровня — вторые n байт случайности");
+			UnitAssert.EqualInt(CryptoLMS.Ok, s.Sign(msg, 16, "", 0, sig^, slen), "подпись с выводом C");
+			UnitAssert.EqualInt(CryptoLMS.HssSigLen(priv, plen), slen, "длина второй подписи");
+			UnitAssert.EqualInt(1, Rd32(sig^, 4 + CryptoLMS.SigLenOf(lms[0], ots[0]) + 48), "второй лист нижнего уровня");
+			UnitAssert.True(CryptoLMS.Verify(pub, pubLen, msg, 16, sig^, slen), "подпись с выводом C проверяется");
+			FOR i := 0 TO slen - 1 BY 97 DO
+				bad := Sub(sig, 0, slen); bad[i] := SHORT(CHR((ORD(bad[i]) + 1) MOD 256));
+				UnitAssert.True(~CryptoLMS.Verify(pub, pubLen, msg, 16, bad^, slen), "порча подписи не проверяется")
+			END
+		END;
+		lms[0] := 0AH; ots[0] := 4;
+		UnitAssert.True(~CryptoLMS.KeyFromSeed(1, lms, ots, i0, seed, priv, plen), "LMS n = 24 с LM-OTS n = 32 — отказ");
+		lms[0] := 0FH; ots[0] := 4;
+		UnitAssert.True(~CryptoLMS.KeyFromSeed(1, lms, ots, i0, seed, priv, plen), "LMS SHAKE с LM-OTS SHA-256 — отказ");
+		lms[0] := 5; ots[0] := 4; lms[1] := 0AH; ots[1] := 5;
+		UnitAssert.True(~CryptoLMS.KeyFromSeed(2, lms, ots, i0, seed, priv, plen), "уровни разных семейств — отказ");
+		lms[0] := 19H; ots[0] := 11H;
+		UnitAssert.True(~CryptoLMS.KeyFromSeed(1, lms, ots, i0, seed, priv, plen), "неизвестные типы — отказ");
+		UnitAssert.EqualInt(0, CryptoLMS.SigLenOf(0AH, 4), "длина подписи смешанных типов — 0")
+	END TestMoreRoundtrip;
+
+	PROCEDURE TestMixedVerify*;
+		(** подпись, где тип LM-OTS в ключе и подписи — из другого семейства, чем тип LMS: отказ проверки *)
+		VAR p, m, s: Bytes; ml: INTEGER;
+	BEGIN
+		p := Hex(M.M1_pub); m := Hex(M.M1_msg); s := Hex(M.M1_sig); ml := StrLen(M.M1_msg) DIV 2;
+		p[11] := 4X; s[11] := 4X;	(* LMOTS_SHA256_N32_W8 при LMS_SHA256_M24_H5 *)
+		UnitAssert.True(~CryptoLMS.Verify(p^, LEN(p^), m^, ml, s^, LEN(s^)), "смешение n = 24 и n = 32 — отказ")
+	END TestMixedVerify;
 
 	PROCEDURE TestCnsa*;
 		(** предупреждения: HSS не разрешён в NSS, подпись в ПО, состояние только в памяти *)
