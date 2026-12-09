@@ -472,6 +472,7 @@ MODULE WinOs;
 		IF s = K.invalidSocket THEN RETURN -2 END;
 		Addr(ip, port, a);
 		one := 1; r := K.setsockopt(s, K.SOL_SOCKET, K.SO_REUSEADDR, S.ADR(one), 4);
+		one := 1; r := K.setsockopt(s, 0, 14, S.ADR(one), 4);	(* IPPROTO_IP, IP_DONTFRAGMENT: для подбора размера QUIC (ADR 0185) *)
 		IF K.bind(s, S.ADR(a), 16) # 0 THEN r := K.closesocket(s); RETURN -3 END;
 		NonBlocking(s);
 		al := 16; r := K.getsockname(s, S.ADR(a), al);

@@ -25,9 +25,16 @@ MODULE WebQuic;
 	на зонд с чужого адреса отвечает туда же. Клиент: Migrate (новый идентификатор сервера и PING), ProbePath. Адрес
 	получателя датаграммы — dest после Send.
 
-	Чего нет (ADR 0132): 0-RTT (пакеты отбрасываются),
-	ECN, постоянной перегрузки и пейсинга, stateless reset, выбора MTU (датаграммы
-	до 1200 байт). Одна нить.
+	Подбор размера датаграммы (DPLPMTUD, RFC 9000, 14.3; RFC 8899; ADR 0185): после подтверждения рукопожатия — зонды
+	PING+PADDING размера от Config.mtu (0 — 1452) и max_udp_payload_size второй стороны вниз, по одному в полёте; три потери
+	размера — верхняя граница ниже, двоичный поиск до шага 16. Потеря зонда не уменьшает окно перегрузки. Три PTO подряд или пять
+	потерь больших пакетов без подтверждённого большого при датаграмме больше 1200 — «чёрная дыра»: назад к 1200 и поиск
+	ниже прежнего. Смена пути — с 1200 заново. Mtu — текущий.
+
+	Пейсинг (RFC 9002, 7.7; ADR 0185): после первого замера RTT пакеты с данными идут не быстрее 5/4 × cwnd / srtt байт в мс
+	(ведро на max(10 датаграмм, 2 мс скорости)); ждущий пейсинга — срок в NextTimer. ACK, зонды PTO и закрытие не ждут.
+
+	Чего нет (ADR 0132): ECN, постоянной перегрузки, приёма stateless reset. Одна нить.
 
 	DATAGRAM (RFC 9221, ADR 0137): параметр max_datagram_frame_size (Config.dgram, 0 — выключено), кадры 0x30 и 0x31. Отправка —
 	SendDatagram (копия в кольце на 32 места, без выделений; не повторяется при потере, идёт раньше потоков, учитывается в окне
@@ -41,11 +48,19 @@ MODULE WebQuic;
 
 		(** порчи, mutations *)
 		mutNoTurn* = 0;	(** планировщик не смотрит порядок потоков (SetPriority): данные всех потоков по кругу *)
+		mutNoPmtu* = 1;	(** зондов размера нет: датаграмма остаётся 1200 *)
+		mutProbeCc* = 2;	(** потеря зонда размера уменьшает окно перегрузки *)
+		mutNoBlackHole* = 3;	(** три PTO подряд не возвращают датаграмму к 1200 *)
+		mutNoPace* = 4;	(** без пейсинга: всё окно сразу *)
 		lvInit = 0; lvHs = 1; lvApp = 2;
-		maxDgram = 1200;						(* наибольшая своя датаграмма *)
 		cidLen* = 8;
 		minInitial = 1200;
 		maxPktBuf = 2048;
+		defMtu = 1452;						(* верх подбора по умолчанию: Ethernet 1500 без заголовков IPv6 и UDP *)
+		mtuStep = 16;						(* поиск размера кончается, когда граница точнее *)
+		mtuTries = 3;						(* потерь зонда одного размера до снижения границы (RFC 8899, MAX_PROBES) *)
+		blackPto = 3;						(* PTO подряд, после которых датаграмма возвращается к 1200 *)
+		blackLost = 5;						(* потерь пакетов больше 1200 подряд (без подтверждённого большого) — то же *)
 
 		(* типы кадров *)
 		fPadding = 0; fPing = 1; fAck = 2; fAckEcn = 3; fReset = 4; fStop = 5; fCrypto = 6; fToken = 7;
@@ -101,7 +116,8 @@ MODULE WebQuic;
 			maxAckDelay*: LONGINT;			(* мс *)
 			sendBuf*: INTEGER;				(* предел буфера отправки на поток, байт *)
 			dgram*: INTEGER;					(* max_datagram_frame_size: наибольший кадр DATAGRAM, который принимаем; 0 — не принимаем *)
-			keyUpdate*: LONGINT				(* пакетов 1-RTT на фазу ключа, после чего ключи обновляются сами; 0 — keyLimit *)
+			keyUpdate*: LONGINT;				(* пакетов 1-RTT на фазу ключа, после чего ключи обновляются сами; 0 — keyLimit *)
+			mtu*: INTEGER					(* наибольшая датаграмма подбора (и наш max_udp_payload_size); 0 — 1452; 1200 — без подбора *)
 		END;
 
 		(** Поток: исходящая и входящая половины. Поля читает приложение через методы Conn. *)
@@ -137,6 +153,7 @@ MODULE WebQuic;
 			pn, time: LONGINT; size: INTEGER;
 			elicit, inflight: BOOLEAN;
 			zero: BOOLEAN;						(* пакет 0-RTT *)
+			mtu: INTEGER;						(* зонд размера: длина датаграммы; 0 — не зонд *)
 			ni: INTEGER;
 			ik: ARRAY maxItems OF INTEGER;
 			ia, ib, ic: ARRAY maxItems OF LONGINT
@@ -234,7 +251,17 @@ MODULE WebQuic;
 			zeroOn: BOOLEAN;					(* клиент шлёт 0-RTT (до ключей 1-RTT) *)
 			zeroPkt, inZero: BOOLEAN;			(* строится / разбирается пакет 0-RTT *)
 			zeroPkts-: INTEGER;				(* сервер: принято пакетов 0-RTT; клиент: отправлено *)
-			zeroLost: BOOLEAN					(* клиент: сервер отверг 0-RTT — его пакеты считать потерянными *)
+			zeroLost: BOOLEAN;					(* клиент: сервер отверг 0-RTT — его пакеты считать потерянными *)
+			(* подбор размера датаграммы (RFC 8899) и пейсинг (RFC 9002, 7.7); ADR 0185 *)
+			mtu-: INTEGER;						(* наибольшая своя датаграмма сейчас *)
+			pMaxUdp: LONGINT;					(* max_udp_payload_size второй стороны *)
+			mtuState: INTEGER;					(* 0 — поиск не начат, 1 — идёт, 2 — кончен *)
+			mtuLo, mtuHi, mtuTry, mtuFails: INTEGER;	(* проверенный размер, граница сверху, размер зонда, его потерь *)
+			mtuWait, mtuPkt: BOOLEAN;			(* зонд в полёте; строится зонд *)
+			mtuProbes-: INTEGER;				(* отправлено зондов размера *)
+			bigLost: INTEGER;					(* потеряно пакетов больше 1200 с последнего подтверждённого такого *)
+			paceTok, paceT, paceAt: LONGINT;	(* байт в ведре, время пополнения, срок, к которому ведро наполнится; -1 — не ждём *)
+			paced: BOOLEAN						(* в этой Send данные ждут пейсинга *)
 		END;
 
 		(** Приёмщик: даёт новому соединению приложение (c.app := ...) до первого вызова. *)
@@ -507,6 +534,16 @@ MODULE WebQuic;
 		W.PutVar(b, pos, id); W.PutVar(b, pos, n); Copy(v, 0, b, pos, n); INC(pos, n)
 	END PutParamBytes;
 
+	PROCEDURE (c: Conn) MtuCap (): INTEGER, NEW;
+		(* верх подбора размера: Config.mtu (0 — defMtu), не меньше 1200 и не больше буфера приёма *)
+		VAR m: INTEGER;
+	BEGIN
+		m := c.cfg.mtu; IF m <= 0 THEN m := defMtu END;
+		IF m < minInitial THEN m := minInitial END;
+		IF m > maxPktBuf - 100 THEN m := maxPktBuf - 100 END;
+		RETURN m
+	END MtuCap;
+
 	PROCEDURE (c: Conn) EncodeParams (VAR out: ARRAY OF SHORTCHAR): INTEGER, NEW;
 		VAR b: ARRAY 256 OF BYTE; pos, i: INTEGER;
 	BEGIN
@@ -516,7 +553,7 @@ MODULE WebQuic;
 			IF c.hasRetry THEN PutParamBytes(b, pos, 16, c.rcid, c.rlen) END
 		END;
 		PutParam(b, pos, 1, c.cfg.idleMs);
-		PutParam(b, pos, 3, maxPktBuf - 100);
+		PutParam(b, pos, 3, c.MtuCap());
 		PutParam(b, pos, 4, c.cfg.maxData);
 		PutParam(b, pos, 5, c.cfg.streamData); PutParam(b, pos, 6, c.cfg.streamData); PutParam(b, pos, 7, c.cfg.streamData);
 		PutParam(b, pos, 8, c.cfg.bidi); PutParam(b, pos, 9, c.cfg.uni);
@@ -537,7 +574,7 @@ MODULE WebQuic;
 		IF n > LEN(b) THEN RETURN 2 END;
 		FOR i := 0 TO n - 1 DO b[i] := S.VAL(BYTE, ORD(raw[i])) END;
 		c.pMaxData := 0; c.pBidiLocal := 0; c.pBidiRemote := 0; c.pUni := 0; c.pMaxBidi := 0; c.pMaxUni := 0;
-		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2;
+		c.pAckExp := 3; c.pMaxAckDelay := 25; c.pIdle := 0; c.pDgram := 0; c.pAcl := 2; c.pMaxUdp := 65527;
 		gotO := FALSE; gotS := FALSE; gotR := FALSE; seen := {};
 		pos := 0;
 		WHILE pos < n DO
@@ -568,7 +605,7 @@ MODULE WebQuic;
 					IF ~W.GetVar(b, pos, vl, v) OR (pos # vl) THEN RETURN 2 END;
 					CASE ci OF
 						1: c.pIdle := v
-					| 3: IF v < 1200 THEN RETURN 2 END
+					| 3: IF v < 1200 THEN RETURN 2 END; c.pMaxUdp := v
 					| 4: c.pMaxData := v
 					| 5: c.pBidiLocal := v
 					| 6: c.pBidiRemote := v
@@ -830,7 +867,7 @@ MODULE WebQuic;
 		DEC(c.inflight, s.size);
 		IF s.time <= c.recStart THEN RETURN END;
 		IF c.cwnd < c.ssthresh THEN INC(c.cwnd, s.size)
-		ELSE INC(c.cwnd, (maxDgram * s.size) DIV SHORT(c.cwnd)) END
+		ELSE INC(c.cwnd, (c.mtu * s.size) DIV SHORT(c.cwnd)) END
 	END OnAcked;
 
 	PROCEDURE (c: Conn) OnLossCc (sentTime: LONGINT), NEW;
@@ -841,6 +878,48 @@ MODULE WebQuic;
 		c.ssthresh := Max(c.cwnd DIV 2, minCwnd);
 		c.cwnd := c.ssthresh
 	END OnLossCc;
+
+	(* --- подбор размера датаграммы (RFC 8899; ADR 0185) --- *)
+
+	PROCEDURE (c: Conn) MtuNext (), NEW;
+		(* следующий размер зонда или конец поиска *)
+	BEGIN
+		c.mtuFails := 0;
+		IF c.mtuHi - c.mtuLo < mtuStep THEN c.mtuState := 2 ELSE c.mtuTry := (c.mtuLo + c.mtuHi + 1) DIV 2 END
+	END MtuNext;
+
+	PROCEDURE (c: Conn) MtuReset (hi: INTEGER), NEW;
+		(* к 1200 и поиск заново с верхом hi; до подтверждения рукопожатия поиск не начат. Чёрная дыра: blackPto PTO подряд
+		   (OnLossTimeout) или blackLost потерь пакетов больше 1200 без подтверждённого такого между ними (DetectLost) *)
+	BEGIN
+		c.mtu := minInitial; c.mtuLo := minInitial; c.mtuWait := FALSE; c.mtuFails := 0; c.bigLost := 0;
+		IF c.mtuState = 0 THEN RETURN END;
+		c.mtuHi := hi; c.mtuTry := hi; c.mtuState := 1;
+		IF hi - minInitial < mtuStep THEN c.mtuState := 2 END
+	END MtuReset;
+
+	PROCEDURE (c: Conn) MtuStart (), NEW;
+		VAR hi: LONGINT;
+	BEGIN
+		hi := c.MtuCap(); IF c.pMaxUdp < hi THEN hi := c.pMaxUdp END;
+		c.mtuState := 1; c.MtuReset(SHORT(hi))
+	END MtuStart;
+
+	PROCEDURE (c: Conn) MtuAcked (size: INTEGER), NEW;
+	BEGIN
+		c.mtuWait := FALSE;
+		IF (c.mtuState # 1) OR (size <= c.mtuLo) THEN RETURN END;
+		c.mtuLo := size; IF size > c.mtu THEN c.mtu := size END;
+		c.MtuNext()
+	END MtuAcked;
+
+	PROCEDURE (c: Conn) MtuLost (size: INTEGER), NEW;
+	BEGIN
+		c.mtuWait := FALSE;
+		IF (c.mtuState # 1) OR (size # c.mtuTry) THEN RETURN END;
+		INC(c.mtuFails);
+		IF c.mtuFails >= mtuTries THEN c.mtuHi := size - 1; c.MtuNext() END
+	END MtuLost;
 
 	(* --- завершённые потоки --- *)
 
@@ -993,7 +1072,12 @@ MODULE WebQuic;
 			ELSIF (s.time <= lostSend) OR (sp.largestAcked >= s.pn + 3) THEN
 				IF s.inflight THEN DEC(c.inflight, s.size) END;
 				c.Requeue(lv, s);
-				IF s.elicit THEN lost := TRUE; IF s.time > last THEN last := s.time END END
+				IF s.mtu > 0 THEN c.MtuLost(s.mtu)
+				ELSIF s.size > minInitial THEN INC(c.bigLost) END;
+				(* потеря зонда размера — не признак перегрузки (RFC 9000, 14.4) *)
+				IF s.elicit & ((s.mtu = 0) OR (mutProbeCc IN mutations)) THEN
+					lost := TRUE; IF s.time > last THEN last := s.time END
+				END
 			ELSE
 				IF (sp.lossTime < 0) OR (s.time + delay < sp.lossTime) THEN sp.lossTime := s.time + delay END;
 				sp.sent[j] := s; INC(j)
@@ -1001,6 +1085,10 @@ MODULE WebQuic;
 		END;
 		FOR i := j TO sp.ns - 1 DO sp.sent[i] := NIL END;
 		sp.ns := j;
+		IF (c.bigLost >= blackLost) & (c.mtu > minInitial) & ~(mutNoBlackHole IN mutations) THEN
+			(* чёрная дыра (RFC 8899, 4.3): большие пакеты теряются подряд, а малые доходят *)
+			c.MtuReset(c.mtu - 1)
+		END;
 		IF lost THEN c.OnLossCc(last) END
 	END DetectLost;
 
@@ -1041,6 +1129,10 @@ MODULE WebQuic;
 			c.SetLossTimer(); RETURN
 		END;
 		INC(c.ptoCount);
+		IF (c.ptoCount >= blackPto) & (c.mtu > minInitial) & ~(mutNoBlackHole IN mutations) THEN
+			(* чёрная дыра (RFC 8899, 4.3): большие датаграммы перестали доходить *)
+			c.MtuReset(c.mtu - 1)
+		END;
 		c.probeLv := k; c.probes := 2;
 		(* два самых старых пакета уровня идут на повтор, их кадры уйдут в зонде *)
 		sp := c.sp[k]; i := 0;
@@ -1056,7 +1148,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) HandleAck (lv: INTEGER; IN b: ARRAY OF BYTE; VAR p: INTEGER; end: INTEGER; ecn: BOOLEAN): BOOLEAN, NEW;
 		VAR sp: Space; largest, delay, cnt, first, lo, hi, gap, len, v: LONGINT; k: LONGINT; i, j: INTEGER; s, lp: Sent;
-			elicitNew: BOOLEAN; dms: LONGINT;
+			elicitNew, any: BOOLEAN; dms: LONGINT;
 	BEGIN
 		sp := c.sp[lv];
 		IF ~W.GetVar(b, p, end, largest) OR ~W.GetVar(b, p, end, delay) OR ~W.GetVar(b, p, end, cnt)
@@ -1078,12 +1170,15 @@ MODULE WebQuic;
 			IF ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, v) OR ~W.GetVar(b, p, end, v) THEN RETURN FALSE END
 		END;
 		IF largest >= sp.nextPn THEN RETURN FALSE END;		(* подтверждено неотправленное *)
-		lp := NIL; elicitNew := FALSE; j := 0;
+		lp := NIL; elicitNew := FALSE; j := 0; any := FALSE;
 		FOR i := 0 TO sp.ns - 1 DO
 			s := sp.sent[i];
 			IF ackr.Contains(s.pn) THEN
+				any := TRUE;
 				IF s.pn = largest THEN lp := s END;
 				IF s.elicit THEN elicitNew := TRUE END;
+				IF s.mtu > 0 THEN c.MtuAcked(s.mtu) END;
+				IF s.size > minInitial THEN c.bigLost := 0 END;
 				c.ItemsAcked(lv, s);
 				c.OnAcked(s)
 			ELSE
@@ -1100,7 +1195,9 @@ MODULE WebQuic;
 			c.UpdateRtt(Max(c.now - lp.time, granularity), dms)
 		END;
 		c.DetectLost(lv);
-		c.ptoCount := 0;
+		(* RFC 9002, A.7: счёт PTO сбрасывает только подтверждение нового пакета; повтор старого ACK — нет (иначе чёрная
+		   дыра больших пакетов не видна по PTO) *)
+		IF any THEN c.ptoCount := 0 END;
 		c.SetLossTimer();
 		RETURN TRUE
 	END HandleAck;
@@ -1235,6 +1332,7 @@ MODULE WebQuic;
 		c.Challenge();
 		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := c.now;
 		c.hasRtt := FALSE; c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
+		IF c.mtuState # 0 THEN c.MtuStart() END;	(* новый путь: размер с 1200 (RFC 9000, 14.2) *)
 		(* вторая сторона перешла на другой наш идентификатор — и мы на другой её (9.5) *)
 		IF c.pktSeq # c.peerSeq THEN IF c.SwitchCid() THEN END END;
 		INC(c.migrations)
@@ -1852,7 +1950,7 @@ MODULE WebQuic;
 		p0 := pos + hl; p := p0; pend := limit - C.tagLen;
 		NEW(s); elicit := FALSE;
 		probe := (c.probes > 0) & (c.probeLv = lv);
-		room := probe OR (c.inflight < c.cwnd);
+		room := probe OR (c.inflight < c.cwnd) & ~((lv = lvApp) & c.paced);
 		IF closing THEN
 			IF (lv = lvApp) & c.closeApp & c.hsDone THEN out[p] := fCloseA ELSE out[p] := fCloseT END; INC(p);
 			W.PutVar(out, p, c.closeCode);
@@ -1867,6 +1965,14 @@ MODULE WebQuic;
 			out[p] := fPathResponse; INC(p);
 			FOR i := 0 TO 7 DO out[p + i] := c.pathResp[i] END; INC(p, 8);
 			WHILE p < pend DO out[p] := 0; INC(p) END
+		ELSIF c.mtuPkt THEN
+			(* зонд размера: ACK, PING и PADDING до конца датаграммы (RFC 9000, 14.4) *)
+			IF sp.ackPending & c.WriteAck(sp, out, p, pend) THEN
+				sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0
+			END;
+			out[p] := fPing; INC(p); elicit := TRUE;
+			WHILE p < pend DO out[p] := 0; INC(p) END;
+			s.mtu := limit
 		ELSIF zero THEN
 			(* 0-RTT: без ACK и CRYPTO (RFC 9000, 12.5) *)
 			c.WriteApp(out, p, pend, s, elicit, room);
@@ -1933,13 +2039,27 @@ MODULE WebQuic;
 		RETURN TRUE
 	END Build;
 
+	PROCEDURE (c: Conn) Refill (), NEW;
+		(* пейсинг (RFC 9002, 7.7): ведро пополняется со скоростью 5/4 × cwnd / srtt байт в мс, вмещает max(10 датаграмм,
+		   2 мс скорости); меньше датаграммы — данные ждут до paceAt *)
+		VAR rate, cap: LONGINT;
+	BEGIN
+		rate := (5 * c.cwnd) DIV (4 * Max(c.srtt, 1)); IF rate < 1 THEN rate := 1 END;
+		cap := Max(10 * c.mtu, 2 * rate);
+		IF c.paceT < 0 THEN c.paceTok := cap ELSIF c.now > c.paceT THEN INC(c.paceTok, rate * (c.now - c.paceT)) END;
+		IF c.paceTok > cap THEN c.paceTok := cap END;
+		c.paceT := c.now;
+		IF c.paceTok < c.mtu THEN c.paced := TRUE; c.paceAt := c.now + (c.mtu - c.paceTok + rate - 1) DIV rate
+		ELSE c.paceAt := -1 END
+	END Refill;
+
 	PROCEDURE (c: Conn) Send* (VAR out: ARRAY OF BYTE; now: LONGINT): INTEGER, NEW;
 		(** Следующая датаграмма на отправку (длина) или 0. Звать, пока не вернёт 0. *)
-		VAR pos, lv, limit, i, k, pad: INTEGER; closing, hasInit, initElicit, any, resp: BOOLEAN; budget, lim: LONGINT; sp: Space;
+		VAR pos, lv, limit, full, i, k, pad: INTEGER; closing, hasInit, initElicit, any, resp: BOOLEAN; budget, lim: LONGINT; sp: Space;
 	BEGIN
 		c.now := now; npk := 0; pos := 0; c.dest := c.peer;
 		IF (c.state = stDraining) OR (c.state = stClosed) THEN RETURN 0 END;
-		limit := maxDgram;
+		limit := maxPktBuf;
 		resp := c.pathRespQ & (c.respTo # c.peer) & c.hsDone & (c.state = stOpen);
 		IF resp THEN
 			IF 3 * c.respLen < limit THEN limit := 3 * c.respLen END
@@ -1955,9 +2075,14 @@ MODULE WebQuic;
 			IF budget < limit THEN limit := SHORT(budget) END
 		END;
 		IF LEN(out) < limit THEN limit := LEN(out) END;
+		full := limit;						(* предел без размера пути: для зонда *)
+		IF c.mtu < limit THEN limit := c.mtu END;
 		closing := (c.state = stClosing) & c.closeQ;
 		lim := c.cfg.keyUpdate; IF lim <= 0 THEN lim := keyLimit END;
 		IF (c.phasePkts >= lim) & c.CanUpdate() THEN c.NextTx() END;
+		c.paced := FALSE;
+		IF c.hasRtt & (c.state = stOpen) & ~(mutNoPace IN mutations) THEN c.Refill() END;
+		IF (c.mtuState = 0) & c.confirmed & (c.state = stOpen) & ~(mutNoPmtu IN mutations) THEN c.MtuStart() END;
 		IF resp THEN
 			c.respOnly := TRUE;
 			IF c.Build(lvApp, out, pos, limit, FALSE) THEN c.dest := c.respTo END;
@@ -1970,6 +2095,12 @@ MODULE WebQuic;
 			IF c.sp[lv].tx = NIL THEN c.closeQ := FALSE; RETURN 0 END;
 			IF c.Build(lv, out, pos, limit, TRUE) THEN END;
 			c.closeQ := FALSE
+		ELSIF (c.mtuState = 1) & ~c.mtuWait & ~c.validating & ~c.paced & (c.probes = 0) 
+				& (c.mtuTry <= full) & (c.inflight + c.mtuTry <= c.cwnd) & ~c.sp[lvApp].gone & (c.sp[lvApp].tx # NIL) THEN
+			(* зонд размера — отдельной датаграммой *)
+			c.mtuPkt := TRUE;
+			IF c.Build(lvApp, out, pos, c.mtuTry, FALSE) THEN c.mtuWait := TRUE; INC(c.mtuProbes) END;
+			c.mtuPkt := FALSE
 		ELSE
 			FOR lv := 0 TO 2 DO
 				sp := c.sp[lv];
@@ -2008,6 +2139,7 @@ MODULE WebQuic;
 		FOR i := 0 TO npk - 1 DO IF pk[i].sent.elicit THEN any := TRUE END END;
 		IF any & c.idleArm & (c.idleMs > 0) THEN c.idleAt := now + c.idleMs; c.idleArm := FALSE END;
 		INC(c.bytesSent, pos); c.chalPad := FALSE;
+		IF any & c.hasRtt THEN DEC(c.paceTok, pos); IF c.paceTok < 0 THEN c.paceTok := 0 END END;
 		IF c.validating & ~resp THEN INC(c.pathSent, pos) END;
 		(* клиент отбрасывает Initial, отправив первый пакет Handshake (RFC 9001, 4.9.1) *)
 		IF c.client THEN
@@ -2088,6 +2220,7 @@ MODULE WebQuic;
 		Upd(c.lossTimer);
 		IF c.idleMs > 0 THEN Upd(c.idleAt) END;
 		IF c.chalAt > 0 THEN Upd(c.chalAt) END;
+		Upd(c.paceAt);
 		FOR lv := 0 TO 2 DO
 			sp := c.sp[lv];
 			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & ~sp.ackNow THEN Upd(sp.ackDue) END
@@ -2115,6 +2248,7 @@ MODULE WebQuic;
 			sp := c.sp[lv];
 			IF ~sp.gone & sp.ackPending & (sp.ackDue > 0) & (sp.ackDue <= now) THEN sp.ackNow := TRUE END
 		END;
+		IF (c.paceAt >= 0) & (now >= c.paceAt) THEN c.paceAt := -1 END;	(* ведро полно: Send пошлёт *)
 		IF (c.lossTimer >= 0) & (now >= c.lossTimer) THEN c.OnLossTimeout() END;
 		IF (c.chalAt > 0) & (now >= c.chalAt) THEN
 			(* путь не подтвердился: назад на прежний проверенный адрес (9.3.2) *)
@@ -2308,7 +2442,7 @@ MODULE WebQuic;
 	PROCEDURE DefaultConfig* (OUT cfg: Config);
 	BEGIN
 		cfg.maxData := 1048576; cfg.streamData := 262144; cfg.bidi := 100; cfg.uni := 100;
-		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0; cfg.keyUpdate := 0
+		cfg.idleMs := 30000; cfg.maxAckDelay := 25; cfg.sendBuf := 262144; cfg.dgram := 0; cfg.keyUpdate := 0; cfg.mtu := defMtu
 	END DefaultConfig;
 
 	PROCEDURE NewConn (IN cfg: Config; client: BOOLEAN; peer, now: LONGINT): Conn;
@@ -2320,6 +2454,7 @@ MODULE WebQuic;
 		c.recvMax := cfg.maxData; c.inLimit[0] := cfg.bidi; c.inLimit[1] := cfg.uni;
 		c.pAckExp := 3; c.pMaxAckDelay := 25;
 		c.cwnd := initCwnd; c.ssthresh := MAX(LONGINT); c.recStart := -1;
+		c.mtu := minInitial; c.pMaxUdp := 65527; c.paceT := -1; c.paceAt := -1;
 		c.lossTimer := -1; c.probeLv := -1; c.phaseStart := -1;
 		c.srtt := initialRtt; c.rttvar := initialRtt DIV 2;
 		c.idleMs := cfg.idleMs; c.idleAt := now + c.idleMs;
