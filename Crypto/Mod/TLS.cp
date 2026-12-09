@@ -236,6 +236,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		mutAiaHard* = 13;	(* клиент, спрашивающий OCSP по AIA: нет ответа — отказ вместо мягкого пропуска (ADR 0169) *)
 		mutAiaIgnore* = 14;	(* клиент: ответ revoked, неверная подпись или nonce по AIA не дают отказа (ADR 0169) *)
 		mutAiaAlways* = 15;	(* клиент спрашивает по AIA, хотя запрос не включён (ADR 0169) *)
+		mutNoEctx* = 16;	(* QUIC: отпечаток контекста ранних данных из тикета не сверяется (ADR 0145, 0189) *)
 	(* Тикеты без хранения (ADR 0140): версия, имя ключа 8, nonce 12, ChaCha20-Poly1305(состояние), тег 16. Версия 2
 	   (ADR 0145): в состоянии ещё 16 байтов отпечатка контекста ранних данных QUIC. *)
 		TkVersion = 2X;
@@ -4833,7 +4834,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 				& ((t < 0) OR ~c.srvTickets[t].earlyUsed OR (mutReplay IN mutations))
 				& NamesEq(SELF.hs.tk.alpn, SELF.alpnChosen);
 			(* QUIC: ранние данные — только при том же контексте (параметры транспорта не уменьшены, RFC 9000, 7.4.1) *)
-			i := 0; WHILE ok & (i < EctxLen) DO ok := SELF.hs.tk.ectx[i] = SELF.quicEctx[i]; INC(i) END;
+			i := 0; WHILE ok & (i < EctxLen) & ~(mutNoEctx IN mutations) DO ok := SELF.hs.tk.ectx[i] = SELF.quicEctx[i]; INC(i) END;
 			IF ok & ~(mutNoAge IN mutations) THEN
 				age := (SELF.hs.pskAgeObf - SELF.hs.tk.ageAdd) MOD 4294967296;
 				d := age - (NowMs() - SELF.hs.tk.issued);

@@ -225,6 +225,12 @@ MODULE WebQuicServer;
 		RETURN s.ep.Count()
 	END Count;
 
+	(** 0-RTT на сервере: conns — рукопожатий с принятыми ранними данными, pkts — разобранных в них пакетов 0-RTT. *)
+	PROCEDURE (s: Server) Early* (OUT conns, pkts: LONGINT), NEW;
+	BEGIN
+		conns := s.ep.early; pkts := s.ep.earlyPkts
+	END Early;
+
 	(** Плавная остановка (GOAWAY, WebH3.Acceptor.Shutdown): Alt-Svc на h3 снимается, новые запросы отвергаются, начатые
 		доживают, соединения закрываются по мере окончания; Count() = 0 — можно Stop. *)
 	PROCEDURE (s: Server) Drain* (), NEW;
