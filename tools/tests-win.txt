@@ -30,7 +30,7 @@ Crypto_devTLS13||passed 7|Crypto_devTLS13Data|active
 Crypto_devTlsPush||passed 8||active
 Crypto_devTlsResume||passed 32||active
 Crypto_devOcsp||passed 15|Crypto_devOcspData|active
-Crypto_devOcspAia||passed 18|Crypto_devOcspAiaData Crypto_devOcspCliData|active
+Crypto_devOcspAia||passed 25|Crypto_devOcspAiaData Crypto_devOcspCliData Crypto_devOcspChainData|active
 Crypto_devTlsMlDsa||passed 8|Crypto_devTlsMlDsaData|active
 Web_devEarly|proc|passed 5|WebHttp WebDeflate Os WinOs WebMultipart WebServer|active
 Actor_devVTls|proc|passed 67|Crypto_devX509SlhData Crypto_devSlhCerts Os WinOs ActorVOs ActorVOs__Win ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet ActorVSec ActorVNetTcp ActorVTls Actor_devVTlsData|active

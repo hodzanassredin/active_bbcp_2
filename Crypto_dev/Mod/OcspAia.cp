@@ -4,13 +4,15 @@ MODULE Crypto_devOcspAia;
 	Клиент TLS сам спрашивает ответчика из AIA листа сервера (CryptoTLS.Context.SetOcspAia, ADR 0169): отозванный — отказ,
 	ответчик недоступен — соединение идёт, выключено — запроса нет; транспорт подменён (CryptoOcspFetch.post).
 	Автообновление степлинга (CryptoOcspFetch.Stapler, ADR 0174): модельные часы (F.clock), шаг Step зовётся прямо.
-	Живой запрос к ответчику openssl — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData, Crypto_devOcspCliData. *)
+	Степлинг центров цепочки в TLS 1.3, RefreshAt и Stapler.index, GET (RFC 6960, A.1) и разбор https-URL (ADR 0192).
+	Живой запрос к ответчику openssl (http, GET, https) — tools/test-tls-ocsp.sh. Фикстуры — Crypto_devOcspAiaData,
+	Crypto_devOcspCliData, Crypto_devOcspChainData. *)
 
 	IMPORT Kernel, Services, CryptoTLS, CryptoTLSPush, CryptoX509, CryptoBase64, F := CryptoOcspFetch, Dates := CryptoAosDates, UnitAssert, D := Crypto_devOcspAiaData,
-		C := Crypto_devOcspCliData;
+		C := Crypto_devOcspCliData, H := Crypto_devOcspChainData;
 
 	VAR der, out: ARRAY 4096 OF SHORTCHAR;
-		fake: ARRAY 4096 OF SHORTCHAR; fakeLen, fakeRes, posts: INTEGER;	(* подменный ответчик *)
+		fake: ARRAY 4096 OF SHORTCHAR; fakeLen, fakeRes, posts, gets: INTEGER;	(* подменный ответчик *)
 		modelNow: LONGINT;	(* модельные часы автообновления *)
 
 	PROCEDURE Cert (IN pem: ARRAY OF SHORTCHAR): CryptoX509.Certificate;
@@ -484,5 +486,159 @@ MODULE Crypto_devOcspAia;
 		Services.RemoveAction(s);
 		Done; F.clock := save
 	END TestMutAuto;
+
+	(* ---------------- степлинг центров цепочки, GET, https (ADR 0192) ---------------- *)
+
+	PROCEDURE ChainCtx (leaf, inter: ARRAY OF SHORTCHAR): CryptoTLS.Context;
+	(* сервер с цепочкой Leaf + Inter; leaf/inter — base64 ответов о листе и центре ("" — нет) *)
+		VAR sctx: CryptoTLS.Context; n: INTEGER; ok: BOOLEAN;
+	BEGIN
+		sctx := CryptoTLS.NewContext();
+		UnitAssert.True(sctx.LoadCertificatePem(H.ChainPem), "цепочка сервера");
+		IF ~sctx.LoadPrivateKeyPem(H.LeafKeyPem) THEN ok := sctx.LoadEcPrivateKeyPem(H.LeafKeyPem) END;
+		IF leaf # "" THEN n := CryptoBase64.Decode(leaf, der); UnitAssert.True(sctx.SetOcspResponseAt(0, der, n), "ответ о листе") END;
+		IF inter # "" THEN n := CryptoBase64.Decode(inter, der); UnitAssert.True(sctx.SetOcspResponseAt(1, der, n), "ответ о центре") END;
+		RETURN sctx
+	END ChainCtx;
+
+	PROCEDURE ChainShake (sctx: CryptoTLS.Context; mode: INTEGER): BOOLEAN;
+		VAR cctx: CryptoTLS.Context; s, c: CryptoTLSPush.Session; k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		cctx := CryptoTLS.NewContext();
+		UnitAssert.True(cctx.AddTrustedPem(H.RootPem), "корень клиента");
+		cctx.SetOcsp(mode);
+		CryptoTLS.LastCaStaples := -1; CryptoTLS.LastCertError := 0;
+		s := CryptoTLSPush.NewServer(sctx); c := CryptoTLSPush.NewClient(cctx, "localhost");
+		k := 0;
+		WHILE (k < 20) & ~(s.Established() & c.Established() & (s.Pending() = 0) & (c.Pending() = 0)) DO
+			ok := Pump(c, s); ok := Pump(s, c); INC(k)
+		END;
+		RETURN s.Established() & c.Established()
+	END ChainShake;
+
+	PROCEDURE TestChainStaple*;
+	(* TLS 1.3: ответ о центре едет в его записи; клиент проверяет его подписью корня: good — соединение, revoked и
+	   неверная подпись — отказ; без ответа о центре — соединение; клиент, не просивший статус, ответы не смотрит *)
+	BEGIN
+		CryptoTLS.mutations := {};
+		UnitAssert.True(ChainShake(ChainCtx(H.LeafGood, H.InterGood), 1), "лист и центр good");
+		UnitAssert.EqualInt(1, CryptoTLS.LastCaStaples, "ответ о центре пришёл и проверен");
+		UnitAssert.True(~ChainShake(ChainCtx(H.LeafGood, H.InterRevoked), 1), "центр отозван — отказ");
+		UnitAssert.EqualInt(540 + CryptoX509.ErrRevoked, CryptoTLS.LastCertError, "код отказа — центр отозван");
+		UnitAssert.True(~ChainShake(ChainCtx(H.LeafGood, H.InterBadSig), 2), "подпись ответа о центре неверна — отказ");
+		UnitAssert.EqualInt(540 + CryptoX509.ErrBadSignature, CryptoTLS.LastCertError, "код отказа — подпись");
+		UnitAssert.True(ChainShake(ChainCtx(H.LeafGood, ""), 2), "без ответа о центре — соединение");
+		UnitAssert.EqualInt(0, CryptoTLS.LastCaStaples, "ответов о центрах нет");
+		UnitAssert.True(ChainShake(ChainCtx(H.LeafGood, H.InterRevoked), 0), "режим 0 — статус не просили");
+		UnitAssert.True(~ChainShake(ChainCtx("", H.InterGood), 2), "режим 2: нужен ответ о листе, ответа о центре мало")
+	END TestChainStaple;
+
+	PROCEDURE TestChainSetAt*;
+	(* SetOcspResponseAt: номер вне 0..maxStaples-1 и неразобранный ответ не принимаются; len 0 снимает *)
+		VAR sctx: CryptoTLS.Context; n: INTEGER;
+	BEGIN
+		CryptoTLS.mutations := {};
+		sctx := ChainCtx("", "");
+		n := CryptoBase64.Decode(H.InterGood, der);
+		UnitAssert.True(~sctx.SetOcspResponseAt(CryptoTLS.maxStaples, der, n), "номер за пределом");
+		UnitAssert.True(~sctx.SetOcspResponseAt(-1, der, n), "отрицательный номер");
+		UnitAssert.True(~sctx.SetOcspResponseAt(1, der, 3), "не разобран");
+		UnitAssert.True(sctx.SetOcspResponseAt(1, der, n), "центр");
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 1), "отдан");
+		UnitAssert.True(sctx.SetOcspResponseAt(1, der, 0), "снят");
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 0), "больше не отдаётся")
+	END TestChainSetAt;
+
+	PROCEDURE TestRefreshAt*;
+	(* RefreshAt(ctx, 1, корень): ответ о центре берётся у ответчика из AIA центра и ставится для степлинга; Stapler.index *)
+		VAR sctx: CryptoTLS.Context; next: Dates.DateTime; has: BOOLEAN; s: F.Stapler; save: PROCEDURE (): LONGINT;
+	BEGIN
+		CryptoTLS.mutations := {}; F.mutations := {};
+		sctx := ChainCtx(H.LeafGood, "");
+		Responder(H.InterGood, F.ok); F.post := FakePost;
+		UnitAssert.EqualInt(F.ok, F.RefreshAt(sctx, 1, Cert(H.RootPem), FALSE, 1000, next, has), "ответ о центре взят");
+		UnitAssert.True(has & (next.year = 2126), "срок ответа");
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 1), "ответ о центре отдан");
+		UnitAssert.EqualInt(F.noIssuer, F.RefreshAt(sctx, 1, NIL, FALSE, 1000, next, has), "корня в цепочке нет");
+		UnitAssert.EqualInt(F.noIssuer, F.RefreshAt(sctx, 2, Cert(H.RootPem), FALSE, 1000, next, has), "третьего нет");
+		Responder(H.InterRevoked, F.ok); F.post := FakePost;
+		UnitAssert.EqualInt(F.checkFailed + CryptoX509.ErrRevoked,
+			F.RefreshAt(sctx, 1, Cert(H.RootPem), FALSE, 1000, next, has), "отозванный не ставится");
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 1), "прежний ответ на месте");
+		save := F.clock; modelNow := Expiry() - 1000; F.clock := ModelClock;
+		sctx := ChainCtx(H.LeafGood, "");
+		Responder(H.InterGood, F.ok); F.post := FakePost;
+		s := F.New(sctx, Cert(H.RootPem), FALSE, 1000); s.index := 1;
+		s.Step;
+		UnitAssert.EqualInt(F.ok, s.lastRes, "автообновление центра");
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 1), "автообновление поставило ответ о центре");
+		modelNow := Expiry(); Responder("", F.noConnect); F.post := FakePost; s.Step;
+		UnitAssert.True(ChainShake(sctx, 1) & (CryptoTLS.LastCaStaples = 0), "просроченный ответ о центре снят");
+		Done; F.clock := save
+	END TestRefreshAt;
+
+	PROCEDURE TestGetUrl*;
+	(* RFC 6960, A.1: url / base64 запроса с %-кодированием; длиннее 255 — нет *)
+		VAR n: INTEGER; full: ARRAY 512 OF SHORTCHAR; long: ARRAY 300 OF SHORTCHAR; i: INTEGER;
+	BEGIN
+		F.mutations := {};
+		n := CryptoBase64.Decode(D.Req, der);
+		UnitAssert.True(F.GetUrl("http://127.0.0.1:8888/ocsp", der, n, full), "собран");
+		UnitAssert.True(full = "http://127.0.0.1:8888/ocsp/MEMwQTA%2FMD0wOzAJBgUrDgMCGgUABBTuH8qTYuaL7KBoLPMPPuL%2BIOZYVwQUrnR%2BsGGd2ygxWF2dbVvYi0NV02QCAiAB",
+			"как в RFC 6960: «/» и «+» закодированы");
+		UnitAssert.True(F.GetUrl("http://h/", der, 2, full) & (full = "http://h/MEM%3D"), "без второй «/», «=» закодирован");
+		FOR i := 0 TO 239 DO long[i] := "a" END; long[240] := 0X;
+		long[0] := "h"; long[1] := "t"; long[2] := "t"; long[3] := "p"; long[4] := ":"; long[5] := "/"; long[6] := "/";
+		UnitAssert.True(~F.GetUrl(long, der, n, full), "длиннее 255 — POST")
+	END TestGetUrl;
+
+	PROCEDURE FakeGet (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
+			OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+	BEGIN
+		INC(gets); DEC(posts);
+		RETURN FakePost(url, req, rlen, resp, ofs, len, ms)
+	END FakeGet;
+
+	PROCEDURE TestFetchGet*;
+	(* method = methodGet: запрос уходит GET (длинный URL — POST: GetUrl отказывает, TestGetUrl); по умолчанию POST *)
+		VAR sctx: CryptoTLS.Context;
+	BEGIN
+		CryptoTLS.mutations := {}; F.mutations := {};
+		sctx := ServerCtx();
+		Responder(C.Good, F.ok); F.post := FakePost; F.get := FakeGet; gets := 0;
+		F.method := F.methodGet;
+		UnitAssert.EqualInt(F.ok, Refresh(sctx, Cert(C.CaPem)), "ответ взят");
+		UnitAssert.EqualInt(1, gets, "GET");
+		UnitAssert.EqualInt(0, posts, "без POST");
+		F.method := F.methodPost; gets := 0; posts := 0;
+		UnitAssert.EqualInt(F.ok, Refresh(sctx, Cert(C.CaPem)), "POST по умолчанию");
+		UnitAssert.EqualInt(0, gets, "без GET");
+		F.get := F.Get; Done
+	END TestFetchGet;
+
+	PROCEDURE TestParseUrlTls*;
+		VAR adr, host, path: ARRAY 256 OF CHAR; tls: BOOLEAN;
+	BEGIN
+		UnitAssert.True(F.ParseUrlTls("https://ocsp.example/r", adr, host, path, tls) & tls, "https");
+		UnitAssert.True((adr = "ocsp.example:443") & (host = "ocsp.example") & (path = "/r"), "порт 443");
+		UnitAssert.True(F.ParseUrlTls("HTTPS://127.0.0.1:9443", adr, host, path, tls) & tls & (adr = "127.0.0.1:9443"), "свой порт");
+		UnitAssert.True(F.ParseUrlTls("http://h", adr, host, path, tls) & ~tls & (adr = "h:80"), "http");
+		UnitAssert.True(~F.ParseUrlTls("ftp://h/", adr, host, path, tls), "другая схема");
+		UnitAssert.True(~F.ParseUrlTls("httpx://h/", adr, host, path, tls), "не https");
+		UnitAssert.True(~F.ParseUrl("https://h/", adr, host, path), "ParseUrl — только http")
+	END TestParseUrlTls;
+
+	PROCEDURE TestMutChain*;
+	(* порчи: каждую ловит один из тестов выше *)
+		VAR n: INTEGER; full: ARRAY 512 OF SHORTCHAR;
+	BEGIN
+		CryptoTLS.mutations := {CryptoTLS.mutNoCaStaple};
+		UnitAssert.True(ChainShake(ChainCtx(H.LeafGood, H.InterRevoked), 1), "порча mutNoCaStaple: отозванный центр пропущен (ловит TestChainStaple)");
+		CryptoTLS.mutations := {};
+		F.mutations := {F.mutGetRaw};
+		n := CryptoBase64.Decode(D.Req, der);
+		UnitAssert.True(F.GetUrl("http://h/", der, n, full) & (full[16] = "/"), "порча mutGetRaw: «/» не закодирован (ловит TestGetUrl)");
+		F.mutations := {}
+	END TestMutChain;
 
 END Crypto_devOcspAia.

@@ -1,6 +1,11 @@
 MODULE CryptoOcspFetch;
-(** Запрос OCSP у ответчика из сертификата (AIA, id-ad-ocsp) по HTTP/1.0 POST (RFC 6960, приложение A.1) и степлинг
-	полученного ответа сервером TLS (ADR 0146).
+(** Запрос OCSP у ответчика из сертификата (AIA, id-ad-ocsp) по HTTP/1.0 POST или GET (RFC 6960, приложение A.1) и
+	степлинг полученного ответа сервером TLS (ADR 0146).
+
+	Ответчик по http или https (ADR 0192): https — клиент CryptoTLSPush поверх того же сокета, контекст tlsCtx (NIL —
+	системные корни), тот же предел ms. GET (method = methodGet): base64 запроса с %-кодированием в конце пути, если URL
+	целиком не длиннее 255 (RFC 5019, 5); длиннее — POST. Степлинг центров цепочки: RefreshAt(ctx, k, ...) и Stapler.index —
+	ответ о k-м сертификате собственной цепочки (Context.SetOcspResponseAt; клиенту уходит в TLS 1.3).
 
 	Refresh(ctx, issuer, strict, ms): лист — собственный сертификат контекста (Context.OwnChain), издатель — issuer или
 	следующий сертификат цепочки; запрос с nonce (16 байтов, RFC 8954), ответ проверяется (CheckOcspNonce, CheckOcsp: подпись,
@@ -17,15 +22,15 @@ MODULE CryptoOcspFetch;
 	принимается, чужой — нет); включается Context.SetOcspAia(ms), мягкий отказ решает CryptoTLS.
 
 	Ввод-вывод блокирующий с пределом ms: ожидание — CryptoAosCommStreams.onWait (в задаче — уступка), вне задач — занятый
-	цикл. Только http: ответчики OCSP работают по http, ответ подписан. Выделяет память (запрос раз в часы, не горячий путь). *)
+	цикл. Выделяет память (запрос раз в часы, не горячий путь). *)
 
 	IMPORT SYSTEM, Kernel, CommStreams, AosComm := CryptoAosCommStreams, AO := CryptoAosCompat, X509 := CryptoX509,
-		CryptoTLS, Dates := CryptoAosDates, Rng := CryptoFortunaRng, Services;
+		CryptoTLS, Push := CryptoTLSPush, B64 := CryptoBase64, Dates := CryptoAosDates, Rng := CryptoFortunaRng, Services;
 
 	CONST
 		ok* = 0;
-		badUrl* = 1;	(** URL не http://хост[:порт][/путь] или длиннее 255 *)
-		noConnect* = 2;	(** соединение не открылось *)
+		badUrl* = 1;	(** URL не http[s]://хост[:порт][/путь] или длиннее 255 *)
+		noConnect* = 2;	(** соединение не открылось (https: и рукопожатие TLS не прошло) *)
 		timeout* = 3;	(** предел времени вышел *)
 		badHttp* = 4;	(** ответ HTTP не 200, без тела или не разобран *)
 		tooLarge* = 5;	(** тело ответа больше буфера *)
@@ -36,6 +41,9 @@ MODULE CryptoOcspFetch;
 		checkFailed* = 100;	(** 100 + код CryptoX509: проверка ответа (ErrNonce, ErrRevoked, ErrBadSignature, ...) *)
 
 		maxResp* = 65536;	(** предел ответа HTTP целиком *)
+
+		methodPost* = 0;	(** Fetch шлёт POST (по умолчанию) *)
+		methodGet* = 1;	(** Fetch шлёт GET, если URL с запросом не длиннее 255, иначе POST (RFC 5019, 5) *)
 		nonceLen = 16;
 
 	TYPE
@@ -53,6 +61,7 @@ MODULE CryptoOcspFetch;
 			expires-: LONGINT;	(** nextUpdate поставленного нами ответа, с (clock); 0 — ответа нет или срок не указан *)
 			due-: LONGINT;	(** когда следующий шаг, с (clock) *)
 			running-: BOOLEAN;
+			index*: INTEGER;	(** какой сертификат собственной цепочки: 0 — лист (по умолчанию), k — k-й центр (RefreshAt) *)
 			ctx: CryptoTLS.Context; issuer: X509.Certificate; strict, has: BOOLEAN; ms: INTEGER;
 			refreshAt, retry: LONGINT;
 			link: Stapler
@@ -64,6 +73,9 @@ MODULE CryptoOcspFetch;
 	VAR
 		mutations*: SET;	(** порчи для тестов: mutNoNonceCheck *)
 		post*: PostProc;	(** транспорт Fetch: Post; тесты подменяют ответчика *)
+		get*: PostProc;	(** транспорт Fetch при method = methodGet: Get *)
+		method*: INTEGER;	(** methodPost (по умолчанию) или methodGet *)
+		tlsCtx*: CryptoTLS.Context;	(** клиент https-ответчика: корни; NIL — CryptoTLS.SystemContext() *)
 		clock*: PROCEDURE (): LONGINT;	(** часы стены автообновления, с (как Dates.Now у CheckOcsp); тесты подменяют *)
 		staplers: Stapler;	(* запущенные Start: CLOSE их останавливает *)
 
@@ -73,17 +85,21 @@ MODULE CryptoOcspFetch;
 		mutDropOnFail* = 2;	(** автообновление: неудача снимает прежний ответ *)
 		mutNoRemove* = 3;	(** Stop не снимает действие из Services *)
 		mutNoEarly* = 4;	(** обновление только в nextUpdate (доля share не действует) *)
+		mutGetRaw* = 5;	(** GET: base64 в пути без %-кодирования «+», «/», «=» *)
+		mutTlsNoVerify* = 6;	(** https: сертификат ответчика не проверяется (пустое имя для проверки) *)
 
-	PROCEDURE ParseUrl* (IN url: ARRAY OF SHORTCHAR; OUT adr, host, path: ARRAY OF CHAR): BOOLEAN;
-	(** http://хост[:порт][/путь] -> adr «хост:порт» (порт 80 по умолчанию), host — для заголовка Host, path (по умолчанию «/»).
-		Пост: FALSE — не http или не помещается. *)
-		VAR i, j, k, n: INTEGER; port: BOOLEAN; pre: ARRAY 8 OF SHORTCHAR;
+	PROCEDURE ParseUrlTls* (IN url: ARRAY OF SHORTCHAR; OUT adr, host, path: ARRAY OF CHAR; OUT tls: BOOLEAN): BOOLEAN;
+	(** http[s]://хост[:порт][/путь] -> adr «хост:порт» (порт 80, для https 443 по умолчанию), host — для заголовка Host,
+		path (по умолчанию «/»), tls — https. Пост: FALSE — другая схема или не помещается. *)
+		VAR i, j, k, n, h: INTEGER; port: BOOLEAN; pre: ARRAY 9 OF SHORTCHAR;
 	BEGIN
-		adr := ""; host := ""; path := ""; pre := "http://";
+		adr := ""; host := ""; path := ""; tls := FALSE;
 		n := 0; WHILE (n < LEN(url)) & (url[n] # 0X) DO INC(n) END;
 		IF (n <= 7) OR (n > 255) THEN RETURN FALSE END;
-		FOR i := 0 TO 6 DO IF CAP(url[i]) # CAP(pre[i]) THEN RETURN FALSE END END;
-		i := 7; j := 0; port := FALSE;
+		tls := CAP(url[4]) = "S";
+		IF tls THEN pre := "https://"; h := 8 ELSE pre := "http://"; h := 7 END;
+		FOR i := 0 TO h - 1 DO IF CAP(url[i]) # CAP(pre[i]) THEN RETURN FALSE END END;
+		i := h; j := 0; port := FALSE;
 		WHILE (i < n) & (url[i] # "/") DO
 			IF (url[i] <= " ") OR (url[i] = "@") OR (url[i] = "?") OR (url[i] = "#") THEN RETURN FALSE END;
 			IF url[i] = ":" THEN port := TRUE END;
@@ -92,7 +108,9 @@ MODULE CryptoOcspFetch;
 		END;
 		IF (j = 0) OR (adr[0] = ":") OR (adr[j - 1] = ":") THEN RETURN FALSE END;
 		host[j] := 0X;
-		IF ~port THEN adr[j] := ":"; adr[j + 1] := "8"; adr[j + 2] := "0"; INC(j, 3) END;
+		IF ~port & tls THEN adr[j] := ":"; adr[j + 1] := "4"; adr[j + 2] := "4"; adr[j + 3] := "3"; INC(j, 4)
+		ELSIF ~port THEN adr[j] := ":"; adr[j + 1] := "8"; adr[j + 2] := "0"; INC(j, 3)
+		END;
 		adr[j] := 0X;
 		k := 0;
 		IF i = n THEN path := "/"
@@ -104,7 +122,44 @@ MODULE CryptoOcspFetch;
 			path[k] := 0X
 		END;
 		RETURN TRUE
+	END ParseUrlTls;
+
+	PROCEDURE ParseUrl* (IN url: ARRAY OF SHORTCHAR; OUT adr, host, path: ARRAY OF CHAR): BOOLEAN;
+	(** Только http://хост[:порт][/путь] (как ParseUrlTls без https). *)
+		VAR tls: BOOLEAN;
+	BEGIN
+		RETURN ParseUrlTls(url, adr, host, path, tls) & ~tls
 	END ParseUrl;
+
+	PROCEDURE GetUrl* (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; OUT full: ARRAY OF SHORTCHAR): BOOLEAN;
+	(** URL запроса GET (RFC 6960, A.1): url, «/» (если url им не кончается) и base64 запроса req[0 .. rlen-1] с
+		%-кодированием «+», «/», «=». Пост: FALSE — длиннее 255 знаков или не помещается в full (тогда — POST). *)
+		VAR b: ARRAY 1024 OF SHORTCHAR; i, n, k: INTEGER; hex: ARRAY 17 OF SHORTCHAR; ch: SHORTCHAR;
+	BEGIN
+		full := ""; hex := "0123456789ABCDEF";
+		IF (rlen <= 0) OR (rlen > 600) OR (rlen > LEN(req)) THEN RETURN FALSE END;
+		B64.Encode(req, rlen, b);
+		n := 0; WHILE (n < LEN(url)) & (url[n] # 0X) DO INC(n) END;
+		IF (n = 0) OR (n >= LEN(full)) THEN RETURN FALSE END;
+		FOR i := 0 TO n - 1 DO full[i] := url[i] END;
+		k := n;
+		IF url[n - 1] # "/" THEN full[k] := "/"; INC(k) END;
+		i := 0;
+		WHILE b[i] # 0X DO
+			ch := b[i];
+			IF ((ch = "+") OR (ch = "/") OR (ch = "=")) & ~(mutGetRaw IN mutations) THEN
+				IF k + 3 > 255 THEN RETURN FALSE END;
+				full[k] := "%"; full[k + 1] := hex[ORD(ch) DIV 16]; full[k + 2] := hex[ORD(ch) MOD 16]; INC(k, 3)
+			ELSE
+				IF k + 1 > 255 THEN RETURN FALSE END;
+				full[k] := ch; INC(k)
+			END;
+			INC(i)
+		END;
+		IF k >= LEN(full) THEN RETURN FALSE END;
+		full[k] := 0X;
+		RETURN TRUE
+	END GetUrl;
 
 	PROCEDURE Lower (ch: SHORTCHAR): SHORTCHAR;
 	BEGIN
@@ -177,34 +232,18 @@ MODULE CryptoOcspFetch;
 		WHILE k > 0 DO DEC(k); b[p] := d[k]; INC(p) END
 	END PutInt;
 
-	PROCEDURE Post* (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
-			OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
-	(** POST req[0 .. rlen-1] (application/ocsp-request) на url; ответ HTTP целиком в resp, тело — resp[ofs .. ofs+len-1].
-		Пост: ok, badUrl, noConnect, timeout, badHttp, tooLarge. *)
-		VAR adr, host, path: ARRAY 256 OF CHAR; s: CommStreams.Stream; res, p, w, got, n, i: INTEGER; t0: LONGINT;
-			head: ARRAY 4096 OF SHORTCHAR; complete: BOOLEAN;
+	PROCEDURE PlainExchange (s: CommStreams.Stream; IN head: ARRAY OF BYTE; p: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
+			OUT ofs, len: INTEGER; t0: LONGINT; ms: INTEGER): INTEGER;
+	(* http: head[0 .. p-1] в сокет, ответ целиком в resp *)
+		VAR i, w, n, got, res: INTEGER; complete: BOOLEAN;
 	BEGIN
 		ofs := 0; len := 0;
-		IF ~ParseUrl(url, adr, host, path) THEN RETURN badUrl END;
-		IF (rlen <= 0) OR (rlen > LEN(req)) OR (rlen > 3072) THEN RETURN badHttp END;
-		p := 0;
-		Put(head, p, "POST "); Put(head, p, path); Put(head, p, " HTTP/1.0" + 0DX + 0AX);
-		Put(head, p, "Host: "); Put(head, p, host); Put(head, p, 0DX + 0AX);
-		Put(head, p, "Content-Type: application/ocsp-request" + 0DX + 0AX);
-		Put(head, p, "Accept: application/ocsp-response" + 0DX + 0AX);
-		Put(head, p, "Connection: close" + 0DX + 0AX);
-		Put(head, p, "Content-Length: "); PutInt(head, p, rlen); Put(head, p, 0DX + 0AX + 0DX + 0AX);
-		FOR i := 0 TO rlen - 1 DO head[p + i] := req[i] END;
-		INC(p, rlen);
-		CommStreams.NewStream("CommTCP", "", adr, s, res);
-		IF (res # 0) OR (s = NIL) THEN RETURN noConnect END;
-		t0 := Kernel.Time();
 		i := 0;
 		WHILE (i < p) & s.IsConnected() & (Kernel.Time() - t0 < ms) DO
-			s.WriteBytes(SYSTEM.VAL(Head, head), i, p - i, w);
+			s.WriteBytes(head, i, p - i, w);
 			IF w > 0 THEN INC(i, w) ELSIF AosComm.onWait # NIL THEN AosComm.onWait(s, TRUE) END
 		END;
-		IF i < p THEN s.Close; IF Kernel.Time() - t0 >= ms THEN RETURN timeout END; RETURN noConnect END;
+		IF i < p THEN IF Kernel.Time() - t0 >= ms THEN RETURN timeout END; RETURN noConnect END;
 		n := 0; complete := FALSE; res := timeout;
 		LOOP
 			IF n >= LEN(resp) THEN res := tooLarge; EXIT END;
@@ -222,10 +261,108 @@ MODULE CryptoOcspFetch;
 			ELSIF AosComm.onWait # NIL THEN AosComm.onWait(s, FALSE)
 			END
 		END;
-		s.Close;
 		IF (res = ok) & (~complete OR (len = 0)) THEN res := badHttp END;
 		RETURN res
+	END PlainExchange;
+
+	PROCEDURE TlsExchange (s: CommStreams.Stream; IN host: ARRAY OF CHAR; IN head: ARRAY OF BYTE; p: INTEGER;
+			VAR resp: ARRAY OF SHORTCHAR; OUT ofs, len: INTEGER; t0: LONGINT; ms: INTEGER): INTEGER;
+	(* https: клиент CryptoTLSPush поверх сокета s; имя для SNI и проверки — host без порта *)
+		VAR t: Push.Session; ctx: CryptoTLS.Context; name: ARRAY 256 OF SHORTCHAR; io: ARRAY 4096 OF BYTE;
+			i, k, w, n, got, res: INTEGER; sent, complete, moved: BOOLEAN;
+	BEGIN
+		ofs := 0; len := 0;
+		i := 0; WHILE (host[i] # 0X) & (host[i] # ":") DO name[i] := SHORT(host[i]); INC(i) END;
+		name[i] := 0X;
+		IF mutTlsNoVerify IN mutations THEN name[0] := 0X END;
+		ctx := tlsCtx; IF ctx = NIL THEN ctx := CryptoTLS.SystemContext() END;
+		t := Push.NewClient(ctx, name);
+		sent := FALSE; n := 0; complete := FALSE; res := timeout;
+		LOOP
+			moved := FALSE;
+			t.Output(io, 0, LEN(io), k);
+			IF k > 0 THEN
+				s.WriteBytes(io, 0, k, w);
+				IF w > 0 THEN t.Consumed(w); moved := TRUE END
+			END;
+			IF ~sent & t.Established() THEN
+				IF ~t.Write(head, 0, p) THEN res := noConnect; EXIT END;
+				sent := TRUE; moved := TRUE
+			END;
+			IF t.PlainAvailable() > 0 THEN
+				IF n >= LEN(resp) THEN res := tooLarge; EXIT END;
+				t.ReadPlain(SYSTEM.VAL(Bytes, resp), n, LEN(resp) - n, got);
+				INC(n, got); moved := TRUE;
+				res := HttpBody(resp, n, ofs, len, complete);
+				IF (res # ok) & (res # timeout) THEN EXIT END;
+				IF complete & (res = ok) & (len > 0) THEN EXIT END
+			END;
+			IF ~moved THEN
+				s.ReadBytes(io, 0, LEN(io), got);
+				IF got > 0 THEN t.Feed(io, 0, got); t.Step
+				ELSIF ~sent & (t.dead OR ~s.IsConnected()) THEN res := noConnect; EXIT
+				ELSIF t.PeerClosed() OR t.dead OR ~s.IsConnected() THEN
+					res := HttpBody(resp, n, ofs, len, complete);
+					IF res = timeout THEN res := badHttp END;
+					EXIT
+				ELSIF Kernel.Time() - t0 >= ms THEN res := timeout; EXIT
+				ELSIF AosComm.onWait # NIL THEN AosComm.onWait(s, FALSE)
+				END
+			END
+		END;
+		IF (res = ok) & (~complete OR (len = 0)) THEN res := badHttp END;
+		RETURN res
+	END TlsExchange;
+
+	PROCEDURE Request (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; get: BOOLEAN;
+			VAR resp: ARRAY OF SHORTCHAR; OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+		VAR adr, host, path: ARRAY 256 OF CHAR; full: ARRAY 512 OF SHORTCHAR; s: CommStreams.Stream; res, p, i: INTEGER;
+			t0: LONGINT; head: ARRAY 4096 OF SHORTCHAR; tls: BOOLEAN; fa, fh: ARRAY 256 OF CHAR;
+	BEGIN
+		ofs := 0; len := 0;
+		IF ~ParseUrlTls(url, adr, host, path, tls) THEN RETURN badUrl END;
+		IF (rlen <= 0) OR (rlen > LEN(req)) OR (rlen > 3072) THEN RETURN badHttp END;
+		p := 0;
+		IF get THEN
+			IF ~GetUrl(url, req, rlen, full) OR ~ParseUrlTls(full, fa, fh, path, tls) THEN RETURN badUrl END;
+			Put(head, p, "GET "); Put(head, p, path); Put(head, p, " HTTP/1.0" + 0DX + 0AX)
+		ELSE
+			Put(head, p, "POST "); Put(head, p, path); Put(head, p, " HTTP/1.0" + 0DX + 0AX)
+		END;
+		Put(head, p, "Host: "); Put(head, p, host); Put(head, p, 0DX + 0AX);
+		IF ~get THEN Put(head, p, "Content-Type: application/ocsp-request" + 0DX + 0AX) END;
+		Put(head, p, "Accept: application/ocsp-response" + 0DX + 0AX);
+		Put(head, p, "Connection: close" + 0DX + 0AX);
+		IF get THEN Put(head, p, 0DX + 0AX)
+		ELSE
+			Put(head, p, "Content-Length: "); PutInt(head, p, rlen); Put(head, p, 0DX + 0AX + 0DX + 0AX);
+			FOR i := 0 TO rlen - 1 DO head[p + i] := req[i] END;
+			INC(p, rlen)
+		END;
+		CommStreams.NewStream("CommTCP", "", adr, s, res);
+		IF (res # 0) OR (s = NIL) THEN RETURN noConnect END;
+		t0 := Kernel.Time();
+		IF tls THEN res := TlsExchange(s, host, SYSTEM.VAL(Head, head), p, resp, ofs, len, t0, ms)
+		ELSE res := PlainExchange(s, SYSTEM.VAL(Head, head), p, resp, ofs, len, t0, ms)
+		END;
+		s.Close;
+		RETURN res
+	END Request;
+
+	PROCEDURE Post* (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
+			OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+	(** POST req[0 .. rlen-1] (application/ocsp-request) на url (http или https); ответ HTTP целиком в resp, тело —
+		resp[ofs .. ofs+len-1]. Пост: ok, badUrl, noConnect, timeout, badHttp, tooLarge. *)
+	BEGIN
+		RETURN Request(url, req, rlen, FALSE, resp, ofs, len, ms)
 	END Post;
+
+	PROCEDURE Get* (IN url: ARRAY OF SHORTCHAR; IN req: ARRAY OF SHORTCHAR; rlen: INTEGER; VAR resp: ARRAY OF SHORTCHAR;
+			OUT ofs, len: INTEGER; ms: INTEGER): INTEGER;
+	(** GET на GetUrl(url, req, rlen) (RFC 6960, A.1); остальное как у Post. badUrl — URL с запросом длиннее 255. *)
+	BEGIN
+		RETURN Request(url, req, rlen, TRUE, resp, ofs, len, ms)
+	END Get;
 
 	PROCEDURE Fetch* (leaf, issuer: X509.Certificate; IN url: ARRAY OF SHORTCHAR; strict: BOOLEAN; ms: INTEGER;
 			OUT der: POINTER TO ARRAY OF SHORTCHAR; OUT next: Dates.DateTime; OUT hasNext: BOOLEAN): INTEGER;
@@ -233,13 +370,15 @@ MODULE CryptoOcspFetch;
 		принимается), CertID, подпись, срок, статус good. Пост: ok — der — OCSPResponse как пришёл, next — nextUpdate записи
 		(hasNext); иначе der = NIL и код (Post, badRequest, badResponse, checkFailed + код CryptoX509). *)
 		VAR req: ARRAY 512 OF SHORTCHAR; nonce: ARRAY nonceLen OF SHORTCHAR; resp: POINTER TO ARRAY OF SHORTCHAR;
-			rl, ofs, len, res, i: INTEGER; o: X509.Ocsp; err: INTEGER;
+			rl, ofs, len, res, i: INTEGER; o: X509.Ocsp; err: INTEGER; full: ARRAY 512 OF SHORTCHAR;
 	BEGIN
 		der := NIL; hasNext := FALSE;
 		Rng.Generate(nonce, 0, nonceLen);
 		IF ~X509.MakeOcspRequest(leaf, issuer, nonce, nonceLen, req, rl) THEN RETURN badRequest END;
 		NEW(resp, maxResp);
-		res := post(url, req, rl, resp^, ofs, len, ms);
+		IF (method = methodGet) & GetUrl(url, req, rl, full) THEN res := get(url, req, rl, resp^, ofs, len, ms)
+		ELSE res := post(url, req, rl, resp^, ofs, len, ms)
+		END;
 		IF res # ok THEN RETURN res END;
 		NEW(der, len);
 		FOR i := 0 TO len - 1 DO der[i] := resp[ofs + i] END;
@@ -257,24 +396,33 @@ MODULE CryptoOcspFetch;
 		RETURN ok
 	END Fetch;
 
-	PROCEDURE Refresh* (ctx: CryptoTLS.Context; issuer: X509.Certificate; strict: BOOLEAN; ms: INTEGER;
+	PROCEDURE RefreshAt* (ctx: CryptoTLS.Context; k: INTEGER; issuer: X509.Certificate; strict: BOOLEAN; ms: INTEGER;
 			OUT next: Dates.DateTime; OUT hasNext: BOOLEAN): INTEGER;
-	(** Сервер TLS: взять ответ OCSP о собственном сертификате ctx у ответчика из его AIA и поставить для степлинга.
-		issuer = NIL — издатель ищется в цепочке ctx. Пост: ok — ответ поставлен (next — когда обновить); иначе прежний
-		ответ на месте, код — noIssuer, noUrl или как у Fetch. *)
-		VAR leaf: X509.Certificate; der: POINTER TO ARRAY OF SHORTCHAR; res: INTEGER;
+	(** Сервер TLS: взять ответ OCSP о k-м сертификате собственной цепочки ctx (0 — лист, 1.. — центры) у ответчика из его
+		AIA и поставить для степлинга (Context.SetOcspResponseAt). issuer = NIL — издатель ищется в цепочке ctx (у старшего
+		центра его обычно там нет — корень передаётся явно). Пост: ok — ответ поставлен (next — когда обновить); иначе
+		прежний ответ на месте, код — noIssuer (нет k-го сертификата или издателя), noUrl или как у Fetch. *)
+		VAR cert: X509.Certificate; der: POINTER TO ARRAY OF SHORTCHAR; res, i: INTEGER;
 	BEGIN
 		hasNext := FALSE;
-		IF ctx = NIL THEN RETURN noIssuer END;
-		leaf := ctx.OwnChain();
-		IF leaf = NIL THEN RETURN noIssuer END;
-		IF issuer = NIL THEN issuer := X509.IssuerOf(leaf, leaf.next, NIL) END;
+		IF (ctx = NIL) OR (k < 0) OR (k >= CryptoTLS.maxStaples) THEN RETURN noIssuer END;
+		cert := ctx.OwnChain(); i := 0;
+		WHILE (cert # NIL) & (i < k) DO cert := cert.next; INC(i) END;
+		IF cert = NIL THEN RETURN noIssuer END;
+		IF issuer = NIL THEN issuer := X509.IssuerOf(cert, cert.next, NIL) END;
 		IF issuer = NIL THEN RETURN noIssuer END;
-		IF leaf.ocspUrl = NIL THEN RETURN noUrl END;
-		res := Fetch(leaf, issuer, leaf.ocspUrl^, strict, ms, der, next, hasNext);
+		IF cert.ocspUrl = NIL THEN RETURN noUrl END;
+		res := Fetch(cert, issuer, cert.ocspUrl^, strict, ms, der, next, hasNext);
 		IF res # ok THEN RETURN res END;
-		IF ~ctx.SetOcspResponse(der^, LEN(der^)) THEN hasNext := FALSE; RETURN badResponse END;
+		IF ~ctx.SetOcspResponseAt(k, der^, LEN(der^)) THEN hasNext := FALSE; RETURN badResponse END;
 		RETURN ok
+	END RefreshAt;
+
+	PROCEDURE Refresh* (ctx: CryptoTLS.Context; issuer: X509.Certificate; strict: BOOLEAN; ms: INTEGER;
+			OUT next: Dates.DateTime; OUT hasNext: BOOLEAN): INTEGER;
+	(** RefreshAt для листа (k = 0). *)
+	BEGIN
+		RETURN RefreshAt(ctx, 0, issuer, strict, ms, next, hasNext)
 	END Refresh;
 
 	PROCEDURE ClientCheck (leaf, issuer: X509.Certificate; ms: INTEGER): INTEGER;
@@ -316,11 +464,11 @@ MODULE CryptoOcspFetch;
 	BEGIN
 		now := clock();
 		IF s.has & (s.expires > 0) & (now >= s.expires) & ~(mutNoDrop IN mutations) THEN
-			IF s.ctx.SetOcspResponse(z, 0) THEN END;
+			IF s.ctx.SetOcspResponseAt(s.index, z, 0) THEN END;
 			s.has := FALSE; s.expires := 0
 		END;
 		IF ~s.has OR (now >= s.refreshAt) THEN
-			res := Refresh(s.ctx, s.issuer, s.strict, s.ms, next, hasNext);
+			res := RefreshAt(s.ctx, s.index, s.issuer, s.strict, s.ms, next, hasNext);
 			s.lastRes := res;
 			IF res = ok THEN
 				INC(s.refreshes); s.fails := 0; s.has := TRUE;
@@ -335,7 +483,7 @@ MODULE CryptoOcspFetch;
 			ELSE
 				INC(s.fails);
 				IF (mutDropOnFail IN mutations) & s.has THEN
-					IF s.ctx.SetOcspResponse(z, 0) THEN END; s.has := FALSE; s.expires := 0
+					IF s.ctx.SetOcspResponseAt(s.index, z, 0) THEN END; s.has := FALSE; s.expires := 0
 				END;
 				IF (s.fails = 1) OR (s.retry < 1) THEN s.retry := MAX(1, s.retryMin) END;
 				s.refreshAt := now + s.retry;
@@ -393,7 +541,7 @@ MODULE CryptoOcspFetch;
 	END Start;
 
 BEGIN
-	post := Post; clock := WallClock;
+	post := Post; get := Get; method := methodPost; clock := WallClock;
 	CryptoTLS.ocspAia := ClientCheck
 CLOSE
 	WHILE staplers # NIL DO staplers.Stop END
