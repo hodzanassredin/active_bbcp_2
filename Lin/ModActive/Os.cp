@@ -428,6 +428,9 @@ MODULE LinOs;
 		IF fd < 0 THEN RETURN -2 END;
 		Addr(ip, port, a);
 		one := 1; r := Net.setsockopt(fd, Net.SOL_SOCKET, Net.SO_REUSEADDR, S.ADR(one), 4);
+		(* DF без фрагментации ядром (IP_MTU_DISCOVER = IP_PMTUDISC_PROBE): большая датаграмма теряется, а не режется —
+		   подбор размера QUIC (ADR 0185) видит путь как есть *)
+		one := 3; r := Net.setsockopt(fd, Net.IPPROTO_IP, {1, 3}, S.ADR(one), 4);
 		IF Net.bind(fd, S.VAL(Net.sockaddr, a), SIZE(Net.sockaddr_in)) # 0 THEN r := Libc.close(fd); RETURN -3 END;
 		al := SIZE(Net.sockaddr_in);
 		r := Net.getsockname(fd, S.VAL(Net.sockaddr, a), al);

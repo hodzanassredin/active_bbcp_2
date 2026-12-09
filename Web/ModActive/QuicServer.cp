@@ -105,14 +105,18 @@ MODULE WebQuicServer;
 	END Ready;
 
 	PROCEDURE (t: Tick) Do;
-		VAR s: Server;
+		VAR s: Server; next: LONGINT;
 	BEGIN
 		s := t.s;
 		IF ~s.running THEN RETURN END;
 		s.ep.OnTimer(Services.Ticks());
 		s.acc.Tick;
 		s.Flush;
-		Services.DoLater(t, Services.Ticks() + tickMs * Services.resolution DIV 1000)
+		(* следующий шаг — к ближайшему сроку QUIC (пейсинг, ACK, потери), но не позже tickMs *)
+		next := s.ep.NextTimer();
+		IF next < 0 THEN next := tickMs ELSE next := next - Services.Ticks() END;
+		IF next < 1 THEN next := 1 ELSIF next > tickMs THEN next := tickMs END;
+		Services.DoLater(t, Services.Ticks() + next * Services.resolution DIV 1000)
 	END Do;
 
 	(** То же с расширением HTTP/3 (WebH3.Ext: WebTransport — WebH3Transport.NewExt) и датаграммами QUIC размером dgram (0 — без). *)

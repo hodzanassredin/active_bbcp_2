@@ -33,6 +33,8 @@ MODULE Web_devQuic;
 		spoofNext: BOOLEAN;									(* следующая датаграмма клиента придёт с evilAddr *)
 		evilIn, evilOut, mark: INTEGER;						(* байты с evilAddr и на него; mark — порог принятого сервером *)
 		lastDcid: ARRAY 8 OF BYTE;							(* DCID последнего короткого пакета сервера *)
+		pathMtu: INTEGER;									(* датаграммы длиннее теряются (0 — без предела); ADR 0185 *)
+		mut: SET;											(* порчи WebQuic, которые ставит Setup *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -184,6 +186,7 @@ MODULE Web_devQuic;
 		IF n > 0 THEN
 			moved := TRUE;
 			IF spoofNext THEN spoofNext := FALSE; INC(evilIn, n); ep.Datagram(dg, 0, n, evilAddr, now)
+			ELSIF (pathMtu > 0) & (n > pathMtu) THEN
 			ELSIF ~Lost() THEN ep.Datagram(dg, 0, n, cAddr, now) END
 		END;
 		n := ep.Poll(dg, to, now);
@@ -191,7 +194,7 @@ MODULE Web_devQuic;
 			moved := TRUE;
 			IF to = evilAddr THEN INC(evilOut, n) END;
 			IF dg[0] MOD 256 < 128 THEN FOR i := 0 TO 7 DO lastDcid[i] := dg[1 + i] END END;
-			IF (to = cAddr) & ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
+			IF (to = cAddr) & ((pathMtu = 0) OR (n <= pathMtu)) & ~Lost() THEN cl.Recv(dg, 0, n, srvAddr, now) END
 		END;
 		RETURN moved
 	END Exchange;
@@ -253,6 +256,7 @@ MODULE Web_devQuic;
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
 		Q.testZeroLen := 0;
 		cAddr := cliAddr; spoofNext := FALSE; evilIn := 0; evilOut := 0; mark := 0;
+		pathMtu := 0; Q.mutations := mut;
 		Q.DefaultConfig(cfgS);
 		NEW(a); ep := Q.NewEndpoint(cfgS, sctx, a);
 		NEW(ca)
@@ -1078,6 +1082,183 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(z, srv.zeroPkts, "после рукопожатия пакет 0-RTT не разобран: ключей приёма нет");
 		UnitAssert.True(srv.errText = "", "соединение живо")
 	END TestZeroRttKeysDropped;
+
+	(* --- подбор размера датаграммы и пейсинг (ADR 0185) --- *)
+
+	PROCEDURE Idle (ms: INTEGER);
+		(* ms мс шагами по 1 мс без потока (Run перескочил бы к сроку простоя) *)
+		VAR t0: LONGINT;
+	BEGIN
+		t0 := now;
+		WHILE now - t0 < ms DO
+			IF Exchange() THEN INC(now) ELSE INC(now); cl.OnTimer(now); ep.OnTimer(now) END
+		END
+	END Idle;
+
+	PROCEDURE MtuBulk (cliMtu, path: INTEGER; limit: LONGINT): BOOLEAN;
+		(* большое эхо по пути с пределом path (0 — без предела); клиент объявляет max_udp_payload_size cliMtu (0 — как есть) *)
+		VAR c: Q.Config;
+	BEGIN
+		Q.DefaultConfig(c); IF cliMtu > 0 THEN c.mtu := cliMtu END;
+		Connect(c); Reload(big); pathMtu := path;
+		RETURN Run(1, limit) & (cn = big) & SameData(big)
+	END MtuBulk;
+
+	PROCEDURE TestPmtuRaise*;
+		(* путь без предела: обе стороны поднимают датаграмму до 1452 *)
+	BEGIN
+		Setup;
+		UnitAssert.True(MtuBulk(0, 0, 60000), "эхо целиком");
+		UnitAssert.EqualInt(1452, cl.mtu, "датаграмма клиента");
+		UnitAssert.EqualInt(1452, srv.mtu, "датаграмма сервера");
+		UnitAssert.True(srv.mtuProbes >= 1, "зонд был")
+	END TestPmtuRaise;
+
+	PROCEDURE TestPmtuPath*;
+		(* путь пропускает до 1300: поиск останавливается не дальше шага 16 ниже *)
+	BEGIN
+		Setup;
+		UnitAssert.True(MtuBulk(0, 1300, 120000), "эхо целиком");
+		UnitAssert.True((srv.mtu <= 1300) & (srv.mtu > 1300 - 16), "датаграмма сервера у предела пути");
+		UnitAssert.True((cl.mtu <= 1300) & (cl.mtu > 1300 - 16), "датаграмма клиента у предела пути")
+	END TestPmtuPath;
+
+	PROCEDURE ProbeCwnd (): BOOLEAN;
+		(* только рукопожатие и поиск размера по пути 1300: окна перегрузки обеих сторон не меньше начального *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); pathMtu := 1300;
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Idle(5000);
+		UnitAssert.True(srv.mtuProbes >= 4, "зонды больше пути терялись");
+		RETURN (srv.Cwnd() >= 12000) & (cl.Cwnd() >= 12000)
+	END ProbeCwnd;
+
+	PROCEDURE TestPmtuProbeLossNoCc*;
+	BEGIN
+		UnitAssert.True(ProbeCwnd(), "потеря зонда размера не уменьшает окно")
+	END TestPmtuProbeLossNoCc;
+
+	PROCEDURE TestPmtuPeerLimit*;
+		(* клиент объявил max_udp_payload_size 1250: сервер больше не шлёт *)
+	BEGIN
+		Setup;
+		UnitAssert.True(MtuBulk(1250, 0, 60000), "эхо целиком");
+		UnitAssert.True((srv.mtu <= 1250) & (srv.mtu > 1250 - 16), "датаграмма сервера по пределу клиента");
+		UnitAssert.True(cl.mtu <= 1250, "клиент не выше своего Config.mtu")
+	END TestPmtuPeerLimit;
+
+	PROCEDURE TestPmtuOff*;
+		(* Config.mtu = 1200: зондов нет *)
+	BEGIN
+		Setup;
+		UnitAssert.True(MtuBulk(1200, 0, 60000), "эхо целиком");
+		UnitAssert.EqualInt(1200, cl.mtu, "клиент");
+		UnitAssert.EqualInt(0, cl.mtuProbes, "клиент зондов не шлёт");
+		UnitAssert.EqualInt(1200, srv.mtu, "сервер по пределу клиента")
+	END TestPmtuOff;
+
+	PROCEDURE BlackHole (): BOOLEAN;
+		(* размер подобран (1452), затем путь сузился до 1300: обмен доходит *)
+		VAR c: Q.Config; ok: BOOLEAN;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		Idle(3000);	(* без потока: только поиск размера *)
+		UnitAssert.EqualInt(1452, srv.mtu, "размер подобран");
+		pathMtu := 1300; Reload(big);
+		ok := Run(1, 300000);
+		RETURN ok & (cn = big) & SameData(big) & (srv.mtu <= 1300) & (cl.mtu <= 1300)
+	END BlackHole;
+
+
+	PROCEDURE TestPmtuBlackHole*;
+	BEGIN
+		UnitAssert.True(BlackHole(), "после сужения пути эхо целиком, датаграммы не больше пути")
+	END TestPmtuBlackHole;
+
+	PROCEDURE Paced (delay: INTEGER; OUT seen: INTEGER): BOOLEAN;
+		(* ответ big байт сервера по пути с задержкой delay мс к клиенту (к серверу — сразу; RTT меньше delay на поправку
+		   max_ack_delay); шаг — 1 мс. TRUE — ответ дошёл
+		   и ни в одну мс при окне сервера от 100000 сервер не отправил больше четверти окна; seen — таких мс *)
+		CONST slots = 512;
+		VAR c: Q.Config; q: POINTER TO ARRAY OF BYTE; ql: ARRAY slots OF INTEGER; qt: ARRAY slots OF LONGINT;
+			head, count, n, burst, worst: INTEGER; to, t0, t: LONGINT; ok: BOOLEAN;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(1000); oneWay := TRUE;
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		NEW(q, slots * 2048); head := 0; count := 0; seen := 0; ok := TRUE; worst := 0;
+		cstream := cl.OpenStream(TRUE);
+		t0 := now;
+		WHILE ~((cn = big) & cfin) & (now - t0 < 120000) DO
+			CFeed;
+			REPEAT n := cl.Send(dg, now); IF n > 0 THEN ep.Datagram(dg, 0, n, cAddr, now) END UNTIL n = 0;
+			burst := 0;
+			REPEAT
+				n := ep.Poll(dg, to, now);
+				IF (n > 0) & (count < slots) THEN
+					INC(burst, n);
+					t := (head + count) MOD slots;
+					S.MOVE(S.ADR(dg[0]), S.ADR(q[t * 2048]), n); ql[t] := n; qt[t] := now + delay; INC(count)
+				END
+			UNTIL n = 0;
+			IF (srv # NIL) & (srv.Cwnd() >= 100000) THEN
+				INC(seen); IF burst > worst THEN worst := burst END;
+				IF burst > srv.Cwnd() DIV 4 THEN ok := FALSE END
+			END;
+			WHILE (count > 0) & (qt[head] <= now) DO
+				cl.Recv(q, head * 2048, ql[head], srvAddr, now);
+				head := (head + 1) MOD slots; DEC(count)
+			END;
+			INC(now);
+			cl.OnTimer(now); ep.OnTimer(now)
+		END;
+		UnitAssert.True((cn = big) & SameData(big), "ответ целиком");
+		UnitAssert.True(srv.Rtt() >= delay DIV 2, "RTT сервера порядка задержки");
+		RETURN ok
+	END Paced;
+
+	PROCEDURE TestPacing*;
+		VAR seen: INTEGER;
+	BEGIN
+		UnitAssert.True(Paced(40, seen), "пачка за мс не больше четверти окна");
+		UnitAssert.True(seen > 0, "окно сервера доросло до 100000")
+	END TestPacing;
+
+	PROCEDURE TestMutNoPmtu*;
+	BEGIN
+		mut := {Q.mutNoPmtu}; Setup; mut := {};
+		UnitAssert.True(MtuBulk(0, 0, 60000), "эхо целиком");
+		Q.mutations := {};
+		UnitAssert.EqualInt(1200, srv.mtu, "порча видна: размер не растёт")
+	END TestMutNoPmtu;
+
+	PROCEDURE TestMutProbeCc*;
+		VAR ok: BOOLEAN;
+	BEGIN
+		mut := {Q.mutProbeCc};
+		ok := ProbeCwnd();
+		mut := {}; Q.mutations := {};
+		UnitAssert.True(~ok, "порча видна: окно уменьшилось от потери зонда")
+	END TestMutProbeCc;
+
+	PROCEDURE TestMutNoBlackHole*;
+		VAR ok: BOOLEAN;
+	BEGIN
+		mut := {Q.mutNoBlackHole};
+		ok := BlackHole();
+		mut := {}; Q.mutations := {};
+		UnitAssert.True(~ok, "порча видна: обмен не доходит")
+	END TestMutNoBlackHole;
+
+	PROCEDURE TestMutNoPace*;
+		VAR ok: BOOLEAN; seen: INTEGER;
+	BEGIN
+		mut := {Q.mutNoPace};
+		ok := Paced(40, seen);
+		mut := {}; Q.mutations := {};
+		UnitAssert.True(~ok, "порча видна: окно уходит пачкой")
+	END TestMutNoPace;
 
 BEGIN
 END Web_devQuic.
