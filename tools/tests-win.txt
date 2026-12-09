@@ -60,7 +60,7 @@ Web_devQuicServer|proc|passed 5|WebHttp WebDeflate WebZstd WebBrotliDict WebBrot
 # QUIC и HTTP/3 (ADR 0176): кадры и пакеты QUIC, ключи RFC 9001, автомат QUIC, H3 и WebTransport поверх него.
 Web_devQuicWire||passed 2|WebQuicWire|active
 Web_devQuicCrypto||passed 7|Web_devQuicData WebQuicCrypto|active
-Web_devQuic||passed 70|WebQuicWire WebQuicCrypto WebQuic|active
+Web_devQuic||passed 73|WebQuicWire WebQuicCrypto WebQuic|active
 Web_devH3||passed 30|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3|active
 Web_devH3Transport||passed 33|WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebTls WebHpack CryptoTLSPush WebQuicWire WebQuicCrypto WebQuic WebQpack WebH3 WebTransport WebH3Transport|active
 Web_devH2Tail|proc|passed 54|Taskarch Tasks AsyncIO WebHttp WebDeflate WebZstd WebBrotliDict WebBrotli WebEncoding Os WinOs WebMultipart WebServer WebHpack WebH2 WebWs WebWsDeflate WebWsServer Web_devH2Client|active
