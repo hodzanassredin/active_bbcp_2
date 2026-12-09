@@ -126,6 +126,8 @@ MODULE WebQuic;
 		mutNoMigAfterPref* = 14;				(** запрет миграции и после перехода на предпочтительный адрес *)
 		mutResetAtEarly* = 15;				(** RESET_STREAM_AT: сброс виден приложению сразу, данные до надёжного размера не ждутся *)
 		mutResetAtNoData* = 16;				(** RESET_STREAM_AT: данные до надёжного размера после сброса не шлются и не повторяются *)
+		mutRequeueAcked* = 17;				(** потеря пакета снова ставит HANDSHAKE_DONE, NEW_CONNECTION_ID и пределы MAX_*, уже подтверждённые в другом пакете *)
+		mutProbeAfterAck* = 18;				(** ACK нового пакета не отменяет зонды PTO, ещё не ушедшие *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -137,6 +139,7 @@ MODULE WebQuic;
 			seq: LONGINT;
 			live: BOOLEAN;						(* в ходу *)
 			sent: BOOLEAN;						(* свой: NEW_CONNECTION_ID отправлен *)
+			acked: BOOLEAN;						(* свой: NEW_CONNECTION_ID подтверждён — потеря другой копии его не повторяет *)
 			tk: BOOLEAN;						(* чужой: токен известен *)
 			tok: ARRAY 16 OF BYTE				(* stateless reset token *)
 		END;
@@ -183,6 +186,7 @@ MODULE WebQuic;
 			cap: INTEGER;					(* предел буфера отправки *)
 			prio: INTEGER;					(* порядок отправки (SetPriority): 2 * срочность + инкрементальность; -1 — вне порядка *)
 			needMsd: BOOLEAN;					(* надо объявить новый предел MAX_STREAM_DATA *)
+			msdAcked: LONGINT;					(* наибольший подтверждённый второй стороной MAX_STREAM_DATA *)
 			sdone, rdone: BOOLEAN				(* половины закончены *)
 		END;
 
@@ -233,12 +237,14 @@ MODULE WebQuic;
 			(* управление потоком соединения *)
 			sentTotal, recvTotal, consumed, recvMax, sendMax: LONGINT;
 			needMaxData: BOOLEAN;
+			maxDataAcked: LONGINT;				(* наибольший подтверждённый MAX_DATA *)
 			st: ARRAY 4 OF POINTER TO ARRAY OF Stream;
 			cnt: ARRAY 4 OF LONGINT;			(* открыто потоков каждого вида (наибольший индекс + 1) *)
 			inLimit: ARRAY 2 OF LONGINT;		(* сколько потоков вторая сторона может открыть *)
 			closedIn: ARRAY 2 OF LONGINT;		(* закрытых потоков второй стороны *)
 			peerLimit: ARRAY 2 OF LONGINT;		(* сколько потоков можем открыть мы *)
 			needMaxStreams: ARRAY 2 OF BOOLEAN;
+			maxStreamsAcked: ARRAY 2 OF LONGINT;	(* наибольший подтверждённый MAX_STREAMS каждого вида *)
 			(* RTT и перегрузка *)
 			latestRtt, srtt, rttvar, minRtt: LONGINT; hasRtt: BOOLEAN;
 			cwnd, ssthresh, inflight, recStart: LONGINT;
@@ -247,7 +253,7 @@ MODULE WebQuic;
 			bytesRecv, bytesSent: LONGINT; validated: BOOLEAN;
 			closeCode: LONGINT; closeApp: BOOLEAN; closeQ, closeRemote: BOOLEAN; closeAt: LONGINT; closeFrame: LONGINT;
 			closeReason: ARRAY 64 OF SHORTCHAR;
-			hsDoneQ: BOOLEAN;
+			hsDoneQ, hsDoneAcked: BOOLEAN;	(* HANDSHAKE_DONE ждёт отправки; подтверждён (потеря другой копии не повторяет) *)
 			pathResp: ARRAY 8 OF BYTE; pathRespQ: BOOLEAN;
 			writable: BOOLEAN;
 			nready: INTEGER; ready: POINTER TO ARRAY OF LONGINT;
@@ -801,7 +807,7 @@ MODULE WebQuic;
 		WHILE (i < maxCids) & (n < liveCids) & (n < c.pAcl) DO
 			IF ~c.own[i].live THEN
 				Rand(c.own[i].id, cidLen); c.own[i].len := cidLen; c.OwnTok(i);
-				c.own[i].seq := c.ownNext; INC(c.ownNext); c.own[i].live := TRUE; c.own[i].sent := FALSE;
+				c.own[i].seq := c.ownNext; INC(c.ownNext); c.own[i].live := TRUE; c.own[i].sent := FALSE; c.own[i].acked := FALSE;
 				INC(n)
 			END;
 			INC(i)
@@ -1091,13 +1097,23 @@ MODULE WebQuic;
 						IF f.resetQ THEN IF f.send > f.srel THEN f.slost.Remove(f.srel, f.send - 1) END END;	(* после сброса повторяется только надёжная часть *)
 						IF (s.ik[i] = kStreamFin) & ~f.finAcked THEN f.finLost := TRUE END
 					END
-			| kMaxData: c.needMaxData := TRUE
-			| kMaxStream: f := c.Find(s.ia[i]); IF f # NIL THEN f.needMsd := TRUE END
-			| kMaxStreams: c.needMaxStreams[SHORT(s.ia[i])] := TRUE
-			| kHsDone: c.hsDoneQ := TRUE
+			(* пределы (RFC 9000, 13.3): повторяется текущий, если его ещё не подтвердила другая копия *)
+			| kMaxData: IF (c.maxDataAcked < c.recvMax) OR (mutRequeueAcked IN mutations) THEN c.needMaxData := TRUE END
+			| kMaxStream:
+					f := c.Find(s.ia[i]);
+					IF (f # NIL) & ((f.msdAcked < f.rmax) OR (mutRequeueAcked IN mutations)) THEN f.needMsd := TRUE END
+			| kMaxStreams:
+					k := SHORT(s.ia[i]);
+					IF (c.maxStreamsAcked[k] < c.inLimit[k]) OR (mutRequeueAcked IN mutations) THEN c.needMaxStreams[k] := TRUE END
+			| kHsDone: IF ~c.hsDoneAcked OR (mutRequeueAcked IN mutations) THEN c.hsDoneQ := TRUE END
 			| kReset: f := c.Find(s.ia[i]); IF f # NIL THEN f.resetSent := FALSE END
 			| kStop: f := c.Find(s.ia[i]); IF f # NIL THEN f.stopSent := FALSE END
-			| kNewCid: FOR k := 0 TO maxCids - 1 DO IF c.own[k].live & (c.own[k].seq = s.ia[i]) THEN c.own[k].sent := FALSE END END
+			| kNewCid:
+					FOR k := 0 TO maxCids - 1 DO
+						IF c.own[k].live & (c.own[k].seq = s.ia[i]) & (~c.own[k].acked OR (mutRequeueAcked IN mutations)) THEN
+							c.own[k].sent := FALSE
+						END
+					END
 			| kRetireCid: c.QueueRetire(s.ia[i])
 			| kPathChal: IF c.prefState = 2 THEN c.prefChalQ := TRUE ELSIF c.chalAt > 0 THEN c.chalQ := TRUE END
 			ELSE
@@ -1106,7 +1122,7 @@ MODULE WebQuic;
 	END Requeue;
 
 	PROCEDURE (c: Conn) ItemsAcked (lv: INTEGER; s: Sent), NEW;
-		VAR i: INTEGER; f: Stream;
+		VAR i, k: INTEGER; f: Stream;
 	BEGIN
 		FOR i := 0 TO s.ni - 1 DO
 			CASE s.ik[i] OF
@@ -1121,6 +1137,11 @@ MODULE WebQuic;
 			| kReset:
 					f := c.Find(s.ia[i]);
 					IF f # NIL THEN f.resetAcked := TRUE; c.CheckDone(f) END
+			| kHsDone: c.hsDoneAcked := TRUE
+			| kMaxData: IF s.ib[i] > c.maxDataAcked THEN c.maxDataAcked := s.ib[i] END
+			| kMaxStream: f := c.Find(s.ia[i]); IF (f # NIL) & (s.ib[i] > f.msdAcked) THEN f.msdAcked := s.ib[i] END
+			| kMaxStreams: k := SHORT(s.ia[i]); IF s.ib[i] > c.maxStreamsAcked[k] THEN c.maxStreamsAcked[k] := s.ib[i] END
+			| kNewCid: FOR k := 0 TO maxCids - 1 DO IF c.own[k].live & (c.own[k].seq = s.ia[i]) THEN c.own[k].acked := TRUE END END
 			ELSE
 			END
 		END
@@ -1330,7 +1351,12 @@ MODULE WebQuic;
 		c.DetectLost(lv);
 		(* RFC 9002, A.7: счёт PTO сбрасывает только подтверждение нового пакета; повтор старого ACK — нет (иначе чёрная
 		   дыра больших пакетов не видна по PTO) *)
-		IF any THEN c.ptoCount := 0 END;
+		IF any THEN
+			c.ptoCount := 0;
+			(* зонды PTO, ещё не ушедшие, больше не нужны: подтверждение пришло. Иначе второй зонд после ACK — новый пакет
+			   в полёте, и при его потере PTO снова шлёт два зонда, без конца (ADR 0205) *)
+			IF ~(mutProbeAfterAck IN mutations) THEN c.probes := 0 END
+		END;
 		c.SetLossTimer();
 		RETURN TRUE
 	END HandleAck;
@@ -2029,7 +2055,7 @@ MODULE WebQuic;
 			b[p] := fMaxStreamData; INC(p);
 			W.PutVar(b, p, f.id); W.PutVar(b, p, f.rmax);
 			f.needMsd := FALSE;
-			s.ik[s.ni] := kMaxStream; s.ia[s.ni] := f.id; INC(s.ni); elicit := TRUE
+			s.ik[s.ni] := kMaxStream; s.ia[s.ni] := f.id; s.ib[s.ni] := f.rmax; INC(s.ni); elicit := TRUE
 		END;
 		IF f.sdone OR (f.resetQ OR f.resetSent) & ((f.srel = 0) OR (mutResetAtNoData IN mutations)) THEN RETURN FALSE END;
 		IF ~room OR (s.ni >= maxItems) THEN RETURN FALSE END;
@@ -2101,12 +2127,12 @@ MODULE WebQuic;
 		END;
 		IF c.needMaxData & (pend - p >= 12) & (s.ni < maxItems) THEN
 			b[p] := fMaxData; INC(p); W.PutVar(b, p, c.recvMax); c.needMaxData := FALSE;
-			s.ik[s.ni] := kMaxData; INC(s.ni); elicit := TRUE
+			s.ik[s.ni] := kMaxData; s.ib[s.ni] := c.recvMax; INC(s.ni); elicit := TRUE
 		END;
 		FOR k := 0 TO 1 DO
 			IF c.needMaxStreams[k] & (pend - p >= 12) & (s.ni < maxItems) THEN
 				b[p] := SHORT(SHORT(fMaxStreamsBidi + k)); INC(p); W.PutVar(b, p, c.inLimit[k]); c.needMaxStreams[k] := FALSE;
-				s.ik[s.ni] := kMaxStreams; s.ia[s.ni] := k; INC(s.ni); elicit := TRUE
+				s.ik[s.ni] := kMaxStreams; s.ia[s.ni] := k; s.ib[s.ni] := c.inLimit[k]; INC(s.ni); elicit := TRUE
 			END
 		END;
 		WHILE room & (c.dsCount > 0) & (pend - p >= c.dsLen[c.dsHead] + 4) DO

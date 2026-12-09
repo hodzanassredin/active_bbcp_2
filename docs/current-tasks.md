@@ -1740,3 +1740,12 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Шаг 2: `NewNode`, `ActorVSimNet.Attach` с рукопожатием, `ActorVSim.rxNode`; `Raft_devVSim.clientNet` — `Propose`
   кадром модельной сети. Тесты `Actor_devVSimNet` +3, `Raft_devVSim` +2; порчи 5 красные.
 - Не сделано: своя таблица акторов на узел; ответ Raft клиенту через сеть.
+
+## ADR 0205: QUIC — потеря каждого третьего пакета (09.12.2026, ветка qloss)
+
+- Подозрение ADR 0203 («обмен стоит на растущем PTO») проверено трассой: `TestLossEvery3` кончался за 2992 мс условного
+  времени (срок 1 200 000 — запас), а стоял сброс RESET_STREAM_AT с потерей 1/3 — цикл сервера в ритме «S, C, S».
+- `WebQuic`: потеря пакета не повторяет уже подтверждённые HANDSHAKE_DONE, NEW_CONNECTION_ID, MAX_DATA/MAX_STREAM_DATA/
+  MAX_STREAMS; ACK нового пакета снимает ещё не ушедшие зонды PTO. Порчи `mutRequeueAcked`, `mutProbeAfterAck`.
+- Тесты: `TestResetStreamAtLoss3` (было — не кончался, стало 207 мс), `TestLossEvery3` 2992 → 1372 мс, сроки 1/3 и 1/7 — 2500 мс.
+- Не сделано: потеря 1/2 (эхо не кончается и до правки), RETIRE_CONNECTION_ID без отметки подтверждения.
