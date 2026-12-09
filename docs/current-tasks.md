@@ -1440,7 +1440,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 25. СДЕЛАНО (ADR 0200, ветка q25; 216/216 OK, `tools/test-ws-autobahn.sh`). Autobahn 12–13 на нашем сервере — 0131 — нет внешней проверки permessage-deflate — S.
 26. ~~WebForm: пользовательский проверяльщик как тип, повторяемые строки (список записей), JSON → `State`; привязка `LONGINT`, `REAL`, SHORTCHAR-массивов, записи по указателю — 0126, 0143 — формы не охватывают типичные данные — M.~~ — сделано 09.12, ADR 0183 (ветка q26); не сделано: второй уровень указателей, строки сверх `maxField`.
 27. ~~Страница WebElm не отправляет файл сама (fetch+FormData) — 0126 — загрузку пишет приложение — S.~~ — сделано 09.12, ADR 0183: `Form.SetUpload`, `data-upload`; живая проверка в браузере — нет.
-28. Живой показ окон WebForm под `gtk4-broadwayd` — 0126, 0108 — внешн. (экран) — см. «Ждёт среды».
+28. СДЕЛАНО (ADR 0209, ветка q28). Живой показ окон WebForm на экране — 0126, 0108.
 
 ### Возможности: TLS/крипто
 29. **Сделано (ADR 0174): `CryptoOcspFetch.Stapler` на `Services.DoLater`, обновление заранее, повтор с отступом, просроченный не отдаётся.** Автообновление ответа OCSP сервера по таймеру (`Refresh` отдаёт `next`, расписание у вызывающего) — 0146 — устаревший степлинг — S.
@@ -1483,7 +1483,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 
 ### Ждёт среды (не брать без неё)
 - Настоящая Windows x64/i386: 3D (`Gl3d_devWin`: `TestWindowGl`, `TestCoreContext`, `TestGl3dTestTools`, `Gl3dBench`), мышь и фокус, `HiDpi`, `Pace` в GUI-процессе, i386-сборки, ядро active на i386 (Tasks, Async, Gl3d `ModWin` — x64-only), QUIC-сервер на настоящем сокете — ADR 0127, 0147, 0153. Пункты 6, 55 тоже.
-- Xvfb или экран: рисование кадра 3D под wine (X-ошибка GLXCreateContext при `DISPLAY=:0`), живой показ окон WebForm (`gtk4-broadwayd`), дробные масштабы GTK на настоящем композиторе, ввод и IME, перенос между окном BlackBox и диалогом — ADR 0127, 0126, п.28, 53.
+- Xvfb или экран: рисование кадра 3D под wine (X-ошибка GLXCreateContext при `DISPLAY=:0`), дробные масштабы GTK на настоящем композиторе, ввод и IME, перенос между окном BlackBox и диалогом — ADR 0127, 0126, п.28, 53.
 - macOS: зависание `wineboot` на `macos-15-intel`, код подсистемы macOS (оценка 6,5–9 тыс. строк CP), падения на arm (`System_devOs.TestProcListenOnBusyPortFails`, `Obx_devWebElm.TestApp`, таймауты `Obx_devTraffic`/`Gl3d_devAudio`) — ADR 0129.
 - Слух: звук на слух, расхождение учёта очереди winmm и SDL — ADR 0127.
 
@@ -1779,3 +1779,7 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   `mutAckAllRanges`, `mutAckNoPing`; проверка `mutProbeAfterAck` (0205) — при выключенных двух новых правках.
 - Эхо 400 КБ: 0 — 288 → 288 мс, 1/7 — 779 → 674, 1/3 — 1412 → 1433.
 - Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5); `tools/test-web-h3.sh` — 109 PASS, 0 FAIL.
+## ADR 0209: WebForm — живой показ окон на экране, привязка окна к записи (10.12.2026, ветка q28)
+
+- Дефект: окно `ObxWebFormWin` не показывало запись — добавлены `Load/Store(w, rec)` и окно профиля (`OpenProfile`); `Obx_devWebFormWin` 9 тестов, порча `mutLoadNoWin`.
+- `tools/test-webform-live.sh` (SKIP без `DISPLAY`): сценарий `Obx_devWebFormWinGui` на экране — два окна регистрации, профиль, закрытие; снимки своего окна в `.work/logs/webform-live`.

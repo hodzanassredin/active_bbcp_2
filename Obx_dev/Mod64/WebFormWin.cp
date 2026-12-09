@@ -11,6 +11,12 @@ MODULE Obx_devWebFormWin;
 		fName = 0; fEmail = 1; fAge = 2; fPass = 3; fPass2 = 4; fType = 5; fCompany = 6; fTaxId = 7; fTerms = 8;
 
 	TYPE
+		Rec* = RECORD		(** запись для привязки окна (FromRecord: тип экспортирован и назван) *)
+			name*: ARRAY 24 OF CHAR;
+			age*: INTEGER;
+			news*: BOOLEAN
+		END;
+
 		Port = POINTER TO RECORD (Ports.Port) END;
 		Rider = POINTER TO RECORD (Ports.Rider) base: Port END;
 		Win = POINTER TO RECORD (Windows.Window) END;
@@ -302,5 +308,51 @@ MODULE Obx_devWebFormWin;
 		ObxWebFormWin.mutations := {};
 		UnitAssert.True(ObxWebFormWin.Live(b), "порча: закрытие не освобождает место")
 	END TestCloseFreesSlot;
+
+	PROCEDURE RecForm (OUT f: WebForm.Form);
+		VAR r: Rec; n: INTEGER;
+	BEGIN
+		f.Init(500, "Save"); n := f.FromRecord(r);
+		UnitAssert.EqualInt(3, n, "три поля из записи");
+		f.Required(f.Index("name")); f.MinLen(f.Index("name"), 2); f.Range(f.Index("age"), 18, 120)
+	END RecForm;
+
+	PROCEDURE TestLoadStoreRecord*;
+		(* окно, привязанное к записи: значения записи видны в элементах окна, правка в окне после приёма — в записи;
+			непринятая форма запись не трогает; порча mutLoadNoWin — окно пустое *)
+		VAR f: WebForm.Form; r: Rec; v: Views.View; w, iName, iAge, iNews: INTEGER; e: ARRAY 64 OF CHAR;
+	BEGIN
+		ObxWebFormWin.mutations := {};
+		RecForm(f); iName := f.Index("name"); iAge := f.Index("age"); iNews := f.Index("news");
+		r.name := "Анна"; r.age := 30; r.news := TRUE;
+		ObxWebFormWin.Build(f, v, w); ObxWebFormWin.Load(w, r);
+		UnitAssert.True(ObxWebFormWin.win[w].txt[iName] = "Анна", "имя из записи в поле окна");
+		UnitAssert.True(ObxWebFormWin.win[w].txt[iAge] = "30", "возраст из записи");
+		UnitAssert.True(ObxWebFormWin.win[w].chk[iNews], "флажок из записи");
+		ObxWebFormWin.Error(w, iName, e); UnitAssert.True(e = "", "загруженное не показывает ошибок");
+		ObxWebFormWin.SetText(w, iName, "B");
+		ObxWebFormWin.SendWin(w);
+		UnitAssert.True(~ObxWebFormWin.Store(w, r), "непринятая форма не пишет запись");
+		UnitAssert.True(r.name = "Анна", "запись не тронута");
+		ObxWebFormWin.SetText(w, iName, "Борис"); ObxWebFormWin.SetCheck(w, iNews, FALSE); ObxWebFormWin.SendWin(w);
+		UnitAssert.True(ObxWebFormWin.Store(w, r), "принятая форма пишет запись");
+		UnitAssert.True((r.name = "Борис") & (r.age = 30) & ~r.news, "правка окна в записи");
+		ObxWebFormWin.mutations := {ObxWebFormWin.mutLoadNoWin};
+		ObxWebFormWin.Build(f, v, w); ObxWebFormWin.Load(w, r);
+		ObxWebFormWin.mutations := {};
+		UnitAssert.True(ObxWebFormWin.win[w].txt[iName] = "", "порча: значения записи не в окне")
+	END TestLoadStoreRecord;
+
+	PROCEDURE TestProfileWindow*;
+		(* пример окна профиля: открыто из записи profile, принятое окно пишет её обратно *)
+		VAR v: Views.View; w: INTEGER;
+	BEGIN
+		ObxWebFormWin.profile.name := "Анна"; ObxWebFormWin.profile.age := 30; ObxWebFormWin.profile.news := FALSE;
+		ObxWebFormWin.BuildProfile(v, w);
+		UnitAssert.True(ObxWebFormWin.win[w].txt[0] = "Анна", "окно профиля — из записи");
+		ObxWebFormWin.SetText(w, 0, "Вера"); ObxWebFormWin.SendWin(w);
+		UnitAssert.True(ObxWebFormWin.win[w].accepted, "профиль принят");
+		UnitAssert.True(ObxWebFormWin.profile.name = "Вера", "принятое окно записало профиль")
+	END TestProfileWindow;
 
 END Obx_devWebFormWin.

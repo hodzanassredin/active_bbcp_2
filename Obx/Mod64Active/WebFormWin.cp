@@ -13,7 +13,12 @@ MODULE ObxWebFormWin;
 	которой стоит курсор, убирать нельзя, а условие поля ссылается только на поле с меньшим номером, поэтому убираются
 	лишь строки ниже изменённой).
 
+	Привязка к записи (ADR 0126, живой показ — п.28): форма из записи (WebForm.Form.FromRecord), Load(w, rec) — значения записи
+	в состояние и в элементы окна w, Store(w, rec) — принятые значения окна в запись. Пример — окно профиля (OpenProfile):
+	открывается из записи profile, принятое окно пишет её обратно.
+
 	Команды: ObxWebFormWin.OpenRegistration — окно формы регистрации ObxWebForm (можно звать повторно: ещё одно окно);
+	OpenProfile — окно профиля из записи profile;
 	SendWin(w) — отправка (кнопка окна w). Итог отправки: win[w].status, при приёме — win[w].json (значения видимых
 	полей, как у WriteJson) и StdLog. *)
 
@@ -33,8 +38,16 @@ MODULE ObxWebFormWin;
 
 		(** порчи — только для тестов (mutations) *)
 		mutKeepOnClose* = 0;	(** закрытие окна не освобождает место *)
+		mutLoadNoWin* = 1;		(** Load не переносит значения в элементы окна *)
 
 	TYPE
+		(** Запись примера окна профиля. *)
+		Profile* = RECORD
+			name*: ARRAY 24 OF CHAR;
+			age*: INTEGER;
+			news*: BOOLEAN
+		END;
+
 		Row = RECORD
 			n: INTEGER;
 			v: ARRAY maxOpt + 2 OF Views.View
@@ -57,12 +70,15 @@ MODULE ObxWebFormWin;
 			model: FormModels.Model;
 			fview: FormViews.View;
 			doc: Views.View;	(* документ окна: по нему закрытие окна находит место *)
+			isProfile: BOOLEAN;	(* окно профиля: принятое пишет запись profile *)
 			row: ARRAY maxField OF Row;
 			on: ARRAY maxField OF BOOLEAN	(* строка поля сейчас в окне *)
 		END;
 
 	VAR
 		win*: ARRAY maxWin OF Win;
+		profile*: Profile;		(** запись окна профиля *)
+		pform: WebForm.Form;
 		inst: ARRAY maxWin OF Inst;
 		nextWin: INTEGER;			(* место, которое займёт следующее окно, когда свободных нет *)
 		jbody: WebReply.Body;
@@ -194,6 +210,36 @@ MODULE ObxWebFormWin;
 		END
 	END Changed;
 
+	PROCEDURE Show (w: INTEGER);
+		(* значения состояния — в элементы окна w (после Load) *)
+		VAR x: Inst; i: INTEGER; u: ARRAY WebForm.valLen OF SHORTCHAR;
+	BEGIN
+		x := inst[w];
+		FOR i := 0 TO x.form.n - 1 DO
+			CASE x.form.Kind(i) OF
+			| WebForm.check: win[w].chk[i] := x.st.Checked(i); Dialog.UpdateBool(win[w].chk[i])
+			| WebForm.select: win[w].sel[i] := x.st.Int(i); Dialog.UpdateInt(win[w].sel[i])
+			ELSE x.st.Str(i, u); Ws(u, win[w].txt[i]); Dialog.UpdateString(win[w].txt[i])
+			END
+		END
+	END Show;
+
+	PROCEDURE Load* (w: INTEGER; IN rec: ANYREC);
+		(** Значения записи rec — в состояние и в элементы окна w; ошибки не показаны, пока поле не тронуто. Пред: форма
+			окна построена FromRecord для типа rec (иначе трап 25 WebForm.State.Load). *)
+	BEGIN
+		inst[w].st.Load(inst[w].form, rec);
+		IF ~(mutLoadNoWin IN mutations) THEN Show(w) END;
+		win[w].status := ""; win[w].json := ""; win[w].accepted := FALSE; Dialog.UpdateString(win[w].status);
+		Refresh(w)
+	END Load;
+
+	PROCEDURE Store* (w: INTEGER; VAR rec: ANYREC): BOOLEAN;
+		(** Принятые значения окна w — в запись rec (WebForm.State.Store): FALSE — окно не принято, запись не тронута. *)
+	BEGIN
+		RETURN inst[w].st.Store(inst[w].form, rec)
+	END Store;
+
 	(* --- окно -------------------------------------------------------------------------------------------- *)
 
 	PROCEDURE Slot (): INTEGER;
@@ -214,7 +260,7 @@ MODULE ObxWebFormWin;
 		ASSERT(f.n > 0, 20);
 		w := Slot();
 		NEW(x); inst[w] := x;
-		x.form := f; x.st.Init(x.form);
+		x.form := f; x.st.Init(x.form); x.isProfile := FALSE;
 		win[w].status := ""; win[w].json := ""; win[w].accepted := FALSE;
 		FOR i := 0 TO maxField - 1 DO
 			win[w].txt[i] := ""; win[w].chk[i] := FALSE; win[w].sel[i] := -1; win[w].msg[i] := ""; x.on[i] := FALSE; x.row[i].n := 0
@@ -306,7 +352,8 @@ MODULE ObxWebFormWin;
 			jbody.Reset(); j.Init(jbody); x.st.WriteJson(x.form, j);
 			FOR i := 0 TO MIN(jbody.n, LEN(u) - 1) - 1 DO u[i] := SHORT(CHR(jbody.Byte(i))) END;
 			u[MIN(jbody.n, LEN(u) - 1)] := 0X;
-			Ws(u, win[w].json); StdLog.String(win[w].json); StdLog.Ln
+			Ws(u, win[w].json); StdLog.String(win[w].json); StdLog.Ln;
+			IF x.isProfile & Store(w, profile) THEN StdLog.String("profile saved: " + profile.name); StdLog.Ln END
 		ELSE win[w].status := "fix the errors"; win[w].json := "" END;
 		Dialog.UpdateString(win[w].status)
 	END SendWin;
@@ -318,9 +365,26 @@ MODULE ObxWebFormWin;
 		Open(ObxWebForm.form, "Registration")
 	END OpenRegistration;
 
-	PROCEDURE Init;
-		VAR ok: BOOLEAN;
+	PROCEDURE BuildProfile* (OUT v: Views.View; OUT w: INTEGER);
+		(** Окно профиля на месте w: значения из записи profile; принятое окно пишет её обратно. *)
 	BEGIN
+		Build(pform, v, w); inst[w].isProfile := TRUE; Load(w, profile)
+	END BuildProfile;
+
+	PROCEDURE OpenProfile*;
+		(** Окно профиля из записи profile. *)
+		VAR v: Views.View; w: INTEGER;
+	BEGIN
+		BuildProfile(v, w); Views.OpenAux(v, "Profile")
+	END OpenProfile;
+
+	PROCEDURE Init;
+		VAR ok: BOOLEAN; n: INTEGER; p: Profile;
+	BEGIN
+		pform.Init(700, "Save profile"); n := pform.FromRecord(p);
+		pform.Required(pform.Index("name")); pform.MinLen(pform.Index("name"), 2); pform.MaxLen(pform.Index("name"), 20);
+		pform.Range(pform.Index("age"), 18, 120);
+		profile.name := "Anna"; profile.age := 30; profile.news := TRUE;
 		jbody := WebReply.NewBody(1024);
 		nextWin := 0;
 		Windows.SubscribeClosed(Closed, ok); ASSERT(ok, 100)
