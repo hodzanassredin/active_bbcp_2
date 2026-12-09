@@ -368,12 +368,19 @@ MODULE Web_devQuic;
 
 	PROCEDURE TestLossEvery7*;
 	BEGIN
-		Bulk(7, 3, 600000)
+		Bulk(7, 3, 2500)
 	END TestLossEvery7;
 
-	PROCEDURE TestLossEvery3*;
+	PROCEDURE Loss3Scenario;
 	BEGIN
-		Bulk(3, 1, 1200000)
+		Bulk(3, 1, 2500)
+	END Loss3Scenario;
+
+	PROCEDURE TestLossEvery3*;
+		(* ADR 0205: 400 КБ эхом за ~1400 мс условного времени (каждый седьмой — ~780 мс). Прежде — ~3000 мс: второй зонд
+		   PTO уходил и после ACK, терялся и держал пакет в полёте *)
+	BEGIN
+		Loss3Scenario
 	END TestLossEvery3;
 
 	PROCEDURE TestLossByPacketThreshold*;
@@ -1441,14 +1448,14 @@ MODULE Web_devQuic;
 		UnitAssert.True(Run(0, 5000), "рукопожатие завершено")
 	END ResetAtConnect;
 
-	PROCEDURE ResetAtRun (loss: BOOLEAN);
+	PROCEDURE ResetAtRun (loss: INTEGER);
 		(* клиент пишет 30 000 байт и сразу сбрасывает поток с надёжным размером 20 000 (ничего ещё не отправлено): сервер
 		   читает ровно 20 000 верных байтов и только потом видит сброс с кодом 77 *)
 		VAR id: LONGINT; n, i: INTEGER; ok: BOOLEAN;
 	BEGIN
 		ResetAtConnect(TRUE, TRUE);
 		UnitAssert.True(cl.pResetAt & srv.pResetAt, "параметр reset_stream_at принят обеими сторонами");
-		IF loss THEN dropMod := 7; dropAt := 3 END;
+		IF loss = 7 THEN dropMod := 7; dropAt := 3 ELSIF loss = 3 THEN dropMod := 3; dropAt := 1 END;
 		Reload(30000);
 		id := cl.OpenStream(TRUE);
 		n := cl.Write(id, src^, 0, 30000, FALSE);
@@ -1464,8 +1471,9 @@ MODULE Web_devQuic;
 		UnitAssert.True(cl.Settled(), "отправитель: надёжная часть подтверждена")
 	END ResetAtRun;
 
-	PROCEDURE ResetAtScenario; BEGIN ResetAtRun(FALSE) END ResetAtScenario;
-	PROCEDURE ResetAtLossScenario; BEGIN ResetAtRun(TRUE) END ResetAtLossScenario;
+	PROCEDURE ResetAtScenario; BEGIN ResetAtRun(0) END ResetAtScenario;
+	PROCEDURE ResetAtLossScenario; BEGIN ResetAtRun(7) END ResetAtLossScenario;
+	PROCEDURE ResetAtLoss3Scenario; BEGIN ResetAtRun(3) END ResetAtLoss3Scenario;
 
 	PROCEDURE TestResetStreamAt*;
 	BEGIN
@@ -1477,6 +1485,15 @@ MODULE Web_devQuic;
 	BEGIN
 		ResetAtLossScenario
 	END TestResetStreamAtLoss;
+
+	PROCEDURE TestResetStreamAtLoss3*;
+		(* ADR 0205: каждый третий пакет теряется. Обмен ложится в ритм «пакет сервера, ответ клиента, пакет сервера», и
+		   теряется всегда третий: прежде сервер без конца повторял уже подтверждённые HANDSHAKE_DONE, NEW_CONNECTION_ID,
+		   MAX_STREAMS и слал второй зонд PTO после ACK, а ACK на данные клиента попадал в теряемое место — клиент ждал на
+		   растущем PTO и за 20 с не получал подтверждения *)
+	BEGIN
+		ResetAtLoss3Scenario
+	END TestResetStreamAtLoss3;
 
 	PROCEDURE TestResetStreamAtNotNegotiated*;
 		(* сервер не объявил reset_stream_at: клиент не может ResetStreamAt; простой сброс работает *)
@@ -1537,7 +1554,10 @@ MODULE Web_devQuic;
 		UnitAssert.True(Red(Q.mutNoMigAfterPref, NoMigPrefScenario), "запрет и после перехода — ловится");
 		UnitAssert.True(Red(Q.mutResetAtEarly, ResetAtScenario), "RESET_STREAM_AT: сброс виден сразу — ловится");
 		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtScenario), "RESET_STREAM_AT: надёжная часть не шлётся — ловится");
-		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtLossScenario), "RESET_STREAM_AT: надёжная часть не повторяется — ловится")
+		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtLossScenario), "RESET_STREAM_AT: надёжная часть не повторяется — ловится");
+		UnitAssert.True(Red(Q.mutRequeueAcked, ResetAtLoss3Scenario), "повтор подтверждённых кадров — ловится");
+		UnitAssert.True(Red(Q.mutProbeAfterAck, ResetAtLoss3Scenario), "зонд PTO после ACK (сброс) — ловится");
+		UnitAssert.True(Red(Q.mutProbeAfterAck, Loss3Scenario), "зонд PTO после ACK (каждый третий) — ловится")
 	END TestMutations;
 
 BEGIN
