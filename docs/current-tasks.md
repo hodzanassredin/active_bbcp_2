@@ -1768,3 +1768,14 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Тесты `Web_devQuic` 70 → 73 (`TestLossEvery2`, `TestLossEvery2Idle`, `TestRetireAckedNoRepeat`), порчи `mutKeepInitial`,
   `mutProbeNoAck`, `mutPtoOldestAny`, `mutIdleNoPto`. 1/3 — 1412 мс, 1/7 — 779 мс.
 - Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5); `tools/test-web-h3.sh` — 109 PASS, 0 FAIL.
+
+## ADR 0208: QUIC — устойчивая перегрузка и обрезка диапазонов ACK (10.12.2026, ветка qpc)
+
+- `DetectLost`: потеряны подряд все пакеты, вызывающие ACK, за ≥ 3 × (srtt + max(4·rttvar, 1) + max_ack_delay) после
+  первого замера RTT — окно `minCwnd` (RFC 9002, 7.6). Цепочка — в пределах одного вызова.
+- `WriteAck`: диапазоны ниже `ackSeen` не пишутся; пакет из одного ACK с ≥ 4 диапазонами получает PING раз в RTT
+  (RFC 9000, 13.2.4). Диапазонов на кадр при 1/7: сервер 2,83 → 0,20, клиент 28,43 → 2,11.
+- Тесты `Web_devQuic` 73 → 75 (`TestPersistentCongestion`, `TestAckRangesTrimmed`), порчи `mutNoPersistent`,
+  `mutAckAllRanges`, `mutAckNoPing`; проверка `mutProbeAfterAck` (0205) — при выключенных двух новых правках.
+- Эхо 400 КБ: 0 — 288 → 288 мс, 1/7 — 779 → 674, 1/3 — 1412 → 1433.
+- Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5); `tools/test-web-h3.sh` — 109 PASS, 0 FAIL.

@@ -39,6 +39,8 @@ MODULE Web_devQuic;
 		prefDead: BOOLEAN;									(* предпочтительный адрес сервера недоступен *)
 		prefIn: INTEGER;										(* датаграмм клиента на предпочтительный адрес *)
 		sResetAt: INTEGER; sResetCode: LONGINT;					(* сервер увидел сброс потока: прочитано к тому моменту и код; -1 — не видел *)
+		blackUntil: LONGINT;									(* до этого времени теряется всё (ADR 0208) *)
+		minCw: LONGINT;										(* наименьшее окно перегрузки клиента за Run *)
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -181,7 +183,7 @@ MODULE Web_devQuic;
 	PROCEDURE Lost (): BOOLEAN;
 	BEGIN
 		INC(cnt);
-		RETURN (cnt <= dropFirst) OR ((dropMod > 0) & (cnt MOD dropMod = dropAt))
+		RETURN (now < blackUntil) OR (cnt <= dropFirst) OR ((dropMod > 0) & (cnt MOD dropMod = dropAt))
 	END Lost;
 
 	PROCEDURE Exchange (): BOOLEAN;
@@ -230,6 +232,7 @@ MODULE Web_devQuic;
 		t0 := now; guard := 0;
 		WHILE ~Done(mode) & (now - t0 < limitMs) & (guard < 200000) DO
 			INC(guard);
+			IF cl.Cwnd() < minCw THEN minCw := cl.Cwnd() END;
 			IF opened & (cstream < 0) & (mode # 0) & (mode # 2) THEN cstream := cl.OpenStream(TRUE) END;
 			CFeed;
 			IF Exchange() THEN INC(now)
@@ -263,7 +266,7 @@ MODULE Web_devQuic;
 		oneWay := FALSE; filled := FALSE;
 		sn := 0; sw := 0; cn := 0; cw := 0; sfin := FALSE; cfin := FALSE; sfinQ := FALSE;
 		opened := FALSE; cclosed := FALSE; sclosed := FALSE; cstream := -1; sid := -1; srv := NIL;
-		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000;
+		cnt := 0; dropMod := 0; dropAt := 0; dropFirst := 0; now := 1000; blackUntil := 0; minCw := MAX(LONGINT);
 		sDg := 0; cDg := 0; sDgBytes := 0; cDgBytes := 0; sDgBad := 0; echoDg := FALSE;
 		Q.testZeroLen := 0;
 		prefDead := FALSE; prefIn := 0; sResetAt := -1; sResetCode := -1;
@@ -1585,16 +1588,62 @@ MODULE Web_devQuic;
 		RetireScenario
 	END TestRetireAckedNoRepeat;
 
-	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+	(* --- устойчивая перегрузка и обрезка диапазонов ACK (ADR 0208) --- *)
+
+	PROCEDURE PersistentScenario;
+		(* эхо 400 КБ; после 20 000 байт сеть пропадает на 3 с (больше трёх PTO), потом возвращается. Потеряно всё, что
+		   клиент слал за это время: окно — к минимуму (RFC 9002, 7.6), а не вдвое *)
+		VAR c: Q.Config;
+	BEGIN
+		Setup; Q.DefaultConfig(c); Connect(c); Reload(big);
+		UnitAssert.True(Run(0, 5000), "рукопожатие");
+		mark := 20000;
+		UnitAssert.True(Run(7, 5000), "начало эха");
+		UnitAssert.True(cl.Cwnd() > 4800, "окно до обрыва больше двух минимумов");
+		blackUntil := now + 3000; minCw := MAX(LONGINT);
+		UnitAssert.True(Run(1, 120000), "эхо после обрыва");
+		UnitAssert.True(SameData(big), "содержимое");
+		UnitAssert.True(cl.persistent >= 1, "устойчивая перегрузка найдена");
+		UnitAssert.True(minCw <= 2400, "окно сброшено к минимуму")
+	END PersistentScenario;
+
+	PROCEDURE TestPersistentCongestion*;
+	BEGIN
+		PersistentScenario
+	END TestPersistentCongestion;
+
+	PROCEDURE AckTrimScenario;
+		(* эхо 400 КБ, теряется каждая седьмая датаграмма: у получателя дыра на каждый седьмой номер. Диапазоны ниже
+		   подтверждённого второй стороной ACK не повторяются (RFC 9000, 13.2.4), а клиент, который в конце шлёт одни ACK,
+		   добавляет PING раз в RTT, чтобы узнать, что его ACK дошли: в среднем меньше трёх на кадр (было 2,8 у сервера и 28
+		   у клиента) *)
+	BEGIN
+		Bulk(7, 3, 2500);
+		UnitAssert.True(srv.ackFrames > 0, "сервер слал ACK");
+		UnitAssert.True(srv.ackRanges < 3 * srv.ackFrames, "сервер: диапазонов на кадр меньше трёх");
+		UnitAssert.True(cl.ackRanges < 3 * cl.ackFrames, "клиент: диапазонов на кадр меньше трёх")
+	END AckTrimScenario;
+
+	PROCEDURE TestAckRangesTrimmed*;
+	BEGIN
+		AckTrimScenario
+	END TestAckRangesTrimmed;
+
+	PROCEDURE RedSet (m: SET; sc: PROCEDURE): BOOLEAN;
 		VAR st: UnitAssert.State; red: BOOLEAN;
 	BEGIN
 		UnitAssert.Save(st); UnitAssert.Reset;
-		mut := {m}; Q.mutations := {m};		(* Setup ставит mut *)
+		mut := m; Q.mutations := m;		(* Setup ставит mut *)
 		sc;
 		mut := {}; Q.mutations := {};
 		red := UnitAssert.Failures() > 0;
 		UnitAssert.Restore(st);
 		RETURN red
+	END RedSet;
+
+	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+	BEGIN
+		RETURN RedSet({m}, sc)
 	END Red;
 
 	PROCEDURE TestMutations*;
@@ -1614,12 +1663,19 @@ MODULE Web_devQuic;
 		UnitAssert.True(Red(Q.mutResetAtEarly, ResetAtScenario), "RESET_STREAM_AT: сброс виден сразу — ловится");
 		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtScenario), "RESET_STREAM_AT: надёжная часть не шлётся — ловится");
 		UnitAssert.True(Red(Q.mutResetAtNoData, ResetAtLossScenario), "RESET_STREAM_AT: надёжная часть не повторяется — ловится");
-		UnitAssert.True(Red(Q.mutProbeAfterAck, Loss3Scenario), "зонд PTO после ACK (каждый третий) — ловится");
+		(* PING в пакете из одного ACK (ADR 0208) тоже рвёт цикл 0205: зонд после ACK ловится без него *)
+		(* обрезка диапазонов ACK и PING в пакете из одного ACK (ADR 0208) тоже рвут цикл 0205: зонд после ACK ловится без них *)
+		UnitAssert.True(~RedSet({Q.mutAckNoPing, Q.mutAckAllRanges}, Loss3Scenario)
+			& RedSet({Q.mutProbeAfterAck, Q.mutAckNoPing, Q.mutAckAllRanges}, Loss3Scenario),
+			"зонд PTO после ACK (каждый третий) — ловится");
 		UnitAssert.True(Red(Q.mutRequeueAcked, RetireScenario), "повтор подтверждённого RETIRE_CONNECTION_ID — ловится");
 		UnitAssert.True(Red(Q.mutKeepInitial, Loss2At0Scenario), "Initial сервера не отброшен — ловится");
 		UnitAssert.True(Red(Q.mutProbeNoAck, Loss2At0Scenario), "зонд PTO без ACK — ловится");
 		UnitAssert.True(Red(Q.mutPtoOldestAny, Loss2At1Scenario), "PTO повторяет пакеты из одного ACK — ловится");
-		UnitAssert.True(Red(Q.mutIdleNoPto, Loss2IdleScenario), "простой короче трёх PTO — ловится")
+		UnitAssert.True(Red(Q.mutIdleNoPto, Loss2IdleScenario), "простой короче трёх PTO — ловится");
+		UnitAssert.True(Red(Q.mutNoPersistent, PersistentScenario), "устойчивая перегрузка без сброса окна — ловится");
+		UnitAssert.True(Red(Q.mutAckAllRanges, AckTrimScenario), "ACK со старыми диапазонами — ловится");
+		UnitAssert.True(Red(Q.mutAckNoPing, AckTrimScenario), "одни ACK без PING — ловится")
 	END TestMutations;
 
 BEGIN

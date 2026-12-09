@@ -132,6 +132,10 @@ MODULE WebQuic;
 		mutProbeNoAck* = 20;				(** зонд PTO без ACK, когда вторая сторона нашего последнего ACK не получила *)
 		mutIdleNoPto* = 21;				(** срок простоя не растёт до трёх PTO *)
 		mutPtoOldestAny* = 22;				(** PTO повторяет два самых старых пакета, даже если в них только ACK или зонд размера *)
+		mutNoPersistent* = 23;				(** устойчивая перегрузка (RFC 9002, 7.6) не сбрасывает окно к минимуму *)
+		mutAckAllRanges* = 24;				(** ACK несёт и диапазоны ниже подтверждённого второй стороной (RFC 9000, 13.2.4) *)
+		mutAckNoPing* = 25;				(** пакет из одного ACK со многими диапазонами не получает PING раз в RTT *)
+		pingRanges = 4;						(* диапазонов в ACK, с которых пакет из одного ACK получает PING (не чаще раза в RTT) *)
 
 	TYPE
 		Buf = POINTER TO ARRAY OF BYTE;
@@ -253,6 +257,9 @@ MODULE WebQuic;
 			maxStreamsAcked: ARRAY 2 OF LONGINT;	(* наибольший подтверждённый MAX_STREAMS каждого вида *)
 			(* RTT и перегрузка *)
 			latestRtt, srtt, rttvar, minRtt: LONGINT; hasRtt: BOOLEAN;
+			rttFirst: LONGINT;					(* время первого замера RTT на пути: устойчивая перегрузка — по пакетам позже (RFC 9002, 7.6.2) *)
+			persistent-: INTEGER;				(* сколько раз найдена устойчивая перегрузка *)
+			ackFrames-, ackRanges-: LONGINT;	(* отправлено кадров ACK и диапазонов в них *)
 			cwnd, ssthresh, inflight, recStart: LONGINT;
 			ptoCount: INTEGER; lossTimer: LONGINT; probeLv, probes: INTEGER;
 			idleMs, idleAt: LONGINT;
@@ -1004,7 +1011,7 @@ MODULE WebQuic;
 	BEGIN
 		c.latestRtt := sample;
 		IF ~c.hasRtt THEN
-			c.minRtt := sample; c.srtt := sample; c.rttvar := sample DIV 2; c.hasRtt := TRUE
+			c.minRtt := sample; c.srtt := sample; c.rttvar := sample DIV 2; c.hasRtt := TRUE; c.rttFirst := c.now
 		ELSE
 			IF sample < c.minRtt THEN c.minRtt := sample END;
 			IF c.confirmed & (ackDelay > c.pMaxAckDelay) THEN ackDelay := c.pMaxAckDelay END;
@@ -1232,7 +1239,8 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) DetectLost (lv: INTEGER), NEW;
 		(* RFC 9002, 6.1: потерян пакет, отставший от подтверждённого на 3 номера или на 9/8 RTT *)
-		VAR sp: Space; i, j: INTEGER; s: Sent; delay, lostSend, last: LONGINT; lost: BOOLEAN; rt: LONGINT;
+		VAR sp: Space; i, j: INTEGER; s: Sent; delay, lostSend, last: LONGINT; lost, pers: BOOLEAN; rt: LONGINT;
+			pcDur, pcStart, pcPn: LONGINT;
 	BEGIN
 		sp := c.sp[lv];
 		IF sp.gone THEN RETURN END;
@@ -1241,12 +1249,23 @@ MODULE WebQuic;
 		delay := Max((rt * 9) DIV 8, granularity);
 		lostSend := c.now - delay;
 		lost := FALSE; last := -1; j := 0;
+		(* устойчивая перегрузка (RFC 9002, 7.6): потеряны все пакеты, вызывающие ACK, за период не короче трёх PTO без
+		   удвоений, начатый после первого замера RTT. «Ничего между не подтверждено» — потерянные идут подряд по номерам:
+		   подтверждённые и прежде потерянные из sent уже убраны и рвут цепочку (так строже RFC: цепочка из нескольких
+		   вызовов не складывается) *)
+		pers := FALSE; pcStart := -1; pcPn := -2;
+		pcDur := 3 * (c.srtt + Max(4 * c.rttvar, granularity) + c.pMaxAckDelay);
 		FOR i := 0 TO sp.ns - 1 DO
 			s := sp.sent[i];
 			IF s.pn > sp.largestAcked THEN
 				sp.sent[j] := s; INC(j)
 			ELSIF (s.time <= lostSend) OR (sp.largestAcked >= s.pn + 3) THEN
 				IF s.inflight THEN DEC(c.inflight, s.size) END;
+				IF s.pn # pcPn + 1 THEN pcStart := -1 END;
+				pcPn := s.pn;
+				IF s.elicit & (s.mtu = 0) & c.hasRtt & (s.time > c.rttFirst) THEN
+					IF pcStart < 0 THEN pcStart := s.time ELSIF s.time - pcStart >= pcDur THEN pers := TRUE END
+				END;
 				c.Requeue(lv, s);
 				IF s.mtu > 0 THEN c.MtuLost(s.mtu)
 				ELSIF s.size > minInitial THEN INC(c.bigLost) END;
@@ -1256,6 +1275,7 @@ MODULE WebQuic;
 				END
 			ELSE
 				IF (sp.lossTime < 0) OR (s.time + delay < sp.lossTime) THEN sp.lossTime := s.time + delay END;
+				pcStart := -1;
 				sp.sent[j] := s; INC(j)
 			END
 		END;
@@ -1265,7 +1285,10 @@ MODULE WebQuic;
 			(* чёрная дыра (RFC 8899, 4.3): большие пакеты теряются подряд, а малые доходят *)
 			c.MtuReset(c.mtu - 1)
 		END;
-		IF lost THEN c.OnLossCc(last) END
+		IF lost THEN c.OnLossCc(last) END;
+		IF pers & ~(mutNoPersistent IN mutations) THEN
+			c.cwnd := minCwnd; INC(c.persistent)
+		END
 	END DetectLost;
 
 	PROCEDURE (c: Conn) OnLossTimeout (), NEW;
@@ -1396,6 +1419,10 @@ MODULE WebQuic;
 		nfit := (pend - p - 40) DIV 16;
 		IF nfit > r.n - 1 THEN nfit := r.n - 1 END;
 		IF nfit > 40 THEN nfit := 40 END;
+		(* диапазоны ниже наибольшего номера из ACK, который вторая сторона подтвердила, она уже знает (RFC 9000, 13.2.4) *)
+		IF ~(mutAckAllRanges IN mutations) THEN
+			WHILE (nfit > 0) & (r.Hi(r.n - 1 - nfit) < sp.ackSeen) DO DEC(nfit) END
+		END;
 		largest := r.Hi(r.n - 1);
 		delay := ((c.now - sp.largestRecvTime) * 1000) DIV 8;
 		IF delay < 0 THEN delay := 0 END;
@@ -1409,6 +1436,7 @@ MODULE WebQuic;
 			W.PutVar(b, p, r.Hi(i) - r.Lo(i));
 			prevLo := r.Lo(i)
 		END;
+		INC(c.ackFrames); INC(c.ackRanges, nfit + 1);
 		RETURN TRUE
 	END WriteAck;
 
@@ -2208,6 +2236,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) Build (lv: INTEGER; VAR out: ARRAY OF BYTE; VAR pos: INTEGER; limit: INTEGER; closing: BOOLEAN): BOOLEAN, NEW;
 		VAR sp: Space; hl, p0, p, pend, i, typ, pnOfs: INTEGER; s: Sent; elicit, probe, room: BOOLEAN; pn: LONGINT; n: INTEGER;
+			r0: LONGINT;
 			ns: SentArr; a: Sent; rl: INTEGER; zero: BOOLEAN; ackW: BOOLEAN;
 	BEGIN
 		sp := c.sp[lv]; ackW := FALSE;
@@ -2215,7 +2244,7 @@ MODULE WebQuic;
 		IF zero THEN hl := c.HdrSize(lvHs) ELSE hl := c.HdrSize(lv) END;
 		IF pos + hl + 1 + C.tagLen + 16 > limit THEN RETURN FALSE END;
 		p0 := pos + hl; p := p0; pend := limit - C.tagLen;
-		NEW(s); elicit := FALSE;
+		NEW(s); elicit := FALSE; r0 := c.ackRanges;
 		probe := (c.probes > 0) & (c.probeLv = lv);
 		room := probe OR (c.inflight < c.cwnd) & ~((lv = lvApp) & c.paced);
 		IF closing THEN
@@ -2264,6 +2293,12 @@ MODULE WebQuic;
 			IF probe & ~elicit & (pend - p >= 1) THEN out[p] := fPing; INC(p); elicit := TRUE END;
 			IF (p > p0) & sp.ackPending THEN
 				IF c.WriteAck(sp, out, p, pend) THEN ackW := TRUE; sp.ackPending := FALSE; sp.ackNow := FALSE; sp.ackDue := 0; sp.elicitSince := 0 END
+			END;
+			(* кто шлёт одни ACK, тот не узнаёт, что его ACK дошли, и диапазоны не обрезаются: PING раз в RTT, когда диапазонов
+			   много (RFC 9000, 13.2.4) *)
+			IF ackW & ~elicit & (lv = lvApp) & (c.ackRanges - r0 >= pingRanges) & (c.now - sp.lastElicit >= c.srtt)
+					& (pend - p >= 1) & ~(mutAckNoPing IN mutations) THEN
+				out[p] := fPing; INC(p); elicit := TRUE
 			END
 		END;
 		IF p = p0 THEN RETURN FALSE END;
