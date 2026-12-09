@@ -158,7 +158,7 @@ MODULE Web_devH3Serve;
 
 	PROCEDURE ServePref*;
 		(** То же со вторым сокетом 127.0.0.1:WEB_PORT2 — предпочтительный адрес (preferred_address) — и с
-			disable_active_migration (ADR 0183). *)
+			disable_active_migration (ADR 0186). *)
 		VAR v: LONGINT;
 	BEGIN
 		Serve;

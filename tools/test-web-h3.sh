@@ -67,7 +67,7 @@ out=$("$PY" "$BB/tools/quic-check.py" "$P" ${QUIC_CHECK_ARGS:-} 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [quic] /; s/^FAIL /FAIL [quic] /'
 [ $rc -eq 0 ] || FAILS=$((FAILS+1))
 stop
-# stateless reset, preferred_address, disable_active_migration (ADR 0183) — второй сокет сервера на $P2
+# stateless reset, preferred_address, disable_active_migration (ADR 0186) — второй сокет сервера на $P2
 start Web_devH3Serve.ServePref
 out=$("$PY" "$BB/tools/quic-check.py" "$P" --pref "$P2" 2>&1); rc=$?
 echo "$out" | sed 's/^PASS /PASS [pref] /; s/^FAIL /FAIL [pref] /'

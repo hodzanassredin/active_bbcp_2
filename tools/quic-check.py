@@ -9,7 +9,7 @@
 после каждой — GET /big (1 МБ) побайтно; 0-RTT — второе соединение с тикетом первого: запрос GET уходит в ранних данных и
 сервер их принимает (session_resumed, early_data_accepted). Код возврата 0 — всё прошло.
 
-    quic-check.py <порт> --pref <порт2>      # сервер Web_devH3Serve.ServePref (ADR 0183)
+    quic-check.py <порт> --pref <порт2>      # сервер Web_devH3Serve.ServePref (ADR 0186)
 
 Параметры сервера в разборе aioquic: stateless_reset_token, disable_active_migration, preferred_address 127.0.0.1:<порт2>;
 aioquic сам проверяет путь к предпочтительному адресу и переходит, GET /big там; stateless reset — сырой короткий пакет к
