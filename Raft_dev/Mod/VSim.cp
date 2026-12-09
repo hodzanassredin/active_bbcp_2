@@ -12,14 +12,19 @@ MODULE Raft_devVSim;
 	находиться перебором зёрен (ActorVSim.Hunt).
 	Узел — процесс модели (ActorVSim.SetProc, ADR 0151): падение — Crash, подъём — Start с Boot. Процесс может умереть
 	посреди обработчика (ADR 0158): точки ActorVSim.Hazard — перед каждой записью события в журнал (посреди Save) и
-	перед каждой отправкой кадра. Рисунок 8 статьи Raft — направленный сценарий Figure8 на той же модельной сети. *)
+	перед каждой отправкой кадра. Рисунок 8 статьи Raft — направленный сценарий Figure8 на той же модельной сети.
+	Клиент через модельную сеть (clientNet, ADR 0204): Propose уходит кадром ActorVSim.SendFrame от узла сети clientNode
+	(потеря, задержка, разрыв — как у кадров узлов), получатель узла разбирает кадр клиента (метка clientMagic) и отдаёт
+	письмо узлу Raft; ответ узла клиенту — письмом процесса (ActorV.Tell), как раньше. *)
 
-	IMPORT Console, Strings, ActorV, ActorJournal, Sim := ActorVSim, Core := RaftCore, RaftSm, VN := RaftVNode,
+	IMPORT SYSTEM, Console, Strings, ActorV, ActorJournal, Sim := ActorVSim, Core := RaftCore, RaftSm, VN := RaftVNode,
 		Store := RaftVStore, UnitAssert;
 
 	CONST
 		n = 5;
 		maxIdx = 8192; maxTerm = 8192; maxAck = 4096;
+		clientNode = n;	(* узел модельной сети клиента (clientNet) *)
+		clientMagic = 52434C31H;	(* "RCL1": кадр клиента — метка и упакованный Propose *)
 		chaosMs = 4000; healMs = 4000; quietMs = 2000;	(* хаос; после лечения; без новых команд в конце *)
 
 	TYPE
@@ -27,7 +32,7 @@ MODULE Raft_devVSim;
 		Trace = POINTER TO RECORD (VN.Tracer) END;
 		Counter = POINTER TO RECORD (RaftSm.StateMachine) sum: INTEGER END;
 
-		DoPropose = RECORD (ActorV.Msg) to: ActorV.Ref; seq, pad: INTEGER END;
+		DoPropose = RECORD (ActorV.Msg) to: ActorV.Ref; seq, dst: INTEGER END;	(* dst — номер узла адресата *)
 		(* журнал узла p: перед каждой записью — точка смерти процесса p (падение посреди Save) *)
 		Flaky = POINTER TO RECORD (ActorJournal.Journal) j: ActorJournal.Journal; p: INTEGER END;
 		Client = RECORD (ActorV.State) END;
@@ -52,6 +57,9 @@ MODULE Raft_devVSim;
 		sumAck, sumTerms, sumCrash, sumRestart, sumSplit, maxCommit, sumDies: INTEGER;
 		(* рисунок 8: сколько раз сценарий сложился *)
 		fig8Reached: INTEGER;
+		clientNet: BOOLEAN;	(* Propose клиента — кадром модельной сети, а не письмом процесса *)
+		cbuf: ARRAY 4 + SIZE(VN.Propose) OF BYTE; rp, zp: VN.Propose;	(* кадр клиента; принятое письмо; нули *)
+		clientFrames, clientFull: INTEGER;	(* кадров клиента принято узлами; не принято сетью *)
 
 	(* --- автомат: сумма ------------------------------------------------------- *)
 
@@ -139,8 +147,17 @@ MODULE Raft_devVSim;
 	BEGIN f.j.LoadSnapshot(stream, seq, data, len, res) END LoadSnapshot;
 
 	PROCEDURE Rx (i: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER);
+		VAR magic: INTEGER;
 	BEGIN
-		IF (cfg[i] # NIL) & cfg[i].running THEN VN.Deliver(cfg[i], b, len) END
+		IF (cfg[i] # NIL) & cfg[i].running THEN
+			magic := 0; IF len >= 4 THEN SYSTEM.GET(SYSTEM.ADR(b[0]), magic) END;
+			IF (magic = clientMagic) & (len - 4 <= SIZE(VN.Propose)) THEN	(* кадр клиента: письмо узлу Raft *)
+				rp := zp; IF len > 4 THEN SYSTEM.MOVE(SYSTEM.ADR(b[4]), SYSTEM.ADR(rp), len - 4) END;
+				INC(clientFrames);
+				IF ActorV.TellFrom(cfg[i].ref, rp, cl) THEN END
+			ELSE VN.Deliver(cfg[i], b, len)
+			END
+		END
 	END Rx;
 
 	PROCEDURE Rx0 (IN b: ARRAY OF BYTE; len: INTEGER); BEGIN Rx(0, b, len) END Rx0;
@@ -166,7 +183,13 @@ MODULE Raft_devVSim;
 		WITH m: DoPropose DO
 			p.client := 1; p.seq := m.seq; p.len := 4; b := IntBytes(m.seq);
 			FOR k := 0 TO 3 DO p.body[k] := b[k] END;
-			IF ActorV.Tell(m.to, p) THEN END
+			IF ~clientNet THEN
+				IF ActorV.Tell(m.to, p) THEN END
+			ELSIF ~ActorV.Pack(p, cbuf, 4, k) THEN INC(clientFull)
+			ELSE
+				SYSTEM.PUT(SYSTEM.ADR(cbuf[0]), clientMagic);
+				IF ~Sim.SendFrame(clientNode, m.dst, cbuf, 4 + k) THEN INC(clientFull) END
+			END
 		| m: VN.Reply DO
 			IF m.res = VN.ok THEN
 				IF nAck < maxAck THEN ackIdx[nAck] := m.index; ackSeq[nAck] := m.tag; INC(nAck) END
@@ -296,7 +319,7 @@ MODULE Raft_devVSim;
 		FOR k := 1 TO burst DO
 			IF (hint >= 0) & (hint < n) & cfg[hint].running THEN t := hint ELSE t := Sim.Rand(n) END;
 			IF cfg[t].running THEN
-				INC(seq); d.to := cfg[t].ref; d.seq := seq;
+				INC(seq); d.to := cfg[t].ref; d.seq := seq; d.dst := t;
 				IF ActorV.Tell(cl, d) THEN END
 			END
 		END;
@@ -376,6 +399,7 @@ MODULE Raft_devVSim;
 		ActorV.SetRootStrategy(ActorV.stop, 0);	(* трап узла (под порчей) — падение, подъём решает сценарий *)
 		Core.mutations := {}; VN.mutations := {}; Store.mutations := {}; Sim.mutations := {};
 		compact := 0; lossMax := 20; delayMax := 30; faultEvery := 100; burst := 2; die := 0;
+		clientNet := FALSE; clientFrames := 0; clientFull := 0;
 		sumAck := 0; sumTerms := 0; sumCrash := 0; sumRestart := 0; sumSplit := 0; maxCommit := 0; sumDies := 0; fig8Reached := 0
 	END Reset;
 
@@ -555,6 +579,35 @@ MODULE Raft_devVSim;
 	(* жёстче: задержки до 105 мс (дольше тика), сбой каждые 30 мс, по 4 команды за 10 мс *)
 	BEGIN Reset; delayMax := 100; faultEvery := 30; burst := 4; Sweep(200001, 300, 10) END TestProcSafetyHarsh;
 
+	PROCEDURE TestClientViaNet*;
+	(* клиент через модельную сеть: команды подтверждаются; клиент, отрезанный от всех узлов, не подтверждается
+		(письмо процесса разрыв бы прошло) — после лечения снова подтверждается *)
+		VAR ok: BOOLEAN; i, a0, t: INTEGER;
+	BEGIN
+		Reset; clientNet := TRUE;
+		ok := Run(1, FALSE);
+		UnitAssert.True(ok, why);
+		UnitAssert.True(nAck >= 50, "подтверждено не меньше 50 команд");
+		UnitAssert.True(clientFrames >= 50, "команды пришли кадрами модельной сети");
+		UnitAssert.EqualInt(0, clientFull, "сеть принимала кадры клиента");
+		Reset; clientNet := TRUE;
+		Setup(2); Sim.SetNet(1, 10, 0, 0);
+		t := 0; WHILE t < 1000 DO Tick(10); INC(t, 10); Propose END;
+		UnitAssert.True(nAck > 0, "до разрыва подтверждается");
+		FOR i := 0 TO n - 1 DO Sim.Cut(clientNode, i, TRUE) END;
+		Tick(100); a0 := nAck;
+		t := 0; WHILE t < 1000 DO Tick(10); INC(t, 10); Propose END;
+		UnitAssert.EqualInt(a0, nAck, "отрезанный клиент не подтверждается");
+		Sim.Heal;
+		t := 0; WHILE t < 1000 DO Tick(10); INC(t, 10); Propose END;
+		UnitAssert.True(nAck > a0, "после лечения снова подтверждается");
+		Done
+	END TestClientViaNet;
+
+	PROCEDURE TestProcSafetyClientNet*;
+	(* хаос на 200 зёрнах с клиентом через модельную сеть: команды теряются и задерживаются, как кадры узлов *)
+	BEGIN Reset; clientNet := TRUE; Sweep(400001, 200, 0) END TestProcSafetyClientNet;
+
 	PROCEDURE TestProcSafetyNoPreVote*;
 	(* без предвыборов (RaftCore.mutNoPreVote — порча живучести, не безопасности): свойства держатся *)
 	BEGIN Reset; Core.mutations := {Core.mutNoPreVote}; Sweep(300001, 300, 0) END TestProcSafetyNoPreVote;
@@ -710,7 +763,7 @@ MODULE Raft_devVSim;
 		t1 := cfg[a].nd.term; k := cfg[a].nd.last + 1;
 		(* 2: A отрезан, X — только у A *)
 		Sim.Split({a});
-		INC(seq); d.to := cfg[a].ref; d.seq := seq; IF ActorV.Tell(cl, d) THEN END;
+		INC(seq); d.to := cfg[a].ref; d.seq := seq; d.dst := a; IF ActorV.Tell(cl, d) THEN END;
 		t0 := Sim.Now();
 		WHILE (cfg[a].nd.last < k) & (Sim.Now() - t0 < 100) DO Pace END;
 		IF cfg[a].nd.last < k THEN RETURN END;

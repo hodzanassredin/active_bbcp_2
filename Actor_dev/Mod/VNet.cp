@@ -446,7 +446,7 @@ MODULE Actor_devVNet;
 	END TestProcNoAllocationsOnHotPath;
 
 	PROCEDURE TestProcBenchHotPath*;
-	(* замер горячего пути (ADR 0202): письма чужому ключу и Flush, затем приём кадра; печать нс на письмо *)
+	(* замер горячего пути (ADR 0204): письма чужому ключу и Flush, затем приём кадра; печать нс на письмо *)
 		CONST n = 10000; passes = 300;
 		VAR i, j, f: INTEGER; t0, t1: LONGINT; m: Add; id: VG.Id; key: LONGINT; ok: BOOLEAN;
 	BEGIN
