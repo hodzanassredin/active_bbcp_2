@@ -11,6 +11,8 @@ MODULE Web_devReload;
 	ADR 0154: звено и условие приложения внутри развилки WebChain (Web_devReloadChain) держат модуль, пока маршрут в
 	таблице (WebChain.Handler.Delegates); источник тела приложения за обёрткой фреймворка (Relay над
 	Web_devReloadSrc) — пока тело идёт (Source.Delegates).
+	ADR 0201: замена библиотеки, которую импортирует модуль приложения (refcnt > 0): WebReload.ReloadSet меняет
+	Web_devReloadLib и его импортёра Web_devReloadUse вместе; одна библиотека или неверный порядок — отказ.
 	Клиенты — сырые потоки, ведомые тем же главным циклом, что сервер и последовательный исполнитель ActorV. *)
 
 	IMPORT S := SYSTEM, Kernel, CommStreams, CommTCP, Poller, ActorV, WebHttp, WebServer, WebWs, WebElm, WebReload,
@@ -24,6 +26,7 @@ MODULE Web_devReload;
 		rb = "Web_devReloadRb"; rbFile = "Web_devReloadRbB";
 		multi = "Web_devReloadMulti"; multiFile = "Web_devReloadMultiB"; wsl = "Web_devReloadWsl";
 		chainApp = "Web_devReloadChain"; srcApp = "Web_devReloadSrc";
+		lib = "Web_devReloadLib"; libFile = "Web_devReloadLibB"; use = "Web_devReloadUse";
 
 	TYPE
 		Cli = RECORD
@@ -197,7 +200,7 @@ MODULE Web_devReload;
 
 	PROCEDURE Setup*;
 	BEGIN
-		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {};
+		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {}; WebReload.mutations := {};
 		srv := WebServer.NewServer(); WebServer.SetMain(srv);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
 		ws.s := NIL; ws2.s := NIL; sse.s := NIL; get.s := NIL
@@ -208,7 +211,8 @@ MODULE Web_devReload;
 	BEGIN
 		Close(ws); Close(ws2); Close(sse); Close(get); Pump(30);
 		i := 0; WHILE (WebReload.Poll() > 0) & (i < 100) DO Pump(5); INC(i) END;
-		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {};
+		WebServer.mutations := {}; ActorV.mutations2 := {}; WebElm.mutations := {}; WebReload.mutations := {};
+		Unload(use); UnloadTemps(use); UnloadTemps(lib); Unload(lib);
 		UnloadTemps(rb); Unload(app); Unload(noClose); Unload(half); Unload(rb); Unload(multi); Unload(wsl);
 		Unload(chainApp); Unload(srcApp);
 		IF srv # NIL THEN srv.CloseAll; Pump(30); srv := NIL END
@@ -450,6 +454,82 @@ MODULE Web_devReload;
 	END TestProcReplaceInPlace;
 
 	(* --- порчи ------------------------------------------------------------------------------------------- *)
+
+	PROCEDURE Temps (IN name: ARRAY OF CHAR): INTEGER;
+		(* загруженных версий под временным именем name~… *)
+		VAR m: Kernel.Module; n: Kernel.Name; i, k: INTEGER;
+	BEGIN
+		k := 0; m := Kernel.modList;
+		WHILE m # NIL DO
+			IF m.refcnt >= 0 THEN
+				Kernel.GetModName(m, n);
+				i := 0; WHILE (name[i] # 0X) & (n[i] = name[i]) DO INC(i) END;
+				IF (name[i] = 0X) & (n[i] = "~") THEN INC(k) END
+			END;
+			m := m.next
+		END;
+		RETURN k
+	END Temps;
+
+	PROCEDURE SetScenario;
+		(* ADR 0201: библиотека с refcnt > 0 меняется вместе с импортёром *)
+		VAR old, oldUse, m: Kernel.Module; names, files: ARRAY 2 OF Kernel.Name;
+	BEGIN
+		oldUse := Kernel.ThisMod(use);
+		UnitAssert.True(oldUse # NIL, "импортёр загружен");
+		old := Kernel.ThisLoadedMod(lib);
+		UnitAssert.True((old # NIL) & (old.refcnt > 0), "библиотеку импортируют");
+		UnitAssert.True(Get("/u", "lib1"), "ответ v1");
+
+		UnitAssert.True(~WebReload.Reload(lib, libFile, 2000), "одна библиотека — отказ");
+		UnitAssert.EqualInt(WebReload.importedBy, WebReload.res, "причина — импортёр");
+		UnitAssert.True(WebReload.refusedBy = use, "назван импортёр");
+		UnitAssert.True(WebReload.refusedFor = lib, "назван модуль");
+		UnitAssert.True(Kernel.ThisLoadedMod(lib) = old, "библиотека прежняя");
+		UnitAssert.EqualInt(0, Temps(lib), "новой версии нет");
+
+		names[0] := use; files[0] := use; names[1] := lib; files[1] := libFile;
+		UnitAssert.True(~WebReload.ReloadSet(names, files, 2, 2000), "импортёр раньше библиотеки — отказ");
+		UnitAssert.EqualInt(WebReload.importedBy, WebReload.res, "причина порядка — импортёр");
+		UnitAssert.EqualInt(0, Temps(lib) + Temps(use), "ничего не загружено");
+
+		names[0] := lib; files[0] := libFile; names[1] := use; files[1] := use;
+		UnitAssert.True(WebReload.ReloadSet(names, files, 2, 2000), "библиотека и импортёр вместе");
+		UnitAssert.EqualInt(WebReload.done, WebReload.res, "прежние версии выгружены");
+		m := Kernel.ThisLoadedMod(lib);
+		UnitAssert.True((m # NIL) & (m # old), "под именем библиотеки — v2");
+		m := Kernel.ThisLoadedMod(use);
+		UnitAssert.True((m # NIL) & (m # oldUse), "импортёр — новая версия");
+		UnitAssert.True(Get("/u", "lib2"), "маршрут отвечает кодом v2");
+		UnitAssert.EqualInt(0, Temps(lib) + Temps(use), "временных версий нет");
+		UnitAssert.EqualInt(0, WebReload.Pending(), "никто не ждёт выгрузки")
+	END SetScenario;
+
+	PROCEDURE TestProcImportedLib*;
+	BEGIN SetScenario
+	END TestProcImportedLib;
+
+	PROCEDURE RedR (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		(* порча WebReload.mutations *)
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		Teardown; Setup;
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebReload.mutations := {m};
+		sc;
+		WebReload.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END RedR;
+
+	PROCEDURE TestProcMutNoImporters*;
+	BEGIN UnitAssert.True(RedR(WebReload.mutNoImporters, SetScenario), "замена без проверки импортёров ловится")
+	END TestProcMutNoImporters;
+
+	PROCEDURE TestProcMutUnloadForward*;
+	BEGIN UnitAssert.True(RedR(WebReload.mutUnloadForward, SetScenario), "выгрузка прежних в прямом порядке ловится")
+	END TestProcMutUnloadForward;
 
 	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
 		VAR st: UnitAssert.State; red: BOOLEAN;
