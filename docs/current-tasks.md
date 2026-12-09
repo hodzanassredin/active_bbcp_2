@@ -1749,3 +1749,10 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
   MAX_STREAMS; ACK нового пакета снимает ещё не ушедшие зонды PTO. Порчи `mutRequeueAcked`, `mutProbeAfterAck`.
 - Тесты: `TestResetStreamAtLoss3` (было — не кончался, стало 207 мс), `TestLossEvery3` 2992 → 1372 мс, сроки 1/3 и 1/7 — 2500 мс.
 - Не сделано: потеря 1/2 (эхо не кончается и до правки), RETIRE_CONNECTION_ID без отметки подтверждения.
+
+## ADR 0206: экспортёр TLS 1.2, сжатие тела запроса в WebH2Client, повтор после 415 (09.12.2026, ветка qtail)
+
+- Хвосты ADR 0203 и 0202. `CryptoTLS.TLS12Exporter` + `ExportKeyingMaterial` на TLS 1.2 (сверка с openssl s_client/s_server
+  в `tools/test-crypto-tls-web.sh`); `WebH2Client.reqEnc`/`reqMin`; 415 на сжатое тело — один повтор без сжатия
+  (`WebClient` и `WebH2Client`).
+- Не сделано: экспортёр сессии WebTransport по HTTP/2 — `draft-ietf-webtrans-http2-16` его не задаёт (путь описан в ADR).

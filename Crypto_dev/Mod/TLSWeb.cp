@@ -75,11 +75,12 @@ MODULE Crypto_devTLSWeb;
 	END Put;
 
 	PROCEDURE PutExp (tls: CryptoTLS.Connection; VAR b: ARRAY OF SHORTCHAR; VAR n: INTEGER);
-		(* " exp=" и 32 байта экспортёра TLS 1.3 по метке EXPORTER-bb без контекста (как openssl -keymatexport), шестнадцатерично *)
+		(* " exp=" и 32 байта экспортёра (TLS 1.3 или 1.2) по метке EXPORTER-bb без контекста (как openssl -keymatexport),
+		   шестнадцатерично *)
 		VAR k: ARRAY 32 OF SHORTCHAR; hex: ARRAY 17 OF SHORTCHAR; i: INTEGER;
 	BEGIN
 		hex := "0123456789ABCDEF"; Put(b, n, " exp=");
-		IF tls.ExportKeyingMaterial("EXPORTER-bb", 11, "", 0, k, 32) THEN
+		IF tls.ExportKeyingMaterial("EXPORTER-bb", 11, "", -1, k, 32) THEN
 			FOR i := 0 TO 31 DO b[n] := hex[ORD(k[i]) DIV 16]; b[n + 1] := hex[ORD(k[i]) MOD 16]; INC(n, 2) END
 		ELSE Put(b, n, "none")
 		END

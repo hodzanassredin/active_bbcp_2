@@ -10,7 +10,8 @@ MODULE WebClient;
 	  deflate, br или zstd распаковывается (Response.decoded; размер результата ограничен maxBody — защита от «бомбы»); свой Accept-Encoding
 	  в headers отключает распаковку (тело остаётся как пришло); compress := FALSE выключает совсем. Тело запроса
 	  сжимается, если задано reqEnc (WebEncoding.gzip, br, zstd, deflate) и тело не короче reqMin: поле Content-Encoding,
-	  Content-Length — длина сжатого; свой Content-Encoding в headers отключает сжатие (тело уже закодировано).
+	  Content-Length — длина сжатого; свой Content-Encoding в headers отключает сжатие (тело уже закодировано); ответ 415 на
+	  сжатое тело — один повтор без сжатия (RFC 7694, 3).
 
 	Вызывать только из задачи (Tasks). Схема https пока не поддержана: err = errUrl.
 	Ответ — запись Response: строка состояния, сырые заголовки и тело; значение
@@ -445,13 +446,20 @@ MODULE WebClient;
 
 	(* --- один обмен без перенаправлений ---------------------------------------------- *)
 
+	PROCEDURE (c: Client) Zips (IN extra: ARRAY OF SHORTCHAR; bodyLen: INTEGER): BOOLEAN, NEW;
+		(* тело запроса сжимается: задано reqEnc, тело не короче reqMin, своего Content-Encoding нет *)
+	BEGIN
+		RETURN (c.reqEnc > WebEncoding.none) & (bodyLen > 0) & (bodyLen >= c.reqMin) & ~HasField(extra, "content-encoding")
+	END Zips;
+
 	PROCEDURE (c: Client) Exchange (IN method: ARRAY OF SHORTCHAR; IN u: Url; IN extra: ARRAY OF SHORTCHAR;
-			IN body: ARRAY OF BYTE; bodyLen: INTEGER; deadline: LONGINT; r: Response): INTEGER, NEW;
+			IN body: ARRAY OF BYTE; bodyLen: INTEGER; plain: BOOLEAN; deadline: LONGINT; r: Response): INTEGER, NEW;
+		(* plain — тело как есть, без сжатия reqEnc (повтор после 415) *)
 		VAR l: Link; req: Bytes; pos, res, e, i, sl, hend, b, n, st: INTEGER; head, keep, ok1: BOOLEAN;
 			tries, sendLen: INTEGER; zip: BOOLEAN; ename: ARRAY 16 OF SHORTCHAR;
 	BEGIN
 		head := method$ = "HEAD";
-		zip := (c.reqEnc > WebEncoding.none) & (bodyLen > 0) & (bodyLen >= c.reqMin) & ~HasField(extra, "content-encoding");
+		zip := ~plain & c.Zips(extra, bodyLen);
 		sendLen := bodyLen;
 		IF zip THEN
 			IF c.codec = NIL THEN c.codec := WebEncoding.NewCodec() END;
@@ -569,18 +577,21 @@ MODULE WebClient;
 		(** Запрос с перенаправлениями. headers — готовые строки «Имя: значение» CRLF
 			(можно ""). Всегда возвращает ответ; смотреть r.err (ok — получен ответ). *)
 		VAR u, nu: Url; r: Response; deadline: LONGINT; res, hops, b, n: INTEGER;
-			m: ARRAY 8 OF SHORTCHAR; loc: ARRAY 2048 OF SHORTCHAR; i: INTEGER; bl: INTEGER;
+			m: ARRAY 8 OF SHORTCHAR; loc: ARRAY 2048 OF SHORTCHAR; i: INTEGER; bl: INTEGER; plain: BOOLEAN;
 	BEGIN
 		ASSERT(Tasks.InTask(), 20);
 		IF ~ParseUrl(url, u) THEN RETURN Fail(errUrl) END;
-		m := method$; bl := bodyLen;
+		m := method$; bl := bodyLen; plain := FALSE;
 		deadline := Kernel.Time() + c.totalMs;
 		hops := 0;
 		LOOP
 			NEW(r); r.redirects := hops;
-			res := c.Exchange(m, u, headers, body, bl, deadline, r);
+			res := c.Exchange(m, u, headers, body, bl, plain, deadline, r);
 			IF res # ok THEN r.err := res; RETURN r END;
-			IF ((r.status = 301) OR (r.status = 302) OR (r.status = 303) OR (r.status = 307) OR (r.status = 308))
+			IF (r.status = 415) & ~plain & c.Zips(headers, bl) THEN
+				(* сервер не принял сжатое тело (RFC 7694, 3): один повтор тем же запросом без сжатия *)
+				plain := TRUE
+			ELSIF ((r.status = 301) OR (r.status = 302) OR (r.status = 303) OR (r.status = 307) OR (r.status = 308))
 					& r.Header("location", b, n) THEN
 				IF hops >= c.maxRedirects THEN r.err := errRedirects; RETURN r END;
 				IF n >= LEN(loc) THEN r.err := errProto; RETURN r END;
