@@ -3,9 +3,12 @@ MODULE Web_devQpack;
 	проверкой, декодирование блока с Huffman (пример RFC 7541, C.4.1: www.example.com), круг «кодировщик → декодер»,
 	отказ при ссылках на динамическую таблицу и Required Insert Count не 0. Динамическая таблица (Dec, Enc, ADR 0139): примеры
 	RFC 9204, приложение B.2–B.3 (байты потоков кодировщика и декодировщика), блокированный блок, побайтовая подача инструкций,
-	ошибки потоков кодировщика и декодировщика, запрет вытеснения записи, на которую ссылается неподтверждённый блок. *)
+	ошибки потоков кодировщика и декодировщика, запрет вытеснения записи, на которую ссылается неподтверждённый блок. Кодировщик
+	(ADR 0182): Huffman в строках блока и вставок, индексы после базы, ссылки на имя динамической таблицы (во вставке и в строке
+	блока), ссылка на подтверждённую запись вместо неподтверждённой, без ссылок на неподтверждённое при пределе собеседника 0;
+	замер байтов на 100 одинаковых запросов и ответов. *)
 
-	IMPORT S := SYSTEM, WebQpack, WebHpack, UnitAssert;
+	IMPORT S := SYSTEM, WebQpack, WebHpack, Console, Strings, UnitAssert;
 
 	VAR
 		b: ARRAY 512 OF BYTE;
@@ -14,6 +17,9 @@ MODULE Web_devQpack;
 		dec: WebQpack.Dec;
 		enc: WebQpack.Enc;
 		x: ARRAY 4096 OF BYTE;
+		enc2: WebQpack.Enc; dec2: WebQpack.Dec;		(* второе направление (ответы) в замере *)
+		streamBytes: INTEGER;							(* байты потоков кодировщика в замере *)
+		long: ARRAY 171 OF SHORTCHAR;					(* значение, которое не помещается в таблицу 200 *)
 
 	PROCEDURE Start;
 	BEGIN
@@ -184,7 +190,7 @@ MODULE Web_devQpack;
 
 	PROCEDURE FieldIs (i: INTEGER; IN name, val: ARRAY OF SHORTCHAR; IN what: ARRAY OF CHAR);
 	BEGIN
-		UnitAssert.True(f.Is(i, name) & f.ValueIs(i, val), what)
+		UnitAssert.True((i >= 0) & (i < f.n) & f.Is(i, name) & f.ValueIs(i, val), what)
 	END FieldIs;
 
 	PROCEDURE TestRfcB2*;
@@ -289,17 +295,23 @@ MODULE Web_devQpack;
 		FieldIs(0, ":authority", "www.example.com", "поле контроля")
 	END TestDecodeErrors;
 
-	PROCEDURE Pump;
+	PROCEDURE PumpX (VAR e: WebQpack.Enc; VAR d: WebQpack.Dec);
 		(* инструкции кодировщика — декодеру, инструкции декодировщика — кодировщику *)
 	BEGIN
-		IF enc.outLen > 0 THEN
-			UnitAssert.EqualInt(WebQpack.ok, dec.Feed(enc.out, 0, enc.outLen), "поток кодировщика");
-			enc.Sent(enc.outLen)
+		IF e.outLen > 0 THEN
+			INC(streamBytes, e.outLen);
+			UnitAssert.EqualInt(WebQpack.ok, d.Feed(e.out, 0, e.outLen), "поток кодировщика");
+			e.Sent(e.outLen)
 		END;
-		IF dec.outLen > 0 THEN
-			UnitAssert.EqualInt(WebQpack.ok, enc.Feed(dec.out, 0, dec.outLen), "поток декодировщика");
-			dec.Sent(dec.outLen)
+		IF d.outLen > 0 THEN
+			UnitAssert.EqualInt(WebQpack.ok, e.Feed(d.out, 0, d.outLen), "поток декодировщика");
+			d.Sent(d.outLen)
 		END
+	END PumpX;
+
+	PROCEDURE Pump;
+	BEGIN
+		PumpX(enc, dec)
 	END Pump;
 
 	PROCEDURE Section (sid: INTEGER; IN v: ARRAY OF SHORTCHAR; OUT len: INTEGER);
@@ -395,6 +407,224 @@ MODULE Web_devQpack;
 		UnitAssert.EqualInt(WebQpack.ok, enc.Feed(x, 0, n), "отмена неизвестного потока — не ошибка")
 	END TestDecoderStreamErrors;
 
+	(* --- кодировщик: Huffman, после базы, имя из динамической таблицы (ADR 0182) --- *)
+
+	PROCEDURE Pair (cap, blocked: INTEGER);
+	BEGIN
+		enc.Init; dec.Init(cap, blocked); f.Init(4096); enc.SetPeer(cap, blocked)
+	END Pair;
+
+	PROCEDURE One (sid: INTEGER; IN n, v: ARRAY OF SHORTCHAR): INTEGER;
+		(* блок из одного поля в b *)
+	BEGIN
+		enc.Begin; UnitAssert.True(enc.Field(n, v), "поле");
+		pos := 0; UnitAssert.True(enc.End(sid, b, pos), "конец блока");
+		RETURN pos
+	END One;
+
+	PROCEDURE DecodeOk (sid, l: INTEGER; IN n, v: ARRAY OF SHORTCHAR; IN what: ARRAY OF CHAR);
+	BEGIN
+		f.Clear;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l, sid, f), what);
+		FieldIs(f.n - 1, n, v, what)
+	END DecodeOk;
+
+	PROCEDURE HuffScenario;
+		(* имя и значение — Huffman: в строке блока (без таблицы) и во вставке *)
+		VAR l: INTEGER;
+	BEGIN
+		Pair(0, 0);
+		l := One(0, "x-custom", "abcdefghij");
+		UnitAssert.EqualInt(1, b[2] DIV 8 MOD 2, "строка блока: имя Huffman (H = 1)");
+		UnitAssert.True(l < 2 + 1 + 8 + 1 + 10, "короче литерала");
+		DecodeOk(0, l, "x-custom", "abcdefghij", "блок без таблицы");
+		Pair(4096, 16);
+		l := One(0, "x-custom", "abcdefghij");
+		(* поток кодировщика: ёмкость 4096 — 3 байта, затем вставка 01 H длина(5) *)
+		UnitAssert.EqualInt(1, enc.out[3] DIV 32 MOD 2, "вставка: имя Huffman");
+		UnitAssert.True(enc.outLen < 3 + 1 + 8 + 1 + 10, "вставка короче литерала");
+		Pump;
+		DecodeOk(0, l, "x-custom", "abcdefghij", "блок с таблицей")
+	END HuffScenario;
+
+	PROCEDURE TestEncHuffman*;
+	BEGIN HuffScenario
+	END TestEncHuffman;
+
+	PROCEDURE PostBaseScenario;
+		(* запись, вставленная этим же блоком, — индексом после базы: Base = вставок до блока *)
+		VAR l: INTEGER;
+	BEGIN
+		Pair(4096, 16);
+		l := One(0, "x-custom", "abcdefghij");
+		UnitAssert.EqualInt(2, b[0] MOD 256, "RIC 1 в кодировке");
+		UnitAssert.EqualInt(80H, b[1] MOD 256, "Delta Base со знаком: база 0 < RIC 1");
+		UnitAssert.EqualInt(10H, b[2] MOD 256, "поле после базы, индекс 0");
+		Pump;
+		DecodeOk(0, l, "x-custom", "abcdefghij", "блок после базы")
+	END PostBaseScenario;
+
+	PROCEDURE TestEncPostBase*;
+	BEGIN PostBaseScenario
+	END TestEncPostBase;
+
+	PROCEDURE DynNameScenario;
+		(* имя из динамической таблицы: во вставке нового значения, в строке блока до базы и после базы *)
+		VAR l: INTEGER;
+	BEGIN
+		Pair(4096, 16);
+		l := One(0, "x-custom", "aaa"); Pump; DecodeOk(0, l, "x-custom", "aaa", "первый блок"); Pump;
+		l := One(4, "x-custom", "bbb");
+		UnitAssert.EqualInt(80H, enc.out[0] MOD 256, "вставка: имя по динамической записи 0 (1 T=0 индекс)");
+		Pump; DecodeOk(4, l, "x-custom", "bbb", "второй блок");
+		(* ёмкость 200: значение 170 байт не вставить — литерал с именем из таблицы *)
+		Pair(200, 16);
+		l := One(0, "x-custom", "aaa"); Pump; DecodeOk(0, l, "x-custom", "aaa", "блок aaa"); Pump;
+		l := One(4, "x-custom", long);
+		UnitAssert.EqualInt(40H, b[2] MOD 256, "строка: имя до базы, 01 N T=0 индекс 0");
+		UnitAssert.True(l < 170, "имя не литералом, значение Huffman");
+		DecodeOk(4, l, "x-custom", long, "длинное значение");
+		Pump;
+		(* после базы: имя вставлено этим же блоком *)
+		Pair(200, 16);
+		enc.Begin; UnitAssert.True(enc.Field("x-a", "aaa") & enc.Field("x-a", long), "два поля");
+		pos := 0; UnitAssert.True(enc.End(0, b, pos), "конец блока");
+		UnitAssert.EqualInt(10H, b[2] MOD 256, "x-a: aaa после базы");
+		UnitAssert.EqualInt(0, b[3] MOD 256, "x-a: длинное — имя после базы, 0000 N индекс 0");
+		Pump; f.Clear;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, pos, 0, f), "блок с именем после базы");
+		FieldIs(0, "x-a", "aaa", "первое поле"); FieldIs(1, "x-a", long, "второе поле")
+	END DynNameScenario;
+
+	PROCEDURE TestEncDynName*;
+	BEGIN DynNameScenario
+	END TestEncDynName;
+
+	PROCEDURE AckedScenario;
+		(* для имени есть подтверждённая и неподтверждённая записи: ссылка на подтверждённую, поток не блокируется *)
+		VAR l: INTEGER;
+	BEGIN
+		Pair(200, 16);
+		l := One(0, "x-custom", "aaa"); Pump; DecodeOk(0, l, "x-custom", "aaa", "блок aaa"); Pump;
+		l := One(4, "x-custom", "bbb");		(* вставка bbb не дошла до декодера *)
+		UnitAssert.EqualInt(2, enc.Inserted(), "bbb вставлена");
+		l := One(8, "x-custom", long);
+		f.Clear;
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, l, 8, f), "блок не ждёт вставки bbb");
+		FieldIs(0, "x-custom", long, "длинное значение")
+	END AckedScenario;
+
+	PROCEDURE TestEncPrefersAcked*;
+	BEGIN AckedScenario
+	END TestEncPrefersAcked;
+
+	PROCEDURE NameBlockedScenario;
+		(* предел блокированных у собеседника 0: имя неподтверждённой записи не берётся *)
+		VAR l: INTEGER;
+	BEGIN
+		Pair(200, 0);
+		l := One(0, "x-custom", "aaa");
+		UnitAssert.EqualInt(1, enc.Inserted(), "aaa вставлена");
+		UnitAssert.EqualInt(0, b[0] MOD 256, "блок aaa без ссылок");
+		l := One(4, "x-custom", long);
+		UnitAssert.EqualInt(0, b[0] MOD 256, "блок с длинным значением без ссылок: RIC 0");
+		DecodeOk(4, l, "x-custom", long, "блок без ожидания")
+	END NameBlockedScenario;
+
+	PROCEDURE TestEncNameNoBlock*;
+	BEGIN NameBlockedScenario
+	END TestEncNameNoBlock;
+
+	PROCEDURE Red (m: INTEGER; sc: PROCEDURE): BOOLEAN;
+		VAR st: UnitAssert.State; red: BOOLEAN;
+	BEGIN
+		UnitAssert.Save(st); UnitAssert.Reset;
+		WebQpack.mutations := {m};
+		sc;
+		WebQpack.mutations := {};
+		red := UnitAssert.Failures() > 0;
+		UnitAssert.Restore(st);
+		RETURN red
+	END Red;
+
+	PROCEDURE TestMutations*;
+		(* порчи кодировщика ловятся сценариями выше *)
+	BEGIN
+		UnitAssert.True(Red(WebQpack.mutNoHuff, HuffScenario), "без Huffman — ловится");
+		UnitAssert.True(Red(WebQpack.mutNoPostBase, PostBaseScenario), "база после вставок — ловится");
+		UnitAssert.True(Red(WebQpack.mutNoDynName, DynNameScenario), "без имени из таблицы — ловится");
+		UnitAssert.True(Red(WebQpack.mutNewestRef, AckedScenario), "ссылка на новейшую запись — ловится");
+		UnitAssert.True(Red(WebQpack.mutNameBlocks, NameBlockedScenario), "имя без предела блокированных — ловится")
+	END TestMutations;
+
+	(* --- замер --- *)
+
+	PROCEDURE Req (sid: INTEGER): INTEGER;
+		(* запрос curl --http3 *)
+	BEGIN
+		enc.Begin;
+		UnitAssert.True(enc.Field(":method", "GET") & enc.Field(":scheme", "https") & enc.Field(":authority", "localhost:4433")
+			& enc.Field(":path", "/hello") & enc.Field("user-agent", "curl/8.23.0") & enc.Field("accept", "*/*"), "запрос");
+		pos := 0; UnitAssert.True(enc.End(sid, b, pos), "блок запроса");
+		f.Clear; PumpX(enc, dec);
+		UnitAssert.EqualInt(WebQpack.ok, dec.Decode(b, 0, pos, sid, f), "запрос декодирован");
+		UnitAssert.EqualInt(6, f.n, "полей запроса");
+		PumpX(enc, dec);
+		RETURN pos
+	END Req;
+
+	PROCEDURE Resp (sid: INTEGER): INTEGER;
+		(* ответ нашего сервера (WebServer.PutHead через WebH3) *)
+	BEGIN
+		enc2.Begin;
+		UnitAssert.True(enc2.Field(":status", "200") & enc2.Field("server", "abb")
+			& enc2.Field("date", "Wed, 09 Dec 2026 12:00:00 GMT") & enc2.Field("content-type", "text/plain; charset=utf-8")
+			& enc2.Field("content-length", "8"), "ответ");
+		pos := 0; UnitAssert.True(enc2.End(sid, b, pos), "блок ответа");
+		f.Clear; PumpX(enc2, dec2);
+		UnitAssert.EqualInt(WebQpack.ok, dec2.Decode(b, 0, pos, sid, f), "ответ декодирован");
+		UnitAssert.EqualInt(5, f.n, "полей ответа");
+		PumpX(enc2, dec2);
+		RETURN pos
+	END Resp;
+
+	PROCEDURE Run100 (cap: INTEGER; m: SET; OUT req, resp, stream: INTEGER);
+		VAR i: INTEGER;
+	BEGIN
+		WebQpack.mutations := m;
+		enc.Init; dec.Init(cap, 16); enc.SetPeer(cap, 16);
+		enc2.Init; dec2.Init(cap, 16); enc2.SetPeer(cap, 16);
+		f.Init(4096); streamBytes := 0; req := 0; resp := 0;
+		FOR i := 0 TO 99 DO INC(req, Req(4 * i)); INC(resp, Resp(4 * i)) END;
+		stream := streamBytes;
+		WebQpack.mutations := {}
+	END Run100;
+
+	PROCEDURE Line (IN what: ARRAY OF CHAR; req, resp, stream: INTEGER);
+		VAR s: ARRAY 16 OF CHAR;
+	BEGIN
+		Console.WriteStr("Web_devQpack 100x "); Console.WriteStr(what);
+		Strings.IntToString(req, s); Console.WriteStr(": запросы "); Console.WriteStr(s);
+		Strings.IntToString(resp, s); Console.WriteStr(", ответы "); Console.WriteStr(s);
+		Strings.IntToString(stream, s); Console.WriteStr(", поток кодировщика "); Console.WriteStr(s);
+		Strings.IntToString(req + resp + stream, s); Console.WriteStr(", всего "); Console.WriteStr(s);
+		Console.WriteLn
+	END Line;
+
+	PROCEDURE TestHeaderBytes*;
+		(* 100 одинаковых запросов и ответов: байты блоков и потоков кодировщика; «до» — порчами, выключающими новое *)
+		VAR q0, r0, s0, q1, r1, s1, q2, r2, s2, q3, r3, s3: INTEGER;
+	BEGIN
+		Run100(0, {WebQpack.mutNoHuff}, q0, r0, s0); Line("без таблицы, до", q0, r0, s0);
+		Run100(0, {}, q1, r1, s1); Line("без таблицы, после", q1, r1, s1);
+		Run100(4096, {WebQpack.mutNoHuff, WebQpack.mutNoPostBase, WebQpack.mutNoDynName}, q2, r2, s2);
+		Line("таблица 4096, до", q2, r2, s2);
+		Run100(4096, {}, q3, r3, s3); Line("таблица 4096, после", q3, r3, s3);
+		UnitAssert.True(q1 + r1 < q0 + r0, "без таблицы Huffman короче");
+		UnitAssert.True(q3 + r3 + s3 < q2 + r2 + s2, "с таблицей короче")
+	END TestHeaderBytes;
+
 BEGIN
+	FOR pos := 0 TO 169 DO long[pos] := SHORT(CHR(ORD("a") + pos MOD 26)) END; long[170] := 0X;
 	f.Init(4096)
 END Web_devQpack.
