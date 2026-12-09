@@ -201,68 +201,9 @@ MODULE WebH2;
 	(* --- приоритеты (RFC 9218) ------------------------------------------------------------------------ *)
 
 	PROCEDURE ParsePriority* (IN b: ARRAY OF BYTE; beg, len: INTEGER; OUT urg: INTEGER; OUT incr: BOOLEAN): BOOLEAN;
-		(** Значение поля Priority (словарь Structured Fields, RFC 9218, 4): «u» — срочность 0..7 (по умолчанию 3; вне
-			диапазона — член игнорируется), «i» — инкрементальность (без значения или ?1 — да). Чужие ключи и параметры
-			пропускаются. FALSE — разбор не удался: urg = 3, incr = FALSE. *)
-		VAR i, e, ke, ve, vs, v, c, k: INTEGER; afterComma, neg: BOOLEAN;
-
-		PROCEDURE Skip (stopAtSemi: BOOLEAN);
-			(* до «,» (и «;», если stopAtSemi) вне строки в кавычках *)
-		BEGIN
-			WHILE (i < e) & (b[i] # 44) & ~(stopAtSemi & (b[i] = 59)) DO
-				IF b[i] = 34 THEN
-					INC(i);
-					WHILE (i < e) & (b[i] # 34) DO IF b[i] = 92 THEN INC(i) END; INC(i) END
-				END;
-				INC(i)
-			END;
-			IF i > e THEN i := e END
-		END Skip;
-
-		PROCEDURE Ows;
-		BEGIN
-			WHILE (i < e) & ((b[i] = 32) OR (b[i] = 9)) DO INC(i) END
-		END Ows;
+		(** Значение поля Priority (RFC 9218, 4) — WebHttp.ParsePriority (общий разбор HTTP/2 и HTTP/3). *)
 	BEGIN
-		urg := 3; incr := FALSE; i := beg; e := beg + len; afterComma := FALSE;
-		LOOP
-			Ows;
-			IF i >= e THEN
-				IF afterComma THEN urg := 3; incr := FALSE; RETURN FALSE END;
-				RETURN TRUE
-			END;
-			c := b[i] MOD 256;
-			IF ~(((c >= 97) & (c <= 122)) OR (c = 42)) THEN urg := 3; incr := FALSE; RETURN FALSE END;
-			ke := i + 1; c := 0; IF ke < e THEN c := b[ke] MOD 256 END;
-			WHILE (ke < e) & (((c >= 97) & (c <= 122)) OR ((c >= 48) & (c <= 57)) OR (c = 95) OR (c = 45) OR (c = 46) OR (c = 42)) DO
-				INC(ke); IF ke < e THEN c := b[ke] MOD 256 END
-			END;
-			k := i; i := ke;
-			IF (i < e) & (b[i] = 61) THEN
-				INC(i); vs := i; Skip(TRUE); ve := i;
-				WHILE (ve > vs) & ((b[ve - 1] = 32) OR (b[ve - 1] = 9)) DO DEC(ve) END;
-				IF (ke - k = 1) & (b[k] = 117) THEN
-					(* u: целое *)
-					neg := (ve > vs) & (b[vs] = 45); v := 0;
-					IF neg THEN INC(vs) END;
-					IF (ve = vs) OR (ve - vs > 15) THEN urg := 3; incr := FALSE; RETURN FALSE END;
-					WHILE vs < ve DO
-						c := b[vs] MOD 256 - 48;
-						IF (c < 0) OR (c > 9) THEN urg := 3; incr := FALSE; RETURN FALSE END;
-						v := v * 10 + c; INC(vs)
-					END;
-					IF ~neg & (v <= 7) THEN urg := v END
-				ELSIF (ke - k = 1) & (b[k] = 105) THEN
-					IF (ve - vs = 2) & (b[vs] = 63) & (b[vs + 1] = 49) THEN incr := TRUE
-					ELSIF (ve - vs = 2) & (b[vs] = 63) & (b[vs + 1] = 48) THEN incr := FALSE
-					ELSE urg := 3; incr := FALSE; RETURN FALSE END
-				END
-			ELSIF (ke - k = 1) & (b[k] = 105) THEN incr := TRUE
-			ELSIF (ke - k = 1) & (b[k] = 117) THEN urg := 3; incr := FALSE; RETURN FALSE
-			END;
-			Skip(FALSE);	(* параметры *)
-			IF i < e THEN INC(i); afterComma := TRUE ELSE afterComma := FALSE END
-		END
+		RETURN WebHttp.ParsePriority(b, beg, len, urg, incr)
 	END ParsePriority;
 
 	(* --- отправка кадров ------------------------------------------------------------------------ *)
@@ -1089,55 +1030,27 @@ MODULE WebH2;
 		ELSIF p.clWant # 0 THEN s.TryStream(p) END		(* тело ещё придёт: идёт ли оно потоком в обработчик? *)
 	END Open;
 
-	PROCEDURE NoTrailer (IN b: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
-		(* поле, которому нельзя быть заключительным (RFC 9110, 6.5.1: длина, адрес, управление запросом, учётные данные,
-		   тип и кодирование содержимого): молча отбрасывается *)
-	BEGIN
-		RETURN Is(b, nb, nl, "content-length") OR Is(b, nb, nl, "content-type") OR Is(b, nb, nl, "content-encoding")
-			OR Is(b, nb, nl, "content-range") OR Is(b, nb, nl, "host") OR Is(b, nb, nl, "authorization")
-			OR Is(b, nb, nl, "proxy-authorization") OR Is(b, nb, nl, "cookie") OR Is(b, nb, nl, "set-cookie")
-			OR Is(b, nb, nl, "cache-control") OR Is(b, nb, nl, "expect") OR Is(b, nb, nl, "range") OR Is(b, nb, nl, "max-forwards")
-			OR Is(b, nb, nl, "te") OR Is(b, nb, nl, "trailer") OR Is(b, nb, nl, "if-match") OR Is(b, nb, nl, "if-none-match")
-			OR Is(b, nb, nl, "if-modified-since") OR Is(b, nb, nl, "if-unmodified-since") OR Is(b, nb, nl, "if-range")
-			OR Is(b, nb, nl, "priority")
-	END NoTrailer;
-
 	PROCEDURE (s: Session) Trailers (p: Pipe), NEW;
 		(* заключительные поля запроса (HEADERS с END_STREAM после тела) в fields: проверка (RFC 9113, 8.1, 8.2.1) и сохранение
 		   «имя: значение» CRLF в p.rtr для обработчика (Conn.RequestTrailer); запрос после этого собран целиком *)
-		VAR i, k, nb, nl, vb, vl, total, pos: INTEGER;
+		VAR i, nb, nl, vb, vl, total, pos: INTEGER;
 	BEGIN
 		total := 0;
 		FOR i := 0 TO fields.n - 1 DO
 			nb := fields.nb[i]; nl := fields.nl[i]; vb := fields.vb[i]; vl := fields.vl[i];
 			INC(total, nl + vl + 32);
-			IF (nl = 0) OR (fields.buf[nb] = 58) THEN s.StreamError(p.id, eProto); RETURN END;	(* пусто или псевдозаголовок *)
-			FOR k := 0 TO nl - 1 DO
-				IF ~IsTchar(fields.buf[nb + k] MOD 256) OR ((fields.buf[nb + k] >= 65) & (fields.buf[nb + k] <= 90)) THEN
-					s.StreamError(p.id, eProto); RETURN
-				END
-			END;
-			FOR k := 0 TO vl - 1 DO
-				IF (fields.buf[vb + k] = 0) OR (fields.buf[vb + k] = 10) OR (fields.buf[vb + k] = 13) THEN
-					s.StreamError(p.id, eProto); RETURN
-				END
-			END;
-			IF Is(fields.buf^, nb, nl, "connection") OR Is(fields.buf^, nb, nl, "keep-alive")
-					OR Is(fields.buf^, nb, nl, "proxy-connection") OR Is(fields.buf^, nb, nl, "transfer-encoding")
-					OR Is(fields.buf^, nb, nl, "upgrade") THEN
-				s.StreamError(p.id, eProto); RETURN
-			END
+			IF ~WebHttp.TrailerOk(fields.buf^, nb, nl, vb, vl) THEN s.StreamError(p.id, eProto); RETURN END
 		END;
 		IF total > hdrList THEN s.QuickReply(p.id, 431); s.SendRst(p.id, eNone); s.Drop(p); RETURN END;
 		total := 0;
 		FOR i := 0 TO fields.n - 1 DO
-			IF ~NoTrailer(fields.buf^, fields.nb[i], fields.nl[i]) THEN INC(total, fields.nl[i] + fields.vl[i] + 4) END
+			IF ~WebHttp.NoTrailer(fields.buf^, fields.nb[i], fields.nl[i]) THEN INC(total, fields.nl[i] + fields.vl[i] + 4) END
 		END;
 		IF total > 0 THEN
 			NEW(p.rtr, total); pos := 0;
 			FOR i := 0 TO fields.n - 1 DO
 				nb := fields.nb[i]; nl := fields.nl[i]; vb := fields.vb[i]; vl := fields.vl[i];
-				IF ~NoTrailer(fields.buf^, nb, nl) THEN
+				IF ~WebHttp.NoTrailer(fields.buf^, nb, nl) THEN
 					S.MOVE(S.ADR(fields.buf[nb]), S.ADR(p.rtr[pos]), nl); INC(pos, nl);
 					p.rtr[pos] := 58; p.rtr[pos + 1] := 32; INC(pos, 2);
 					IF vl > 0 THEN S.MOVE(S.ADR(fields.buf[vb]), S.ADR(p.rtr[pos]), vl); INC(pos, vl) END;
@@ -1172,9 +1085,7 @@ MODULE WebH2;
 	PROCEDURE Before (a, b: Pipe): BOOLEAN;
 		(* a обслуживается раньше b: ниже срочность, затем неинкрементальный, затем меньший номер потока *)
 	BEGIN
-		IF a.urg # b.urg THEN RETURN a.urg < b.urg END;
-		IF a.incr # b.incr THEN RETURN ~a.incr END;
-		RETURN a.id < b.id
+		RETURN WebHttp.PrioBefore(a.urg, a.incr, a.id, b.urg, b.incr, b.id)
 	END Before;
 
 	PROCEDURE (s: Session) Ahead (p: Pipe): BOOLEAN, NEW;

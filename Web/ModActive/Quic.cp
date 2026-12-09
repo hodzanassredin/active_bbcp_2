@@ -38,6 +38,9 @@ MODULE WebQuic;
 
 	CONST
 		version* = 1;
+
+		(** порчи, mutations *)
+		mutNoTurn* = 0;	(** планировщик не смотрит порядок потоков (SetPriority): данные всех потоков по кругу *)
 		lvInit = 0; lvHs = 1; lvApp = 2;
 		maxDgram = 1200;						(* наибольшая своя датаграмма *)
 		cidLen* = 8;
@@ -122,6 +125,7 @@ MODULE WebQuic;
 			stopQ, stopSent: BOOLEAN; stopOut: LONGINT;
 			notified: BOOLEAN;
 			cap: INTEGER;					(* предел буфера отправки *)
+			prio: INTEGER;					(* порядок отправки (SetPriority): 2 * срочность + инкрементальность; -1 — вне порядка *)
 			needMsd: BOOLEAN;					(* надо объявить новый предел MAX_STREAM_DATA *)
 			sdone, rdone: BOOLEAN				(* половины закончены *)
 		END;
@@ -249,6 +253,7 @@ MODULE WebQuic;
 		END;
 
 	VAR
+		mutations*: SET;
 		rng: BOOLEAN;
 		hb: Chars;							(* сообщения рукопожатия на подачу в TLS и обратно *)
 		pk: ARRAY 4 OF RECORD lv, start, pnOfs, lenPos, plen: INTEGER; pn: LONGINT; sent: Sent; key: C.Keys; long: BOOLEAN END;
@@ -307,7 +312,7 @@ MODULE WebQuic;
 	BEGIN
 		NEW(f); f.id := id; f.crypto := crypto;
 		f.sacked := W.NewRanges(); f.slost := W.NewRanges(); f.rrecv := W.NewRanges();
-		f.rfin := -1; f.smax := 0; f.rmax := 0;
+		f.rfin := -1; f.smax := 0; f.rmax := 0; f.prio := -1;
 		NEW(f.sb, 256); NEW(f.rb, 256);
 		RETURN f
 	END NewStream;
@@ -1683,9 +1688,35 @@ MODULE WebQuic;
 		END
 	END WriteCrypto;
 
+	PROCEDURE (f: Stream) Due (c: Conn): BOOLEAN, NEW;
+		(* есть что слать кадром данных: потерянное, новое в пределах окон или конец потока *)
+	BEGIN
+		IF f.sdone OR f.resetQ OR f.resetSent THEN RETURN FALSE END;
+		IF f.slost.n > 0 THEN RETURN TRUE END;
+		IF (f.snext < f.send) & (f.smax > f.snext) & (c.sendMax > c.sentTotal) THEN RETURN TRUE END;
+		RETURN f.finQ & ~f.finAcked & (f.snext = f.send) & (~f.finSent OR f.finLost)
+	END Due;
+
+	PROCEDURE (c: Conn) Turn (): INTEGER, NEW;
+		(* порядок, чей черёд слать данные (RFC 9218, 4: планировщик HTTP/3 — тот же принцип, что у HTTP/2, ADR 0177): наименьший
+		   prio среди потоков, которым есть что слать; потоки без порядка (-1: управляющие, QPACK, WebTransport) шлют всегда. 1000 —
+		   таких нет. Чётный (неинкрементальный) — только первый такой поток, нечётный — все по кругу, по кадру за проход. *)
+		VAR t: INTEGER; i: LONGINT; f: Stream; best: INTEGER;
+	BEGIN
+		best := 1000;
+		IF mutNoTurn IN mutations THEN RETURN best END;
+		FOR t := 0 TO 3 DO
+			FOR i := 0 TO c.cnt[t] - 1 DO
+				f := c.st[t][SHORT(i)];
+				IF (f # NIL) & (f.prio >= 0) & (f.prio < best) & f.Due(c) THEN best := f.prio END
+			END
+		END;
+		RETURN best
+	END Turn;
+
 	PROCEDURE (c: Conn) WriteStream (f: Stream; VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER; s: Sent;
 			VAR elicit: BOOLEAN; room: BOOLEAN): BOOLEAN, NEW;
-		(* управляющие кадры потока и не больше одного кадра данных; TRUE — кадр данных записан *)
+		(* управляющие кадры потока и не больше одного кадра данных (room = FALSE — только управляющие); TRUE — кадр данных записан *)
 		VAR lo, n, wl: LONGINT; lost, fin, got: BOOLEAN; k, ty: INTEGER;
 	BEGIN
 		(* управляющие кадры приёмной половины идут и после конца отправки: окно потока растёт, пока читают *)
@@ -1740,7 +1771,7 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) WriteApp (VAR b: ARRAY OF BYTE; VAR p: INTEGER; pend: INTEGER; s: Sent; VAR elicit: BOOLEAN;
 			room: BOOLEAN), NEW;
-		VAR t, k: INTEGER; i: LONGINT; f: Stream; progress: BOOLEAN;
+		VAR t, k, turn: INTEGER; i: LONGINT; f: Stream; progress, go, first: BOOLEAN;
 	BEGIN
 		IF c.hsDoneQ & (pend - p >= 2) & (s.ni < maxItems) THEN
 			b[p] := fHsDone; INC(p); c.hsDoneQ := FALSE;
@@ -1794,11 +1825,15 @@ MODULE WebQuic;
 		END;
 		REPEAT
 			progress := FALSE;
+			turn := c.Turn(); first := FALSE;
 			FOR t := 0 TO 3 DO
 				FOR i := 0 TO c.cnt[t] - 1 DO
 					f := c.st[t][SHORT(i)];
 					IF f # NIL THEN
-						IF c.WriteStream(f, b, p, pend, s, elicit, room) THEN progress := TRUE END
+						(* данные — потокам без порядка и тем, чей черёд; неинкрементальный черёд — только первому *)
+						go := room & ((f.prio < 0) OR (turn = 1000) OR (f.prio = turn) & (ODD(turn) OR ~first));
+						IF go & (f.prio = turn) & f.Due(c) THEN first := TRUE END;
+						IF c.WriteStream(f, b, p, pend, s, elicit, go) THEN progress := TRUE END
 					END
 				END
 			END;
@@ -2181,6 +2216,33 @@ MODULE WebQuic;
 		IF fin & (n = len) THEN f.finQ := TRUE END;
 		RETURN n
 	END Write;
+
+	PROCEDURE (c: Conn) Settled* (): BOOLEAN, NEW;
+		(** Всё записанное во все потоки подтверждено второй стороной (с концом потока, если он заказан); сброшенные и
+			остановленные второй стороной потоки не ждутся. Так закрытие соединения не обрывает отправленное. *)
+		VAR t: INTEGER; i: LONGINT; f: Stream;
+	BEGIN
+		FOR t := 0 TO 3 DO
+			FOR i := 0 TO c.cnt[t] - 1 DO
+				f := c.st[t][SHORT(i)];
+				IF (f # NIL) & ~f.sdone & ~f.resetQ & ~f.stopped & ((f.sbase < f.send) OR f.finQ & ~f.finAcked) THEN RETURN FALSE END
+			END
+		END;
+		RETURN TRUE
+	END Settled;
+
+	PROCEDURE (c: Conn) SetPriority* (id: LONGINT; urg: INTEGER; incr: BOOLEAN), NEW;
+		(** Порядок отправки данных потока (RFC 9218, 4): срочность 0..7 (меньше — раньше), incr — инкрементальный. Пока есть
+			что слать потоку с меньшей срочностью (или неинкрементальному той же), данные остальных потоков с порядком ждут;
+			неинкрементальные одной срочности идут по одному, инкрементальные — по кругу кадрами. Поток без порядка (по
+			умолчанию) шлёт всегда, по кругу со всеми. *)
+		VAR f: Stream;
+	BEGIN
+		f := c.Find(id);
+		IF f = NIL THEN RETURN END;
+		IF urg < 0 THEN urg := 0 ELSIF urg > 7 THEN urg := 7 END;
+		f.prio := 2 * urg; IF incr THEN INC(f.prio) END
+	END SetPriority;
 
 	PROCEDURE (c: Conn) ResetStream* (id, code: LONGINT), NEW;
 		(** Прекратить отправку (RESET_STREAM). *)

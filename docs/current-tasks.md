@@ -1453,6 +1453,8 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 ### Возможности: QUIC / HTTP/3
 35. СДЕЛАНО (ADR 0182, ветка q35). Huffman в кодировщике QPACK, индексы после базы, ссылки на имя динамической таблицы — 0139 — заголовки HTTP/3 крупнее — M.
 36. Приоритеты HTTP/3, GOAWAY, push; трейлеры запроса до обработчика — 0132, 0139 — M.
+35. Huffman в кодировщике QPACK, индексы после базы, ссылки на имя динамической таблицы — 0139 — заголовки HTTP/3 крупнее — M.
+36. ~~Приоритеты HTTP/3, GOAWAY, push; трейлеры запроса до обработчика — 0132, 0139 — M.~~ — сделано 09.12, ADR 0183 (push не делается: браузеры его убрали).
 37. Приём stateless reset; preferred_address; миграция к серверу с `disable_active_migration` — 0132, 0145 — устойчивость соединения — M.
 38. ECN; PMTUD и pacing (датаграмма 1200 байт) — 0132, 0145 — скорость на больших телах — M–L.
 39. IPv6; `IP_PKTINFO`; `sendmmsg`/GSO — 0147 — сервер QUIC только IPv4, ответ не с того адреса при 0.0.0.0 — M.
@@ -1627,3 +1629,14 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Тесты: `Web_devQpack` 25 (было 18), 5 порч. Внешн.: `test-web-h3.sh` aioquic 0/4096 + curl 8.23 — 67 PASS.
 - Прогоны: build64+test std 63/63, active 192/192; test32 std 57/57, active 154/154; test-win64 active 90/90 (число тестов списка Windows не менялось).
 - Не сделано: Duplicate; `QP.Encode` (статический, `WebH3Transport`) без Huffman.
+
+## ADR 0183: HTTP/3 — приоритеты, GOAWAY, заключительные поля запроса (09.12.2026, ветка q36)
+
+- Приоритеты RFC 9218 (поле `priority`, PRIORITY_UPDATE) — порядок отправки в планировщике пакетов `WebQuic`
+  (`Conn.SetPriority`); общий с HTTP/2 разбор и порядок — `WebHttp.ParsePriority`/`PrioBefore`. Два `/big` по 1 МБ: к концу
+  срочного у менее срочного 732 байта (без порядка — 1 МБ).
+- GOAWAY: `WebH3.Session.Shutdown`, `Acceptor.Shutdown`, `WebQuicServer.Drain`; новые запросы — H3_REQUEST_REJECTED, начатые
+  доживают, закрытие H3_NO_ERROR после подтверждения отправленного (`Conn.Settled`; без него терялся конец `/sse`).
+- Заключительные поля запроса — путём ADR 0168 (последний пустой `Chunk`, `Serve`); последний байт тела с Content-Length
+  придерживается до конца потока. Push — не делается.
+- `Web_devH3` 15 → 30 тестов, 6 порч; внешняя сверка aioquic (`tools/h3-check.py`): поля, порядок, PRIORITY_UPDATE, GOAWAY.

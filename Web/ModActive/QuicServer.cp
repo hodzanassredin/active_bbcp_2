@@ -156,6 +156,15 @@ MODULE WebQuicServer;
 		RETURN s.ep.Count()
 	END Count;
 
+	(** Плавная остановка (GOAWAY, WebH3.Acceptor.Shutdown): Alt-Svc на h3 снимается, новые запросы отвергаются, начатые
+		доживают, соединения закрываются по мере окончания; Count() = 0 — можно Stop. *)
+	PROCEDURE (s: Server) Drain* (), NEW;
+	BEGIN
+		IF ~s.running THEN RETURN END;
+		s.srv.AdvertiseH3(0);
+		s.acc.Shutdown
+	END Drain;
+
 	(** Остановить: соединения закрываются, сокет закрывается, Alt-Svc на h3 снимается. *)
 	PROCEDURE (s: Server) Stop* (), NEW;
 	BEGIN

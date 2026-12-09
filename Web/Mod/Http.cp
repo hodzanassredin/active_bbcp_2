@@ -352,9 +352,9 @@ MODULE WebHttp;
 		ELSE RETURN FALSE END
 	END IsTchar;
 
-	PROCEDURE NoTrailer (IN b: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
-		(* поле, которому нельзя быть заключительным (RFC 9110, 6.5.1: длина и кодирование тела, адрес, учётные данные,
-		   условия, управление кэшем и запросом, поля соединения): отбрасывается — как и в HTTP/2 (WebH2) *)
+	PROCEDURE NoTrailer* (IN b: ARRAY OF BYTE; nb, nl: INTEGER): BOOLEAN;
+		(** Поле, которому нельзя быть заключительным (RFC 9110, 6.5.1: длина и кодирование тела, адрес, учётные данные,
+			условия, управление кэшем и запросом, поля соединения): отбрасывается — у HTTP/1.1, HTTP/2 (WebH2) и HTTP/3 (WebH3). *)
 	BEGIN
 		RETURN NameIs(b, nb, nl, "content-length") OR NameIs(b, nb, nl, "transfer-encoding") OR NameIs(b, nb, nl, "connection")
 			OR NameIs(b, nb, nl, "keep-alive") OR NameIs(b, nb, nl, "upgrade") OR NameIs(b, nb, nl, "proxy-connection")
@@ -596,5 +596,99 @@ MODULE WebHttp;
 		Two(h, 17); s[19] := ":"; Two(mi, 20); s[22] := ":"; Two(sec, 23);
 		s[25] := " "; s[26] := "G"; s[27] := "M"; s[28] := "T"; s[29] := 0X
 	END FormatDate;
+
+	(* --- приоритеты (RFC 9218): общее для HTTP/2 и HTTP/3 --- *)
+
+	PROCEDURE ParsePriority* (IN b: ARRAY OF BYTE; beg, len: INTEGER; OUT urg: INTEGER; OUT incr: BOOLEAN): BOOLEAN;
+		(** Значение поля Priority (словарь Structured Fields, RFC 9218, 4; общее для HTTP/2 и HTTP/3): «u» — срочность 0..7 (по умолчанию 3; вне
+			диапазона — член игнорируется), «i» — инкрементальность (без значения или ?1 — да). Чужие ключи и параметры
+			пропускаются. FALSE — разбор не удался: urg = 3, incr = FALSE. *)
+		VAR i, e, ke, ve, vs, v, c, k: INTEGER; afterComma, neg: BOOLEAN;
+
+		PROCEDURE Skip (stopAtSemi: BOOLEAN);
+			(* до «,» (и «;», если stopAtSemi) вне строки в кавычках *)
+		BEGIN
+			WHILE (i < e) & (b[i] # 44) & ~(stopAtSemi & (b[i] = 59)) DO
+				IF b[i] = 34 THEN
+					INC(i);
+					WHILE (i < e) & (b[i] # 34) DO IF b[i] = 92 THEN INC(i) END; INC(i) END
+				END;
+				INC(i)
+			END;
+			IF i > e THEN i := e END
+		END Skip;
+
+		PROCEDURE Ows;
+		BEGIN
+			WHILE (i < e) & ((b[i] = 32) OR (b[i] = 9)) DO INC(i) END
+		END Ows;
+	BEGIN
+		urg := 3; incr := FALSE; i := beg; e := beg + len; afterComma := FALSE;
+		LOOP
+			Ows;
+			IF i >= e THEN
+				IF afterComma THEN urg := 3; incr := FALSE; RETURN FALSE END;
+				RETURN TRUE
+			END;
+			c := b[i] MOD 256;
+			IF ~(((c >= 97) & (c <= 122)) OR (c = 42)) THEN urg := 3; incr := FALSE; RETURN FALSE END;
+			ke := i + 1; c := 0; IF ke < e THEN c := b[ke] MOD 256 END;
+			WHILE (ke < e) & (((c >= 97) & (c <= 122)) OR ((c >= 48) & (c <= 57)) OR (c = 95) OR (c = 45) OR (c = 46) OR (c = 42)) DO
+				INC(ke); IF ke < e THEN c := b[ke] MOD 256 END
+			END;
+			k := i; i := ke;
+			IF (i < e) & (b[i] = 61) THEN
+				INC(i); vs := i; Skip(TRUE); ve := i;
+				WHILE (ve > vs) & ((b[ve - 1] = 32) OR (b[ve - 1] = 9)) DO DEC(ve) END;
+				IF (ke - k = 1) & (b[k] = 117) THEN
+					(* u: целое *)
+					neg := (ve > vs) & (b[vs] = 45); v := 0;
+					IF neg THEN INC(vs) END;
+					IF (ve = vs) OR (ve - vs > 15) THEN urg := 3; incr := FALSE; RETURN FALSE END;
+					WHILE vs < ve DO
+						c := b[vs] MOD 256 - 48;
+						IF (c < 0) OR (c > 9) THEN urg := 3; incr := FALSE; RETURN FALSE END;
+						v := v * 10 + c; INC(vs)
+					END;
+					IF ~neg & (v <= 7) THEN urg := v END
+				ELSIF (ke - k = 1) & (b[k] = 105) THEN
+					IF (ve - vs = 2) & (b[vs] = 63) & (b[vs + 1] = 49) THEN incr := TRUE
+					ELSIF (ve - vs = 2) & (b[vs] = 63) & (b[vs + 1] = 48) THEN incr := FALSE
+					ELSE urg := 3; incr := FALSE; RETURN FALSE END
+				END
+			ELSIF (ke - k = 1) & (b[k] = 105) THEN incr := TRUE
+			ELSIF (ke - k = 1) & (b[k] = 117) THEN urg := 3; incr := FALSE; RETURN FALSE
+			END;
+			Skip(FALSE);	(* параметры *)
+			IF i < e THEN INC(i); afterComma := TRUE ELSE afterComma := FALSE END
+		END
+	END ParsePriority;
+
+	PROCEDURE PrioBefore* (ua: INTEGER; ia: BOOLEAN; ida: LONGINT; ub: INTEGER; ib: BOOLEAN; idb: LONGINT): BOOLEAN;
+		(** Поток a обслуживается раньше b (RFC 9218, 4): ниже срочность, затем неинкрементальный, затем меньший номер. *)
+	BEGIN
+		IF ua # ub THEN RETURN ua < ub END;
+		IF ia # ib THEN RETURN ~ia END;
+		RETURN ida < idb
+	END PrioBefore;
+
+	PROCEDURE TrailerOk* (IN b: ARRAY OF BYTE; nb, nl, vb, vl: INTEGER): BOOLEAN;
+		(** Заключительное поле HTTP/2 и HTTP/3 b[nb, nb + nl): b[vb, vb + vl) годно (RFC 9113, 8.1, 8.2.1; RFC 9114, 4.1.2):
+			имя непустое, не псевдозаголовок, из tchar строчными; в значении нет NUL, CR, LF; не поле соединения. FALSE — ошибка
+			запроса. *)
+		VAR k, c: INTEGER;
+	BEGIN
+		IF (nl = 0) OR (b[nb] = 58) THEN RETURN FALSE END;
+		FOR k := 0 TO nl - 1 DO
+			c := b[nb + k] MOD 256;
+			IF ~IsTchar(c) OR (c >= 65) & (c <= 90) THEN RETURN FALSE END
+		END;
+		FOR k := 0 TO vl - 1 DO
+			IF (b[vb + k] = 0) OR (b[vb + k] = 10) OR (b[vb + k] = 13) THEN RETURN FALSE END
+		END;
+		RETURN ~(NameIsExact(b, nb, nl, "connection") OR NameIsExact(b, nb, nl, "keep-alive")
+			OR NameIsExact(b, nb, nl, "proxy-connection") OR NameIsExact(b, nb, nl, "transfer-encoding")
+			OR NameIsExact(b, nb, nl, "upgrade"))
+	END TrailerOk;
 
 END WebHttp.
