@@ -102,6 +102,7 @@ MODULE ActorVSim;
 		fbuf: ARRAY frameBytes OF BYTE;
 		simClock: BOOLEAN;
 		unbound-: LONGINT;	(** кадров доставлено узлу без получателя (Bind) *)
+		rxNode-: INTEGER;	(** узел, которому отдаётся кадр, — пока зовётся его получатель (Receiver); иначе -1 *)
 		tmp: ARRAY slotBytes OF BYTE;
 		clock-: LONGINT;	(** модельное время, условных мс *)
 		order: LONGINT;
@@ -214,7 +215,7 @@ MODULE ActorVSim;
 		FOR i := 0 TO maxPending - 1 DO pkt[i].used := FALSE; pkt[i].fr := -1 END;
 		FOR i := 0 TO maxFrames - 1 DO fused[i] := FALSE END;
 		FOR i := 0 TO maxNodes - 1 DO rx[i] := NIL END;
-		unbound := 0;
+		unbound := 0; rxNode := -1;
 		FOR i := 0 TO maxNodes - 1 DO cut[i] := {} END;
 		pending := 0; clock := 0; order := 0; netTrace := 0;
 		sent := 0; delivered := 0; dropped := 0; cutOff := 0; duplicated := 0;
@@ -538,7 +539,7 @@ MODULE ActorVSim;
 				fused[f] := FALSE; pkt[i].fr := -1; pkt[i].used := FALSE; DEC(pending);
 				r := rx[dst];
 				INC(delivered); Mix(kDeliver, dst, n, due);
-				IF r # NIL THEN Sync; r(fbuf, n) ELSE INC(unbound) END
+				IF r # NIL THEN Sync; rxNode := dst; r(fbuf, n); rxNode := -1 ELSE INC(unbound) END
 			ELSE
 				to := pkt[i].to; from := pkt[i].from; t := pkt[i].t;
 				pkt[i].used := FALSE; DEC(pending);
