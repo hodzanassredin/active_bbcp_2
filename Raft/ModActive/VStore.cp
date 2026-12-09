@@ -12,10 +12,15 @@ MODULE RaftVStore;
 	одного Save безразличен для Load: Load применяет их по очереди, а Mark режет хвост, записанный прошлыми Save.
 
 	Пределы: тело записи журнала — до dataCap байт, снимок автомата — до snapCap байт; больше — res = failed (узел
-	останавливает себя, RaftVNode.broken). Поток растёт без среза (журнал в памяти для модели; срез — не сделан).
-	Горячий путь (Save) без выделений: события на стеке, кадр — в ActorVPersist.Append. *)
+	останавливает себя, RaftVNode.broken). Горячий путь (Save) без выделений: события на стеке, кадр — в ActorVPersist.Append.
 
-	IMPORT ActorJournal, VP := ActorVPersist, Core := RaftCore, RaftStorage;
+	Срез потока по снимку (ADR 0193). После события Snap Compact собирает состояние так же, как Load, и сохраняет его снимком
+	журнала (ActorJournal.SaveSnapshot после последнего события потока): срок, голос, commit, длина журнала, снимок
+	автомата, состав и записи после снимка автомата. Load берёт снимок журнала (LoadSnapshot) и читает только события
+	после него; поток без снимка читается с начала, как раньше. Сбор и кадр среза выделяют память — это Compact, не Save.
+	Удалить старые события с носителя — дело журнала (у ActorJournal такого вызова нет): здесь их перестают читать. *)
+
+	IMPORT S := SYSTEM, ActorJournal, VP := ActorVPersist, Core := RaftCore, RaftStorage;
 
 	CONST
 		dataCap* = 256;	(** наибольшее тело записи журнала, байт *)
@@ -23,6 +28,10 @@ MODULE RaftVStore;
 		(** переключатели мутаций — только для тестов *)
 		mutNoHard* = 0;	(** Save не сохраняет срок и голос: после подъёма узел голосует второй раз в том же сроке *)
 		mutLeaderNoLog* = 1;	(** лидер не пишет свои новые записи (считает себя в большинстве без записи на носитель) *)
+		mutCutNoTail* = 2;	(** срез теряет записи журнала после снимка автомата *)
+		mutCutSkip* = 3;	(** Load после среза пропускает первое событие за ним *)
+		mutNoCut* = 4;	(** Compact не срезает поток: Load читает с начала *)
+		cutMagic = 52565331H;	(* "RVS1" *)
 
 	TYPE
 		Store = POINTER TO RECORD (RaftStorage.Storage)
@@ -46,12 +55,15 @@ MODULE RaftVStore;
 			term, vote, commit, last, snapIndex, snapTerm: INTEGER;
 			snap: Core.Bytes;
 			voters, learners: SET; hasConf: BOOLEAN;
-			log: Core.Entries	(* log[i] — запись i *)
+			log: Core.Entries;	(* log[i] — запись i *)
+			seen: INTEGER	(* событий прочитано *)
 		END;
 
 	VAR
 		mutations*: SET;
 		saves-, events-: INTEGER;	(** удачных Save; событий записано всеми хранилищами *)
+		cuts-: INTEGER;	(** срезов потока (снимков журнала) *)
+		loadEvents-: INTEGER;	(** событий прочитано последним Load (после среза — только хвост) *)
 
 	PROCEDURE (IN e: Ent) Used* (): INTEGER;
 	BEGIN IF e.len > 0 THEN RETURN 24 + e.len ELSE RETURN 24 END END Used;
@@ -102,11 +114,6 @@ MODULE RaftVStore;
 		IF res = RaftStorage.ok THEN INC(saves) END
 	END Save;
 
-	PROCEDURE (s: Store) Compact* (index, term: INTEGER; snap: Core.Bytes; voters, learners: SET; OUT res: INTEGER);
-	BEGIN
-		res := RaftStorage.ok; PutSnap(s, index, term, snap, voters, learners, res)
-	END Compact;
-
 	PROCEDURE Grow (l: Loader; i: INTEGER);
 		VAR a: Core.Entries; k: INTEGER;
 	BEGIN
@@ -118,6 +125,7 @@ MODULE RaftVStore;
 	PROCEDURE (l: Loader) Visit (IN e: VP.Event; IN m: ActorJournal.Meta);
 		VAR k: INTEGER;
 	BEGIN
+		INC(l.seen);
 		WITH e: Hard DO l.term := e.term; l.vote := e.vote
 		| e: Ent DO
 			Grow(l, e.index);
@@ -139,22 +147,127 @@ MODULE RaftVStore;
 		END
 	END Visit;
 
+	(* --- срез: состояние кадром снимка журнала --------------------------------------- *)
+
+	PROCEDURE PutInt (b: Core.Bytes; VAR at: INTEGER; x: INTEGER);
+	BEGIN S.PUT(S.ADR(b[at]), x); INC(at, 4) END PutInt;
+
+	PROCEDURE GetInt (b: ActorJournal.Bytes; VAR at: INTEGER; len: INTEGER; VAR ok: BOOLEAN): INTEGER;
+		VAR x: INTEGER;
+	BEGIN
+		IF ~ok OR (at + 4 > len) THEN ok := FALSE; RETURN 0 END;
+		S.GET(S.ADR(b[at]), x); INC(at, 4); RETURN x
+	END GetInt;
+
+	PROCEDURE PutData (b: Core.Bytes; VAR at: INTEGER; d: Core.Bytes);
+		VAR k: INTEGER;
+	BEGIN
+		IF d = NIL THEN PutInt(b, at, -1)
+		ELSE PutInt(b, at, LEN(d^)); FOR k := 0 TO LEN(d^) - 1 DO b[at + k] := d[k] END; INC(at, (LEN(d^) + 3) DIV 4 * 4)
+		END
+	END PutData;
+
+	PROCEDURE GetData (b: ActorJournal.Bytes; VAR at: INTEGER; len: INTEGER; VAR ok: BOOLEAN): Core.Bytes;
+		VAR n, k: INTEGER; d: Core.Bytes;
+	BEGIN
+		n := GetInt(b, at, len, ok);
+		IF ~ok OR (n < 0) THEN RETURN NIL END;
+		IF at + n > len THEN ok := FALSE; RETURN NIL END;
+		NEW(d, n); FOR k := 0 TO n - 1 DO d[k] := b[at + k] END; INC(at, (n + 3) DIV 4 * 4);
+		RETURN d
+	END GetData;
+
+	PROCEDURE DataSize (d: Core.Bytes): INTEGER;
+	BEGIN IF d = NIL THEN RETURN 4 ELSE RETURN 4 + (LEN(d^) + 3) DIV 4 * 4 END END DataSize;
+
+	PROCEDURE Norm (l: Loader);
+	BEGIN
+		IF l.last < l.snapIndex THEN l.last := l.snapIndex END;
+		IF l.commit < l.snapIndex THEN l.commit := l.snapIndex END;
+		Grow(l, l.last)
+	END Norm;
+
+	PROCEDURE Decode (l: Loader; b: ActorJournal.Bytes; len: INTEGER): BOOLEAN;
+	(* кадр среза -> l; FALSE — кадр испорчен *)
+		VAR at, i, from: INTEGER; ok: BOOLEAN;
+	BEGIN
+		ok := TRUE; at := 0;
+		IF GetInt(b, at, len, ok) # cutMagic THEN RETURN FALSE END;
+		l.term := GetInt(b, at, len, ok); l.vote := GetInt(b, at, len, ok); l.commit := GetInt(b, at, len, ok);
+		l.last := GetInt(b, at, len, ok); l.snapIndex := GetInt(b, at, len, ok); l.snapTerm := GetInt(b, at, len, ok);
+		l.voters := BITS(GetInt(b, at, len, ok)); l.learners := BITS(GetInt(b, at, len, ok));
+		l.hasConf := GetInt(b, at, len, ok) # 0;
+		l.snap := GetData(b, at, len, ok);
+		from := GetInt(b, at, len, ok);
+		IF ~ok OR (l.last < l.snapIndex) OR (from < l.snapIndex) OR (from > l.last + 1) THEN RETURN FALSE END;
+		Grow(l, l.last);
+		FOR i := from TO l.last DO
+			l.log[i].term := GetInt(b, at, len, ok); l.log[i].kind := GetInt(b, at, len, ok);
+			l.log[i].node := GetInt(b, at, len, ok); l.log[i].data := GetData(b, at, len, ok)
+		END;
+		RETURN ok
+	END Decode;
+
+	PROCEDURE Gather (s: Store; l: Loader; OUT res: INTEGER);
+	(* l — состояние потока: снимок журнала (если есть) и события после него *)
+		VAR seq: LONGINT; data: ActorJournal.Bytes; len, r: INTEGER;
+	BEGIN
+		l.vote := Core.none; NEW(l.log, 16);
+		s.j.LoadSnapshot(s.stream, seq, data, len, r);
+		IF r = ActorJournal.ok THEN
+			IF ~Decode(l, data, len) THEN res := RaftStorage.failed; RETURN END;
+			IF mutCutSkip IN mutations THEN INC(seq) END
+		ELSIF r = ActorJournal.absent THEN seq := 0
+		ELSE res := RaftStorage.failed; RETURN
+		END;
+		VP.Read(s.j, s.stream, seq + 1, l, seq, r);
+		IF r # ActorJournal.ok THEN res := RaftStorage.failed; RETURN END;
+		Norm(l); res := RaftStorage.ok
+	END Gather;
+
+	PROCEDURE Cut (s: Store; OUT res: INTEGER);
+	(* состояние потока — кадром снимка журнала после последнего события *)
+		VAR l: Loader; b: Core.Bytes; at, size, i, from, r: INTEGER; seq: LONGINT;
+	BEGIN
+		NEW(l); Gather(s, l, res);
+		IF res # RaftStorage.ok THEN RETURN END;
+		from := l.snapIndex + 1; IF mutCutNoTail IN mutations THEN from := l.last + 1 END;
+		size := 48 + DataSize(l.snap);
+		FOR i := from TO l.last DO INC(size, 12 + DataSize(l.log[i].data)) END;
+		NEW(b, size); at := 0;
+		PutInt(b, at, cutMagic); PutInt(b, at, l.term); PutInt(b, at, l.vote); PutInt(b, at, l.commit);
+		PutInt(b, at, l.last); PutInt(b, at, l.snapIndex); PutInt(b, at, l.snapTerm);
+		PutInt(b, at, ORD(l.voters)); PutInt(b, at, ORD(l.learners));
+		IF l.hasConf THEN PutInt(b, at, 1) ELSE PutInt(b, at, 0) END;
+		PutData(b, at, l.snap); PutInt(b, at, from);
+		FOR i := from TO l.last DO
+			PutInt(b, at, l.log[i].term); PutInt(b, at, l.log[i].kind); PutInt(b, at, l.log[i].node); PutData(b, at, l.log[i].data)
+		END;
+		ASSERT(at <= size, 100);
+		seq := s.j.Last(s.stream);
+		IF seq <= 0 THEN RETURN END;
+		s.j.SaveSnapshot(s.stream, seq, b^, at, r);
+		IF r = ActorJournal.ok THEN INC(cuts) ELSE res := RaftStorage.failed END
+	END Cut;
+
+	PROCEDURE (s: Store) Compact* (index, term: INTEGER; snap: Core.Bytes; voters, learners: SET; OUT res: INTEGER);
+	BEGIN
+		res := RaftStorage.ok; PutSnap(s, index, term, snap, voters, learners, res);
+		IF (res = RaftStorage.ok) & ~(mutNoCut IN mutations) THEN Cut(s, res) END
+	END Compact;
+
 	PROCEDURE (s: Store) Load* (OUT term, vote, commit, snapIndex, snapTerm: INTEGER; OUT snap: Core.Bytes;
 		OUT log: Core.Entries; OUT last, res: INTEGER; OUT voters, learners: SET; OUT hasConf: BOOLEAN);
-		VAR l: Loader; seq: LONGINT; k, r: INTEGER;
+		VAR l: Loader; k: INTEGER;
 	BEGIN
-		NEW(l); l.vote := Core.none; NEW(l.log, 16);
-		VP.Read(s.j, s.stream, 1, l, seq, r);
+		NEW(l); Gather(s, l, res); loadEvents := l.seen;
 		term := l.term; vote := l.vote; commit := l.commit;
 		snapIndex := l.snapIndex; snapTerm := l.snapTerm; snap := l.snap;
 		voters := l.voters; learners := l.learners; hasConf := l.hasConf;
-		last := l.last; IF last < snapIndex THEN last := snapIndex END;
-		IF commit < snapIndex THEN commit := snapIndex END;
-		IF r # ActorJournal.ok THEN res := RaftStorage.failed; log := NIL; RETURN END;
-		Grow(l, last);
+		last := l.last;
+		IF res # RaftStorage.ok THEN log := NIL; RETURN END;
 		NEW(log, last - snapIndex + 1);
-		FOR k := snapIndex + 1 TO last DO log[k - snapIndex] := l.log[k] END;
-		res := RaftStorage.ok
+		FOR k := snapIndex + 1 TO last DO log[k - snapIndex] := l.log[k] END
 	END Load;
 
 	PROCEDURE New* (j: ActorJournal.Journal; IN stream: ARRAY OF CHAR): RaftStorage.Storage;

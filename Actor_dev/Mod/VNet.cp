@@ -15,6 +15,9 @@ MODULE Actor_devVNet;
 		Add = RECORD (ActorV.Msg) x: INTEGER END;
 		Gappy = RECORD (ActorV.Msg) b: BYTE; x: INTEGER; s: ARRAY 8 OF CHAR END;	(* заполнитель 1..3 *)
 		Q = RECORD (ActorV.Msg) END;
+		(* версии одного письма: старая и новая раскладка (ADR 0193) *)
+		AddOld = RECORD (ActorV.Msg) x: INTEGER END;
+		AddNew = RECORD (ActorV.Msg) x, y: INTEGER END;
 		Get = RECORD (ActorV.Visitor) a: Acc END;
 
 		Cap = POINTER TO RECORD (VN.Wire)
@@ -28,11 +31,14 @@ MODULE Actor_devVNet;
 		accs: VG.Kind; mem: VG.MemStore; sample: Acc; none: VG.NoTemp;
 		cap: Cap;
 		lastGap: ARRAY 4 OF BYTE; lastS: ARRAY 8 OF CHAR; gaps: INTEGER;
+		olds, news, lastX, lastY: INTEGER;
 
 	PROCEDURE (VAR s: Acc) Handle (IN self: VG.Id; VAR t: VG.Temp; IN m: ActorV.Msg);
 	BEGIN
 		WITH m: Add DO INC(s.n); INC(s.sum, m.x)
 		| m: Gappy DO INC(gaps); lastS := m.s$; INC(s.sum, m.x)
+		| m: AddOld DO INC(olds); lastX := m.x
+		| m: AddNew DO INC(news); lastX := m.x; lastY := m.y
 		ELSE
 		END
 	END Handle;
@@ -117,9 +123,23 @@ MODULE Actor_devVNet;
 	END Setup;
 
 	PROCEDURE Teardown*;
+		VAR o: AddOld; w: AddNew; res: INTEGER;
 	BEGIN
-		Drain; VN.Leave; VN.mutations := {}; VG.mutations := {}
+		Drain; VN.Leave; VN.mutations := {}; VG.mutations := {};
+		VN.Upgrade(o, w, NIL, res); VN.Downgrade(w, o, NIL, res)
 	END Teardown;
+
+	PROCEDURE Up (IN old: ActorV.Msg; VAR new: ActorV.Msg): BOOLEAN;
+	BEGIN
+		IF old(AddOld).x < 0 THEN RETURN FALSE END;
+		new(AddNew).x := old(AddOld).x; new(AddNew).y := 7;
+		RETURN TRUE
+	END Up;
+
+	PROCEDURE Down (IN new: ActorV.Msg; VAR old: ActorV.Msg): BOOLEAN;
+	BEGIN
+		old(AddOld).x := new(AddNew).x + new(AddNew).y; RETURN TRUE
+	END Down;
 
 	(* --- маршрут ---------------------------------------------------------------------- *)
 
@@ -268,6 +288,91 @@ MODULE Actor_devVNet;
 		UnitAssert.True(~(VG.Ask(id, q, 10, a)), "Ask чужому ключу");
 		UnitAssert.EqualInt(VG.remote, VG.lastRes, "отказ remote")
 	END TestRequestToRemoteRefused;
+
+	(* --- версии писем (ADR 0193) ------------------------------------------------------- *)
+
+	PROCEDURE TestUpgradeOnReceive*;
+	(* старый узел шлёт старый тип; новый узел с Upgrade получает новый тип *)
+		VAR key: LONGINT; id: VG.Id; o: AddOld; w: AddNew; f, res: INTEGER; u0: LONGINT;
+	BEGIN
+		Be("A", "B");
+		key := KeyOn("B", 25000); VG.IdOf(accs, key, id);
+		o.x := 3; UnitAssert.True(VG.Tell(id, o), "Tell"); f := VN.Flush();
+		Be("B", "A"); VN.Upgrade(o, w, Up, res); UnitAssert.EqualInt(VN.upOk, res, "Upgrade");
+		olds := 0; news := 0; u0 := VN.upgraded;
+		VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain;
+		UnitAssert.EqualInt(0, olds, "старый тип до обработчика не дошёл");
+		UnitAssert.EqualInt(1, news, "новый тип доставлен");
+		UnitAssert.EqualInt(3, lastX, "поле перенесено"); UnitAssert.EqualInt(7, lastY, "новое поле заполнено");
+		UnitAssert.EqualInt(1, SHORT(VN.upgraded - u0), "счётчик перевода")
+	END TestUpgradeOnReceive;
+
+	PROCEDURE TestUpgradeRefused*;
+	(* перевод отказал — письмо не доставлено, badUpgrade *)
+		VAR key: LONGINT; id: VG.Id; o: AddOld; w: AddNew; f, res: INTEGER; b0: LONGINT;
+	BEGIN
+		Be("A", "B");
+		key := KeyOn("B", 27000); VG.IdOf(accs, key, id);
+		o.x := -1; UnitAssert.True(VG.Tell(id, o), "Tell"); f := VN.Flush();
+		Be("B", "A"); VN.Upgrade(o, w, Up, res);
+		olds := 0; news := 0; b0 := VN.badUpgrade;
+		VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain;
+		UnitAssert.EqualInt(0, olds + news, "не доставлено");
+		UnitAssert.EqualInt(1, SHORT(VN.badUpgrade - b0), "отказ перевода сосчитан")
+	END TestUpgradeRefused;
+
+	PROCEDURE TestUpgradeBadType*;
+		VAR o: AddOld; w: AddNew; res: INTEGER;
+	BEGIN
+		VN.Upgrade(o, o, Up, res); UnitAssert.EqualInt(VN.upBadType, res, "тот же тип");
+		VN.Downgrade(w, w, Down, res); UnitAssert.EqualInt(VN.upBadType, res, "тот же тип при отправке")
+	END TestUpgradeBadType;
+
+	PROCEDURE TestDowngradeOnSend*;
+	(* новый узел с Downgrade шлёт старый тип; старый узел (без переводов) его понимает *)
+		VAR key: LONGINT; id: VG.Id; o: AddOld; w: AddNew; f, res: INTEGER;
+	BEGIN
+		Be("A", "B"); VN.Downgrade(w, o, Down, res); UnitAssert.EqualInt(VN.upOk, res, "Downgrade");
+		key := KeyOn("B", 29000); VG.IdOf(accs, key, id);
+		w.x := 5; w.y := 2; UnitAssert.True(VG.Tell(id, w), "Tell"); f := VN.Flush();
+		VN.Downgrade(w, o, NIL, res);
+		Be("B", "A"); olds := 0; news := 0;
+		VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain;
+		UnitAssert.EqualInt(1, olds, "старый узел получил старый тип");
+		UnitAssert.EqualInt(0, news, "нового типа нет");
+		UnitAssert.EqualInt(7, lastX, "перевод при отправке")
+	END TestDowngradeOnSend;
+
+	PROCEDURE TestHelloDuringRollingUpgrade*;
+	(* новый узел объявляет новый тип; пока стоит Downgrade, его отпечаток равен отпечатку старого узла *)
+		VAR o: AddOld; w: AddNew; res, fpOld, fpNew: INTEGER;
+	BEGIN
+		VN.Declare(o, res); UnitAssert.EqualInt(ActorV.ok, res, "Declare старого");
+		fpOld := VN.Fingerprint();
+		VN.Declare(w, res); UnitAssert.EqualInt(ActorV.ok, res, "Declare нового");
+		fpNew := VN.Fingerprint();
+		UnitAssert.True(fpNew # fpOld, "новый тип меняет отпечаток");
+		VN.Downgrade(w, o, Down, res);
+		UnitAssert.EqualInt(fpOld, VN.Fingerprint(), "с Downgrade — отпечаток старого узла");
+		VN.Downgrade(w, o, NIL, res);
+		UnitAssert.EqualInt(fpNew, VN.Fingerprint(), "Downgrade снят — отпечаток нового")
+	END TestHelloDuringRollingUpgrade;
+
+	PROCEDURE TestUpgradeNoAllocations*;
+	(* приём со старым типом и переводом — без выделений *)
+		VAR key: LONGINT; id: VG.Id; o: AddOld; w: AddNew; f, res, j, i: INTEGER; a0, a1: LONGINT; ok: BOOLEAN;
+	BEGIN
+		Be("A", "B");
+		key := KeyOn("B", 31000); VG.IdOf(accs, key, id);
+		o.x := 1; FOR i := 1 TO 1000 DO ok := VG.Tell(id, o) END; f := VN.Flush();
+		Be("B", "A"); VN.Upgrade(o, w, Up, res);
+		VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain;
+		news := 0; a0 := Kernel.AllocCount();
+		FOR j := 0 TO 9 DO VN.Deliver(cap.b[0]^, 0, cap.len[0]); Drain END;
+		a1 := Kernel.AllocCount();
+		UnitAssert.EqualInt(10000, news, "все переведены");
+		UnitAssert.EqualInt(0, SHORT(a1 - a0), "перевод без выделений")
+	END TestUpgradeNoAllocations;
 
 	(* --- рукопожатие ------------------------------------------------------------------ *)
 
