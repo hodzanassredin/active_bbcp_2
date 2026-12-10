@@ -161,6 +161,8 @@ MODULE ObxCity;
 
 		hotA, hotB: Ints; hotCur, hotNext: Ints; hotN: INTEGER;
 		shownState-, shownDist-: Ints;	(** показания для окна: состояние и район (по месту) жителя *)
+		shownKind: Ints;	(* вид места жителя (по месту, как shownDist) *)
+		atKind-: ARRAY 4 OF INTEGER;	(** жителей по виду места, где житель числится (в поездке — прежнее место до прихода; табло, ADR 0214); сумма — pop **)
 		serS-, serE-, serI-, serR-: Ints;	(** по часам: жителей в состояниях, из счётчиков районов *)
 		daily-: Ints;	(** новых заражений: [сутки * районов + район], из окон районов *)
 		reportId: VG.Id;
@@ -376,8 +378,11 @@ MODULE ObxCity;
 	END SendTrans;
 
 	PROCEDURE Show (who, st, loc: INTEGER);
+		VAR k: INTEGER;
 	BEGIN
-		shownState[who] := st; shownDist[who] := DistOf(loc)
+		shownState[who] := st; shownDist[who] := DistOf(loc);
+		k := KindOfCode(loc);
+		IF k # shownKind[who] THEN DEC(atKind[shownKind[who]]); INC(atKind[k]); shownKind[who] := k END
 	END Show;
 
 	(* --- житель --------------------------------------------------------------------- *)
@@ -968,7 +973,9 @@ MODULE ObxCity;
 		IF ActorV.Alive(conductor) THEN ok0 := ActorV.Stop(conductor) END;	(* дирижёр прежнего мира *)
 		NEW(hotA, nplaces + hotSlack); NEW(hotB, nplaces + hotSlack);
 		hotCur := hotA; hotNext := hotB; hotN := 0;
-		NEW(shownState, pop); NEW(shownDist, pop);
+		NEW(shownState, pop); NEW(shownDist, pop); NEW(shownKind, pop);
+		FOR r := 0 TO pop - 1 DO shownKind[r] := kHome END;	(* ещё не родившийся житель — дома (Born ставит дом) *)
+		FOR r := 0 TO 3 DO atKind[r] := 0 END; atKind[kHome] := pop;
 		NEW(serS, days * 24); NEW(serE, days * 24); NEW(serI, days * 24); NEW(serR, days * 24);
 		NEW(daily, days * nd);
 		compactions := 0; sent := 0; refused := 0; delivered := 0; stray := 0; regFailed := 0; infections := 0;

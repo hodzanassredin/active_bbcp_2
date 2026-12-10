@@ -53,7 +53,14 @@ MODULE ObxTraffic;
 
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
-		Residents* = PROCEDURE (OUT total, inTrip, asleep: INTEGER);	(** счётчики жителей для HUD: всего; в поездке; спят (выгружены, на диске) **)
+		Census* = RECORD	(** где жители сейчас (табло, ADR 0214): total = asleep + home + work + school + shop + walk + waitBus + onBus + waitCar + inCar **)
+			total*: INTEGER;	(** жителей **)
+			asleep*, home*, work*, school*, shop*: INTEGER;	(** в месте: дома спят (ночь 23:00..07:00), дома не спят, на работе, в школе, в магазине **)
+			walk*, waitBus*, onBus*, waitCar*, inCar*: INTEGER;	(** в пути (вышли из места, не пришли): пешком (к цели, к остановке, от остановки), ждут автобус на
+				остановке, в автобусе, ждут свободную машину, в машине (едет или выезжает) **)
+			stored*: INTEGER	(** выгружены на диск (виртуальные акторы без писем; к месту отношения не имеет) **)
+		END;
+		Residents* = PROCEDURE (VAR c: Census);	(** счётчики жителей для табло **)
 		Refs = POINTER TO ARRAY OF ActorV.Ref;
 		Longs = POINTER TO ARRAY OF LONGINT;
 
@@ -91,7 +98,8 @@ MODULE ObxTraffic;
 		nc-, nl-, nLanes: INTEGER;	(** машин, светофоров, полос *)
 		tick-: INTEGER;	(** выполнено шагов *)
 		trips-, collisions-, onRoad-, crossings-, redRuns-: INTEGER;	(** поездок закончено; пар «машина въехала в лидера» за всё время; машин на дорогах сейчас *)
-		cEdge-, cLane-, cPos-, cSpd-, cNext-: Ints;	(** машины: участок (-1 в гараже), полоса, мм от начала, мм/с, следующий участок *)
+		cEdge-, cLane-, cPos-, cSpd-, cNext-: Ints;
+		cOwn: Ints;	(* машина: житель поездки (-1 — без жителя: свободна или поездка генератора); пишет сама машина *)	(** машины: участок (-1 в гараже), полоса, мм от начала, мм/с, следующий участок *)
 		lGap, lSpd, lFlag: Ints;
 		laneBase, laneStart, laneFill, order, tail, tailSpd, tailLen, egrp, lightOff: Ints;
 		lightG-: Ints;	(** светофор: номер зелёной группы подходов (0 запад-восток, 1 север-юг), -1 — красный всем; по перекрёстку *)
@@ -345,7 +353,7 @@ MODULE ObxTraffic;
 		IF s.owner >= 0 THEN
 			ASSERT(arrCount < arrCap, 104);
 			k := (arrHead + arrCount) MOD arrCap; arrCar[k] := s.idx; arrWho[k] := s.owner; INC(arrCount);
-			s.owner := -1
+			s.owner := -1; cOwn[s.idx] := -1
 		END;
 		IF external THEN s.depart := far; cWake[s.idx] := far END
 	END Arrive;
@@ -662,7 +670,7 @@ MODULE ObxTraffic;
 
 	PROCEDURE TakeTrip (VAR s: Car; IN m: Trip);
 	BEGIN
-		IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; s.owner := m.who; cWake[s.idx] := m.depart END
+		IF s.edge < 0 THEN s.tfrom := m.from; s.tto := m.to; s.depart := m.depart; s.rlen := 0; s.owner := m.who; cOwn[s.idx] := m.who; cWake[s.idx] := m.depart END
 	END TakeTrip;
 
 	PROCEDURE AllocJunk;	(* порча mutAllocStep: одно выделение; отдельная процедура — у Receive нет указателя на стеке *)
@@ -693,7 +701,7 @@ MODULE ObxTraffic;
 			s.lane := cLane[s.idx]; s.pos := cPos[s.idx]; s.spd := cSpd[s.idx];
 			IF cMode[s.idx] = 0 THEN SetNext(s) ELSE cNext[s.idx] := -1 END
 		| m: Birth DO
-			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.owner := -1; s.rlen := 0;
+			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.owner := -1; cOwn[m.idx] := -1; s.rlen := 0;
 			IF m.idx >= nPriv THEN	(* автобус: стоит на первой остановке маршрута, первый выезд — на первом шаге (BusCycle) *)
 				s.v0f := 900; s.tfrom := Bus.sNode[Bus.lFirst[bLine[m.idx]]]; s.tto := s.tfrom; s.depart := 0; bAt[m.idx] := s.tfrom
 			ELSE
@@ -975,10 +983,10 @@ MODULE ObxTraffic;
 			END
 		END;
 		nb := nbus; nc := cars + nbus; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
-		NEW(cPend, nc); NEW(cPlan, nc); NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
+		NEW(cOwn, nc); NEW(cPend, nc); NEW(cPlan, nc); NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
 		NEW(lGap, nc); NEW(lSpd, nc); NEW(lFlag, nc); NEW(order, nc); NEW(route, nc * maxRoute);
 		NEW(bLine, nc); NEW(bStop, nc); NEW(bPhase, nc); NEW(bBoard, nc); NEW(bRank, nc); NEW(bLoad, nc); NEW(bHead, nc); NEW(bAt, nc);
-		FOR i := 0 TO nc - 1 DO bLine[i] := -1; bHead[i] := -1; bPhase[i] := 0; bBoard[i] := 0; bRank[i] := 0; bLoad[i] := 0; bAt[i] := -1 END;
+		FOR i := 0 TO nc - 1 DO bLine[i] := -1; bHead[i] := -1; bPhase[i] := 0; bBoard[i] := 0; bRank[i] := 0; bLoad[i] := 0; bAt[i] := -1; cOwn[i] := -1 END;
 		busStops := 0; waiting := 0; onboard := 0; boardings := 0; alightings := 0; leftBehind := 0; rdHead := 0; rdCount := 0; pxCap := 0; pxFree := -1; pxWho := NIL;
 		IF busesOn THEN
 			NEW(lineNext, Bus.nl); NEW(lDep, Bus.nl); NEW(wHead, Bus.ns); NEW(wTail, Bus.ns);
@@ -1110,6 +1118,21 @@ MODULE ObxTraffic;
 			IF cEdge[i] < 0 THEN INC(garage) ELSIF cMode[i] = 1 THEN INC(meso) ELSE INC(exact) END
 		END
 	END Counts;
+
+	PROCEDURE Fleet* (OUT driving, starting, background, parked: INTEGER);
+	(** Личные машины по жителю (табло, ADR 0214): с жителем на дороге; с жителем в гараже (выезд заказан, срок не настал или нет места на
+		участке); на дороге без жителя (поездки генератора — фоновые; с жителями их нет); в гараже без жителя. Сумма — nPriv. **)
+		VAR i: INTEGER;
+	BEGIN
+		driving := 0; starting := 0; background := 0; parked := 0;
+		FOR i := 0 TO nPriv - 1 DO
+			IF cOwn[i] >= 0 THEN
+				IF cEdge[i] >= 0 THEN INC(driving) ELSE INC(starting) END
+			ELSIF cEdge[i] >= 0 THEN INC(background)
+			ELSE INC(parked)
+			END
+		END
+	END Fleet;
 
 	PROCEDURE BusCounts* (OUT exact, meso, stopped: INTEGER);
 	(** Автобусов в точной модели, в мезо и на остановках или конечной. **)
