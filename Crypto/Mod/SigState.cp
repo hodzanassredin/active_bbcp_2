@@ -12,10 +12,11 @@ MODULE CryptoSigState;
 	`MemStore` держит блоб в памяти процесса: для испытаний и для подписей, которые не переживают процесс.
 	`FileStore` пишет файл через временное имя и переименование: оборванная запись не видна под основным именем.
 	Перед переименованием временный файл сбрасывается на диск (`CryptoFileSync`: Linux — fdatasync, Windows —
-	FlushFileBuffers), после — запись каталога (Linux — fsync каталога): после сбоя питания под основным именем
+	FlushFileBuffers), после — запись каталога (Linux — fsync каталога, Windows — FlushFileBuffers каталога с
+	FILE_FLAG_BACKUP_SEMANTICS): после сбоя питания под основным именем
 	новый счётчик. Сброс не удался — `Save` отказывает, подписи нет. `sync := FALSE` выключает сброс (испытания,
 	замеры); платформа без делегата (`CryptoFileSync.hook = NIL`) пишет без сброса, как раньше. `syncs` — число
-	сброшенных файлов. Состояние по-прежнему читается при каждом `Sign`, а не один раз при создании подписывающего. *)
+	сброшенных файлов, `dirSyncs` — каталогов; отказ сброса каталога — `Save` FALSE, причина ОС в `dirErr`. Состояние по-прежнему читается при каждом `Sign`, а не один раз при создании подписывающего. *)
 
 	IMPORT Files, Hashes := CryptoHashes, SHA256 := CryptoSHA256, CryptoFileSync;
 
@@ -28,6 +29,7 @@ MODULE CryptoSigState;
 
 		(** порчи — только для тестов *)
 		mutNoSync* = 0;	(** FileStore.Save не сбрасывает файл на диск *)
+		mutNoDirSync* = 1;	(** FileStore.Save не сбрасывает каталог после переименования *)
 
 	TYPE
 		Store* = POINTER TO ABSTRACT RECORD END;
@@ -45,6 +47,8 @@ MODULE CryptoSigState;
 	VAR
 		sync*: BOOLEAN;	(** FileStore.Save сбрасывает файл на диск; по умолчанию TRUE *)
 		syncs-: INTEGER;	(** сброшено файлов (FileStore.Save) *)
+		dirSyncs-: INTEGER;	(** сброшено каталогов (FileStore.Save, после переименования) *)
+		dirErr-: INTEGER;	(** причина последнего отказа сброса каталога (errno / GetLastError); 0 — не было *)
 		mutations*: SET;
 
 	PROCEDURE (s: Store) Load* (VAR blob: ARRAY OF SHORTCHAR; VAR len: INTEGER): INTEGER, NEW, ABSTRACT;
@@ -159,7 +163,7 @@ MODULE CryptoSigState;
 	END Load;
 
 	PROCEDURE (s: FileStore) Save* (IN blob: ARRAY OF SHORTCHAR; len: INTEGER): BOOLEAN;
-		VAR f: Files.File; w: Files.Writer; tmp: Files.Name; res, i: INTEGER; bytes: ARRAY MaxBlob OF BYTE; doSync: BOOLEAN;
+		VAR f: Files.File; w: Files.Writer; tmp: Files.Name; res, i, err: INTEGER; bytes: ARRAY MaxBlob OF BYTE; doSync: BOOLEAN;
 	BEGIN
 		IF (len < 0) OR (len > MaxBlob) OR (LEN(blob) < len) THEN RETURN FALSE END;
 		FOR i := 0 TO len - 1 DO bytes[i] := SHORT(ORD(blob[i])) END;
@@ -178,7 +182,11 @@ MODULE CryptoSigState;
 		END;
 		Files.dir.Rename(s.loc, tmp, s.name, Files.dontAsk);
 		IF s.loc.res # 0 THEN Files.dir.Delete(s.loc, tmp); RETURN FALSE END;
-		IF doSync THEN CryptoFileSync.Dir(s.loc) END;
+		IF doSync & ~(mutNoDirSync IN mutations) THEN
+			(* имя уже переименовано, но запись каталога не стойкая: счётчик листьев не считается сохранённым *)
+			IF ~CryptoFileSync.Dir(s.loc, err) THEN dirErr := err; RETURN FALSE END;
+			INC(dirSyncs)
+		END;
 		RETURN TRUE
 	END Save;
 

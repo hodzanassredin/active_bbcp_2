@@ -404,7 +404,7 @@ MODULE Crypto_devLMS;
 	PROCEDURE TestFileSync*;
 		(** FileStore.Save сбрасывает временный файл на диск до переименования (CryptoFileSync); sync := FALSE и порча
 			mutNoSync — без сброса; сброс несуществующего файла — отказ *)
-		VAR path: ARRAY 64 OF CHAR; fs: SigState.FileStore; blob: ARRAY 64 OF SHORTCHAR; n0, i: INTEGER;
+		VAR path: ARRAY 64 OF CHAR; fs: SigState.FileStore; blob: ARRAY 64 OF SHORTCHAR; n0, d0, i: INTEGER;
 			loc: Files.Locator; name, tmp: Files.Name;
 	BEGIN
 		UnitRunner.TempDir(path); loc := Files.dir.This(path);
@@ -412,9 +412,10 @@ MODULE Crypto_devLMS;
 		UnitAssert.True(FileSync.hook # NIL, "делегат сброса на этой платформе есть");
 		FOR i := 0 TO 47 DO blob[i] := SHORT(CHR(i)) END;
 		fs := SigState.NewFileStore(path, name);
-		n0 := SigState.syncs;
+		n0 := SigState.syncs; d0 := SigState.dirSyncs;
 		UnitAssert.True(fs.Save(blob, 48), "состояние записано");
 		UnitAssert.EqualInt(n0 + 1, SigState.syncs, "файл сброшен на диск один раз");
+		UnitAssert.EqualInt(d0 + 1, SigState.dirSyncs, "каталог сброшен после переименования");
 		UnitAssert.True(fs.Save(blob, 48), "вторая запись");
 		UnitAssert.EqualInt(n0 + 2, SigState.syncs, "второй сброс");
 		SigState.sync := FALSE;

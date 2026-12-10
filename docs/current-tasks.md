@@ -1802,3 +1802,8 @@ nonce — отказ `ErrNonce` в режимах 1 и 2; вектор `CrlL1Emp
 - Замер HDD (10.12, дополнение ADR): WD20EZAZ, NTFS через ntfs-3g (FUSE) — 55,8–56,6 мс на запись со сбросом, 0,5–0,6 мс
   без; NVMe тем же прогоном — 1,87–2,1 мс и 0,06 мс.
 - Прогоны: `tools/accept.sh` — 10 шагов, 0 провалов (test std 64/64, active 196/196, test32 std 57/57, active 156/156, win64 active 91/91, win32 std 5/5).
+
+## ADR 0213: сброс каталога на Windows в `CryptoFileSync` (10.12.2026, ветка wsync; хвосты ADR 0211)
+
+- Сделано: `Dir` с результатом и причиной (errno / `GetLastError`), Windows — `FILE_FLAG_BACKUP_SEMANTICS`; `Save` отказывает при несброшенном каталоге; `dirSyncs`, `mutNoDirSync`; тест `Crypto_devFileSync` в `tests.txt`, `test32.sh`, `tests-win.txt`.
+- Не сделано: проверка на настоящей Windows; Windows i386 (`Crypto` в std-обходе `@Win` не собирается).

@@ -3,7 +3,7 @@ MODULE CryptoFileSync__Lin;
 	fdatasync на дескрипторе только для чтения сбрасывает страницы файла, записанные любым дескриптором (синхронизация
 	файла, а не дескриптора). Полный путь — LinFiles.Locator.path и имя; UTF-8 — в буфер на стеке. *)
 
-	IMPORT Utf, Libc := LinLibc, Files, LinFiles, CryptoFileSync;
+	IMPORT S := SYSTEM, Utf, Libc := LinLibc, Files, LinFiles, CryptoFileSync;
 
 	TYPE
 		Impl = POINTER TO RECORD (CryptoFileSync.Hook) END;
@@ -38,11 +38,23 @@ MODULE CryptoFileSync__Lin;
 		RETURN ok
 	END File;
 
-	PROCEDURE (h: Impl) Dir (loc: Files.Locator);
-		VAR fd, r: INTEGER;
+	PROCEDURE Errno (): INTEGER;
+		VAR e: INTEGER;
 	BEGIN
+		S.GET(Libc.__errno_location(), e);
+		RETURN e
+	END Errno;
+
+	PROCEDURE (h: Impl) Dir (loc: Files.Locator; OUT err: INTEGER): BOOLEAN;
+		VAR fd, r: INTEGER; ok: BOOLEAN;
+	BEGIN
+		err := 0;
 		fd := Open(loc, "");
-		IF fd >= 0 THEN r := Libc.fsync(fd); r := Libc.close(fd) END
+		IF fd < 0 THEN err := Errno(); IF err = 0 THEN err := -1 END; RETURN FALSE END;
+		ok := Libc.fsync(fd) = 0;
+		IF ~ok THEN err := Errno() END;
+		r := Libc.close(fd);
+		RETURN ok
 	END Dir;
 
 	PROCEDURE Init;
