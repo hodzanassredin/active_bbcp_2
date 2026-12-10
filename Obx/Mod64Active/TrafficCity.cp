@@ -27,6 +27,9 @@ MODULE ObxTrafficCity;
 		mCar* = 0; mWalk* = 1; mBus* = 2;	(** вид поездки **)
 		finCap = 262144; busRadius = 600; defCarFixed = 420;
 		mutWholeBoundary* = 0;	(** порча: граница часа на нитях — целиком в одном вызове Advance, как до ADR 0178 (кадр ждёт итога часа) **)
+		mutPlannedInTrip* = 1;	(** порча: в пути на табло — с заказа поездки в начале часа, а не с выхода (как до ADR 0214) **)
+		mutBusFaster* = 2;	(** порча: автобус — только если быстрее машины (как до ADR 0214) **)
+		defBusSlack = 200;	(* автобус доступен, если его время не больше машины x defBusSlack / 100 (ADR 0214) *)
 		sliceMs = 4;	(* граница часа на нитях: работы на один вызов Advance, мс (ADR 0178) *)
 		pieceN = 512;	(* кусок начала часа: напоминаний или писем *)
 		pieceCells = 4096;	(* кусок итога часа: ячеек прохода выгрузки *)
@@ -38,15 +41,20 @@ MODULE ObxTrafficCity;
 		offX, offY, gw, gh, nPlaces, nCars, tCap, tFreeHead, qHead, qCount, nFree, inBuckets: INTEGER;
 		nodeOf, cellStart, cellNodes: Ints;
 		tWho, tFrom, tTo, tDep, tNext: Ints; bucket: ARRAY 60 OF INTEGER;
+		tKind: Ints;	(* вид места, откуда поездка (ObxCity.KindOfCode): табло, ADR 0214 *)
+		carKind: Ints;	(* по машине: вид места, откуда едет житель (поездка взята машиной) *)
+		fnKind: Ints;	(* кольцо приехавших пешком и автобусом: вид места, откуда шли *)
+		outOf: ARRAY 4 OF INTEGER;	(* вышли из места этого вида и не пришли (в пути) *)
+		carTrips-: INTEGER;	(** поездок, взятых машиной и не приехавших: жители в машине (едет или выезжает) **)
 		tMode, tStage, tLine, tSi, tSj, tStA, tStB: Ints;	(* вид поездки; этап (0 пешком до цели / до остановки, 1 ждёт автобус, 2 в автобусе, 3 пешком от остановки); маршрут, места остановок, перекрёстки остановок *)
-		fnWho: Ints; fnHead, fnCount: INTEGER;	(* закончившие поездку пешком и автобусом: кольцо, разбирается на границе минуты *)
+		fnWho: Ints; fnHead: INTEGER; fnCount-: INTEGER;	(** fnCount: дошедших пешком и автобусом, ждущих границы минуты (Drain) **)	(* закончившие поездку пешком и автобусом: кольцо, разбирается на границе минуты *)
 		wantTransit, modesOn-, busOn: BOOLEAN;
 		popScale-: INTEGER;	(* вместимость зданий, проценты от карты (SetPopScale) *)
-		wPm, bPm, cPm, walkMax, carFixed: INTEGER;	(* ...; время «дойти до машины и припарковаться», с (принято 420) *)	(* доли видов поездки (веса среди доступных) и предел пешей поездки, м *)
+		wPm, bPm, cPm, walkMax, carFixed, busSlack: INTEGER;	(* ...; время «дойти до машины и припарковаться», с (принято 420) *)	(* доли видов поездки (веса среди доступных) и предел пешей поездки, м *)
 		byCar-, byWalk-, byBus-, busFallback-: INTEGER;	(** поездок по видам; автобусных, у которых не нашёлся пеший путь (стали машиной) **)
 		queue, freeCars: Ints;
 		ordered-, arrived-, waited-, inFlight-, peakRoad-, hours-, skipped-: INTEGER;
-		(** заказано поездок; приехало; ждали свободной машины; в пути сейчас; наибольшее число машин на дорогах в конце минуты;
+		(** заказано поездок; приехало; ждали свободной машины; поездок не кончено (с заказа в начале часа, вместе с ещё не вышедшими; жители в пути — Stats); наибольшее число машин на дорогах в конце минуты;
 			часов проведено; часов пропущено целиком (дорога пуста) **)
 		ready, hourOpen: BOOLEAN; openHour: INTEGER;
 		hPhase, hNew: INTEGER;	(* граница часа кусками на нитях: 0 — нет, 1 — итог часа, 2 — начало часа hNew *)
@@ -122,18 +130,18 @@ MODULE ObxTrafficCity;
 	(* --- поездки ------------------------------------------------------------------------------ *)
 
 	PROCEDURE Grow;
-		VAR n, i: INTEGER; a, b, c, d, e, f0, f1, f2, f3, f4, f5, f6: Ints;
+		VAR n, i: INTEGER; a, b, c, d, e, f0, f1, f2, f3, f4, f5, f6, f7: Ints;
 	BEGIN
 		n := tCap * 2; IF n < 1024 THEN n := 1024 END;
-		NEW(a, n); NEW(b, n); NEW(c, n); NEW(d, n); NEW(e, n); NEW(f0, n); NEW(f1, n); NEW(f2, n); NEW(f3, n); NEW(f4, n); NEW(f5, n); NEW(f6, n);
+		NEW(a, n); NEW(b, n); NEW(c, n); NEW(d, n); NEW(e, n); NEW(f0, n); NEW(f1, n); NEW(f2, n); NEW(f3, n); NEW(f4, n); NEW(f5, n); NEW(f6, n); NEW(f7, n);
 		FOR i := 0 TO tCap - 1 DO
 			a[i] := tWho[i]; b[i] := tFrom[i]; c[i] := tTo[i]; d[i] := tDep[i]; e[i] := tNext[i];
-			f0[i] := tMode[i]; f1[i] := tStage[i]; f2[i] := tLine[i]; f3[i] := tSi[i]; f4[i] := tSj[i]; f5[i] := tStA[i]; f6[i] := tStB[i]
+			f0[i] := tMode[i]; f1[i] := tStage[i]; f2[i] := tLine[i]; f3[i] := tSi[i]; f4[i] := tSj[i]; f5[i] := tStA[i]; f6[i] := tStB[i]; f7[i] := tKind[i]
 		END;
 		FOR i := tCap TO n - 2 DO e[i] := i + 1 END;
 		e[n - 1] := tFreeHead; tFreeHead := tCap;
 		tWho := a; tFrom := b; tTo := c; tDep := d; tNext := e; tCap := n;
-		tMode := f0; tStage := f1; tLine := f2; tSi := f3; tSj := f4; tStA := f5; tStB := f6
+		tMode := f0; tStage := f1; tLine := f2; tSi := f3; tSj := f4; tStA := f5; tStB := f6; tKind := f7
 	END Grow;
 
 	PROCEDURE NewTrip (): INTEGER;
@@ -156,9 +164,10 @@ MODULE ObxTrafficCity;
 	END Enqueue;
 
 	PROCEDURE Choose (who, hour, a, b: INTEGER; OUT line, si, sj: INTEGER): INTEGER;
-	(* Вид поездки (ADR 0078): среди доступных вариантов бросок по весам. Пешком — если прямая между перекрёстками не длиннее walkMax; автобусом — если
-		есть маршрут с остановками в busRadius м от обоих концов и он выигрывает у машины по времени (машина: carFixed на дойти и припарковаться +
-		прямая x 1,3 при 8 м/с); машиной — всегда. *)
+	(* Вид поездки (ADR 0078, 0214): среди доступных вариантов бросок по весам. Пешком — если прямая между перекрёстками не длиннее walkMax; автобусом — если
+		есть маршрут с остановками в busRadius м от обоих концов и его время (пешком, ожидание, езда) не больше времени машины x busSlack / 100 (машина:
+		carFixed на дойти и припарковаться + прямая x 1,3 при 8 м/с; до ADR 0214 — только если быстрее машины: автобус выбирала 1 поездка из
+		тысяч); машиной — всегда. *)
 		VAR dx, dy, d, wW, bW, cW, tot, r, secs, carSecs: INTEGER; fl: REAL;
 	BEGIN
 		line := -1; si := 0; sj := 0;
@@ -168,7 +177,10 @@ MODULE ObxTrafficCity;
 		IF d <= walkMax THEN wW := wPm END;
 		IF busOn & Bus.Ride(Map.nx[a], Map.ny[a], Map.nx[b], Map.ny[b], busRadius, line, si, sj, secs) THEN
 			carSecs := carFixed + d * 13 DIV 10 DIV 8;
-			IF secs < carSecs THEN bW := bPm END
+			IF mutBusFaster IN mutations THEN
+				IF secs < carSecs THEN bW := bPm END
+			ELSIF secs <= carSecs * busSlack DIV 100 THEN bW := bPm
+			END
 		END;
 		tot := wW + bW + cW;
 		IF tot <= 0 THEN RETURN mCar END;
@@ -189,7 +201,8 @@ MODULE ObxTrafficCity;
 		k := NewTrip();
 		dep := hour * hourTicks + City.Roll(who, hour, 61) MOD hourTicks;
 		tWho[k] := who; tFrom[k] := a; tTo[k] := b; tDep[k] := dep;
-		tMode[k] := mode; tStage[k] := 0; tLine[k] := ln; tSi[k] := si; tSj[k] := sj;
+		tMode[k] := mode; tStage[k] := 0; tLine[k] := ln; tSi[k] := si; tSj[k] := sj; tKind[k] := City.KindOfCode(from);
+		IF mutPlannedInTrip IN mutations THEN INC(outOf[tKind[k]]) END;
 		IF mode = mBus THEN tStA[k] := Bus.sNode[Bus.lFirst[ln] + si]; tStB[k] := Bus.sNode[Bus.lFirst[ln] + sj] END;
 		minute := (dep MOD hourTicks) DIV minTicks;
 		tNext[k] := bucket[minute]; bucket[minute] := k; INC(inBuckets); INC(inFlight);
@@ -206,7 +219,7 @@ MODULE ObxTrafficCity;
 		VAR r: INTEGER;
 	BEGIN
 		ASSERT(fnCount < finCap, 107);
-		r := (fnHead + fnCount) MOD finCap; fnWho[r] := tWho[k]; INC(fnCount);
+		r := (fnHead + fnCount) MOD finCap; fnWho[r] := tWho[k]; fnKind[r] := tKind[k]; INC(fnCount);
 		FreeTrip(k)
 	END Finish;
 
@@ -257,6 +270,7 @@ MODULE ObxTrafficCity;
 		k := bucket[minute]; bucket[minute] := -1;
 		WHILE k >= 0 DO
 			nx := tNext[k]; DEC(inBuckets);
+			IF ~(mutPlannedInTrip IN mutations) THEN INC(outOf[tKind[k]]) END;	(* житель вышел из места: в пути *)
 			IF tMode[k] = mCar THEN Enqueue(k) ELSE StartOnFoot(k) END;
 			k := nx
 		END
@@ -275,7 +289,7 @@ MODULE ObxTrafficCity;
 				dep := T.tick + 1
 			END;
 			good := T.OrderFor(car, tWho[k], tFrom[k], tTo[k], dep); ASSERT(good, 100);
-			INC(ordered); INC(byCar);
+			INC(ordered); INC(byCar); carKind[car] := tKind[k]; INC(carTrips);
 			tNext[k] := tFreeHead; tFreeHead := k
 		END
 	END Assign;
@@ -286,11 +300,11 @@ MODULE ObxTrafficCity;
 	BEGIN
 		n := 0;
 		WHILE T.NextArrival(car, who) DO
-			freeCars[nFree] := car; INC(nFree);
+			freeCars[nFree] := car; INC(nFree); DEC(outOf[carKind[car]]); DEC(carTrips);
 			City.Arrived(who); INC(arrived); DEC(inFlight); INC(n)
 		END;
 		WHILE fnCount > 0 DO
-			City.Arrived(fnWho[fnHead]); fnHead := (fnHead + 1) MOD finCap; DEC(fnCount); INC(arrived); DEC(inFlight); INC(n)
+			DEC(outOf[fnKind[fnHead]]); City.Arrived(fnWho[fnHead]); fnHead := (fnHead + 1) MOD finCap; DEC(fnCount); INC(arrived); DEC(inFlight); INC(n)
 		END;
 		IF n > 0 THEN n := City.Deliver() END
 	END Drain;
@@ -321,10 +335,23 @@ MODULE ObxTrafficCity;
 
 	(* --- мир ---------------------------------------------------------------------------------- *)
 
-	PROCEDURE Stats (OUT total, inTrip, asleep: INTEGER);
-	(* Для HUD: жителей всего, в поездке, спят (нет в памяти: пассивные, лежат в хранилище). *)
+	PROCEDURE Stats (VAR c: T.Census);
+	(* Для табло (ADR 0214): где жители сейчас. Место — по ObxCity.atKind (житель в поездке числится на прежнем месте до прихода) без
+		вышедших из мест этого вида (outOf: с выхода в минуту выезда до прихода; поездки, заказанные в начале часа на позже, — ещё в
+		месте). В пути: ждут машину — очередь; в машине — поездки, взятые машиной, без приехавших (= машины с жителем, ObxTraffic.Fleet);
+		ждут автобус и в автобусе — ObxTraffic; пешком — остальные вышедшие (идут, вышли из автобуса, дошли или приехали и ждут границы минуты). Спят — дома с 23:00 до 07:00 по часам мира.
+		Сумма частей — City.pop по построению. Выгружены на диск — пассивные акторы жителей (не место). *)
+		VAR out, hr: INTEGER;
 	BEGIN
-		total := City.pop; inTrip := inFlight; asleep := total - VG.CountActive(City.persons)
+		c.total := City.pop;
+		c.home := City.atKind[City.kHome] - outOf[City.kHome]; c.work := City.atKind[City.kWork] - outOf[City.kWork];
+		c.school := City.atKind[City.kSchool] - outOf[City.kSchool]; c.shop := City.atKind[City.kShop] - outOf[City.kShop];
+		hr := (T.startTod + T.tick DIV 4) MOD 86400 DIV 3600;
+		IF (hr >= 23) OR (hr < 7) THEN c.asleep := c.home; c.home := 0 ELSE c.asleep := 0 END;
+		out := outOf[0] + outOf[1] + outOf[2] + outOf[3];
+		c.waitCar := qCount; c.inCar := carTrips - T.Arrivals(); c.waitBus := T.waiting; c.onBus := T.onboard;
+		c.walk := out - c.waitCar - c.inCar - c.waitBus - c.onBus;
+		c.stored := City.pop - VG.CountActive(City.persons)
 	END Stats;
 
 	PROCEDURE Boundary*;
@@ -350,11 +377,11 @@ MODULE ObxTrafficCity;
 		VAR car, who: INTEGER;
 	BEGIN
 		WHILE T.NextArrival(car, who) DO
-			freeCars[nFree] := car; INC(nFree);
+			freeCars[nFree] := car; INC(nFree); DEC(outOf[carKind[car]]); DEC(carTrips);
 			City.Arrived(who); INC(arrived); DEC(inFlight)
 		END;
 		WHILE fnCount > 0 DO
-			City.Arrived(fnWho[fnHead]); fnHead := (fnHead + 1) MOD finCap; DEC(fnCount); INC(arrived); DEC(inFlight)
+			DEC(outOf[fnKind[fnHead]]); City.Arrived(fnWho[fnHead]); fnHead := (fnHead + 1) MOD finCap; DEC(fnCount); INC(arrived); DEC(inFlight)
 		END
 	END DrainSoft;
 
@@ -465,6 +492,13 @@ MODULE ObxTrafficCity;
 		carFixed := MAX(0, sec)
 	END SetCarFixed;
 
+	PROCEDURE SetBusSlack* (pct: INTEGER);
+	(** Автобус доступен жителю, если время поездки автобусом (пешком до остановки и от неё, ожидание, езда) не больше времени машины x pct / 100
+		(по умолчанию 200, ADR 0214); 100 — только если не медленнее машины. **)
+	BEGIN
+		busSlack := MAX(0, pct)
+	END SetBusSlack;
+
 	PROCEDURE Open* (sd, cases, cars, idleTicks, days, half: INTEGER; OUT res: INTEGER);
 	(** Мир: карта города (ObxCityMap.defPath; half > 0 — квадрат 2 * half м вокруг центра тяжести жилых зданий, 0 — весь город), город ObxCity в режиме «карта»
 		(cases заразных, ряды на days суток, житель без писем idleTicks часов выгружается), граф дорог ObxTraffic с пулом из cars
@@ -498,13 +532,13 @@ MODULE ObxTrafficCity;
 		modesOn := FALSE; busOn := FALSE; T.pulse := NIL;
 		IF wantTransit THEN
 			Ped.Open(Ped.defPath, pres);
-			IF fnWho = NIL THEN NEW(fnWho, finCap) END;
+			IF fnWho = NIL THEN NEW(fnWho, finCap); NEW(fnKind, finCap) END;
 			fnHead := 0; fnCount := 0; modesOn := TRUE; busOn := T.busesOn; T.pulse := Pulse
 		END;
 		BuildGrid;
 		nPlaces := City.nplaces; NEW(nodeOf, nPlaces); FOR i := 0 TO nPlaces - 1 DO nodeOf[i] := -1 END;
-		nCars := cars; NEW(freeCars, cars); FOR i := 0 TO cars - 1 DO freeCars[i] := i END; nFree := cars;
-		tCap := 0; tFreeHead := -1; tWho := NIL; Grow;
+		nCars := cars; NEW(freeCars, cars); NEW(carKind, cars); carTrips := 0; FOR i := 0 TO 3 DO outOf[i] := 0 END; FOR i := 0 TO cars - 1 DO freeCars[i] := i END; nFree := cars;
+		tCap := 0; tFreeHead := -1; tWho := NIL; tKind := NIL; Grow;
 		NEW(queue, 1024); qHead := 0; qCount := 0;
 		FOR i := 0 TO 59 DO bucket[i] := -1 END;
 		inBuckets := 0; ordered := 0; arrived := 0; byCar := 0; byWalk := 0; byBus := 0; busFallback := 0; waited := 0; inFlight := 0; peakRoad := 0; hours := 0; skipped := 0;
@@ -549,5 +583,5 @@ MODULE ObxTrafficCity;
 	END Hash;
 
 BEGIN
-	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed; popScale := 100; mutations := {}
+	wantTransit := FALSE; modesOn := FALSE; busOn := FALSE; wPm := 600; bPm := 300; cPm := 500; walkMax := 1200; carFixed := defCarFixed; busSlack := defBusSlack; popScale := 100; mutations := {}
 END ObxTrafficCity.

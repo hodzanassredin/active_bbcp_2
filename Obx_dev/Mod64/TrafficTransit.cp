@@ -10,13 +10,13 @@ MODULE Obx_devTrafficTransit;
 
 	CONST
 		half = 400;
-		goldBus = 1923306110; goldBusMeso = 372728655; goldCity = 819157320; goldPed = 723617621;	(* хеши 31 бит: хеш mod 2^31, чтобы SHORT не ловил на i386 *)
+		goldBus = 1923306110; goldBusMeso = 372728655; goldCity = 2074494640; goldPed = 723617621;	(* хеши 31 бит: хеш mod 2^31, чтобы SHORT не ловил на i386 *)
 
 	VAR cityOpen: BOOLEAN;
 
 	PROCEDURE Teardown*;
 	BEGIN
-		T.SetBuses(FALSE); T.pulse := NIL; TC.Transit(FALSE); TC.SetShares(600, 300, 500, 1200); TC.SetCarFixed(420);
+		TC.mutations := {}; T.SetBuses(FALSE); T.pulse := NIL; TC.Transit(FALSE); TC.SetShares(600, 300, 500, 1200); TC.SetCarFixed(420); TC.SetBusSlack(200);
 		IF cityOpen THEN TC.Close; City.Close({}); cityOpen := FALSE END
 	END Teardown;
 
@@ -373,6 +373,96 @@ MODULE Obx_devTrafficTransit;
 		UnitAssert.True(TC.byCar > 0, "на машине были");
 		UnitAssert.EqualInt(TC.ordered, TC.byBus + TC.byCar + TC.byWalk, "виды сходятся с числом поездок")
 	END TestCityMixed;
+
+	PROCEDURE StepsTo (tick: INTEGER);
+	(* Шаги мира с границами минут и часов жителей (как окно без нитей: TC.Boundary перед шагом) до шага tick. *)
+	BEGIN
+		WHILE T.tick < tick DO TC.Boundary; T.Step END
+	END StepsTo;
+
+	PROCEDURE InTripBound (): BOOLEAN;
+	(* 30 с после 08:00: в пути не больше начатых и не законченных поездок и ждущих машину. *)
+		VAR c: T.Census;
+	BEGIN
+		MakeCity(7, 3000, 2, 3, TRUE);
+		TC.Prepare(8, 0); StepsTo(8 * 14400 + 120);
+		T.residents(c);
+		UnitAssert.True(TC.ordered > 0, "поездки начались");
+		RETURN c.walk + c.waitBus + c.onBus + c.waitCar + c.inCar <= TC.ordered - TC.arrived + c.waitCar
+	END InTripBound;
+
+	PROCEDURE TestInTripIsOnTheWay*;
+	(* «В пути» на табло — только вышедшие из места (идут, ждут автобус или машину, едут), а не все поездки часа, заказанные в
+		его начале со случайным выездом внутри часа (ADR 0214): через 30 с после 08:00 вышли поездки первой минуты. Порча
+		mutPlannedInTrip (в пути — с заказа) тест ловит. *)
+	BEGIN
+		UnitAssert.True(InTripBound(), "в пути не больше начатых и не законченных поездок");
+		Teardown;
+		TC.mutations := {TC.mutPlannedInTrip};
+		UnitAssert.True(~InTripBound(), "порча «в пути с заказа» поймана");
+		TC.mutations := {}
+	END TestInTripIsOnTheWay;
+
+	PROCEDURE CensusOk (IN c: T.Census): BOOLEAN;
+	(* Части табло жителей неотрицательны и складываются в total; в машине — машины с жителем (едут или выезжают); фоновых машин с
+		жителями нет; пешком — не меньше идущих, дошедших и приехавших на машине, ещё не разобранных (граница минуты). *)
+		VAR drv, st, bg, pk: INTEGER;
+	BEGIN
+		T.Fleet(drv, st, bg, pk);
+		RETURN (c.asleep >= 0) & (c.home >= 0) & (c.work >= 0) & (c.school >= 0) & (c.shop >= 0) & (c.walk >= 0) & (c.waitBus >= 0) & (c.onBus >= 0)
+			& (c.waitCar >= 0) & (c.inCar >= 0)
+			& (c.total = City.pop) & (c.asleep + c.home + c.work + c.school + c.shop + c.walk + c.waitBus + c.onBus + c.waitCar + c.inCar = c.total)
+			& (c.inCar = drv + st) & (bg = 0) & (drv + st + bg + pk = T.nPriv)
+			& (c.walk >= Ped.active + TC.fnCount + T.Arrivals())
+	END CensusOk;
+
+	PROCEDURE TestCensusSums*;
+	(* Табло жителей (ADR 0214): с 07:50 до 09:30 каждые 5 минут части сходятся; в 07:55 все дома и не спят; к 09:30 есть на работе,
+		в школе, в пути пешком и в машине; в 03:00 все спят дома. *)
+		VAR c: T.Census; t, bad, work, walk, car: INTEGER;
+	BEGIN
+		MakeCity(7, 3000, 2, 3, TRUE);
+		TC.Prepare(8, 2400); bad := 0; work := 0; walk := 0; car := 0;
+		t := T.tick;
+		WHILE t <= 9 * 14400 + 7200 DO
+			StepsTo(t); T.residents(c);
+			IF ~CensusOk(c) THEN INC(bad) END;
+			IF t = 8 * 14400 - 1200 THEN
+				UnitAssert.EqualInt(c.total, c.home, "07:55 — все дома");
+				UnitAssert.EqualInt(0, c.asleep, "07:55 — никто не спит")
+			END;
+			IF c.work > work THEN work := c.work END; IF c.walk > walk THEN walk := c.walk END; IF c.inCar > car THEN car := c.inCar END;
+			INC(t, 1200)
+		END;
+		UnitAssert.EqualInt(0, bad, "части табло сходятся в каждом замере");
+		UnitAssert.True((work > 0) & (c.school > 0), "на работе и в школе были");
+		UnitAssert.True((walk > 0) & (car > 0), "пешком и в машине были");
+		Teardown;
+		MakeCity(7, 3000, 2, 3, TRUE); TC.Prepare(3, 0); T.residents(c);
+		UnitAssert.True(CensusOk(c), "ночью части сходятся");
+		UnitAssert.EqualInt(c.total, c.asleep, "03:00 — все спят дома")
+	END TestCensusSums;
+
+	PROCEDURE BusShare (): BOOLEAN;
+		VAR c: T.Census;
+	BEGIN
+		MakeCity(7, 3000, 2, 3, TRUE);
+		CheckDay; T.residents(c);
+		UnitAssert.True(CensusOk(c), "к вечеру части табло сходятся");
+		UnitAssert.True(T.boardings >= TC.byBus, "севших не меньше автобусных поездок");
+		RETURN TC.byBus * 50 >= TC.ordered
+	END BusShare;
+
+	PROCEDURE TestBusIsChosen*;
+	(* Доли по умолчанию (600, 300, 500): автобус выбирают не реже 2 % поездок — маршрут рядом и время не больше двойного
+		времени машины (ADR 0214); прежнее «только если быстрее машины» (порча mutBusFaster) давало автобус единицам из тысяч поездок. *)
+	BEGIN
+		UnitAssert.True(BusShare(), "автобусом не меньше 2 % поездок");
+		Teardown;
+		TC.mutations := {TC.mutBusFaster};
+		UnitAssert.True(~BusShare(), "порча «автобус только быстрее машины» поймана");
+		TC.mutations := {}
+	END TestBusIsChosen;
 
 	PROCEDURE TestCityDeterministic*;
 		VAR h1, h2: LONGINT;

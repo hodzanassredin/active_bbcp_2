@@ -107,6 +107,11 @@ MODULE Gl3dTraffic;
 			+ "void main() { oCol = vec4(mix(vCol * (0.75 + 0.25 * uNight), uSky, 0.15), 1.0); }";
 
 	TYPE
+		HudText* = RECORD	(** строки счётчиков табло (HudLines): n строк, у каждой цвет (0 жители, 1 машины, 2 автобусы, 3 пешеходы, 4 служебное) **)
+			n*: INTEGER;
+			s*: ARRAY 20 OF ARRAY 40 OF CHAR;
+			col*: ARRAY 20 OF INTEGER
+		END;
 		Buf = RECORD vao, vbo, nVerts: INTEGER END;
 
 	VAR
@@ -121,7 +126,7 @@ MODULE Gl3dTraffic;
 		vmem: SYSTEM.ADDRESS; vf: Mem.Floats; wi: INTEGER; dynMem: SYSTEM.ADDRESS; dynBytes: LONGINT;
 		built: BOOLEAN;
 		cx, cy, cz, yaw, pitch: REAL;
-		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; utDays: REAL; fpsN, fpsShown, msTenths, resTot, resTrip, resSleep, carEx, carMeso, carPark: INTEGER; locAmb, locSunCol, locSky, locNight: INTEGER;
+		vp: ARRAY 16 OF SHORTREAL; lcInfo: ARRAY 3 OF SHORTREAL; ortho: ARRAY 16 OF SHORTREAL; fontChars: ARRAY 96 OF CHAR; fontTab: ARRAY 1400 OF CHAR; sunCol, amb, sky: ARRAY 3 OF SHORTREAL; nightK: SHORTREAL; helpOn: BOOLEAN; fpsT: REAL; utDays: REAL; fpsN, fpsShown, msTenths, carEx, carMeso, carPark, fDrv, fStart, fBg, fPark, busEx, busMeso, busStop: INTEGER; cen: T.Census; locAmb, locSunCol, locSky, locNight: INTEGER;
 		emis: BOOLEAN; hudFirst: INTEGER;
 		extraMin-: REAL;	(* прибавка к часам клавишей T, минуты *)
 		clockMin-: REAL;	(* часы модели: минуты от местной полуночи начального дня *)
@@ -632,10 +637,84 @@ MODULE Gl3dTraffic;
 		IF (level >= 0) & (level <= 4) THEN speedLevel := level END
 	END SetSpeed;
 
+	PROCEDURE Cat (VAR s: ARRAY OF CHAR; IN t: ARRAY OF CHAR);
+	(* s := s + t без выделений; не больше LEN(s) - 1 знаков. *)
+		VAR i, j: INTEGER;
+	BEGIN
+		i := 0; WHILE s[i] # 0X DO INC(i) END;
+		j := 0; WHILE (t[j] # 0X) & (i < LEN(s) - 1) DO s[i] := t[j]; INC(i); INC(j) END;
+		s[i] := 0X
+	END Cat;
+
+	PROCEDURE CatNum (VAR s: ARRAY OF CHAR; v, width: INTEGER);
+	(* Число v в поле из width знаков (ведущие пробелы) в конец s. *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE s[i] # 0X DO INC(i) END;
+		IF i + width < LEN(s) THEN
+			s[i + width] := 0X;
+			IF v < 0 THEN s[i] := "-"; v := -v; INC(i); DEC(width) END;
+			Num(s, i, width, v)
+		END
+	END CatNum;
+
+	PROCEDURE Put (VAR h: HudText; col: INTEGER; IN a: ARRAY OF CHAR; v, w: INTEGER; IN b: ARRAY OF CHAR; u, wu: INTEGER);
+	(* Строка «a v b u» (b пусто — без второго числа). *)
+	BEGIN
+		h.s[h.n] := ""; Cat(h.s[h.n], a); CatNum(h.s[h.n], v, w);
+		IF b # "" THEN Cat(h.s[h.n], b); CatNum(h.s[h.n], u, wu) END;
+		h.col[h.n] := col; INC(h.n)
+	END Put;
+
+	PROCEDURE HudRefresh*;
+	(** Снять счётчики табло (жители, машины, автобусы); кадр зовёт раз в 0,5 с, консольный прогон — перед HudLines. **)
+	BEGIN
+		IF T.residents # NIL THEN T.residents(cen) END;
+		T.Counts(carEx, carMeso, carPark); T.Fleet(fDrv, fStart, fBg, fPark);
+		IF T.nb > 0 THEN T.BusCounts(busEx, busMeso, busStop) ELSE busEx := 0; busMeso := 0; busStop := 0 END
+	END HudRefresh;
+
+	PROCEDURE HudLines* (VAR h: HudText);
+	(** Строки счётчиков табло по последнему HudRefresh (docs/traffic.md, «Табло»; ADR 0214). Жители: ЖИТЕЛЕЙ = СПЯТ ДОМА + ДОМА + НА РАБОТЕ +
+		В ШКОЛЕ + В МАГАЗИНЕ + В ПУТИ; В ПУТИ = ПЕШКОМ + АВТОБУС ЖДУТ + АВТОБУС ЕДУТ + ЖДУТ МАШИНУ + В МАШИНЕ. Личные машины: МАШИН = С ЖИТЕЛЕМ
+		+ ФОНОВЫЕ + СТОЯТ; ЕДУТ ТОЧНО и МЕЗО — те из них, что на дороге, по модели движения. Автобусы — отдельно от машин. **)
+		VAR c: T.Census; inTrip: INTEGER;
+	BEGIN
+		h.n := 0;
+		IF T.residents # NIL THEN
+			c := cen; inTrip := c.walk + c.waitBus + c.onBus + c.waitCar + c.inCar;
+			Put(h, 0, "ЖИТЕЛЕЙ ", c.total, 7, "", 0, 0);
+			Put(h, 0, " СПЯТ ДОМА ", c.asleep, 7, "  ДОМА ", c.home, 7);
+			Put(h, 0, " НА РАБОТЕ ", c.work, 7, "  В ШКОЛЕ ", c.school, 6);
+			Put(h, 0, " В МАГАЗИНЕ ", c.shop, 6, "", 0, 0);
+			Put(h, 0, " В ПУТИ ", inTrip, 7, "", 0, 0);
+			Put(h, 3, "  ПЕШКОМ ", c.walk, 6, "  В МАШИНЕ ", c.inCar, 6);
+			Put(h, 2, "  АВТОБУС ЖДУТ ", c.waitBus, 6, " ЕДУТ ", c.onBus, 6);
+			Put(h, 1, "  ЖДУТ МАШИНУ ", c.waitCar, 6, "", 0, 0)
+		END;
+		Put(h, 1, "МАШИН ", fDrv + fStart + fBg + fPark, 6, "", 0, 0);
+		IF T.residents # NIL THEN Put(h, 1, " С ЖИТЕЛЕМ ", fDrv + fStart, 6, "  ФОНОВЫЕ ", fBg, 6)
+		ELSE Put(h, 1, " ФОНОВЫЕ ", fDrv + fStart + fBg, 6, "", 0, 0)
+		END;
+		Put(h, 1, " СТОЯТ ", fPark, 6, "", 0, 0);
+		Put(h, 1, " ЕДУТ ТОЧНО ", carEx, 6, " МЕЗО ", carMeso, 6);
+		IF T.nb > 0 THEN Put(h, 2, "АВТОБУСОВ ", T.nb, 4, "  В РЕЙСЕ ", busEx + busMeso, 4) END;
+		IF (T.residents = NIL) & (Ped.active > 0) THEN Put(h, 3, "ПЕШЕХОДОВ ", Ped.active, 6, "", 0, 0) END;
+		IF T.residents # NIL THEN Put(h, 4, "ВЫГРУЖЕНО НА ДИСК ", c.stored, 7, "", 0, 0) END
+	END HudLines;
+
+	PROCEDURE HudCol (k: INTEGER; OUT r, g, b: REAL);
+	BEGIN
+		CASE k OF
+			0: r := 1.0; g := 0.8; b := 0.6 | 1: r := 0.6; g := 0.9; b := 1.0 | 2: r := 1.0; g := 0.85; b := 0.4 | 3: r := 0.6; g := 1.0; b := 0.7
+		ELSE r := 0.7; g := 0.7; b := 0.7
+		END
+	END HudCol;
+
 	PROCEDURE Hud;
-	(* Часы модели, дата, восход и закат, кадры в секунду, подсказка по клавишам (F1); вершины пикселей экрана идут в конец
+	(* Часы модели, дата, восход и закат, кадры в секунду, счётчики (HudLines), подсказка по клавишам (F1); вершины пикселей экрана идут в конец
 		динамического буфера. Размеры растут с высотой окна (720 — как есть, 1080 — вдвое); на HiDPI (--HIDPI 1) высота считается в логических пикселях и умножается на масштаб поверхности. *)
-		VAR l1, l2, l3, l4, l5, l6, l7, l8, l9, la, lb1, lb2, lb3, lb4: ARRAY 40 OF CHAR; ly, bottom, ne, ee: INTEGER; transit: BOOLEAN; hh, mm, y, m, d, r1, s1, i: INTEGER; u: REAL; hy: REAL;
+		VAR l1, l2, l3, l4, l9, la: ARRAY 40 OF CHAR; h: HudText; ly, bottom, ne, ee: INTEGER; hh, mm, y, m, d, r1, s1, i: INTEGER; u, cr, cg, cb: REAL; hy: REAL;
 	BEGIN
 		emis := TRUE;
 		u := (Win.height DIV Win.scale DIV 540) * Win.scale; IF u < 1 THEN u := 1 END;	(* HiDPI: размер надписей по логической высоте окна, в пикселях поверхности *)
@@ -649,24 +728,9 @@ MODULE Gl3dTraffic;
 		l3 := "КАДР/С 000  00.0 МС";
 		Num(l3, 7, 3, fpsShown); Num(l3, 12, 2, msTenths DIV 10); l3[15] := CHR(48 + msTenths MOD 10);
 		l4 := "F1 ПОМОЩЬ  F11 ЭКРАН";
-		l5 := "ЖИТЕЛЕЙ 0000000";
-		Num(l5, 8, 7, resTot);
-		l6 := "В ПУТИ 0000000 СПЯТ 0000000";
-		Num(l6, 7, 7, resTrip); Num(l6, 20, 7, resSleep);
-		l7 := "МАШИН 000000 СТОЯТ 000000";
-		Num(l7, 6, 6, carEx + carMeso + carPark); Num(l7, 19, 6, carPark);
-		l8 := "ТОЧНО 000000 МЕЗО 000000";
-		Num(l8, 6, 6, carEx); Num(l8, 18, 6, carMeso);
 		IF speedLevel = 0 THEN l9 := "ХОД  ПАУЗА" ELSE l9 := "ХОД X0000 ФАКТ X000"; Num(l9, 5, 4, SHORT(ENTIER(Mult()))); Num(l9, 17, 3, realX) END;
-		transit := (T.nb > 0) OR (Ped.active > 0);
-		IF transit THEN
-			lb1 := "В АВТОБУСАХ 000000"; Num(lb1, 12, 6, T.onboard);
-			lb2 := "ПЕШКОМ 000000"; Num(lb2, 7, 6, Ped.active);
-			lb3 := "В МАШИНАХ 000000"; Num(lb3, 10, 6, carEx + carMeso);
-			lb4 := "АВТОБУСОВ 0000 ЖДУТ 000000"; Num(lb4, 10, 4, T.nb); Num(lb4, 20, 6, T.waiting)
-		END;
-		IF T.residents # NIL THEN bottom := 188 ELSE bottom := 152 END;
-		IF transit THEN INC(bottom, 72) END;
+		HudLines(h);
+		bottom := 116 + h.n * 18;
 		IF Aud.Active() THEN
 			la := "МАШ 00 БЛИЖ 000М МОТ 000 СОЛ +00";
 			Num(la, 4, 2, aN); ne := SHORT(ENTIER(Aud.Nearest())); IF ne > 999 THEN ne := 999 END; Num(la, 12, 3, ne);
@@ -675,22 +739,14 @@ MODULE Gl3dTraffic;
 			IF Aud.muted THEN la := "ЗВУК ВЫКЛЮЧЕН (N)" END;
 			INC(bottom, 18)
 		END;
-		Rect(8 * u, 8 * u, (8 + 6 * 2 * 27 + 8) * u, bottom * u, 0.03, 0.04, 0.08);
+		Rect(8 * u, 8 * u, (8 + 6 * 2 * 33 + 8) * u, bottom * u, 0.03, 0.04, 0.08);
 		Text(14 * u, 12 * u, 3 * u, l1, 1.0, 0.95, 0.7);
 		Text(14 * u, 39 * u, 2 * u, l2, 0.75, 0.85, 1.0);
 		Text(14 * u, 57 * u, 2 * u, l3, 0.7, 1.0, 0.75);
 		Text(14 * u, 75 * u, 2 * u, l4, 0.8, 0.8, 0.8);
 		Text(14 * u, 93 * u, 2 * u, l9, 1.0, 0.9, 0.5);
 		ly := 111;
-		IF T.residents # NIL THEN
-			Text(14 * u, ly * u, 2 * u, l5, 1.0, 0.8, 0.6); Text(14 * u, (ly + 18) * u, 2 * u, l6, 1.0, 0.8, 0.6); INC(ly, 36)
-		END;
-		Text(14 * u, ly * u, 2 * u, l7, 0.6, 0.9, 1.0); Text(14 * u, (ly + 18) * u, 2 * u, l8, 0.6, 0.9, 1.0);
-		INC(ly, 36);
-		IF transit THEN
-			Text(14 * u, ly * u, 2 * u, lb1, 1.0, 0.85, 0.4); Text(14 * u, (ly + 18) * u, 2 * u, lb2, 0.6, 1.0, 0.7);
-			Text(14 * u, (ly + 36) * u, 2 * u, lb3, 0.6, 0.9, 1.0); Text(14 * u, (ly + 54) * u, 2 * u, lb4, 1.0, 0.8, 0.5); INC(ly, 72)
-		END;
+		FOR i := 0 TO h.n - 1 DO HudCol(h.col[i], cr, cg, cb); Text(14 * u, ly * u, 2 * u, h.s[i], cr, cg, cb); INC(ly, 18) END;
 		IF Aud.Active() THEN Text(14 * u, ly * u, 2 * u, la, 1.0, 0.8, 0.5) END;
 		IF helpOn THEN
 			hy := bottom + 10;
@@ -989,7 +1045,7 @@ MODULE Gl3dTraffic;
 		locSky := Glx.GetUniformLocation(prog, "uSky"); locNight := Glx.GetUniformLocation(prog, "uNight");
 		Gl.Enable(Gl.GL_DEPTH_TEST);
 		Win.escExit := FALSE; extraMin := 0; emis := FALSE;
-		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0; resTot := 0; resTrip := 0; resSleep := 0; carEx := 0; carMeso := 0; carPark := 0;
+		helpOn := FALSE; fpsT := 0; fpsN := 0; fpsShown := 0; msTenths := 0; carEx := 0; carMeso := 0; carPark := 0; fDrv := 0; fStart := 0; fBg := 0; fPark := 0; busEx := 0; busMeso := 0; busStop := 0; cen.total := 0;
 		T.SetMeso(TRUE); T.SetZone(1600);	(* IDM у камеры (чуть дальше коробок), вдали очередь на участках (ADR 0075) *)
 		SetView(TRUE); heat := TRUE; speedLevel := 1; debt := 0; stepsN := 0; realX := 0; frame := 0; built := TRUE;
 		Win.Release;	(* сцена загружена: текущим снова чужой контекст (GTK4), кадр возьмёт свой Bind *)
@@ -1215,8 +1271,7 @@ MODULE Gl3dTraffic;
 				IF fpsShown > 999 THEN fpsShown := 999 END;
 				realX := SHORT(ENTIER(stepsN * StepSec / fpsT + 0.5)); stepsN := 0;
 				fpsT := 0; fpsN := 0;
-				IF T.residents # NIL THEN T.residents(resTot, resTrip, resSleep) END;
-				T.Counts(carEx, carMeso, carPark)
+				HudRefresh
 			END
 		END;
 		IF input THEN
@@ -1358,8 +1413,11 @@ MODULE Gl3dTraffic;
 		Close
 	END Probe;
 
-	PROCEDURE SnapRes (OUT total, inTrip, asleep: INTEGER);
-	BEGIN total := 324989; inTrip := 18204; asleep := 301377
+	PROCEDURE SnapRes (VAR c: T.Census);
+	(* Табло для снимка: части складываются (324 989 жителей, 08:19 полного города). *)
+	BEGIN
+		c.total := 324989; c.asleep := 0; c.home := 179197; c.work := 92000; c.school := 18000; c.shop := 23207;
+		c.walk := 6983; c.waitBus := 120; c.onBus := 880; c.waitCar := 0; c.inCar := 4602; c.stored := 126681
 	END SnapRes;
 
 	PROCEDURE Snap*;
@@ -1383,7 +1441,7 @@ MODULE Gl3dTraffic;
 		Log.String("Moon az "); Log.Int(ENTIER(Sky.moonAz)); Log.String(" alt "); Log.Int(ENTIER(Sky.moonAlt)); Log.String(" phase% "); Log.Int(ENTIER(Sky.moonPhase * 100)); Log.Ln;
 		yaw := Sky.moonAz * Pi / 180; pitch := Sky.moonAlt * Pi / 180 - 0.05; Draw; City.SavePPM("sky-night2"); Win.Swap;
 		fpsShown := 62; msTenths := 162; helpOn := TRUE; SetView(FALSE); Draw; City.SavePPM("traffic-help"); Win.Swap; helpOn := FALSE;
-		T.residents := SnapRes; resTot := 324989; resTrip := 18204; resSleep := 301377; carEx := 812; carMeso := 3790; carPark := 4398;
+		T.residents := SnapRes; SnapRes(cen); fDrv := 4602; fStart := 0; fBg := 0; fPark := 4398; carEx := 812; carMeso := 3790; carPark := 4398;
 		SetView(FALSE); Draw; City.SavePPM("traffic-residents"); Win.Swap; helpOn := TRUE; Draw; City.SavePPM("traffic-residents-help"); Win.Swap; helpOn := FALSE; T.residents := NIL;
 		Win.Fullscreen(TRUE); Draw; Log.String("Gl3dTraffic: на весь экран "); IF Win.fullscreen THEN Log.String("да") ELSE Log.String("нет (драйвер не дал)") END;
 		Log.String(", окно "); Log.Int(Win.width); Log.String(" x "); Log.Int(Win.height); Log.Ln; Win.Fullscreen(FALSE); Draw;
