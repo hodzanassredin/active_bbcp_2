@@ -1385,7 +1385,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 
 - `Gl3dTest`/`Gl3dBench` собираются и грузятся на Windows x64 (один текст; `Gl3dGlRaw.PTranslatef`, `Gl3dSdl.GL_GetProcAddress` в `ModWin`);
   рисование — только на настоящей Windows (wine без экрана).
-- Windows i386: `tools/test-win32.sh` — мир собирается, линкуется (`Kernel$+`), 5 тестов под wine зелёные; кириллица в 32-битном `WinConsole` починена.
+- Windows i386: `tools/test-win32.sh` — мир собирается, линкуется (`Kernel$+`), 5 тестов под wine зелёные (с ADR 0212 — 8 и самосборка); кириллица в 32-битном `WinConsole` починена.
 - Не сделано: active на Windows i386, GUI i386 (COM), проверка на настоящей Windows.
 
 ## 08.12.2026 — замена интерфейсов: регистрация процедур и визитор (ветка ifaces, ADR 0155)
@@ -1416,7 +1416,7 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 3. СДЕЛАНО (ADR 0146; отмечено в ADR 0159, ветка q34). Одновременные вызовы администратора `VTls` (`RevokeCrl`, `AddIssuers` из двух потоков) не сериализованы — 0134 — гонка может испортить набор центров — S — каталог `Actor/*`, правка VTls.
 4. СДЕЛАНО (ADR 0159, ветка q34). Детерминированный тест гонки поколения при сверке (VTls) — 0134, 0146 — гонку ловит лишь случайно — S — вместе с п.3.
 5. СДЕЛАНО (ADR 0164, ветка q5). Закрытие окна BlackBox не освобождает место WebForm (нет общего хука закрытия окна) — 0126 — утечка места при долгой работе окон — M — хук в ядре окон.
-6. Правки `Win*` i386 той же строкой `Kernel.PinMod` не компилировались — 0119 — i386-вариант может не собираться — S — внешн.: сборка Windows i386 (wine для проверки хватает).
+6. СДЕЛАНО (ADR 0212, ветка q6; кроме пяти модулей, которым нужен COM-компилятор). Правки `Win*` i386 той же строкой `Kernel.PinMod` не компилировались — 0119 — i386-вариант может не собираться — S — внешн.: сборка Windows i386 (wine для проверки хватает).
 7. **Сделано (ADR 0158).** Порча `RaftCore.mutOldTermCommit` не находится хаосом; нет направленного сценария на модельной сети — 0141 — тест не ловит ошибку «рисунок 8» на модели — S — без зависимостей.
 8. **Сделано (ADR 0158).** Порча `RaftVNode.mutSendFirst` не видна: падение только между письмами, не посреди `Save` — 0141, 0151 — класс отказов не моделируется — M — п.9.
 9. **Сделано (ADR 0158, 0161).** (Падение посреди `Receive` — ADR 0158; `Hung(r)`, сторож нитей по модели, `Stopping` упавшего — ADR 0161.) Падение посреди `Receive` и посреди `Save` в ActorVSim не моделируется; `Hung(r)` под симуляцией всегда FALSE; сторож только в последовательном `Run` — 0151, 0130 — симуляция не находит отказы «умер в обработчике» — M.
@@ -1477,12 +1477,12 @@ Web_devUpload — в ADR 0135, PKCS8 — в ADR 0120.
 54. ~~Дубль текста `Glx` и `Compile/BuildProgram` у двух платформ — 0127 — S (уборка).~~ Сделано: общий `Gl3dShader` — ADR 0195.
 
 ### Прочее
-55. Тесты и самосборка ветки: `Win/Mod` (i386), `CommTCP__Win`, `WinConsole` на Windows — стр. current-tasks — внешн.
+55. ✔ сделано под wine (ADR 0212: 8 модулей тестов i386, `Comm_devFixes` с `CommTCP__Win`, самосборка 144 модулей побайтно); настоящая Windows и GUI i386 (COM) — не сделано, причины в ADR — Тесты и самосборка ветки: `Win/Mod` (i386), `CommTCP__Win`, `WinConsole` на Windows — стр. current-tasks — внешн.
 56. ✔ сделано (ADR 0197: `tools/accept.sh` с test-win32; разметка/ссылки и встраивание gui-world в build64 уже были) — Мелкое по инструментам: `tools/test-win32.sh` не входит в `tools/iso.sh`; разметка md в карте сырая, ссылки не кликабельны; скрипт не встроен в build64.sh — 0153, стр. current-tasks — S.
 57. ✔ сделано (ADR 0211: `CryptoFileSync`, fdatasync/FlushFileBuffers в `CryptoSigState.FileStore`; HDD не замерен) — fsync в `FileStore` (в этой среде непереносим) — стр. current-tasks — S; зависит от среды.
 
 ### Ждёт среды (не брать без неё)
-- Настоящая Windows x64/i386: 3D (`Gl3d_devWin`: `TestWindowGl`, `TestCoreContext`, `TestGl3dTestTools`, `Gl3dBench`), мышь и фокус, `HiDpi`, `Pace` в GUI-процессе, i386-сборки, ядро active на i386 (Tasks, Async, Gl3d `ModWin` — x64-only), QUIC-сервер на настоящем сокете — ADR 0127, 0147, 0153. Пункты 6, 55 тоже.
+- Настоящая Windows x64/i386: 3D (`Gl3d_devWin`: `TestWindowGl`, `TestCoreContext`, `TestGl3dTestTools`, `Gl3dBench`), мышь и фокус, `HiDpi`, `Pace` в GUI-процессе, i386-сборки, ядро active на i386 (Tasks, Async, Gl3d `ModWin` — x64-only), QUIC-сервер на настоящем сокете — ADR 0127, 0147, 0153. Пункты 6, 55 — остаток (GUI i386 через COM-компилятор, настоящая Windows) — ADR 0212.
 - Xvfb или экран: рисование кадра 3D под wine (X-ошибка GLXCreateContext при `DISPLAY=:0`), дробные масштабы GTK на настоящем композиторе, ввод и IME, перенос между окном BlackBox и диалогом — ADR 0127, 0126, п.28, 53.
 - macOS: зависание `wineboot` на `macos-15-intel`, код подсистемы macOS (оценка 6,5–9 тыс. строк CP), падения на arm (`System_devOs.TestProcListenOnBusyPortFails`, `Obx_devWebElm.TestApp`, таймауты `Obx_devTraffic`/`Gl3d_devAudio`) — ADR 0129.
 - Слух: звук на слух, расхождение учёта очереди winmm и SDL — ADR 0127.
