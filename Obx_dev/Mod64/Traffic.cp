@@ -400,6 +400,106 @@ MODULE Obx_devTraffic;
 		UnitAssert.EqualInt(5, Map.efrom[T.cEdge[0]], "выехала с перекрёстка отправления")
 	END TestTripFromOutside;
 
+	(* --- взаимная блокировка в точной модели (ADR 0215) --- *)
+
+	PROCEDURE Grp (e: INTEGER): INTEGER;
+	(* Группа подходов участка, как ObxTraffic.egrp: по последнему отрезку. *)
+		VAR px, py, dx, dy: INTEGER;
+	BEGIN
+		IF Map.ebn[e] > 0 THEN px := Map.bx[Map.ebf[e] + Map.ebn[e] - 1]; py := Map.by[Map.ebf[e] + Map.ebn[e] - 1]
+		ELSE px := Map.nx[Map.efrom[e]]; py := Map.ny[Map.efrom[e]]
+		END;
+		dx := ABS(Map.nx[Map.eto[e]] - px); dy := ABS(Map.ny[Map.eto[e]] - py);
+		IF dx >= dy THEN RETURN 0 ELSE RETURN 1 END
+	END Grp;
+
+	PROCEDURE Deadlocked (): INTEGER;
+	(* Машин в полосах, которые не сдвинутся никогда: голова полосы стоит не на красный и ждёт места на следующем участке, все полосы
+		которого тоже такие (наибольшая неподвижная точка: цикл ожидания и всё, что в него упирается). Только по таблицам мира. *)
+		VAR base, head, tl, tlen, cnt: POINTER TO ARRAY OF INTEGER; dead: POINTER TO ARRAY OF BOOLEAN;
+			nL, e, l, i, k, ne, bt, bl, node, sum: INTEGER; ch: BOOLEAN;
+	BEGIN
+		NEW(base, Map.ne); nL := 0;
+		FOR e := 0 TO Map.ne - 1 DO base[e] := nL; INC(nL, Map.elanes[e]) END;
+		NEW(head, nL); NEW(tl, nL); NEW(tlen, nL); NEW(cnt, nL); NEW(dead, nL);
+		FOR l := 0 TO nL - 1 DO head[l] := -1; tl[l] := MAX(INTEGER); tlen[l] := 4500; cnt[l] := 0; dead[l] := FALSE END;
+		FOR i := 0 TO T.nc - 1 DO
+			IF (T.cEdge[i] >= 0) & (T.cMode[i] = 0) THEN
+				l := T.cLane[i]; INC(cnt[l]);
+				IF (head[l] < 0) OR (T.cPos[i] > T.cPos[head[l]]) THEN head[l] := i END;
+				IF T.cPos[i] < tl[l] THEN tl[l] := T.cPos[i]; IF i >= T.nPriv THEN tlen[l] := 12000 ELSE tlen[l] := 4500 END END
+			END
+		END;
+		FOR l := 0 TO nL - 1 DO
+			i := head[l];
+			IF (i >= 0) & (T.cSpd[i] = 0) & (T.cNext[i] >= 0) THEN
+				e := T.cEdge[i]; node := Map.eto[e]; ne := T.cNext[i];
+				IF ~((Map.sig[node] = 1) & (T.lightG[node] # Grp(e))) THEN
+					bt := -1; bl := base[ne];
+					FOR k := base[ne] TO base[ne] + Map.elanes[ne] - 1 DO IF tl[k] > bt THEN bt := tl[k]; bl := k END END;
+					dead[l] := bt < tlen[bl] + 2000
+				END
+			END
+		END;
+		REPEAT
+			ch := FALSE;
+			FOR l := 0 TO nL - 1 DO
+				IF dead[l] THEN
+					ne := T.cNext[head[l]];
+					FOR k := base[ne] TO base[ne] + Map.elanes[ne] - 1 DO
+						IF dead[l] & ~dead[k] THEN dead[l] := FALSE; ch := TRUE END
+					END
+				END
+			END
+		UNTIL ~ch;
+		sum := 0; FOR l := 0 TO nL - 1 DO IF dead[l] THEN INC(sum, cnt[l]) END END;
+		RETURN sum
+	END Deadlocked;
+
+	PROCEDURE Frozen (cars, warm, win, threads: INTEGER; OUT dead, frozen, trips: INTEGER);
+	(* Плотный мир генератора (зерно 5) на threads нитях: warm шагов разгона, затем win шагов. dead — машин в цикле ожидания в конце
+		(Deadlocked); frozen — машин, которые все win шагов простояли на одном месте (тот же участок и место, скорость 0 в начале и в конце). *)
+		VAR i, res: INTEGER; pe, pp: POINTER TO ARRAY OF INTEGER; ok: BOOLEAN;
+	BEGIN
+		T.Init(cars, 5, res); UnitAssert.EqualInt(0, res, "мир создан");
+		IF threads > 0 THEN ok := T.StartThreads(threads) END;
+		Run(warm);
+		NEW(pe, T.nc); NEW(pp, T.nc);
+		FOR i := 0 TO T.nc - 1 DO IF T.cSpd[i] = 0 THEN pe[i] := T.cEdge[i] ELSE pe[i] := -1 END; pp[i] := T.cPos[i] END;
+		trips := T.trips; Run(win); trips := T.trips - trips;
+		frozen := 0;
+		FOR i := 0 TO T.nc - 1 DO IF (pe[i] >= 0) & (T.cEdge[i] = pe[i]) & (T.cPos[i] = pp[i]) & (T.cSpd[i] = 0) THEN INC(frozen) END END;
+		dead := Deadlocked();
+		IF threads > 0 THEN ok := T.StartThreads(0) END
+	END Frozen;
+
+	PROCEDURE TestNoGridlock*;
+	(* Плотный мир (30 000 машин генератора, 8 нитей): цикл ожидания на перекрёстках (каждая голова полосы ждёт места на участке, все
+		полосы которого тоже ждут) не стоит вечно — застрявшая дольше 2 минут проезжает (ForcePass, ADR 0215). До правки за 10 минут
+		после 6 минут разгона на месте стояли 587 машин, 332 — в цикле ожидания; порча mutNoForce возвращает это. *)
+		VAR dead, frozen, trips: INTEGER;
+	BEGIN
+		Frozen(30000, 1440, 2400, 8, dead, frozen, trips);
+		UnitAssert.EqualInt(0, frozen, "ни одна машина не простояла на месте 10 минут");
+		UnitAssert.True(trips > 1000, "поездки заканчиваются")
+	END TestNoGridlock;
+
+	PROCEDURE FrozenProbe*;
+	(* Подбор теста TestNoGridlock: машин, разгон и окно — строка на размер. *)
+		VAR n, dead, frozen, trips: INTEGER; t0: LONGINT; s: ARRAY 200 OF CHAR; num: ARRAY 24 OF CHAR;
+	BEGIN
+		n := 20000;
+		WHILE n <= 50000 DO
+			t0 := Services.Ticks();
+			Frozen(n, 1440, 2400, 8, dead, frozen, trips);
+			s := "FROZEN cars "; Strings.IntToString(n, num); s := s + num; s := s + " dead "; Strings.IntToString(dead, num); s := s + num;
+			s := s + " frozen10 "; Strings.IntToString(frozen, num); s := s + num; s := s + " trips "; Strings.IntToString(trips, num); s := s + num;
+			s := s + " ms "; Strings.IntToString(SHORT(Services.Ticks() - t0), num); s := s + num;
+			Console.WriteStr(s); Console.WriteLn;
+			n := n + 10000
+		END
+	END FrozenProbe;
+
 	PROCEDURE PrintHash*;
 		VAR num: ARRAY 24 OF CHAR;
 	BEGIN

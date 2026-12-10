@@ -109,6 +109,8 @@ tools/test-traffic3d.sh FastTransit   # окно с жителями, автоб
 # табло без окна: путь Residents на нитях, раз в STEP минут — строки табло и сверка сумм (ADR 0214)
 # сборка: BB_KERNEL=active tools/go64.sh <модули строки Gl3d_devTraffic в tools/tests.txt> Gl3d_devTraffic Gl3d_devTrafficHud
 cd .work/BB64LIN-active && echo Gl3d_devTrafficHud.Probe | ./blackbox-console --CARS=200000 --HALF=0 --THREADS=8 --HOURS=4 --STEP=10
+# трасса затора по минутам (ADR 0215): машины на дороге, скорость, стоящие участки, циклы ожидания; --MESO=1 — мезо как в окне, --POP — жители
+cd .work/BB64LIN-active && echo Gl3d_devTrafficHud.Jam | ./blackbox-console --CARS=200000 --HALF=0 --THREADS=8 --START=8 --HOURS=3
 tools/unit.sh Obx_devTraffic --marks proc --compile "ActorV ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic"
 tools/unit.sh Obx_devTrafficTransit --marks proc --compile "ActorV ActorVGrain ActorVRemind ActorVWindow ObxCityMap ObxCity ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus ObxTraffic ObxTrafficPed ObxTrafficCity"
 tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
@@ -133,7 +135,15 @@ tools/unit.sh Gl3d_devAudio --compile "Gl3dAudioSynth"
 
 Пересобрать данные из OpenStreetMap и Copernicus: `python3 -I tools/traffic-osm-fetch.py [--buildings] [--from-cache]`,
 `tools/traffic-lc-fetch.py`, `tools/traffic-dem-fetch.py`, автобусы и тропы — `python3 -I tools/traffic-bus-fetch.py [--footways] [--from-cache]` (кэш `.work/traffic-osm/`).
-Порча для проверки тестов — `TRAFFIC_MUT`: 0 — машина не тормозит, 1 — въезд без места, 2 — красный не виден.
+Порча для проверки тестов — `TRAFFIC_MUT`: 0 — машина не тормозит, 1 — въезд без места, 2 — красный не виден, 5 — застрявшая не проезжает.
+
+## Затор утром (ADR 0215)
+
+Утром весь город выезжает в 8:00–9:00, машиной ~175 тыс. поездок за час — сеть пересыщена, к 9:00 средняя скорость 2 км/ч. Раньше в точной
+модели (консоль, у камеры в окне) это кончалось взаимной блокировкой: участки по кругу полны, каждая голова ждёт следующую, к 10:00 движение
+стояло совсем. Теперь голова полосы, которую хвост следующего участка держит дольше 2 минут, переносится на первый свободный участок маршрута
+(`ObxTraffic.ForcePass`, счётчик `forced`, как насильственный вход мезо и teleport SUMO): затор остаётся, остановки нет. Как снизить
+спрос до реального — предложения в ADR 0215.
 
 ## Окно в процессе BlackBox: GL-контекст и граница часа жителей
 

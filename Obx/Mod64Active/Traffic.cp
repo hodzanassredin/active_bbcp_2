@@ -13,6 +13,8 @@ MODULE ObxTraffic;
 	Что считается. Машины на одной полосе видят лидера; на конце участка лидер — последняя машина следующего участка;
 	красный сигнал — неподвижный лидер у стоп-линии (если останавливаться надо тормозом резче 6 м/с2, машина проезжает);
 	вход на участок разрешён, если за хвостом полосы есть место на машину и зазор (иначе машина ждёт в конце участка).
+	Голова полосы, которую хвост следующего участка держит на месте дольше 2 минут, проезжает на первый свободный участок маршрута
+	(ForcePass, ADR 0215): иначе цикл ожидания (кольцо, квартал) стоит вечно, а за ним и весь город.
 	Смена полосы не моделируется; на нерегулируемом перекрёстке потоки разных участков друг друга не замечают
 	(одна общая полоса приёма — единственное взаимодействие). Светофор: две группы подходов (запад-восток и север-юг по
 	последнему отрезку), зелёная 20 с, затем 4 с красный всем (цикл 48 с, принято); фаза сдвинута на хеш перекрёстка.
@@ -50,6 +52,7 @@ MODULE ObxTraffic;
 		mutNoLight* = 2;	(** красный сигнал не видят *)
 		mutNoResume* = 3;	(** ResumeThreads не запускает нити (как отказ ActorV.StartWorkers): мир последовательный (ADR 0160) *)
 		mutAllocStep* = 4;	(** шаг машины на нити выделяет из кучи (NEW): тест «шаг на нитях без выделений» должен краснеть *)
+		mutNoForce* = 5;	(** точная модель без проезда застрявшей: цикл ожидания на перекрёстках стоит вечно (ADR 0215) *)
 
 	TYPE
 		Ints = POINTER TO ARRAY OF INTEGER;
@@ -73,7 +76,7 @@ MODULE ObxTraffic;
 		Trip* = RECORD (ActorV.Msg) from*, to*, depart*, who*: INTEGER END;	(** поездка: перекрёсток, перекрёсток, шаг отправления *)
 
 		Car = RECORD (ActorV.State)
-			idx, edge, lane, pos, spd, rlen, ri, rng, v0f, enter, tfrom, tto, depart, planned, owner: INTEGER
+			idx, edge, lane, pos, spd, rlen, ri, rng, v0f, enter, tfrom, tto, depart, planned, owner, still: INTEGER	(* still: такт, с которого стоит (-1 — едет) *)
 		END;
 		Light = RECORD (ActorV.State) node, off: INTEGER END;
 		Clock = RECORD (ActorV.State) pad: INTEGER END;
@@ -97,7 +100,7 @@ MODULE ObxTraffic;
 		carRef: Refs; lightRef: Refs; lightNode: Ints;
 		nc-, nl-, nLanes: INTEGER;	(** машин, светофоров, полос *)
 		tick-: INTEGER;	(** выполнено шагов *)
-		trips-, collisions-, onRoad-, crossings-, redRuns-: INTEGER;	(** поездок закончено; пар «машина въехала в лидера» за всё время; машин на дорогах сейчас *)
+		trips-, collisions-, onRoad-, crossings-, redRuns-, forced-: INTEGER;	(** поездок закончено; пар «машина въехала в лидера» за всё время; машин на дорогах сейчас; ...; проездов застрявших (ForcePass) *)
 		cEdge-, cLane-, cPos-, cSpd-, cNext-: Ints;
 		cOwn: Ints;	(* машина: житель поездки (-1 — без жителя: свободна или поездка генератора); пишет сама машина *)	(** машины: участок (-1 в гараже), полоса, мм от начала, мм/с, следующий участок *)
 		lGap, lSpd, lFlag: Ints;
@@ -562,10 +565,37 @@ MODULE ObxTraffic;
 		s.rlen := k; s.ri := 0; s.planned := n; cPlan[s.idx] := 4
 	END PlanD;
 
-	PROCEDURE DriveA (VAR s: Car): BOOLEAN;
+	PROCEDURE Stuck (VAR s: Car; n: INTEGER): BOOLEAN;
+	(* Голова полосы стоит не меньше forceTicks, и держит её хвост следующего участка (не красный): места нет и не освобождается —
+		так стоит и цикл ожидания (кольцо, квартал), из которого без проезда не выйти никому. *)
+	BEGIN
+		RETURN (lFlag[s.idx] = 2) & (s.still >= 0) & (n - s.still >= forceTicks) & ~(mutNoForce IN mutations)
+	END Stuck;
+
+	PROCEDURE ForcePass (VAR s: Car; n: INTEGER);
+	(* Застрявшая машина (Stuck) проезжает (ADR 0215, как насильственный вход мезо и teleport в SUMO): переносится на первый участок
+		маршрута за занятым, где есть место на въезде; такого нет — поездка кончается у цели. Её место на участке освобождается, и
+		цикл ожидания распускается. *)
+		VAR k, e, lane: INTEGER;
+	BEGIN
+		INC(forced); Leave(s, n); s.still := -1;
+		k := s.ri + 2;
+		WHILE (k < s.rlen) & ~AdmitAny(route[s.idx * maxRoute + k], 0, lane) DO INC(k) END;
+		IF k < s.rlen THEN
+			e := route[s.idx * maxRoute + k];
+			s.ri := k; s.edge := e; s.lane := lane; s.pos := 0; s.spd := 0; s.enter := n;
+			IF eMeso[e] = 1 THEN EnterMeso(s, e, 0, n)
+			ELSE tail[lane] := 0; tailLen[lane] := LenOf(s.idx); SetNext(s)
+			END
+		ELSE
+			IF s.idx < nPriv THEN INC(trips) END; DEC(onRoad); Arrive(s, s.tto, n)
+		END
+	END ForcePass;
+
+	PROCEDURE DriveA (VAR s: Car; n: INTEGER): BOOLEAN;
 	(* Первая половина шага машины на дороге: IDM по снимку и перемещение. Читает снимок (lGap, lSpd, lFlag) и таблицы
 	   участков, пишет только в машину s: машины разных номеров можно считать на разных нитях. TRUE — машина дошла до
-	   конца участка, нужен переход (DriveB). *)
+	   конца участка или застряла (Stuck), нужен переход (DriveB). *)
 		VAR a, v0, v2, p0, lim: INTEGER; lead: BOOLEAN;
 	BEGIN
 		v0 := SHORT(LONG(Map.espeed[s.edge]) * 277 * s.v0f DIV 1000);
@@ -577,11 +607,12 @@ MODULE ObxTraffic;
 		p0 := s.pos;
 		s.pos := s.pos + SHORT(LONG(s.spd + v2) * dtMs DIV 2000);
 		s.spd := v2;
-		IF lead & (lFlag[s.idx] = 0) & ~(mutNoBrake IN mutations) THEN	(* твёрдый предел: не въехать в лидера снимка, даже если IDM не успел затормозить *)
+		IF lead & (lFlag[s.idx] # 1) & ~(mutNoBrake IN mutations) THEN	(* твёрдый предел: не въехать в лидера снимка, даже если IDM не успел затормозить *)
 			lim := p0 + lGap[s.idx]; IF lim < p0 THEN lim := p0 END;
 			IF s.pos > lim THEN s.pos := lim; IF s.spd > lSpd[s.idx] THEN s.spd := lSpd[s.idx] END END
 		END;
-		RETURN s.pos >= Lmm(s.edge)
+		IF s.spd > 0 THEN s.still := -1 ELSIF s.still < 0 THEN s.still := n END;
+		RETURN (s.pos >= Lmm(s.edge)) OR Stuck(s, n)
 	END DriveA;
 
 	PROCEDURE DriveB (VAR s: Car; n: INTEGER);
@@ -589,7 +620,8 @@ MODULE ObxTraffic;
 		Зовётся только когда DriveA дал TRUE, строго по возрастанию номера машины. *)
 		VAR over, ne, lane, node: INTEGER;
 	BEGIN
-		IF s.pos >= Lmm(s.edge) THEN
+		IF (s.pos < Lmm(s.edge)) & Stuck(s, n) THEN ForcePass(s, n)
+		ELSIF s.pos >= Lmm(s.edge) THEN
 			over := s.pos - Lmm(s.edge); node := Map.eto[s.edge];
 			IF parPlans THEN	(* маршрут уже посчитан в параллельной половине (PlanA) *)
 				CASE cPlan[s.idx] OF
@@ -630,7 +662,7 @@ MODULE ObxTraffic;
 	PROCEDURE Drive (VAR s: Car; n: INTEGER);
 	(* Шаг машины на дороге: IDM по снимку, перемещение, переход на следующий участок. *)
 	BEGIN
-		IF DriveA(s) THEN DriveB(s, n) ELSE Publish(s) END
+		IF DriveA(s, n) THEN DriveB(s, n) ELSE Publish(s) END
 	END Drive;
 
 	PROCEDURE MesoStep (VAR s: Car; n: INTEGER);
@@ -686,7 +718,7 @@ MODULE ObxTraffic;
 				IF mutAllocStep IN mutations THEN AllocJunk END;
 				IF s.edge >= 0 THEN
 					IF cMode[s.idx] = 1 THEN cPend[s.idx] := 2
-					ELSIF DriveA(s) THEN cPend[s.idx] := 1; IF parPlans THEN PlanA(s, m.n) END
+					ELSIF DriveA(s, m.n) THEN cPend[s.idx] := 1; IF parPlans & (s.pos >= Lmm(s.edge)) THEN PlanA(s, m.n) END
 					ELSE Publish(s)
 					END
 				ELSIF m.n >= s.depart THEN
@@ -698,10 +730,10 @@ MODULE ObxTraffic;
 			ELSIF m.n >= s.depart THEN Depart(s, m.n)
 			END
 		| m: Sync DO
-			s.lane := cLane[s.idx]; s.pos := cPos[s.idx]; s.spd := cSpd[s.idx];
+			s.lane := cLane[s.idx]; s.pos := cPos[s.idx]; s.spd := cSpd[s.idx]; s.still := -1;
 			IF cMode[s.idx] = 0 THEN SetNext(s) ELSE cNext[s.idx] := -1 END
 		| m: Birth DO
-			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.owner := -1; cOwn[m.idx] := -1; s.rlen := 0;
+			s.idx := m.idx; s.rng := m.seed; s.edge := -1; s.owner := -1; s.still := -1; cOwn[m.idx] := -1; s.rlen := 0;
 			IF m.idx >= nPriv THEN	(* автобус: стоит на первой остановке маршрута, первый выезд — на первом шаге (BusCycle) *)
 				s.v0f := 900; s.tfrom := Bus.sNode[Bus.lFirst[bLine[m.idx]]]; s.tto := s.tfrom; s.depart := 0; bAt[m.idx] := s.tfrom
 			ELSE
@@ -789,7 +821,7 @@ MODULE ObxTraffic;
 					END;
 					IF tm < far THEN
 						rem := Lmm(e) - cPos[i] + tm - tl;
-						IF rem < lookAhead THEN lg := rem; ls := ts END
+						IF rem < lookAhead THEN lg := rem; ls := ts; lf := 2 END
 					END
 				END;
 				t := Map.eto[e];
@@ -982,7 +1014,7 @@ MODULE ObxTraffic;
 				FOR i := 0 TO Bus.nl - 1 DO INC(nbus, Bus.lFleet[i]) END
 			END
 		END;
-		nb := nbus; nc := cars + nbus; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; onRoad := 0; minGap := far;
+		nb := nbus; nc := cars + nbus; gSeed := seed; tick := 0; trips := 0; collisions := 0; crossings := 0; redRuns := 0; forced := 0; onRoad := 0; minGap := far;
 		NEW(cOwn, nc); NEW(cPend, nc); NEW(cPlan, nc); NEW(cEdge, nc); NEW(cLane, nc); NEW(cPos, nc); NEW(cSpd, nc); NEW(cNext, nc);
 		NEW(lGap, nc); NEW(lSpd, nc); NEW(lFlag, nc); NEW(order, nc); NEW(route, nc * maxRoute);
 		NEW(bLine, nc); NEW(bStop, nc); NEW(bPhase, nc); NEW(bBoard, nc); NEW(bRank, nc); NEW(bLoad, nc); NEW(bHead, nc); NEW(bAt, nc);
