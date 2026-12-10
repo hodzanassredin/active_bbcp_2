@@ -12,7 +12,7 @@
 
 ```sh
 tools/build64.sh --active
-tools/go64.sh --active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed
+tools/go64.sh --active Gl3dSdl Gl3dGl Gl3dGlRaw Gl3dGlx Gl3dGlf Gl3dMem Gl3dShader Gl3dWin Gl3dCity0 ObxSun ObxTrafficMap ObxTrafficBus ObxTraffic ObxTrafficPed
 tools/go64.sh --active ObxTrafficBld ObxTrafficDem ObxTrafficLc Gl3dSky Gl3dAudioSynth Gl3dAudio Gl3dTraffic Gl3dTrafficGui
 echo 'Gl3dTraffic.Run' | DISPLAY=:0 tools/run64.sh --active
 ```
