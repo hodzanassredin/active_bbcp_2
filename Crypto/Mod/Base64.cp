@@ -47,6 +47,12 @@ MODULE CryptoBase64; (** AUTHOR "g.f."; PURPOSE  "Base 64 encoding according to 
 		b64[ox] := 0X
 	END Encode;
 
+	PROCEDURE Code (c: SHORTCHAR): AO.SIGNED32;	(* значение знака Base64 или -1; знак за таблицей (>= 80X) — не Base64 *)
+	BEGIN
+		IF ORD(c) >= LEN(dtab) THEN RETURN -1 END;
+		RETURN (*WARN CONV CAST*)LONG(dtab[ORD(c)])
+	END Code;
+
 	PROCEDURE Decode* (IN b64 : ARRAY OF SHORTCHAR; VAR image : ARRAY OF SHORTCHAR): AO.SIGNED32;
 		VAR
 			i, d, code, group, ix, len: AO.SIGNED32;
@@ -62,7 +68,7 @@ MODULE CryptoBase64; (** AUTHOR "g.f."; PURPOSE  "Base 64 encoding according to 
 			c := b64[ix];
 			INC(ix)
 		UNTIL (c > ' ') OR (c = 0X);
-		code := (*WARN CONV CAST*)LONG(dtab[ORD(c)]);
+		code := Code(c);
 		WHILE code >= 0 DO
 			group := group * 64 + code;
 			INC(i);
@@ -80,7 +86,7 @@ MODULE CryptoBase64; (** AUTHOR "g.f."; PURPOSE  "Base 64 encoding according to 
 				c := b64[ix];
 				INC(ix)
 			UNTIL (c > ' ') OR (c = 0X);
-			code := (*WARN CONV CAST*)LONG(dtab[ORD(c)])
+			code := Code(c)
 		END;
 		IF c = '=' THEN
 			IF i < 2 THEN
@@ -162,7 +168,7 @@ MODULE CryptoBase64; (** AUTHOR "g.f."; PURPOSE  "Base 64 encoding according to 
 		REPEAT
 			r.Char(c)
 		UNTIL (c > ' ') OR (c = 0X);
-		code := (*WARN CONV CAST*)LONG(dtab[ORD(c)]);
+		code := Code(c);
 		WHILE code >= 0 DO
 			group := group * 64 + code;
 			INC(i);
@@ -179,7 +185,7 @@ MODULE CryptoBase64; (** AUTHOR "g.f."; PURPOSE  "Base 64 encoding according to 
 			REPEAT
 				r.Char(c)
 			UNTIL (c > ' ') OR (c = 0X);
-			code := (*WARN CONV CAST*)LONG(dtab[ORD(c)])
+			code := Code(c)
 		END;
 		IF c = '=' THEN
 			IF i < 2 THEN
