@@ -38,7 +38,7 @@ MODULE CasStore;
 
 		Mem* = POINTER TO RECORD (Store)
 			blocks-: INTEGER;	(** число разных блоков *)
-			bytes-: INTEGER;	(** их общий размер *)
+			bytes-: LONGINT;	(** их общий размер *)
 			tab: ARRAY buckets OF Item;
 			refs: Ref
 		END;
