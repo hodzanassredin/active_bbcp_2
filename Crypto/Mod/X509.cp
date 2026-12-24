@@ -1113,7 +1113,7 @@ MODULE CryptoX509;
 	BEGIN
 		res := Ok;
 		c := NIL;
-		IF (ofs < 0) OR (len <= 0) OR (ofs + len > LEN(der)) THEN
+		IF (ofs < 0) OR (len <= 0) OR (len > LEN(der) - ofs) THEN
 			res := ErrMalformed;
 			RETURN NIL
 		END;
@@ -1467,7 +1467,7 @@ MODULE CryptoX509;
 			n, j, first : AO.SIGNED32;
 	BEGIN
 		res := Ok;
-		IF (ofs < 0) OR (len <= 0) OR (ofs + len > LEN(der)) THEN
+		IF (ofs < 0) OR (len <= 0) OR (len > LEN(der) - ofs) THEN
 			res := ErrMalformed;
 			RETURN NIL
 		END;
@@ -1739,7 +1739,7 @@ MODULE CryptoX509;
 
 	BEGIN
 		res := ErrMalformed;
-		IF (ofs < 0) OR (len <= 0) OR (ofs + len > LEN(der)) THEN RETURN NIL END;
+		IF (ofs < 0) OR (len <= 0) OR (len > LEN(der) - ofs) THEN RETURN NIL END;
 		root := Parse(der, ofs, len);
 		IF (root = NIL) OR (root.class # ASN1.ASN1Universal) OR (root.tag # ASN1.Sequence) OR (root.child = NIL) THEN
 			RETURN NIL

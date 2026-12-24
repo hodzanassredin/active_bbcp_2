@@ -1575,7 +1575,7 @@ PROCEDURE (SELF: Reader) Net32* (): AO.SIGNED32, NEW;
 		SELF.tail := len;
 		SELF.received := len;
 		SELF.res := Ok;
-		ASSERT((len >= 0) & (ofs + len <= LEN(s)));
+		ASSERT((len >= 0) & (len <= LEN(s) - ofs));
 		IF len > 0 THEN
 			SYSTEM.MOVE(SYSTEM.ADR(s[ofs]), SYSTEM.ADR(SELF.buf[0]), len)
 		END

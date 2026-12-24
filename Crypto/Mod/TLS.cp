@@ -2098,7 +2098,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 	BEGIN
 		ASSERT(ofs > (-1));
 		ASSERT(len > (-1));
-		ASSERT(ofs + len <= LEN(data));
+		ASSERT(len <= LEN(data) - ofs);
 		ASSERT(lifetime > 0);
 		SELF.resumable := caching;
 		IF caching THEN
@@ -2133,7 +2133,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 
 
 	BEGIN
-		IF (len <= 0) OR (len > LEN(SELF.preMasterSecret)) OR (ofs < 0) OR (LEN(data) < ofs + len) THEN
+		IF (len <= 0) OR (len > LEN(SELF.preMasterSecret)) OR (ofs < 0) OR (LEN(data) - ofs < len) THEN
 			RETURN
 		END;
 		FOR i := 0 TO len - 1 DO
@@ -4778,7 +4778,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 		VAR digest : ARRAY 64 OF SHORTCHAR; dummy : ARRAY 1 OF SHORTCHAR;
 			scheme, sigLen, digestLen : AO.SIZE; ok : BOOLEAN;
 	BEGIN
-		IF (len < 4) OR (ofs + len > LEN(data)) THEN
+		IF (len < 4) OR (len > LEN(data) - ofs) THEN
 			SELF.SendError(DecodeError);
 			RETURN FALSE
 		END;
@@ -4843,7 +4843,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			content : ARRAY 160 OF SHORTCHAR;
 			context : ARRAY 40 OF SHORTCHAR;
 	BEGIN
-		IF (len < 4) OR (ofs + len > LEN(data)) THEN
+		IF (len < 4) OR (len > LEN(data) - ofs) THEN
 			SELF.SendError(DecodeError);
 			RETURN FALSE
 		END;
@@ -5163,7 +5163,7 @@ MODULE CryptoTLS;(** AUTHOR "F.N."; PURPOSE "RFC 2246: Transport Layer Security 
 			StdLog.String("ClientHello");
 			StdLog.Ln
 		END;
-		IF (len < 2 + 32 + 1) OR (ofs + len > LEN(data)) THEN
+		IF (len < 2 + 32 + 1) OR (len > LEN(data) - ofs) THEN
 			SELF.SendError(DecodeError);
 			RETURN (-1)
 		END;

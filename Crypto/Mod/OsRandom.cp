@@ -19,7 +19,7 @@ MODULE CryptoOsRandom;
 		hook-: Hook;
 
 	PROCEDURE (h: Hook) Fill* (VAR buf: ARRAY OF SHORTCHAR; ofs, len: AO.SIZE): BOOLEAN, NEW, ABSTRACT;
-	(** Pre: 0 <= ofs, 0 < len, ofs + len <= LEN(buf). Пост: TRUE — записано ровно len случайных байт. *)
+	(** Pre: 0 <= ofs, 0 < len, len <= LEN(buf) - ofs. Пост: TRUE — записано ровно len случайных байт. *)
 
 	PROCEDURE Set* (h: Hook);
 	BEGIN
@@ -29,7 +29,7 @@ MODULE CryptoOsRandom;
 	PROCEDURE Fill* (VAR buf: ARRAY OF SHORTCHAR; ofs, len: AO.SIZE): BOOLEAN;
 	BEGIN
 		IF len = 0 THEN RETURN TRUE END;
-		IF (ofs < 0) OR (len < 0) OR (ofs + len > LEN(buf)) OR (hook = NIL) THEN RETURN FALSE END;
+		IF (ofs < 0) OR (len < 0) OR (len > LEN(buf) - ofs) OR (hook = NIL) THEN RETURN FALSE END;
 		RETURN hook.Fill(buf, ofs, len)
 	END Fill;
 

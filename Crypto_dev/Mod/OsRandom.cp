@@ -44,6 +44,21 @@ MODULE Crypto_devOsRandom;
 		UnitAssert.True(~OsRandom.Fill(a, 0, -1), "negative length is refused")
 	END TestBounds;
 
+	PROCEDURE TestBoundsOverflow*;
+	(* ofs + len переполнялось: ofs = 4, len = MAX(INTEGER) давали отрицательную сумму, проверка пропускала,
+		делегат писал за конец буфера. Отказ и нетронутый буфер-сторож. *)
+		VAR g: RECORD a: ARRAY 8 OF SHORTCHAR; guard: ARRAY 64 OF SHORTCHAR END; i: INTEGER; intact: BOOLEAN;
+	BEGIN
+		FOR i := 0 TO 7 DO g.a[i] := 0X END;
+		FOR i := 0 TO 63 DO g.guard[i] := 5AX END;
+		UnitAssert.True(~OsRandom.Fill(g.a, 4, MAX(INTEGER)), "ofs + len overflow is refused");
+		UnitAssert.True(~OsRandom.Fill(g.a, MAX(INTEGER), 1), "huge offset is refused");
+		intact := TRUE;
+		FOR i := 0 TO 7 DO IF g.a[i] # 0X THEN intact := FALSE END END;
+		FOR i := 0 TO 63 DO IF g.guard[i] # 5AX THEN intact := FALSE END END;
+		UnitAssert.True(intact, "buffer and guard untouched")
+	END TestBoundsOverflow;
+
 	PROCEDURE TestBigChunk*;
 		VAR i, zeros, runs: INTEGER;
 	BEGIN
