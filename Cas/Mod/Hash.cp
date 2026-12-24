@@ -98,7 +98,7 @@ MODULE CasHash;
 		Пост: id — SHA-256 отрезка. *)
 		VAR h: ARRAY 8 OF INTEGER; tail: ARRAY 128 OF BYTE; n, i: INTEGER; bits: LONGINT;
 	BEGIN
-		ASSERT((beg >= 0) & (len >= 0), 20); ASSERT(beg + len <= LEN(data), 21);
+		ASSERT((beg >= 0) & (len >= 0), 20); ASSERT(len <= LEN(data) - beg, 21);
 		h[0] := 6A09E667H; h[1] := Fold(0BB67AE85L); h[2] := 3C6EF372H; h[3] := Fold(0A54FF53AL);
 		h[4] := 510E527FH; h[5] := Fold(09B05688CL); h[6] := 1F83D9ABH; h[7] := 5BE0CD19H;
 		bits := LONG(len) * 8;
