@@ -172,7 +172,7 @@ MODULE RaftVStore;
 	BEGIN
 		n := GetInt(b, at, len, ok);
 		IF ~ok OR (n < 0) THEN RETURN NIL END;
-		IF at + n > len THEN ok := FALSE; RETURN NIL END;
+		IF n > len - at THEN ok := FALSE; RETURN NIL END;	(* не at + n > len: перенос через MAX(INTEGER) *)
 		NEW(d, n); FOR k := 0 TO n - 1 DO d[k] := b[at + k] END; INC(at, (n + 3) DIV 4 * 4);
 		RETURN d
 	END GetData;
@@ -199,7 +199,10 @@ MODULE RaftVStore;
 		l.hasConf := GetInt(b, at, len, ok) # 0;
 		l.snap := GetData(b, at, len, ok);
 		from := GetInt(b, at, len, ok);
-		IF ~ok OR (l.last < l.snapIndex) OR (from < l.snapIndex) OR (from > l.last + 1) THEN RETURN FALSE END;
+		IF ~ok OR (l.snapIndex < 0) OR (l.last < l.snapIndex) OR (from < l.snapIndex) OR (from - 1 > l.last)
+			OR (l.last > MAX(INTEGER) DIV 2 - 16) THEN RETURN FALSE END;	(* Grow: 2 * i + 16 без переноса *)
+		(* запись хвоста — не меньше 16 байт: иначе Grow(l, l.last) выделил бы массив под чужое l.last *)
+		IF (l.last - from + 1) > (len - at) DIV 16 THEN RETURN FALSE END;
 		Grow(l, l.last);
 		FOR i := from TO l.last DO
 			l.log[i].term := GetInt(b, at, len, ok); l.log[i].kind := GetInt(b, at, len, ok);
