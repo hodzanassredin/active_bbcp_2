@@ -2609,6 +2609,7 @@ MODULE Kernel;
 		END;
 		IF b # NIL THEN (* b # NIL *)
 			a := b.size + 8 - tsize;	(* free size field = total - 8 *)
+			IF a = 16 THEN INC(tsize, 16); a := 0 END;	(* свежий блок MakeFree* не проверен на осколок: отдаём его целиком *)
 			ASSERT((a = 0) OR (a >= 32), 22);	(* a = 16: sliver, Next его не увидит (см. GetOldFreeBlock) *)
 			IF a >= 32 THEN Insert(S.VAL(FreeBlock, S.VAL(LONGINT, b) + tsize), a) END;
 			IF debug THEN ASSERT(FinChainHit(S.VAL(LONGINT, b), S.VAL(LONGINT, b) + tsize) = NIL, 21) END;	(* NewBlock накрыл живой FList-узел *)
