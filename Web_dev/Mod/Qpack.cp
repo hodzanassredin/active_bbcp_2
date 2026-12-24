@@ -20,6 +20,7 @@ MODULE Web_devQpack;
 		enc2: WebQpack.Enc; dec2: WebQpack.Dec;		(* второе направление (ответы) в замере *)
 		streamBytes: INTEGER;							(* байты потоков кодировщика в замере *)
 		long: ARRAY 171 OF SHORTCHAR;					(* значение, которое не помещается в таблицу 200 *)
+		ex: WebQpack.Enc; small: ARRAY 8 OF BYTE; fieldOk: BOOLEAN;	(* предусловия FieldB и Feed *)
 
 	PROCEDURE Start;
 	BEGIN
@@ -623,6 +624,57 @@ MODULE Web_devQpack;
 		UnitAssert.True(q1 + r1 < q0 + r0, "без таблицы Huffman короче");
 		UnitAssert.True(q3 + r3 + s3 < q2 + r2 + s2, "с таблицей короче")
 	END TestHeaderBytes;
+
+	(* --- предусловия FieldB и Feed: диапазоны без переноса через MAX(INTEGER) ----------------------------- *)
+
+	PROCEDURE FieldPastName;
+	BEGIN fieldOk := ex.FieldB(small, 0, 200, small, 0, 1)	(* имя за концом small *)
+	END FieldPastName;
+
+	PROCEDURE FieldWrap;
+	BEGIN fieldOk := ex.FieldB(small, 0, MAX(INTEGER) - 5, small, 0, 10)	(* fbLen + nl + vl переносится *)
+	END FieldWrap;
+
+	PROCEDURE FieldNegValue;
+	BEGIN fieldOk := ex.FieldB(small, 0, 4, small, 0, -2)
+	END FieldNegValue;
+
+	PROCEDURE FieldPastValue;
+	BEGIN fieldOk := ex.FieldB(small, 0, 4, small, 6, 4)
+	END FieldPastValue;
+
+	PROCEDURE FeedPast;
+		VAR r: INTEGER;
+	BEGIN r := ex.Feed(small, 4, 100)
+	END FeedPast;
+
+	PROCEDURE FeedWrap;
+		VAR r: INTEGER;
+	BEGIN r := dec.Feed(small, 4, MAX(INTEGER) - 2)
+	END FeedWrap;
+
+	PROCEDURE TestFieldBRanges*;
+		VAR i: INTEGER;
+	BEGIN
+		ex.Init; ex.Begin;
+		UnitAssert.Traps(FieldPastName, "FieldB: nl > LEN(n) - nb — трап, а не чтение за концом имени");
+		UnitAssert.Traps(FieldWrap, "FieldB: fbLen + nl + vl через MAX(INTEGER) — трап, а не MOVE 2 ГиБ");
+		UnitAssert.Traps(FieldNegValue, "FieldB: vl < 0 — трап");
+		UnitAssert.Traps(FieldPastValue, "FieldB: vb + vl > LEN(v) — трап");
+		ex.Init; ex.Begin;
+		UnitAssert.True(ex.FieldB(small, 0, 8, small, 0, 8), "FieldB: имя и значение во весь массив");
+		UnitAssert.True(ex.FieldB(small, 8, 0, small, 8, 0), "FieldB: пустые на границе массива");
+		i := 0; WHILE (i < 10000) & ex.FieldB(small, 0, 8, small, 0, 8) DO INC(i) END;
+		UnitAssert.True(i < 10000, "FieldB: переполнение блока — FALSE, без трапа")
+	END TestFieldBRanges;
+
+	PROCEDURE TestFeedRanges*;
+	BEGIN
+		ex.Init; dec.Init(0, 0);
+		UnitAssert.Traps(FeedPast, "Enc.Feed: beg + len > LEN(b) — трап, а не чтение за концом");
+		UnitAssert.Traps(FeedWrap, "Dec.Feed: beg + len через MAX(INTEGER) — трап");
+		UnitAssert.EqualInt(WebQpack.ok, ex.Feed(small, 8, 0), "Enc.Feed: пустой кусок на границе")
+	END TestFeedRanges;
 
 BEGIN
 	FOR pos := 0 TO 169 DO long[pos] := SHORT(CHR(ORD("a") + pos MOD 26)) END; long[170] := 0X;

@@ -553,10 +553,12 @@ MODULE WebQpack;
 	END Instr;
 
 	(** Байты потока кодировщика собеседника (в любых границах). malformed — QPACK_ENCODER_STREAM_ERROR. После вставок в out
-		ложится Insert Count Increment. *)
+		ложится Insert Count Increment.
+		Пред: 0 <= beg, 0 <= len <= LEN(b) - beg — 20. *)
 	PROCEDURE (VAR d: Dec) Feed* (IN b: ARRAY OF BYTE; beg, len: INTEGER): INTEGER, NEW;
 		VAR k, pos, p, r: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);	(* b[beg, beg+len) без переноса beg + len *)
 		WHILE len > 0 DO
 			k := LEN(d.inb) - d.inLen; IF k > len THEN k := len END;
 			S.MOVE(S.ADR(b[beg]), S.ADR(d.inb[d.inLen]), k); INC(d.inLen, k); INC(beg, k); DEC(len, k);
@@ -729,10 +731,12 @@ MODULE WebQpack;
 		RETURN rOk
 	END Instr;
 
-	(** Байты потока декодировщика собеседника. malformed — QPACK_DECODER_STREAM_ERROR. *)
+	(** Байты потока декодировщика собеседника b[beg, beg+len). malformed — QPACK_DECODER_STREAM_ERROR.
+		Пред: 0 <= beg, 0 <= len <= LEN(b) - beg — 20. *)
 	PROCEDURE (VAR e: Enc) Feed* (IN b: ARRAY OF BYTE; beg, len: INTEGER): INTEGER, NEW;
 		VAR k, pos, p, r: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);	(* b[beg, beg+len) без переноса beg + len *)
 		WHILE len > 0 DO
 			k := LEN(e.inb) - e.inLen; IF k > len THEN k := len END;
 			S.MOVE(S.ADR(b[beg]), S.ADR(e.inb[e.inLen]), k); INC(e.inLen, k); INC(beg, k); DEC(len, k);
@@ -755,10 +759,13 @@ MODULE WebQpack;
 		e.fbLen := 0; e.fn := 0
 	END Begin;
 
-	(** Поле блока (имя строчными); FALSE — блок переполнен. *)
+	(** Поле блока: имя n[nb, nb+nl) (строчными), значение v[vb, vb+vl); FALSE — блок переполнен.
+		Пред: 0 <= nb, 0 <= nl <= LEN(n) - nb — 20; 0 <= vb, 0 <= vl <= LEN(v) - vb — 21 (без переноса nb + nl). *)
 	PROCEDURE (VAR e: Enc) FieldB* (IN n: ARRAY OF BYTE; nb, nl: INTEGER; IN v: ARRAY OF BYTE; vb, vl: INTEGER): BOOLEAN, NEW;
 	BEGIN
-		IF (e.fn = maxSecFields) OR (e.fbLen + nl + vl > LEN(e.fb)) THEN RETURN FALSE END;
+		ASSERT((nb >= 0) & (nl >= 0) & (nl <= LEN(n) - nb), 20);
+		ASSERT((vb >= 0) & (vl >= 0) & (vl <= LEN(v) - vb), 21);
+		IF (e.fn = maxSecFields) OR (nl > LEN(e.fb) - e.fbLen) OR (vl > LEN(e.fb) - e.fbLen - nl) THEN RETURN FALSE END;
 		e.fnb[e.fn] := e.fbLen; e.fnl[e.fn] := nl;
 		IF nl > 0 THEN S.MOVE(S.ADR(n[nb]), S.ADR(e.fb[e.fbLen]), nl) END;
 		INC(e.fbLen, nl);
