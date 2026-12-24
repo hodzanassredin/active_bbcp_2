@@ -22,6 +22,8 @@
 > | А10 — `[ccall]`-переменная из массива | `Dev_devCCallVar` |
 > | А11 — `SHORTREAL` и вещественные аргументы `[ccall]` | `Dev_devCFloat` |
 > | А12 — вещественные аргументы `[ms64]` | `Dev_devCFloatWin` под wine (`tools/test-win64.sh`) |
+> | А19 — `SqlDB.LongToString` с `MIN(LONGINT)` | процедура закрытая: `DemoFixSqlLong` ветки `fixes` (копия тела) — старое тело трап 135, новое `ok` |
+> | Б12 — `GenPush`: `REAL` из памяти по `ABS(Size)` | `Dev_devPushReal` |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |
 > | Б11 — SIGTERM: штатный выход | `tools/test-sigterm.sh` (amd64; i386 — вручную, ADR 0190) |
