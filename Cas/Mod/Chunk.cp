@@ -45,7 +45,7 @@ MODULE CasChunk;
 		ASSERT((beg >= 0) & (beg < end) & (end <= LEN(data)), 20);
 		ASSERT(Valid(p), 21);
 		IF end - beg <= p.min THEN RETURN end END;
-		lim := beg + p.max; IF lim > end THEN lim := end END;
+		IF p.max >= end - beg THEN lim := end ELSE lim := beg + p.max END;
 		m := SYSTEM.VAL(SET, p.mask);
 		h := {};
 		FOR i := beg + p.min - window TO beg + p.min - 1 DO
