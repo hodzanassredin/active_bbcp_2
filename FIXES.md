@@ -1,6 +1,6 @@
 # Исправления и улучшения поверх снимка DIA261123
 
-Ветка `fixes` идёт от снимка `f03eaab7` и содержит только правки исходного кода снимка: восемнадцать
+Ветка `fixes` идёт от снимка `f03eaab7` и содержит только правки исходного кода снимка: девятнадцать
 исправлений ошибок (класс А), одиннадцать улучшений, не зависящих от расширений (класс Б), и пятнадцать
 модулей-примеров `DemoFix*`. Расширений (задачи, свои стеки, акторы и прочее) здесь нет.
 
@@ -31,6 +31,7 @@
 | А16 | `a98ba2ac` | `Comm/Mod/TCP__Lin.cp`, `TCP__Fbsd.cp`, `TCP__Nbsd.cp`, `TCP__Obsd.cp`, `TCP__Win.cp` | `Stream.ReadBytes`/`WriteBytes` с `beg + len`, переносящимся через `MAX(INTEGER)`: `ASSERT(LEN(x) >= beg + len, 22)` проходит, `recv` кладёт пришедшие байты за конец `x` | `DemoFixTcpBytes.Do` | прогоном, amd64 и i386: до правки «trap none, read = 64, guard overwritten», после — трап 22, сторож цел; BSD и Windows — по аналогии, не компилировались |
 | А17 | `0d1ce2c5` | `Comm/Mod/V24__Lin.cp`, `V24__Fbsd.cp`, `V24__Nbsd.cp`, `V24__Obsd.cp`, `V24__Win.cp` | `SendBytes`/`ReceiveBytes`: `beg < 0` не проверяется, `beg + len` переносится — `write`/`read` по `ADR(x) + beg` вне массива | `DemoFixV24Bytes.Do` (`/dev/ptmx`) | прогоном, amd64 и i386: до правки «trap none» у `SendBytes(x, -16, 16)` и `SendBytes(x, MAX(INTEGER), 1)`, после — трап 22; BSD и Windows — по аналогии, не компилировались |
 | А18 | `a8980c7f` | `Lin/Mod/Gui.cp`, `Fbsd/Mod/Gui.cp`, `Nbsd/Mod/Gui.cp`, `Obsd/Mod/Gui.cp`, `Kernel.cp` (System, Lin, Fbsd, Nbsd, Obsd, Win), `Files.cp`/`Files64.cp` платформ | перевод `MIN(LONGINT)` в строку (`IntToString`, `Kernel.LInt`, `ErrLog.Int`): `x := -x` оставляет число отрицательным, цикл `x DIV 10` не доходит до 0 — трап 135 вместо `-9223372036854775808` | — (процедуры закрытые) | копией процедуры из `Lin/Mod64/Files.cp` в консоли amd64: до правки трап 135 в `IntToString`, после — `-9223372036854775808` и верные `MIN+1`, `-10`, `-17`, `0`, `MAX`; мир amd64 и i386 собирается |
+| А19 | `87129cc6` | `Sql/Mod/DB.cp` | `LongToString` (значение `Dialog.Currency` в тексте запроса, `AddItem`) с `MIN(LONGINT)`: `x := -x` оставляет число отрицательным, цикл `x DIV 10` пишет за конец `d: ARRAY 24` — трап 135 вместо `-922337203685477.5808` | `DemoFixSqlLong.Do` (копия закрытой процедуры) | прогоном в консоли amd64: со старым телом трап 135 в `LongToString`, с новым — `ok` для `MIN`, `MIN+1`, `-10`, `-17`, `0`, `MAX` при scale 0 и 4; `SqlDB` компилируется |
 
 ### Класс Б — улучшения
 
