@@ -74,7 +74,7 @@ MODULE CryptoSigState;
 		VAR h: Hashes.Hash; i: INTEGER;
 	BEGIN
 		len := 0;
-		IF (blen < 0) OR (LEN(body) < blen) OR (LEN(blob) < Head + blen + Tail) THEN RETURN FALSE END;
+		IF (blen < 0) OR (LEN(body) < blen) OR (blen > LEN(blob) - Head - Tail) THEN RETURN FALSE END;
 		blob[0] := SHORT(CHR(M0)); blob[1] := SHORT(CHR(M1)); blob[2] := SHORT(CHR(M2)); blob[3] := SHORT(CHR(M3));
 		Put32(blob, 4, kind);
 		FOR i := 0 TO blen - 1 DO blob[Head + i] := body[i] END;
