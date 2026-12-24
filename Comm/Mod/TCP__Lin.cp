@@ -374,7 +374,7 @@ MODULE CommTCP__Lin;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		long := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
 		written := SHORT(long);
 		IF written = SOCKET_ERROR THEN
@@ -395,7 +395,7 @@ MODULE CommTCP__Lin;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		long := Net.recv(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, {});
 		read := SHORT(long);
 		IF read = SOCKET_ERROR THEN

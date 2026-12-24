@@ -292,7 +292,7 @@ MODULE CommTCP__Win;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		written := WinNet.send(s.sock, SYSTEM.VAL(WinApi.PtrSTR, SYSTEM.ADR(x) + beg), len, {});
 		IF written = SOCKET_ERROR THEN
 			res := WinNet.WSAGetLastError();
@@ -310,7 +310,7 @@ MODULE CommTCP__Win;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		read := WinNet.recv(s.sock, SYSTEM.VAL(WinApi.PtrSTR, SYSTEM.ADR(x) + beg), len, {});
 		IF read = SOCKET_ERROR THEN
 			res := WinNet.WSAGetLastError();
