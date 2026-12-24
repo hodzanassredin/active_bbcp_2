@@ -156,6 +156,7 @@ MODULE RaftVLog;
 			IF off = 0 THEN m.p[i].n := 0 END;
 			IF (off < m.p[i].n) & ~(mutNoOffCheck IN mutations) THEN RETURN ResL(m.p[i].n) END;	(* повтор куска *)
 			IF (off > m.p[i].n) & ~(mutNoOffCheck IN mutations) THEN RETURN ResL(-1) END;
+			IF m.p[i].n > MAX(INTEGER) DIV 2 - n THEN RETURN ResL(-1) END;	(* пачка до 1 ГиБ: k * 2 ниже не переносится *)
 			b := m.p[i].b;
 			IF (b = NIL) OR (LEN(b^) < m.p[i].n + n) THEN
 				k := 4096; WHILE k < m.p[i].n + n DO k := k * 2 END;
@@ -217,18 +218,21 @@ MODULE RaftVLog;
 	END Snapshot;
 
 	PROCEDURE (m: Machine) Restore* (b: Bytes);
+	(** Испорченный или чужой снимок (длина вне остатка, отрицательная, лишние пачки) — отказ: пустое
+		состояние (base = last = 0, нет пачек), как у b = NIL. Длины сверяются с остатком снимка
+		len > LEN(b) - p, без переноса p + len через MAX(INTEGER). *)
 		VAR p, n, np, k, len: INTEGER; good: BOOLEAN; x: Bytes;
 	BEGIN
 		m.base := 0; m.last := 0; m.r := NIL; m.np := 0;
 		IF b = NIL THEN RETURN END;
 		p := 0; good := TRUE;
 		m.base := GetL(b, LEN(b^), p, good); n := Get(b, LEN(b^), p, good); np := Get(b, LEN(b^), p, good);
-		IF ~good OR (n < 0) OR (np < 0) OR (np > maxPend) THEN m.base := 0; RETURN END;
+		IF ~good OR (n < 0) OR (np < 0) OR (np > maxPend) OR (m.base < 0) THEN m.base := 0; RETURN END;
 		m.last := m.base;
 		k := 0;
 		WHILE good & (k < n) DO
 			len := Get(b, LEN(b^), p, good);
-			IF ~good OR (len <= 0) OR (p + len > LEN(b^)) THEN good := FALSE
+			IF ~good OR (len <= 0) OR (len > LEN(b^) - p) THEN good := FALSE
 			ELSE NEW(x, len); S.MOVE(S.ADR(b[p]), S.ADR(x[0]), len); INC(p, len); m.Add(x)
 			END;
 			INC(k)
@@ -236,13 +240,17 @@ MODULE RaftVLog;
 		k := 0;
 		WHILE good & (k < np) DO
 			m.p[k].client := Get(b, LEN(b^), p, good); len := Get(b, LEN(b^), p, good); m.p[k].n := 0; m.p[k].b := NIL;
-			IF good & (len > 0) & (p + len <= LEN(b^)) THEN
+			IF ~good OR (len < 0) OR (len > LEN(b^) - p) THEN good := FALSE
+			ELSIF len > 0 THEN
 				NEW(x, len); S.MOVE(S.ADR(b[p]), S.ADR(x[0]), len); INC(p, len); m.p[k].b := x; m.p[k].n := len
-			ELSIF len # 0 THEN good := FALSE
 			END;
 			INC(k)
 		END;
-		IF good THEN m.np := np END
+		IF good THEN m.np := np
+		ELSE
+			m.base := 0; m.last := 0; m.r := NIL;
+			FOR k := 0 TO maxPend - 1 DO m.p[k].client := 0; m.p[k].n := 0; m.p[k].b := NIL END
+		END
 	END Restore;
 
 	PROCEDURE NewMachine* (): RaftSm.StateMachine;
@@ -297,6 +305,8 @@ MODULE RaftVLog;
 			IF total < 0 THEN RETURN TRUE END;
 			IF (s # seq) OR (n # off) THEN off := 0; seq := s END;	(* срезано под нами или первое чтение *)
 			n := r.len - readHead;
+			(* ответ службы: кусок не длиннее остатка записи, длина записи без переноса в NEW *)
+			IF (n < 0) OR (n > total - off) OR (total > MAX(INTEGER) - 4096) THEN RETURN FALSE END;
 			IF (l.buf = NIL) OR (LEN(l.buf^) < total) THEN
 				NEW(nb, total + 4096); IF off > 0 THEN S.MOVE(S.ADR(l.buf[0]), S.ADR(nb[0]), off) END; l.buf := nb
 			END;

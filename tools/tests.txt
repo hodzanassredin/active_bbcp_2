@@ -124,6 +124,8 @@ Actor_devVGrainPar|proc|900|ActorV ActorVGrain Os LinOs ActorVOs__Lin Actor_devV
 Raft_devSim||300|RaftCore RaftSm RaftStorage KvPages KvStore KvFault KvTree KvDb RaftKvStorage||active
 # Узел Raft на ядре ActorV (ADR 0091): выборы, ReadIndex, падение лидера и снимки, ввод узла, отказ хранилища, порчи.
 Raft_devVNode|proc|300|ActorV RaftCore RaftSm RaftStorage RaftVNode||active
+# Снимок журнала пачек RaftVLog и сеансов RaftSm: круговой путь, отказ на испорченном снимке (перенос p + len).
+Raft_devVLog|proc|300|ActorV ActorVGrain RaftCore RaftSm RaftStorage RaftVNode RaftVNodeTcp RaftVLog||active
 # Состав ActorVNet из Raft (ADR 0091): автомат аренды, участники RaftVMembers переносят список в ActorVNet, порчи.
 Raft_devVMembers|proc|300|ActorV ActorVGrain ActorVRemind ActorVHash ActorVNet RaftCore RaftSm RaftStorage RaftVNode RaftVMembers||active
 # Провод TCP узлов RaftVNode, клиент службы из другого «процесса», журнал пачек ActorVGrain на Raft (ADR 0096), порчи.

@@ -200,26 +200,41 @@ MODULE RaftSm;
 
 	PROCEDURE (s: Sessions) Restore* (b: Bytes), NEW;
 	(** Пред: b — результат Snapshot или NIL (пустое состояние); снимок
-		старого формата (без срока) тоже принимается. *)
-		VAR p: Session; n, k, i, len: INTEGER; inner: Bytes; old: BOOLEAN;
+		старого формата (без срока) тоже принимается. Испорченный или чужой
+		снимок (поле за концом b, длина вне остатка) — отказ: пустое состояние,
+		как у b = NIL; длины сверяются с остатком len > LEN(b) - k, без переноса. *)
+		VAR p: Session; n, k, i, len, rec: INTEGER; inner: Bytes; old, good: BOOLEAN;
 	BEGIN
 		s.list := NIL;
-		IF b = NIL THEN s.sm.Restore(NIL); RETURN END;
+		IF (b = NIL) OR (LEN(b^) < 8) THEN s.sm.Restore(NIL); RETURN END;
 		old := Int(b, 0) # snapVersion;
-		IF old THEN n := Int(b, 0); k := 4
-		ELSE n := Int(b, 4); k := 8
+		IF old THEN n := Int(b, 0); k := 4; rec := 12
+		ELSE n := Int(b, 4); k := 8; rec := 16
 		END;
-		WHILE n > 0 DO
-			NEW(p); p.client := Int(b, k); p.seq := Int(b, k + 4);
-			IF old THEN p.term := 0; len := Int(b, k + 8); INC(k, 12)
-			ELSE p.term := Int(b, k + 8); len := Int(b, k + 12); INC(k, 16)
-			END;
-			IF len >= 0 THEN NEW(p.res, len); FOR i := 0 TO len - 1 DO p.res[i] := b[k + i] END; INC(k, len) END;
-			p.next := s.list; s.list := p; DEC(n)
+		good := (n >= 0) & (n <= (LEN(b^) - k) DIV rec);
+		WHILE good & (n > 0) DO
+			IF rec > LEN(b^) - k THEN good := FALSE
+			ELSE
+				NEW(p); p.client := Int(b, k); p.seq := Int(b, k + 4);
+				IF old THEN p.term := 0; len := Int(b, k + 8)
+				ELSE p.term := Int(b, k + 8); len := Int(b, k + 12)
+				END;
+				INC(k, rec);
+				IF len > LEN(b^) - k THEN good := FALSE
+				ELSIF len >= 0 THEN NEW(p.res, len); FOR i := 0 TO len - 1 DO p.res[i] := b[k + i] END; INC(k, len)
+				END;
+				p.next := s.list; s.list := p; DEC(n)
+			END
 		END;
-		len := Int(b, k); INC(k, 4); inner := NIL;
-		IF len >= 0 THEN NEW(inner, len); FOR i := 0 TO len - 1 DO inner[i] := b[k + i] END END;
-		s.sm.Restore(inner)
+		inner := NIL;
+		IF good & (4 <= LEN(b^) - k) THEN
+			len := Int(b, k); INC(k, 4);
+			IF len > LEN(b^) - k THEN good := FALSE
+			ELSIF len >= 0 THEN NEW(inner, len); FOR i := 0 TO len - 1 DO inner[i] := b[k + i] END
+			END
+		ELSE good := FALSE
+		END;
+		IF good THEN s.sm.Restore(inner) ELSE s.list := NIL; s.sm.Restore(NIL) END
 	END Restore;
 
 END RaftSm.
