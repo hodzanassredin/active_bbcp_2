@@ -160,7 +160,7 @@ PROCEDURE (SELF:Receiver) Receive* (VAR buf : ARRAY OF SHORTCHAR; ofs, size, min
 		VAR
 			n: AO.SIZE;
 	BEGIN
-		ASSERT(len >= 0);
+		ASSERT((ofs >= 0) & (len >= 0) & (len <= LEN(x) - ofs));
 				(*StdLog.String("Stream writer Bytes");StdLog.Int(SELF.res); StdLog.Ln;*)
 		LOOP
 			n := LEN(SELF.buf) - SELF.tail;
