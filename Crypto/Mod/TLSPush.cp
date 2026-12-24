@@ -57,6 +57,7 @@ MODULE CryptoTLSPush;
 	PROCEDURE (s: Session) Plain* (IN data: ARRAY OF SHORTCHAR; ofs, len: AO.SIZE);
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((ofs >= 0) & (len >= 0) & (len <= LEN(data) - ofs), 20);
 		Need(s.plq, s.plBeg, s.plEnd, SHORT(len));
 		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(data[ofs]), SYSTEM.ADR(s.plq[s.plEnd]), len) END;
 		INC(s.plEnd, SHORT(len));
@@ -152,6 +153,7 @@ MODULE CryptoTLSPush;
 		(** Принятые из сокета шифрованные байты. *)
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);
 		IF s.dead THEN RETURN END;
 		Need(s.inq, s.inBeg, s.inEnd, len);
 		IF len > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(b[beg]), SYSTEM.ADR(s.inq[s.inEnd]), len) END;
@@ -187,6 +189,7 @@ MODULE CryptoTLSPush;
 		(** Расшифрованные данные; 0, если их нет. *)
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);
 		n := s.plEnd - s.plBeg; IF n > len THEN n := len END;
 		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.plq[s.plBeg]), SYSTEM.ADR(b[beg]), n) END;
 		INC(s.plBeg, n);
@@ -213,6 +216,7 @@ MODULE CryptoTLSPush;
 		(** Открытый текст на отправку: шифруется в очередь вывода. FALSE — сессия не готова или очередь переполнена. *)
 		VAR buf: ARRAY 8192 OF SHORTCHAR; k, i: INTEGER; res: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);
 		IF s.dead OR ~s.tls.CanSend() OR (s.outEnd - s.outBeg > maxQueue) THEN RETURN FALSE END;
 		WHILE len > 0 DO
 			k := len; IF k > LEN(buf) THEN k := LEN(buf) END;
@@ -246,6 +250,7 @@ MODULE CryptoTLSPush;
 		(** Копия ждущих отправки байтов (не больше max); отправленное подтверждается Consumed. *)
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (max >= 0) & (max <= LEN(b) - beg), 20);
 		n := s.outEnd - s.outBeg; IF n > max THEN n := max END;
 		IF n > 0 THEN SYSTEM.MOVE(SYSTEM.ADR(s.outq[s.outBeg]), SYSTEM.ADR(b[beg]), n) END
 	END Output;
