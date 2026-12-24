@@ -243,11 +243,15 @@ MODULE SqlDB;
 	END RealToString;
 
 	PROCEDURE LongToString (x: LONGINT; scale: INTEGER; OUT s: ARRAY OF CHAR);
-		VAR d: ARRAY 24 OF CHAR; i, j: INTEGER;
+		VAR d: ARRAY 24 OF CHAR; i, j: INTEGER; y: LONGINT;
 	BEGIN
 		i := 0; j := 0;
-		IF x < 0 THEN s[0] := "-"; i := 1; x := -x END;
-		REPEAT d[j] := CHR(x MOD 10 + ORD("0")); INC(j); x := x DIV 10 UNTIL x = 0;
+		IF x < 0 THEN	(* without -x: MIN(LONGINT) has no positive pair; the lowest digit goes first *)
+			s[0] := "-"; i := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			d[0] := CHR(y + ORD("0")); j := 1; x := -x
+		END;
+		WHILE (x # 0) OR (j = 0) DO d[j] := CHR(x MOD 10 + ORD("0")); INC(j); x := x DIV 10 END;
 		WHILE j <= scale DO d[j] := "0"; INC(j) END;
 		WHILE j > scale DO DEC(j); s[i] := d[j]; INC(i) END;
 		IF j > 0 THEN s[i] := "."; INC(i) END;
