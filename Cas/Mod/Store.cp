@@ -44,7 +44,7 @@ MODULE CasStore;
 		END;
 
 	PROCEDURE ValidRef* (IN name: ARRAY OF CHAR): BOOLEAN;
-	(** Пост: результат = name из 1..maxRef-1 знаков A-Z a-z 0-9 _ - . *)
+	(** Пост: результат = name из 1..maxRef-1 знаков A-Z a-z 0-9 _ - ., за ними 0X в пределах name *)
 		VAR i: INTEGER; c: CHAR;
 	BEGIN
 		i := 0;
@@ -55,7 +55,7 @@ MODULE CasStore;
 			END;
 			INC(i)
 		END;
-		RETURN (i > 0) & (i < maxRef) & ((i = LEN(name)) OR (name[i] = 0X))
+		RETURN (i > 0) & (i < maxRef) & (i < LEN(name)) & (name[i] = 0X)
 	END ValidRef;
 
 	PROCEDURE (s: Store) Put* (IN data: ARRAY OF BYTE; len: INTEGER; OUT id: CasHash.Id;
