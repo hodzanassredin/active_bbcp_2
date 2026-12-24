@@ -547,7 +547,7 @@ MODULE WinPackedFiles;
 	PROCEDURE (r: Reader) ReadBytes (VAR x: ARRAY OF BYTE; beg, len: INTEGER);
 	BEGIN
 		ASSERT(beg >= 0, 20); ASSERT(len >= 0, 21);
-		ASSERT(beg + len <= LEN(x), 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		len := MIN(r.base.l.len, len);
 		r.r.ReadBytes(x, beg, len);
 		IF (r.r.Pos() - r.base.l.adr) >= r.base.l.len THEN r.eof := TRUE END

@@ -789,7 +789,7 @@ MODULE LinFiles64;
 	BEGIN	(* portable *)
 		ASSERT(beg >= 0, 21);
 		IF len > 0 THEN
-			ASSERT(beg + len <= LEN(x), 23);
+			ASSERT(len <= LEN(x) - beg, 23);
 			WHILE len # 0 DO
 				IF (r.org # r.buf.org) OR (r.offset >= bufsize) THEN r.SetPos(r.org + r.offset) END;
 				restInBuf := r.buf.len - r.offset; 
@@ -876,7 +876,7 @@ MODULE LinFiles64;
 	BEGIN	(* portable *)
 		ASSERT(beg >= 0, 21); ASSERT(w.base.state # closed, 25);
 		IF len > 0 THEN
-			ASSERT(beg + len <= LEN(x), 23);
+			ASSERT(len <= LEN(x) - beg, 23);
 			WHILE len # 0 DO
 				IF (w.org # w.buf.org) OR (w.offset >= bufsize) THEN w.SetPos(w.org + w.offset) END;
 				restInBuf := bufsize - w.offset;
