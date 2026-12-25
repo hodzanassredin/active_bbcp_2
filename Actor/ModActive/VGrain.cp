@@ -2416,7 +2416,7 @@ MODULE ActorVGrain;
 		pos := bHead;
 		WHILE pos + recHead <= len DO
 			S.GET(a + pos, key); S.GET(a + pos + 8, kt); S.GET(a + pos + 12, n);
-			IF (n < 0) OR (pos + recHead + n > len) THEN INC(lost); pos := len	(* испорчена: остаток пачки *)
+			IF (n < 0) OR (n > len - pos - recHead) OR (kt < 0) THEN INC(lost); pos := len	(* испорчена: остаток пачки; без pos + recHead + n: переполнение *)
 			ELSE
 				ki := kt DIV 65536; ti := kt MOD 65536;
 				IF ki = 0 THEN

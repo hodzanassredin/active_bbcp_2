@@ -483,11 +483,11 @@ MODULE ActorVNet;
 	(** Кадр от провода узлу nd (nd должен быть маршрутизатором ActorVGrain — Use; для узла по умолчанию это Join). Письма — ActorVGrain.Tell (ключ, ушедший дальше по
 		составу этого узла, пересылается); снимки — ActorVGrain.PutIn.
 		Кадр — b[at .. at+len-1]. Испорченный кадр — остаток отбрасывается
-		(dropped). Пред: 0 <= at, at + len <= LEN(b) — 20; не из обработчика. *)
+		(dropped). Пред: 0 <= at, 0 <= len <= LEN(b) - at — 20; не из обработчика. *)
 		VAR a, ma: S.ADDRESS; pos, kt, ln, ki, ti, cnt, kind, magic, lay, ver, got: INTEGER; key: LONGINT;
 			k: ActorVGrain.Kind; t: Kernel.Type; id: ActorVGrain.Id; full: ARRAY 2 * Kernel.nameLen OF CHAR;
 	BEGIN
-		ASSERT((at >= 0) & (len >= 0) & (at + len <= LEN(b)), 20);
+		ASSERT((at >= 0) & (len >= 0) & (len <= LEN(b) - at), 20);
 		IF len < fHead THEN INC(dropped); RETURN END;
 		a := S.ADR(b[0]) + at; S.GET(a, magic); S.GET(a + 4, cnt); S.GET(a + 8, kind);
 		IF magic # frameMagic THEN INC(dropped); RETURN END;
@@ -497,11 +497,11 @@ MODULE ActorVNet;
 		pos := fHead; got := 0; nd.inDeliver := TRUE;
 		WHILE (pos + recHead <= len) & (got < cnt) DO
 			S.GET(a + pos, key); S.GET(a + pos + 8, kt); S.GET(a + pos + 12, ln);
-			IF (ln < 0) OR (pos + recHead + ln > len) THEN INC(dropped, cnt - got); pos := len
+			IF (ln < 0) OR (ln > len - pos - recHead) OR (kt < 0) THEN INC(dropped, cnt - got); pos := len	(* без pos + recHead + ln: переполнение *)
 			ELSE
 				ki := kt DIV 65536; ti := kt MOD 65536;
 				IF ki = 0 THEN
-					S.GET(a + pos + recHead, lay); GetName(a + pos + recHead + 4, ln - 4, full);
+					IF ln >= 4 THEN S.GET(a + pos + recHead, lay) ELSE lay := 0 END; GetName(a + pos + recHead + 4, ln - 4, full);
 					IF (kt = opKind) & (key > 0) & (key <= maxBk) THEN
 						k := ActorVGrain.ThisKind(full);
 						IF (k # NIL) & (ActorVGrain.StateLayout(k) # lay) & ~(mutNoLayoutCheck IN mutations) THEN k := NIL END;

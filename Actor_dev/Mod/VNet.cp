@@ -207,6 +207,21 @@ MODULE Actor_devVNet;
 		UnitAssert.EqualInt(200, a.sum, "байты писем целы")
 	END TestLettersToOtherNodeOneFramePerPass;
 
+	PROCEDURE TestHugeRecordLengthDropped*;
+	(* длина записи около MAX(INTEGER): pos + recHead + ln переполнялось, проверка проходила — чтение за 2 Гб до кадра *)
+		VAR b: ARRAY 64 OF BYTE; a: SYSTEM.ADDRESS; d: LONGINT;
+	BEGIN
+		Be("A", "B");
+		a := SYSTEM.ADR(b[0]);
+		SYSTEM.PUT(a, 564E4631H); SYSTEM.PUT(a + 4, 2); SYSTEM.PUT(a + 8, 0); SYSTEM.PUT(a + 12, 0);
+		SYSTEM.PUT(a + 16, LONG(0)); SYSTEM.PUT(a + 24, 0); SYSTEM.PUT(a + 28, MAX(INTEGER) - 10);
+		d := VN.dropped; VN.Deliver(b, 0, 48);
+		UnitAssert.True(VN.dropped > d, "испорченный кадр отброшен");
+		SYSTEM.PUT(a + 24, -1); SYSTEM.PUT(a + 28, 0);	(* отрицательный вид *)
+		d := VN.dropped; VN.Deliver(b, 0, 48);
+		UnitAssert.True(VN.dropped > d, "отрицательный вид отброшен")
+	END TestHugeRecordLengthDropped;
+
 	PROCEDURE TestGapsZeroedAndUsedLength*;
 	(* заполнитель — нули; строка — только занятая часть *)
 		VAR key: LONGINT; id: VG.Id; g: Gappy; f, i, pos, ln, kt: INTEGER; a: SYSTEM.ADDRESS; bad: BOOLEAN; x: BYTE;

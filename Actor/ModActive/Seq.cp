@@ -473,7 +473,7 @@ MODULE ActorSeq;
 				ELSE
 					a := S.ADR(j.rd.b[0]) + j.pos;
 					S.GET(a, key); S.GET(a + 8, kt); S.GET(a + 12, n);
-					IF (n < 0) OR (j.pos + recHead + n > j.rd.len) THEN j.pos := j.rd.len	(* испорчена *)
+					IF (n < 0) OR (n > j.rd.len - j.pos - recHead) OR (kt < 0) THEN j.pos := j.rd.len	(* испорчена; без j.pos + recHead + n: переполнение *)
 					ELSE
 						INC(j.pos, recHead + (n + 3) DIV 4 * 4);
 						ki := kt DIV 65536; ti := kt MOD 65536;
