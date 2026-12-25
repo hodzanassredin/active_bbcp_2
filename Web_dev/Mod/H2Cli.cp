@@ -8,13 +8,14 @@ MODULE Web_devH2Cli;
 	CONST
 		bigLen = 1000000;
 		opGet = 1; opPost = 2; opBig = 3; opUpgrade = 4; opTrail = 5; opWs = 6; opNoUpgrade = 7; opTooBig = 8;
-		opRefused = 9; opDyn = 10; opTable = 11; opShrink = 12;
+		opRefused = 9; opDyn = 10; opTable = 11; opShrink = 12; opWsRange = 13;
 
 	TYPE
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
 		Echo = POINTER TO RECORD (WebWsServer.Listener) END;
 		Job = POINTER TO RECORD (Tasks.Task) op: INTEGER END;
+		Guarded = RECORD a: ARRAY 8 OF BYTE; g: ARRAY 600 OF BYTE END;	(* g — память за концом a: Read не должен её трогать *)
 
 	VAR
 		srv: WebServer.Server;
@@ -33,6 +34,7 @@ MODULE Web_devH2Cli;
 		dbuf: ARRAY 100000 OF BYTE;
 		hb1, hb2, hb3, encN: INTEGER;
 		hbSum*, okN, encN0, encN1: INTEGER;		(* сумма блоков заголовков за серию запросов, ответов 200, записей таблицы клиента *)
+		gb: Guarded; rt: WebH2Client.Stream; rRes, rN: INTEGER; rDone, rTrapped: BOOLEAN;	(* opWsRange *)
 		nReq*: INTEGER;							(* запросов в серии opTable *)		(* длины блоков заголовков трёх запросов и записей в таблице кодировщика клиента *)
 
 	PROCEDURE (l: Echo) Message (ws: WebWsServer.Ws; IN data: ARRAY OF BYTE; beg, len: INTEGER; binary: BOOLEAN);
@@ -121,6 +123,27 @@ MODULE Web_devH2Cli;
 		t.Close
 	END DoWs;
 
+	PROCEDURE ReadPastBody (a, b, c: S.ADDRESS);
+	BEGIN
+		rDone := FALSE; rRes := rt.Read(gb.a, 0, 500, rN, 3000); rDone := TRUE	(* эхо 9 байт при LEN(gb.a) = 8 *)
+	END ReadPastBody;
+
+	PROCEDURE DoWsRange;
+		(* туннель на /ws, text «ping-h2» (эхо — 9 байт), чтение в массив 8 байт с max = 500 *)
+		VAR res, m, i: INTEGER; p, f: ARRAY 32 OF BYTE; s: ARRAY 12 OF SHORTCHAR;
+	BEGIN
+		res := c.OpenTunnel("/ws", "websocket", "", rt);
+		IF res # WebH2Client.ok THEN err := res; RETURN END;
+		s := "ping-h2";
+		FOR i := 0 TO 6 DO p[i] := S.VAL(BYTE, ORD(s[i])) END;
+		m := Masked(f, WebWs.opText, p, 7);
+		res := rt.Write(f, 0, m, 3000);
+		IF res # WebH2Client.ok THEN err := res; RETURN END;
+		Kernel.Try(S.VAL(Kernel.TryHandler, S.ADR(ReadPastBody)), 0, 0, 0);
+		rTrapped := ~rDone;
+		rt.Close
+	END DoWsRange;
+
 	PROCEDURE (t: Job) Run;
 		VAR none: ARRAY 1 OF BYTE; i: INTEGER; u: ARRAY 128 OF SHORTCHAR;
 	BEGIN
@@ -155,6 +178,9 @@ MODULE Web_devH2Cli;
 		| opWs:
 				err := WebH2Client.Open(base, 3000, NIL, c);
 				IF err = WebH2Client.ok THEN DoWs END
+		| opWsRange:
+				err := WebH2Client.Open(base, 3000, NIL, c);
+				IF err = WebH2Client.ok THEN DoWsRange END
 		| opRefused:
 				err := WebH2Client.Open("http://127.0.0.1:1", 3000, NIL, c)
 		| opTable:
@@ -324,6 +350,19 @@ MODULE Web_devH2Cli;
 		Pump(50);
 		UnitAssert.EqualInt(1, wsClosed, "слушатель закрыт")
 	END TestWebSocketTunnel;
+
+	PROCEDURE TestTunnelReadRange*;
+		(* Stream.Read(x, beg, max): 0 <= beg, 0 <= max <= LEN(x) - beg, иначе трап 20, а не запись за концом массива *)
+		VAR i, k: INTEGER;
+	BEGIN
+		FOR i := 0 TO LEN(gb.g) - 1 DO gb.g[i] := 0 END;
+		rTrapped := FALSE; rDone := FALSE; rN := -1;
+		IF ~RunOp(opWsRange, 8000) THEN UnitAssert.Fail("не завершён"); RETURN END;
+		UnitAssert.EqualInt(WebH2Client.ok, err, "туннель открыт");
+		UnitAssert.True(rTrapped, "max > LEN(x) - beg — трап, а не запись за концом массива");
+		k := 0; FOR i := 0 TO LEN(gb.g) - 1 DO IF gb.g[i] # 0 THEN INC(k) END END;
+		UnitAssert.EqualInt(0, k, "байт за концом массива изменено")
+	END TestTunnelReadRange;
 
 	PROCEDURE TestDynamicTable*;
 		(* динамическая таблица кодировщика клиента (ADR 0133): повторный запрос идёт индексами, а не литералами; сервер

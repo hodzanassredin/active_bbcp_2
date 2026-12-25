@@ -11,6 +11,7 @@ MODULE Web_devH2;
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
 		Wrap = POINTER TO RECORD (WebServer.StreamWrap) END;
+		Guarded = RECORD a: ARRAY 8 OF BYTE; g: ARRAY 600 OF BYTE END;	(* g — память за концом a: ReadBytes не должен её трогать *)
 
 	VAR
 		srv: WebServer.Server;
@@ -20,10 +21,32 @@ MODULE Web_devH2;
 		useH2: BOOLEAN;
 		rx1: ARRAY 4096 OF BYTE;
 		rx1Len: INTEGER;
+		tcpS, probeS: CommStreams.Stream;	(* поток TCP соединения (Wrap); поток запроса HTTP/2 (Early) *)
+		probing, probeDone, probeTrapped: BOOLEAN; probeN, probes: INTEGER;
+		gb: Guarded;
 
 	PROCEDURE (w: Wrap) Wrap (s: CommStreams.Stream): CommStreams.Stream;
-	BEGIN RETURN s
+	BEGIN tcpS := s; RETURN s
 	END Wrap;
+
+	PROCEDURE ProbeBody (a, b, c: S.ADDRESS);
+	BEGIN
+		probeDone := FALSE; probeS.ReadBytes(gb.a, 0, 500, probeN); probeDone := TRUE	(* LEN(gb.a) = 8 *)
+	END ProbeBody;
+
+	PROCEDURE (w: Wrap) Early (s: CommStreams.Stream): BOOLEAN;
+		(* сервер только что прочитал s; поток запроса HTTP/2 (не TCP) — прочитать из него в короткий массив с большим len:
+		   до трапа (после правки) или до первых байт, легших за конец массива (до правки) *)
+	BEGIN
+		IF probing & (s # tcpS) THEN
+			probeS := s; INC(probes);
+			Kernel.Try(S.VAL(Kernel.TryHandler, S.ADR(ProbeBody)), 0, 0, 0);
+			IF ~probeDone THEN probing := FALSE; probeTrapped := TRUE
+			ELSIF probeN > 0 THEN probing := FALSE
+			END
+		END;
+		RETURN FALSE
+	END Early;
 
 	PROCEDURE (w: Wrap) IsH2 (s: CommStreams.Stream): BOOLEAN;
 	BEGIN RETURN useH2
@@ -97,7 +120,8 @@ MODULE Web_devH2;
 		srv.SetWrap(w);
 		WebH2.Install(srv);
 		UnitAssert.True(srv.Listen("127.0.0.1:0"), "слушатель");
-		H.idle := Pump; useH2 := TRUE; ndeferred := 0; cli := NIL
+		H.idle := Pump; useH2 := TRUE; ndeferred := 0; cli := NIL;
+		tcpS := NIL; probeS := NIL; probing := FALSE; probeTrapped := FALSE; probes := 0
 	END Setup;
 
 	PROCEDURE Teardown*;
@@ -189,6 +213,23 @@ MODULE Web_devH2;
 		END;
 		UnitAssert.Checked
 	END TestPost;
+
+	PROCEDURE TestPipeReadRange*;
+		(* Pipe.ReadBytes(x, beg, len): 0 <= beg, 0 <= len <= LEN(x) - beg, иначе трап 20, а не запись за концом массива *)
+		VAR d: ARRAY 100000 OF BYTE; i, k: INTEGER; ok: BOOLEAN;
+	BEGIN
+		FOR i := 0 TO LEN(gb.g) - 1 DO gb.g[i] := 0 END;
+		UnitAssert.True(Start(), "старт");
+		FOR i := 0 TO 99999 DO d[i] := 55H END;
+		probing := TRUE;
+		H.Request(1, "POST", "/echo", "content-type=application/octet-stream|content-length=100000", FALSE);
+		ok := H.SendBody(1, d, 100000, TRUE);
+		Pump(200);
+		UnitAssert.True(probes > 0, "поток запроса прочитан");
+		UnitAssert.True(probeTrapped, "len > LEN(x) - beg — трап, а не запись за концом массива");
+		k := 0; FOR i := 0 TO LEN(gb.g) - 1 DO IF gb.g[i] # 0 THEN INC(k) END END;
+		UnitAssert.EqualInt(0, k, "байт за концом массива изменено")
+	END TestPipeReadRange;
 
 	PROCEDURE TestEmptyPost*;
 		VAR b: ARRAY 20 OF CHAR; d: ARRAY 1 OF BYTE;

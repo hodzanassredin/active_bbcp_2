@@ -773,9 +773,10 @@ MODULE WebH2Client;
 
 	PROCEDURE (t: Stream) Read* (VAR x: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; ms: LONGINT): INTEGER, NEW;
 		(** Принятые байты туннеля (хотя бы один, ждёт до ms). ok — n > 0; errTimeout — ничего; errClosed — сервер закончил
-			поток и непрочитанного нет. *)
+			поток и непрочитанного нет. Пред: 0 <= beg, 0 <= max <= LEN(x) - beg — 20. *)
 		VAR c: Conn; res: INTEGER; deadline: LONGINT;
 	BEGIN
+		ASSERT((beg >= 0) & (max >= 0) & (max <= LEN(x) - beg), 20);	(* принятое копируется в x S.MOVE без проверки границ *)
 		c := t.conn; n := 0; deadline := Kernel.Time() + ms;
 		LOOP
 			IF t.rxLen > t.rxPos THEN

@@ -7,7 +7,7 @@ MODULE Web_devH3;
 	пустым Chunk), GOAWAY (Shutdown: начатый запрос доживает, новый отвергнут), приоритеты (поле priority, PRIORITY_UPDATE,
 	планировщик WebQuic) — с порчами. *)
 
-	IMPORT S := SYSTEM, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS, UnitAssert;
+	IMPORT S := SYSTEM, Kernel, CommStreams, Q := WebQuic, H3 := WebH3, WebServer, CryptoTLS, UnitAssert;
 
 	CONST
 		bigLen = 1000000;
@@ -17,6 +17,8 @@ MODULE Web_devH3;
 		Hd = POINTER TO RECORD (WebServer.Handler) END;
 		Gen = POINTER TO RECORD (WebServer.Source) pos: INTEGER END;
 		Up = POINTER TO RECORD (WebServer.Handler) END;
+		Wrap = POINTER TO RECORD (WebServer.StreamWrap) END;	(* только ради Early: TCP у сервера нет *)
+		Guarded = RECORD a: ARRAY 8 OF BYTE; g: ARRAY 600 OF BYTE END;	(* g — память за концом a: ReadBytes не должен её трогать *)
 
 	VAR
 		srv: WebServer.Server;
@@ -34,6 +36,9 @@ MODULE Web_devH3;
 		upGot: INTEGER;				(* байт тела /up, отданных в Chunk *)
 		empties, hellos: INTEGER;		(* пустых вызовов Chunk; вызовов /hello *)
 		trChunk, trServe: ARRAY 32 OF SHORTCHAR;	(* поле x-sum, увиденное в пустом Chunk и в Serve *)
+		probeS: CommStreams.Stream;	(* поток запроса HTTP/3 (Early) *)
+		probing, probeDone, probeTrapped: BOOLEAN; probeN, probes: INTEGER;
+		gb: Guarded;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
 		VAR n, i: INTEGER;
@@ -73,6 +78,29 @@ MODULE Web_devH3;
 		FOR i := 0 TO n - 1 DO x[beg + i] := S.VAL(BYTE, SHORT((g.pos + i) MOD 251)) END;
 		INC(g.pos, n); eof := g.pos >= bigLen
 	END Fill;
+
+	PROCEDURE (w: Wrap) Wrap (s: CommStreams.Stream): CommStreams.Stream;
+	BEGIN RETURN s
+	END Wrap;
+
+	PROCEDURE ProbeBody (a, b, c: S.ADDRESS);
+	BEGIN
+		probeDone := FALSE; probeS.ReadBytes(gb.a, 0, 500, probeN); probeDone := TRUE	(* LEN(gb.a) = 8 *)
+	END ProbeBody;
+
+	PROCEDURE (w: Wrap) Early (s: CommStreams.Stream): BOOLEAN;
+		(* сервер только что прочитал поток запроса s — прочитать из него в короткий массив с большим len:
+		   до трапа (после правки) или до первых байт, легших за конец массива (до правки) *)
+	BEGIN
+		IF probing THEN
+			probeS := s; INC(probes);
+			Kernel.Try(S.VAL(Kernel.TryHandler, S.ADR(ProbeBody)), 0, 0, 0);
+			IF ~probeDone THEN probing := FALSE; probeTrapped := TRUE
+			ELSIF probeN > 0 THEN probing := FALSE
+			END
+		END;
+		RETURN FALSE
+	END Early;
 
 	PROCEDURE (h: Up) BodyLimit (c: WebServer.Conn): INTEGER;
 	BEGIN
@@ -270,6 +298,27 @@ MODULE Web_devH3;
 		i := 0; WHILE (i < len) & (resp[i] = Pat(i)) DO INC(i) END;
 		UnitAssert.EqualInt(len, i, "содержимое эха")
 	END PostEcho;
+
+	PROCEDURE TestPipeReadRange*;
+		(* Pipe.ReadBytes(x, beg, len): 0 <= beg, 0 <= len <= LEN(x) - beg, иначе трап 20, а не запись за концом массива *)
+		VAR id: LONGINT; i, k: INTEGER; d: POINTER TO ARRAY OF BYTE; ok: BOOLEAN; w: Wrap;
+	BEGIN
+		Setup;
+		NEW(w); srv.SetWrap(w);
+		probeS := NIL; probing := FALSE; probeTrapped := FALSE; probes := 0;
+		FOR i := 0 TO LEN(gb.g) - 1 DO gb.g[i] := 0 END;
+		NEW(d, 50000);
+		FOR i := 0 TO LEN(d) - 1 DO d[i] := 55H END;
+		UnitAssert.True(WaitReady(), "рукопожатие");
+		probing := TRUE;
+		ok := hs.Request("POST", "/echo", "localhost", d^, LEN(d), id);
+		UnitAssert.True(ok, "запрос открыт");
+		ok := Run(-1, 5000);
+		UnitAssert.True(probes > 0, "поток запроса прочитан");
+		UnitAssert.True(probeTrapped, "len > LEN(x) - beg — трап, а не запись за концом массива");
+		k := 0; FOR i := 0 TO LEN(gb.g) - 1 DO IF gb.g[i] # 0 THEN INC(k) END END;
+		UnitAssert.EqualInt(0, k, "байт за концом массива изменено")
+	END TestPipeReadRange;
 
 	PROCEDURE TestPostEcho*;
 	BEGIN

@@ -271,9 +271,11 @@ MODULE WebTransport;
 		(** Провод: приложение прочло n байт из буфера приёма (место для кредита потока данных, HTTP/2). *)
 
 	PROCEDURE (st: Stream) Read* (VAR b: ARRAY OF BYTE; beg, max: INTEGER; OUT n: INTEGER; OUT fin: BOOLEAN), NEW;
-		(** Прочитать, что есть (до max байт). fin — поток прочитан до конца. Сброс второй стороной — st.reset. *)
+		(** Прочитать, что есть (до max байт). fin — поток прочитан до конца. Сброс второй стороной — st.reset.
+			Пред: 0 <= beg, 0 <= max <= LEN(b) - beg — 20. *)
 		VAR k: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (max >= 0) & (max <= LEN(b) - beg), 20);	(* буфер приёма копируется в b S.MOVE без проверки границ *)
 		n := 0; fin := FALSE;
 		IF st.rxPos < st.rxLen THEN
 			k := st.rxLen - st.rxPos; IF k > max THEN k := max END;

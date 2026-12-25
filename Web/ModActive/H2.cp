@@ -389,8 +389,10 @@ MODULE WebH2;
 	END Credit;
 
 	PROCEDURE (p: Pipe) ReadBytes* (VAR x: ARRAY OF BYTE; beg, len: INTEGER; OUT read: INTEGER);
+		(* Пред: 0 <= beg, 0 <= len <= LEN(x) - beg — 20. *)
 		VAR k: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(x) - beg), 20);	(* тело копируется в x S.MOVE без проверки границ *)
 		read := 0;
 		WHILE (read < len) & (p.hdPos < p.hdLen) DO
 			x[beg + read] := p.hd[p.hdPos]; INC(p.hdPos); INC(read)

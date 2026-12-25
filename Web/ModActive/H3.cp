@@ -654,8 +654,10 @@ MODULE WebH3;
 	END IsConnected;
 
 	PROCEDURE (p: Pipe) ReadBytes* (VAR x: ARRAY OF BYTE; beg, len: INTEGER; OUT read: INTEGER);
+		(* Пред: 0 <= beg, 0 <= len <= LEN(x) - beg — 20. *)
 		VAR r: Req; k: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(x) - beg), 20);	(* тело копируется в x S.MOVE без проверки границ *)
 		read := 0; r := p.r;
 		WHILE (read < len) & (r.hdPos < r.hdLen) DO
 			x[beg + read] := r.hd[r.hdPos]; INC(r.hdPos); INC(read)

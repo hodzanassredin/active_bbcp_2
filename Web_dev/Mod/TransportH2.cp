@@ -13,6 +13,7 @@ MODULE Web_devTransportH2;
 
 	TYPE
 		L = POINTER TO RECORD (T.Listener) END;
+		Guarded = RECORD a: ARRAY 8 OF BYTE; g: ARRAY 600 OF BYTE END;	(* g — память за концом a: Read не должен её трогать *)
 
 	VAR
 		srv: WebServer.Server;
@@ -27,6 +28,8 @@ MODULE Web_devTransportH2;
 		sUniBytes: INTEGER; sLastUni: T.Stream;
 		tmp: ARRAY 4096 OF BYTE;
 		out: ARRAY 4200 OF BYTE; outLen: INTEGER;
+		sHoldUni: BOOLEAN;		(* Readable не читает односторонний поток: байты остаются в буфере приёма *)
+		gb: Guarded; rn: INTEGER; rfin: BOOLEAN;
 
 	PROCEDURE (l: L) Accept (s: T.Session): BOOLEAN;
 	BEGIN
@@ -68,7 +71,7 @@ MODULE Web_devTransportH2;
 				IF fin THEN sFin := TRUE END
 			UNTIL n = 0;
 			Echo
-		ELSIF st = sLastUni THEN
+		ELSIF (st = sLastUni) & ~sHoldUni THEN
 			REPEAT st.Read(tmp, 0, LEN(tmp), n, fin); INC(sUniBytes, n) UNTIL n = 0
 		END
 	END Readable;
@@ -124,7 +127,7 @@ MODULE Web_devTransportH2;
 		H.idle := Pump; cli := NIL;
 		sSess := NIL; sOpen := 0; sClosed := 0; sIncoming := 0; sDgrams := 0; sDrained := 0; sWritable := 0; sCode := -7; sMsg[0] := 0X;
 		sRefuse := FALSE; sEcho := FALSE; sEchoDg := FALSE; sStr := NIL; sn := 0; sFin := FALSE; sReset := FALSE; sStopped := FALSE;
-		sResetCode := -9; sStopCode := -9; sUniBytes := 0; sLastUni := NIL
+		sResetCode := -9; sStopCode := -9; sUniBytes := 0; sLastUni := NIL; sHoldUni := FALSE
 	END Setup;
 
 	PROCEDURE Teardown*;
@@ -364,6 +367,35 @@ MODULE Web_devTransportH2;
 		UnitAssert.True(~sLastUni.bidi & ~sLastUni.local, "односторонний чужой");
 		Teardown
 	END TestClientUni;
+
+	PROCEDURE ReadPast;
+	BEGIN sLastUni.Read(gb.a, 0, 500, rn, rfin)	(* 100 байт потока при LEN(gb.a) = 8: 92 легли бы в gb.g *)
+	END ReadPast;
+
+	PROCEDURE ReadPastBeg;
+	BEGIN sLastUni.Read(gb.a, 4, 8, rn, rfin)
+	END ReadPastBeg;
+
+	PROCEDURE TestReadRanges*;
+		(* Stream.Read(b, beg, max): 0 <= beg, 0 <= max <= LEN(b) - beg, иначе трап 20, а не запись за концом массива *)
+		VAR d: ARRAY 100 OF BYTE; i, k: INTEGER;
+	BEGIN
+		Setup(0, 0, 0); sHoldUni := TRUE;
+		FOR i := 0 TO LEN(gb.g) - 1 DO gb.g[i] := 0 END;
+		UnitAssert.True(Open("", TRUE), "сессия");
+		FOR i := 0 TO 99 DO d[i] := 55H END;
+		StreamCap(2, TRUE, d, 100);
+		Pump(100);
+		UnitAssert.True(sLastUni # NIL, "поток у сервера");
+		IF sLastUni = NIL THEN Teardown; RETURN END;
+		sLastUni.Read(gb.a, 0, 8, rn, rfin);
+		UnitAssert.EqualInt(8, rn, "в пределах массива читается");
+		UnitAssert.Traps(ReadPastBeg, "beg + max > LEN(b) — трап");
+		UnitAssert.Traps(ReadPast, "max > LEN(b) - beg — трап, а не запись за концом массива");
+		k := 0; FOR i := 0 TO LEN(gb.g) - 1 DO IF gb.g[i] # 0 THEN INC(k) END END;
+		UnitAssert.EqualInt(0, k, "байт за концом массива изменено");
+		Teardown
+	END TestReadRanges;
 
 	PROCEDURE TestServerStreams*;
 		(* потоки сервера: номера 1 (двусторонний) и 3 (односторонний); данные и конец; ответ клиента в двусторонний *)
