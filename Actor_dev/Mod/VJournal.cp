@@ -340,6 +340,38 @@ MODULE Actor_devVJournal;
 		l.Close; VJ.Remove(lp2)
 	END TestFileLogSurvivesReopenAndTornTail;
 
+	PROCEDURE TestFileLogHugeLength*;
+	(* длина записи около MAX(INTEGER): head + Pad(len) переполнялось, проверка pos + n > flen проходила —
+	   Sum читал 2 Гб за буфером *)
+		VAR l: VJ.FileLog; res, fd: INTEGER; b: ARRAY 100 OF BYTE; seq: LONGINT; c: Collect; x: INTEGER;
+	BEGIN
+		VJ.Remove(lp2); l := VJ.OpenLog(lp2, res); UnitAssert.EqualInt(VJ.ok, res, "открыт");
+		UnitAssert.True(l.Append(b, 40, seq) & l.Append(b, 48, seq) & l.Append(b, 56, seq), "три записи");
+		l.Close;
+		fd := Os.hook.FOpen(lp2, FALSE); UnitAssert.True(fd >= 0, "файл открыт");
+		x := MAX(INTEGER) - 3;	(* поле длины третьей записи: 24 + (24 + 40) + (24 + 48) + 4 *)
+		UnitAssert.True(Os.hook.FWriteAt(fd, 164, SYSTEM.ADR(x), 4), "длина записана");
+		Os.hook.FClose(fd);
+		l := VJ.OpenLog(lp2, res); UnitAssert.EqualInt(VJ.ok, res, "открыт снова");
+		NEW(c); UnitAssert.True(l.Read(c), "Read");
+		UnitAssert.EqualInt(2, c.n, "запись с огромной длиной отброшена");
+		l.Close; VJ.Remove(lp2)
+	END TestFileLogHugeLength;
+
+	PROCEDURE TestFileStoreHugeLength*;
+	(* то же для хранилища: длина первой записи около MAX(INTEGER) *)
+		VAR st: VJ.FileStore; res, fd, kn, x: INTEGER; b: ARRAY 64 OF BYTE;
+	BEGIN
+		VJ.Remove(sp2); st := VJ.OpenStore(sp2, res); UnitAssert.EqualInt(VJ.ok, res, "открыто");
+		kn := st.TypeNo("k"); UnitAssert.True(st.Put(kn, 1, b, 8), "Put"); st.Close;
+		fd := Os.hook.FOpen(sp2, FALSE); UnitAssert.True(fd >= 0, "файл открыт");
+		x := MAX(INTEGER) - 3; UnitAssert.True(Os.hook.FWriteAt(fd, 8, SYSTEM.ADR(x), 4), "длина записана");
+		Os.hook.FClose(fd);
+		st := VJ.OpenStore(sp2, res);
+		UnitAssert.EqualInt(0, st.count, "запись с огромной длиной отброшена");
+		st.Close; VJ.Remove(sp2)
+	END TestFileStoreHugeLength;
+
 	PROCEDURE TestFileStoreReopenDeleteCompact*;
 		VAR st: VJ.FileStore; res, len, i, x, kn: INTEGER; b: ARRAY 64 OF BYTE; g: LONGINT;
 	BEGIN

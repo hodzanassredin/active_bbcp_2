@@ -319,6 +319,7 @@ MODULE ActorVJournal;
 			a := At(sc, pos, head); IF a = 0 THEN EXIT END;
 			S.GET(a, magic); S.GET(a + 4, kind); S.GET(a + 8, len); S.GET(a + 12, h); S.GET(a + 16, key);
 			IF (magic # storeMagic) OR (kind < 0) OR (len < -1) THEN EXIT END;
+			IF (len > flen - pos - head) OR (len > MAX(INTEGER) - head - 8) THEN EXIT END;	(* head + Pad(len) не переполняется *)
 			n := head + Pad(MAX(len, 0));
 			IF pos + n > flen THEN EXIT END;
 			a := At(sc, pos, n); IF a = 0 THEN EXIT END;
@@ -450,6 +451,7 @@ MODULE ActorVJournal;
 			a := At(sc, pos, head); IF a = 0 THEN EXIT END;
 			S.GET(a, magic); S.GET(a + 4, len); S.GET(a + 8, seq); S.GET(a + 16, h);
 			IF (magic # logMagic) OR (len <= 0) OR (seq # l.last + 1) & ~(mutNoSum IN mutations) THEN EXIT END;
+			IF (len > flen - pos - head) OR (len > MAX(INTEGER) - head - 8) THEN EXIT END;	(* head + Pad(len) не переполняется *)
 			n := head + Pad(len);
 			IF pos + n > flen THEN EXIT END;
 			a := At(sc, pos, n); IF a = 0 THEN EXIT END;
