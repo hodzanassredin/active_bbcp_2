@@ -28,8 +28,14 @@ MODULE CheckLog;
 
 	PROCEDURE IntToString (x: LONGINT; OUT a: Buffer);
 		VAR b: Buffer; i, j: INTEGER; y: LONGINT;
-	BEGIN a[0] := ' '; IF x < 0 THEN x := -x; a[1] := '-'; j := 2 ELSE j := 1 END;
-		i := 0; WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
+	BEGIN a[0] := ' '; i := 0;
+		IF x < 0 THEN	(* without -x: MIN(LONGINT) has no positive pair; the lowest digit goes first *)
+			a[1] := '-'; j := 2; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			b[0] := SHORT(CHR(y + ORD('0'))); i := 1; x := -x
+		ELSE j := 1
+		END;
+		WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
 		DEC(i); WHILE (i >= 0) & (j < max) DO a[j] := b[i]; INC(j); DEC(i) END;
 		ASSERT(j < max, 20);
 		a[j] := 0X; 
