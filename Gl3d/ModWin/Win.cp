@@ -43,11 +43,16 @@ MODULE Gl3dWin;
 		createAttribs: PCreateContextAttribs; swapInterval: PSwapInterval;
 
 	PROCEDURE IntStr (x: INTEGER; VAR s: ARRAY OF CHAR);
-		VAR i, j: INTEGER; t: ARRAY 16 OF CHAR;
+		VAR i, j, y: INTEGER; t: ARRAY 16 OF CHAR;
 	BEGIN
 		IF x = 0 THEN s := "0"; RETURN END;
-		i := 0; IF x < 0 THEN s[0] := "-"; i := 1; x := -x END;
-		j := 0; WHILE x > 0 DO t[j] := CHR(ORD("0") + x MOD 10); x := x DIV 10; INC(j) END;
+		i := 0; j := 0;
+		IF x < 0 THEN	(* without -x: MIN(INTEGER) has no positive pair; the lowest digit goes first *)
+			s[0] := "-"; i := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			t[0] := CHR(ORD("0") + y); j := 1; x := -x
+		END;
+		WHILE x > 0 DO t[j] := CHR(ORD("0") + x MOD 10); x := x DIV 10; INC(j) END;
 		WHILE j > 0 DO DEC(j); s[i] := t[j]; INC(i) END;
 		s[i] := 0X
 	END IntStr;
