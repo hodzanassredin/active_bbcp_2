@@ -972,6 +972,19 @@ MODULE Actor_devVPersist;
 		RETURN j
 	END OpenFile;
 
+	PROCEDURE TestReadFromHugeNumber*;
+	(* from > MAX(INTEGER): SHORT(from) давал мусорный номер — 2^32 + 1 читал поток с начала, 2^32 - 5 — трап 135 *)
+		VAR res: INTEGER; r: Raw; j: ActorJournal.Journal;
+	BEGIN
+		AppendRaw(jr, "s", 1, res); AppendRaw(jr, "s", 2, res);
+		NEW(r); jr.Read("s", 100000001L, r, res); UnitAssert.EqualInt(0, r.n, "2^32 + 1: событий нет");
+		NEW(r); jr.Read("s", 0FFFFFFFBL, r, res); UnitAssert.EqualInt(0, r.n, "2^32 - 5: событий нет");
+		Files.dir.Delete(FileLoc(), "hugefrom.jrn"); j := OpenFile("hugefrom.jrn"); AppendRaw(j, "s", 1, res);
+		NEW(r); j.Read("s", 100000001L, r, res); UnitAssert.EqualInt(0, r.n, "файл, 2^32 + 1: событий нет");
+		NEW(r); j.Read("s", 1, r, res); UnitAssert.EqualInt(1, r.n, "файл: с 1 — одно");
+		j.Close; Files.dir.Delete(FileLoc(), "hugefrom.jrn")
+	END TestReadFromHugeNumber;
+
 	PROCEDURE Spoil (IN name: Files.Name; pos: INTEGER; IN b: ARRAY OF BYTE; len: INTEGER);
 	(* Пост: в файл name с позиции pos (-1 — в конец) записаны b[0 .. len-1]. *)
 		VAR f: Files.File; w: Files.Writer;

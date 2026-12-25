@@ -253,6 +253,7 @@ MODULE ActorJournal;
 		res := ok; s := m.Find(stream, FALSE);
 		IF s = NIL THEN RETURN END;
 		IF from < 1 THEN from := 1 END;
+		IF from > s.n THEN RETURN END;	(* SHORT(from) у большого from — мусор *)
 		i := SHORT(from) - 1; NEW(b, 256);
 		LOOP
 			IF i >= s.n THEN EXIT END;
