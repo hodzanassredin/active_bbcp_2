@@ -30,6 +30,7 @@ MODULE Web_devQuic;
 		cfgS: Q.Config;
 		sDg, cDg, sDgBytes, cDgBytes, sDgBad: INTEGER;		(* принято датаграмм сервером и клиентом: число, сумма длин, неверных по содержимому *)
 		echoDg: BOOLEAN;										(* сервер возвращает каждую принятую датаграмму *)
+		dgSmall: ARRAY 8 OF BYTE; dgRes: BOOLEAN;			(* предусловия SendDatagram: короткий массив *)
 		cAddr: LONGINT;										(* текущий адрес клиента: сервер доходит до клиента только по нему *)
 		spoofNext: BOOLEAN;									(* следующая датаграмма клиента придёт с evilAddr *)
 		evilIn, evilOut, mark: INTEGER;						(* байты с evilAddr и на него; mark — порог принятого сервером *)
@@ -664,6 +665,32 @@ MODULE Web_devQuic;
 		UnitAssert.EqualInt(20, sDg, "сервер получил 20");
 		UnitAssert.EqualInt(20, cDg, "клиент получил 20")
 	END TestDatagramWithStream;
+
+	PROCEDURE DgPast;
+	BEGIN dgRes := cl.SendDatagram(dgSmall, 0, 500)	(* 492 байта за концом dgSmall ушли бы второй стороне *)
+	END DgPast;
+
+	PROCEDURE DgNegPos;
+	BEGIN dgRes := cl.SendDatagram(dgSmall, -4, 4)
+	END DgNegPos;
+
+	PROCEDURE DgWrap;
+	BEGIN dgRes := cl.SendDatagram(dgSmall, MAX(INTEGER) - 2, 10)	(* pos + len через MAX(INTEGER) *)
+	END DgWrap;
+
+	PROCEDURE TestDatagramRanges*;
+		(* SendDatagram(b, pos, len): 0 <= pos, 0 <= len <= LEN(b) - pos, иначе трап 20, а не копия чужой памяти в датаграмму *)
+	BEGIN
+		DgConnect(1200, 1200);
+		UnitAssert.Traps(DgPast, "len > LEN(b) - pos — трап, а не чтение за концом массива");
+		UnitAssert.Traps(DgNegPos, "pos < 0 — трап");
+		UnitAssert.Traps(DgWrap, "pos + len через MAX(INTEGER) — трап");
+		UnitAssert.True(cl.SendDatagram(dgSmall, 0, 8), "весь массив");
+		UnitAssert.True(cl.SendDatagram(dgSmall, 8, 0), "пустая на границе");
+		Pump(300);
+		UnitAssert.EqualInt(2, sDg, "дошли две");
+		UnitAssert.EqualInt(8, sDgBytes, "только байты массива")
+	END TestDatagramRanges;
 
 	(* --- обновление ключей (RFC 9001, 6; ADR 0145) --- *)
 

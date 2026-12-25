@@ -742,6 +742,7 @@ MODULE WebH2;
 		   kick в главном цикле (Flushed вызывается изнутри записи, вложенный Wake продолжил бы этот же поток). *)
 		VAR s: Session;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(x) - beg), 20);	(* Write копирует x S.MOVE без проверки границ *)
 		s := p.sess;
 		IF ~s.upSent & ~p.dead THEN s.Switched END;	(* h2c потоком: ответ раньше конца тела *)
 		IF p.rr OR s.waking OR p.dead THEN p.Write(x, beg, len, written)

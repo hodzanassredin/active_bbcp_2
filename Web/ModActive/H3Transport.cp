@@ -635,8 +635,10 @@ MODULE WebH3Transport;
 	END MaxDatagram;
 
 	PROCEDURE (s: Sess) SendDatagram* (IN b: ARRAY OF BYTE; beg, len: INTEGER): BOOLEAN;
+		(* Пред: 0 <= beg, 0 <= len <= LEN(b) - beg — 20 (S.MOVE границ не проверяет) *)
 		VAR p: INTEGER;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);	(* без переноса beg + len *)
 		IF (len < 0) OR (len > s.MaxDatagram()) THEN RETURN FALSE END;
 		p := 0; W.PutVar(db, p, s.rid DIV 4);
 		IF len > 0 THEN S.MOVE(S.ADR(b[beg]), S.ADR(db[p]), len) END;

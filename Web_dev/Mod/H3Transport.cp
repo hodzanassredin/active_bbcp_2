@@ -38,6 +38,7 @@ MODULE Web_devH3Transport;
 		cStr: T.Stream; cBuf: POINTER TO ARRAY OF BYTE; cn: INTEGER; cFin: BOOLEAN;
 		cIncoming: INTEGER; cIncStr: T.Stream; cIncBytes: INTEGER; cReset: BOOLEAN; cResetCode: LONGINT; cStopped: BOOLEAN; cStopCode: LONGINT;
 		cDgBytes: INTEGER;
+		dgSmall: ARRAY 8 OF BYTE; dgRes: BOOLEAN;		(* предусловия SendDatagram: короткий массив *)
 		extra: POINTER TO ARRAY OF T.Session;
 
 	PROCEDURE Add (VAR d: ARRAY OF SHORTCHAR; IN line: ARRAY OF SHORTCHAR);
@@ -467,7 +468,7 @@ MODULE Web_devH3Transport;
 	END TestServerStreams;
 
 	PROCEDURE TestDatagrams*;
-		VAR b: ARRAY 300 OF BYTE; i, m: INTEGER;
+		VAR b: ARRAY 1200 OF BYTE; i, m: INTEGER;	(* m + 1 байт помещаются в b: проверяется предел, а не границы массива *)
 	BEGIN
 		Setup(1); sEchoDg := TRUE;
 		UnitAssert.True(Connect(), "сессия");
@@ -481,6 +482,32 @@ MODULE Web_devH3Transport;
 		UnitAssert.EqualInt(10, cDgrams, "эхо 10");
 		UnitAssert.EqualInt(30 * 55, cDgBytes, "сумма длин")
 	END TestDatagrams;
+
+	PROCEDURE DgPast;
+	BEGIN dgRes := cSess.SendDatagram(dgSmall, 0, 500)	(* 492 байта за концом dgSmall ушли бы второй стороне *)
+	END DgPast;
+
+	PROCEDURE DgNegPos;
+	BEGIN dgRes := cSess.SendDatagram(dgSmall, -4, 4)
+	END DgNegPos;
+
+	PROCEDURE DgWrap;
+	BEGIN dgRes := cSess.SendDatagram(dgSmall, MAX(INTEGER) - 2, 10)
+	END DgWrap;
+
+	PROCEDURE TestDatagramRanges*;
+		(* Sess.SendDatagram(b, beg, len): 0 <= beg, 0 <= len <= LEN(b) - beg, иначе трап 20, а не чужая память в датаграмме *)
+	BEGIN
+		Setup(1); sEchoDg := TRUE;
+		UnitAssert.True(Connect(), "сессия");
+		UnitAssert.Traps(DgPast, "len > LEN(b) - beg — трап, а не чтение за концом массива");
+		UnitAssert.Traps(DgNegPos, "beg < 0 — трап");
+		UnitAssert.Traps(DgWrap, "beg + len через MAX(INTEGER) — трап");
+		UnitAssert.True(cSess.SendDatagram(dgSmall, 0, 8), "весь массив");
+		Pump(300);
+		UnitAssert.EqualInt(1, sDgrams, "сервер принял одну");
+		UnitAssert.EqualInt(8, cDgBytes, "эхо: только байты массива")
+	END TestDatagramRanges;
 
 	PROCEDURE TestCloseFromClient*;
 		VAR st: T.Stream; b: ARRAY 8 OF BYTE; k: INTEGER;

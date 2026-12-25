@@ -681,6 +681,7 @@ MODULE WebH3;
 
 	PROCEDURE (p: Pipe) WriteBytes* (IN x: ARRAY OF BYTE; beg, len: INTEGER; OUT written: INTEGER);
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(x) - beg), 20);	(* Frame копирует x S.MOVE без проверки границ *)
 		IF p.dead THEN written := len; RETURN END;
 		p.s.Out(p.r, x, beg, len, written);
 		INC(p.r.wrote, written)
@@ -1509,6 +1510,7 @@ MODULE WebH3;
 			OUT id: LONGINT): BOOLEAN, NEW;
 		VAR r: Req; cl: INTEGER;
 	BEGIN
+		ASSERT(blen <= LEN(body), 20);	(* тело body[0, blen): S.MOVE границ не проверяет *)
 		IF blen > 0 THEN cl := blen ELSE cl := -1 END;
 		r := s.Begin(method, path, authority, cl, id);
 		IF r = NIL THEN RETURN FALSE END;
@@ -1532,10 +1534,12 @@ MODULE WebH3;
 		RETURN TRUE
 	END Open;
 
-	(** Часть тела запроса id кадром DATA; fin — последняя. *)
+	(** Часть тела запроса id кадром DATA; fin — последняя.
+		Пред: 0 <= beg, 0 <= len <= LEN(b) - beg — 20. *)
 	PROCEDURE (s: Session) Send* (id: LONGINT; IN b: ARRAY OF BYTE; beg, len: INTEGER; fin: BOOLEAN): BOOLEAN, NEW;
 		VAR r: Req;
 	BEGIN
+		ASSERT((beg >= 0) & (len >= 0) & (len <= LEN(b) - beg), 20);	(* без переноса beg + len *)
 		r := s.Find(id);
 		IF (r = NIL) OR r.outFin THEN RETURN FALSE END;
 		IF len > 0 THEN

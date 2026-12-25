@@ -2796,9 +2796,11 @@ MODULE WebQuic;
 
 	PROCEDURE (c: Conn) SendDatagram* (IN b: ARRAY OF BYTE; pos, len: INTEGER): BOOLEAN, NEW;
 		(** Поставить датаграмму (RFC 9221) в очередь отправки: копия, без выделений. FALSE — не согласованы, слишком велика,
-			очередь (32) полна или соединение закрывается. *)
+			очередь (32) полна или соединение закрывается.
+			Пред: 0 <= pos, 0 <= len <= LEN(b) - pos — 20 (S.MOVE границ не проверяет: иначе чужая память ушла бы в датаграмме). *)
 		VAR at: INTEGER;
 	BEGIN
+		ASSERT((pos >= 0) & (len >= 0) & (len <= LEN(b) - pos), 20);	(* без переноса pos + len *)
 		IF (c.state # stOpen) OR (len < 0) OR (len > c.MaxDatagram()) OR (c.dsCount = dqSlots) THEN RETURN FALSE END;
 		IF c.dsq = NIL THEN NEW(c.dsq, dqSlots * dqSlot) END;
 		at := (c.dsHead + c.dsCount) MOD dqSlots;
