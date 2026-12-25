@@ -455,6 +455,42 @@ MODULE Web_devH2Up;
 	BEGIN TrailersScenario
 	END TestRequestTrailers;
 
+	PROCEDURE TestBigTrailersAfterReply*;
+		(* потоковый запрос: обработчик уже ответил (отказ из Chunk), HEADERS ответа ушли, тело ответа ждёт окна (у клиента
+		   окно 0); заключительные поля запроса больше hdrList — второго ответа (431) быть не должно (RFC 9113, 8.1): поток
+		   сбрасывается, соединение живо *)
+		VAR n, i, j, k, before: INTEGER; spec: ARRAY 20000 OF SHORTCHAR;
+	BEGIN
+		Reset; cnt.abortAt := 500;
+		IF ~Must(Start(), "старт") THEN RETURN END;
+		H.SetWindow(0); H.Wait(30);
+		n := Compose(1000, FALSE);
+		H.Request(1, "POST", "/lim", "", FALSE);
+		IF ~Must(H.SendBody(1, data^, 1000, FALSE), "тело") THEN RETURN END;
+		IF ~Must(UntilStatus(0, 3000), "ответ") THEN RETURN END;
+		UnitAssert.EqualInt(422, H.status[0], "422 из Chunk");
+		H.Wait(50);
+		UnitAssert.EqualInt(-1, H.rst[0], "поток ещё жив: тело ответа ждёт окна");
+		before := H.hdrsDone;
+		k := 0;
+		FOR i := 0 TO 59 DO		(* 60 полей по 4 + 250 байт (+32 на поле): больше hdrList (16384) *)
+			IF i > 0 THEN spec[k] := "|"; INC(k) END;
+			spec[k] := "x"; spec[k + 1] := SHORT(CHR(97 + i DIV 26)); spec[k + 2] := SHORT(CHR(97 + i MOD 26)); spec[k + 3] := "-";
+			spec[k + 4] := "="; INC(k, 5);
+			FOR j := 0 TO 249 DO spec[k] := "v"; INC(k) END
+		END;
+		spec[k] := 0X;
+		H.Split(1, spec, 8000, TRUE);
+		UnitAssert.True(H.UntilRst(1, 2000), "RST_STREAM");
+		UnitAssert.EqualInt(before, H.hdrsDone, "второго HEADERS ответа нет");
+		UnitAssert.EqualInt(422, H.status[0], "статус прежний");
+		H.SetWindow(65535);
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "следующий поток");
+		UnitAssert.EqualInt(200, H.status[1], "соединение живо");
+		cnt.abortAt := 0
+	END TestBigTrailersAfterReply;
+
 	PROCEDURE TestClientReset*;
 		(* клиент сбросил поток посреди загрузки: виртуальное соединение закрыто, соединение h2 годно *)
 		VAR n: INTEGER;

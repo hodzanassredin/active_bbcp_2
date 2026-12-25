@@ -484,6 +484,21 @@ MODULE Web_devH2;
 		UnitAssert.EqualInt(5, H.goawayLast, "последний обслуженный")
 	END TestStreamIdOrder;
 
+	PROCEDURE TestTrailersAfterRst*;
+		(* мы сбросили поток (WINDOW_UPDATE 0 — ошибка потока), клиент успел прислать trailers: RFC 9113, 5.1 — игнорировать,
+		   соединение живо (не GOAWAY STREAM_CLOSED), следующий поток обслужен *)
+	BEGIN
+		UnitAssert.True(Start(), "старт");
+		H.Request(1, "POST", "/echo", "content-length=4", FALSE);
+		H.WindowUpdate(1, 0);
+		UnitAssert.True(H.UntilRst(1, 2000), "RST 1");
+		H.Custom(1, "x-t=1", TRUE);
+		H.Request(3, "GET", "/hello", "", TRUE);
+		UnitAssert.True(H.Until(3, 3000), "ответ на поток 3");
+		UnitAssert.EqualInt(200, H.status[1], "200 на потоке 3");
+		UnitAssert.EqualInt(-1, H.goaway, "без GOAWAY")
+	END TestTrailersAfterRst;
+
 	PROCEDURE TestRstCancel*;
 		(* клиент отменил ожидающий запрос: соединение сервера закрыто, поздний ответ безвреден *)
 		VAR b: ARRAY 20 OF CHAR;

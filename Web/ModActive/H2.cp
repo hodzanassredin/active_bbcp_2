@@ -1088,7 +1088,12 @@ MODULE WebH2;
 			INC(total, nl + vl + 32);
 			IF ~WebHttp.TrailerOk(fields.buf^, nb, nl, vb, vl) THEN s.StreamError(p.id, eProto); RETURN END
 		END;
-		IF total > hdrList THEN s.QuickReply(p.id, 431); s.SendRst(p.id, eNone); s.Drop(p); RETURN END;
+		IF total > hdrList THEN
+			(* ответ 431 — только пока HEADERS ответа не ушли (запрос потоком: обработчик мог уже ответить); иначе второй
+			   ответ на поток запрещён (RFC 9113, 8.1) — только сброс *)
+			IF p.phase = pHead THEN s.QuickReply(p.id, 431); s.SendRst(p.id, eNone) ELSE s.SendRst(p.id, eCalm) END;
+			s.Drop(p); RETURN
+		END;
 		total := 0;
 		FOR i := 0 TO fields.n - 1 DO
 			IF ~WebHttp.NoTrailer(fields.buf^, fields.nb[i], fields.nl[i]) THEN INC(total, fields.nl[i] + fields.vl[i] + 4) END
@@ -1120,8 +1125,8 @@ MODULE WebH2;
 		IF p # NIL THEN
 			(* заключительные поля (trailers): только с END_STREAM, у туннеля их нет *)
 			IF p.tunnel OR (p.state # stOpen) OR ~endStream THEN s.StreamError(sid, eProto) ELSE s.Trailers(p) END
-		ELSIF sid <= s.lastId THEN
-			s.ConnError(eStreamClosed)
+		ELSIF sid <= s.lastId THEN		(* закрытый поток; после нашего сброса — молча: кадры посланы до RST (RFC 9113, 5.1) *)
+			IF ~s.WasReset(sid) THEN s.ConnError(eStreamClosed) END
 		ELSE
 			s.Open(sid, endStream)
 		END
