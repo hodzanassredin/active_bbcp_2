@@ -153,6 +153,7 @@ MODULE ActorV;
 		cacheMax = 128;	(* блоков одного класса в запасе нити; больше — половина в общий список *)
 		refillN = 32;	(* блоков за один заход нити в общий список *)
 		mCap = 256;
+		genSpan = 800H; tsMax = 100000H; tsQuar = 1024;	(* номера таймеров: 11 бит поколения, до 2^20 слотов; карантин свободных *)
 		prefetchAhead = 2;	(* блоков вперёд, которые главная нить забирает в кеш заранее *)	(* запас главной нити: блоков одного класса в массиве (без замка, без чтения блоков) *)
 		xCap = 2048;	(* обменный массив класса: номера блоков, отданных рабочими нитями, для главной нити *)
 		batchMax = 64;	(* писем одному получателю подряд, которые нить копит до одной записи в ящик *)
@@ -422,7 +423,7 @@ MODULE ActorV;
 		rq: S.ADDRESS; rqCap, rqHead, rqCount: INTEGER;	(* кольцо готовых: (вид, ячейка) *)
 
 		th: S.ADDRESS; thCap, thCount: INTEGER;	(* куча сроков *)
-		ts: S.ADDRESS; tsCap, tsHi, tsFree: INTEGER;	(* слоты таймеров *)
+		ts: S.ADDRESS; tsCap, tsHi, tsFree, tsLast, tsNFree: INTEGER;	(* слоты таймеров; свободные — очередь FIFO tsFree..tsLast *)
 
 		names: ARRAY 256 OF Name;
 
@@ -2579,20 +2580,35 @@ MODULE ActorV;
 
 	PROCEDURE ^ Clock (): LONGINT;
 
+	(* Номер таймера (запроса) = слот * genSpan + поколение слота (1..genSpan-1), > 0.
+		Чтобы опоздавший Reply/Cancel со старым номером не попал в новый таймер того же слота,
+		слот получает тот же номер лишь после genSpan-1 переиспользований, а переиспользуется
+		не раньше, чем в очереди свободных наберётся tsQuar слотов (FIFO: берётся самый старый).
+		Итого совпадение — не раньше чем через (genSpan-1) * (tsQuar+1) новых таймеров. *)
+
+	PROCEDURE PutFree (s: INTEGER);
+	BEGIN
+		TSAt(s).what := sFree; TSAt(s).pos := -1;
+		IF tsFree < 0 THEN tsFree := s ELSE TSAt(tsLast).pos := s END;
+		tsLast := s; INC(tsNFree)
+	END PutFree;
+
 	PROCEDURE NewTimer (what, blk: INTEGER; IN to: Ref; ms: INTEGER; OUT id: INTEGER): BOOLEAN;
 		VAR s: INTEGER; p: TS; e: TE;
 	BEGIN
-		IF tsFree >= 0 THEN s := tsFree; tsFree := TSAt(s).pos
+		IF (thCount = thCap) & ~GrowArea(th, thCap, SIZE(TEntry)) THEN RETURN FALSE END;
+		IF (tsNFree > tsQuar) OR (tsNFree > 0) & (tsHi >= tsMax) THEN
+			s := tsFree; tsFree := TSAt(s).pos; DEC(tsNFree);
+			IF tsFree < 0 THEN tsLast := -1 END
 		ELSE
+			IF tsHi >= tsMax THEN RETURN FALSE END;
 			IF (tsHi = tsCap) & ~GrowArea(ts, tsCap, SIZE(TSlot)) THEN RETURN FALSE END;
-			IF tsHi >= 800000H THEN RETURN FALSE END;
 			s := tsHi; INC(tsHi); TSAt(s).gen := 0
 		END;
-		IF (thCount = thCap) & ~GrowArea(th, thCap, SIZE(TEntry)) THEN TSAt(s).pos := tsFree; tsFree := s; RETURN FALSE END;
-		p := TSAt(s); p.gen := p.gen MOD 255 + 1; p.what := what; p.blk := blk; p.to := to;
+		p := TSAt(s); p.gen := p.gen MOD (genSpan - 1) + 1; p.what := what; p.blk := blk; p.to := to;
 		e := TEAt(thCount); e.dl := Clock() + ms; e.slot := s; p.pos := thCount; INC(thCount);
 		Up(thCount - 1);
-		id := s * 256 + p.gen;
+		id := s * genSpan + p.gen;
 		PubDl;
 		RETURN TRUE
 	END NewTimer;
@@ -2602,10 +2618,10 @@ MODULE ActorV;
 		VAR s: INTEGER; p: TS;
 	BEGIN
 		IF id <= 0 THEN RETURN -1 END;
-		s := id DIV 256;
+		s := id DIV genSpan;
 		IF s >= tsHi THEN RETURN -1 END;
 		p := TSAt(s);
-		IF (p.what = sFree) OR (p.gen # id MOD 256) THEN RETURN -1 END;
+		IF (p.what = sFree) OR (p.gen # id MOD genSpan) THEN RETURN -1 END;
 		RETURN s
 	END SlotOf;
 
@@ -2617,7 +2633,7 @@ MODULE ActorV;
 		IF p # q THEN SwapTE(p, q) END;
 		DEC(thCount);
 		IF p < thCount THEN Down(p); Up(p) END;
-		TSAt(s).what := sFree; TSAt(s).pos := tsFree; tsFree := s;
+		PutFree(s);
 		PubDl
 	END DropSlot;
 
@@ -2760,7 +2776,7 @@ MODULE ActorV;
 					RestartCell(k, to.i, c); MakeReady(k, to.i, c)
 				END
 			ELSE
-				t.id := s * 256 + p.gen; Clear(none);
+				t.id := s * genSpan + p.gen; Clear(none);
 				IF Occupied(to, k, c) & ~(fStopping IN BITS(c.flags)) THEN
 					n := MakeBlock(tTimeout, S.ADR(t), SIZE(Timeout), none, t.id);
 					IF n # 0 THEN AppendMail(c, n); MakeReady(k, to.i, c) ELSE INC(refused) END
@@ -4822,7 +4838,7 @@ MODULE ActorV;
 		NEW(types, 16); nTypes := 1;
 		NEW(hkeys, 64); NEW(hvals, 64);
 		NEW(slabBase, 64); NEW(slabCls, 64); NEW(slabStamp, 64);
-		tsFree := -1; nextDl := -1;
+		tsFree := -1; tsLast := -1; tsNFree := 0; nextDl := -1;
 		rootStrategy := restart; rootMax := 3;
 		tStarted := Learn(Kernel.TypeOf(st), res); ASSERT(res = ok, 100);
 		tStopping := Learn(Kernel.TypeOf(sp), res); ASSERT(res = ok, 100);

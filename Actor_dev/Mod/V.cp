@@ -510,6 +510,49 @@ MODULE Actor_devV;
 		UnitAssert.EqualInt(1, e.last, "его письмо")
 	END TestTimerFiresAndCancelStopsIt;
 
+	PROCEDURE TestStaleTimerIdIsNotReused*;
+	(* Старый номер таймера не совпадает с новыми: слот переиспользуется много раз (было: после 255 —
+		тот же номер, и опоздавший Cancel снимал чужой таймер). *)
+		VAR r, none: ActorV.Ref; n: Num; id0, id, i, hits: INTEGER;
+	BEGIN
+		New(r); ActorV.Clear(none); Drain; n.x := 1;
+		UnitAssert.True(ActorV.After(r, 100000, n, id0), "таймер");
+		UnitAssert.True(ActorV.Cancel(id0), "отменён");
+		hits := 0;
+		FOR i := 1 TO 20000 DO
+			UnitAssert.True(ActorV.After(r, 100000, n, id), "таймер в цикле");
+			IF (id = id0) OR ActorV.Cancel(id0) THEN INC(hits) END;
+			UnitAssert.True(ActorV.Cancel(id), "отмена в цикле")
+		END;
+		UnitAssert.EqualInt(0, hits, "старый номер не принят");
+		UnitAssert.EqualInt(0, ActorV.Timers(), "таймеров нет")
+	END TestStaleTimerIdIsNotReused;
+
+	PROCEDURE TestLateReplyAfterManyTimersIsDropped*;
+	(* Запрос ушёл в тайм-аут, затем много таймеров в освободившихся слотах; опоздавший ответ
+		при живом таймере не принимается за ответ на него. *)
+		VAR a, b, none: ActorV.Ref; e: Echo; n: Num; id, i, hits: INTEGER; l: LONGINT;
+	BEGIN
+		New(a); New(b); ActorV.Clear(none);
+		Do(b, stash, 2, 0, none); Drain;
+		Do(a, req, 21, 20, b); Drain;
+		WaitMs(60); Snap(a, e);
+		UnitAssert.EqualInt(1, e.timeouts, "Timeout пришло");
+		n.x := 1; hits := 0;
+		FOR i := 1 TO 20000 DO
+			UnitAssert.True(ActorV.After(a, 100000, n, id), "таймер в цикле");
+			IF id = e.reqId THEN INC(hits) END;
+			UnitAssert.True(ActorV.Cancel(id), "отмена в цикле")
+		END;
+		UnitAssert.EqualInt(0, hits, "номер запроса не выдан снова");
+		UnitAssert.True(ActorV.After(a, 100000, n, id), "живой таймер");
+		l := ActorV.late;
+		Do(b, unstash, 0, 0, none); Drain; Snap(a, e);
+		UnitAssert.EqualInt(l + 1, ActorV.late, "опоздавший ответ счтён");
+		UnitAssert.EqualInt(0, e.ans, "и не доставлен");
+		UnitAssert.True(ActorV.Cancel(id), "живой таймер цел")
+	END TestLateReplyAfterManyTimersIsDropped;
+
 	(* --- каталог и исполнитель ----------------------------------------------------- *)
 
 	PROCEDURE TestDirectory*;
