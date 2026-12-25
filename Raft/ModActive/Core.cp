@@ -592,10 +592,10 @@ MODULE RaftCore;
 					END
 				END;
 				lastNew := prev + cnt;
-				IF m.commit > nd.commit THEN
-					old := nd.commit;
-					IF m.commit < lastNew THEN nd.commit := m.commit ELSE nd.commit := lastNew END;
-					AfterCommit(nd, old)
+				(* commit не убывает: повтор ранней пачки (lastNew < commit) его не опускает *)
+				IF m.commit < lastNew THEN i := m.commit ELSE i := lastNew END;
+				IF i > nd.commit THEN
+					old := nd.commit; nd.commit := i; AfterCommit(nd, old)
 				END;
 				r.ok := TRUE; r.match := lastNew
 			END
