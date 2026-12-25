@@ -80,6 +80,7 @@ MODULE Raft_devSim;
 		promoted: BOOLEAN;
 		dropPct: INTEGER;	(* доля потерянных писем в прогоне живучести, %; 0 — потерь нет *)
 		topTerm*: INTEGER;	(* наибольший срок последнего прогона живучести *)
+		trace: BOOLEAN;	(* журнал событий для проверки трасс по модели TLA+ (TraceRun) *)
 
 	PROCEDURE Rand (k: INTEGER): INTEGER;
 	BEGIN
@@ -192,6 +193,57 @@ MODULE Raft_devSim;
 		END
 	END ServeReads;
 
+	(* --- журнал событий (TraceRun) ------------------------------------------
+		Строки «TR ...» в Log: B вид узел арг — начало входа узла; M письмо —
+		принятое письмо; S письмо — отправленное узлом за время входа (весь
+		цикл Ready); A состояние узла после входа или X — узел упал. Письмо:
+		вид от кому срок index logTerm commit ok match {voters} {learners} n,
+		затем n записей «срок вид узел». Состояние: срок голос роль commit
+		last snapIndex {voters} {learners}, затем записи snapIndex+1 .. last.
+		Конвертер — scripts/raft_trace.py в oberon-solver (модель Raft.tla). *)
+
+	PROCEDURE TrSet (s: SET);
+		VAR i: INTEGER;
+	BEGIN
+		Log.String(" {"); FOR i := 0 TO maxN - 1 DO IF i IN s THEN Log.Int(i) END END; Log.String(" }")
+	END TrSet;
+
+	PROCEDURE TrEntry (IN e: Core.Entry);
+	BEGIN
+		Log.Int(e.term); Log.Int(e.kind); Log.Int(e.node)
+	END TrEntry;
+
+	PROCEDURE TrMsg (IN tag: ARRAY OF CHAR; m: Core.Msg);
+		VAR k: INTEGER;
+	BEGIN
+		Log.String("TR "); Log.String(tag);
+		Log.Int(m.kind); Log.Int(m.from); Log.Int(m.to); Log.Int(m.term); Log.Int(m.index); Log.Int(m.logTerm);
+		Log.Int(m.commit); IF m.ok THEN Log.Int(1) ELSE Log.Int(0) END; Log.Int(m.match);
+		TrSet(m.voters); TrSet(m.learners); Log.Int(m.n);
+		FOR k := 0 TO m.n - 1 DO TrEntry(m.ents[k]) END;
+		Log.Ln
+	END TrMsg;
+
+	PROCEDURE TrBegin (IN kind: ARRAY OF CHAR; i, a: INTEGER);
+	BEGIN
+		IF trace THEN Log.String("TR B "); Log.String(kind); Log.Int(i); Log.Int(a); Log.Ln END
+	END TrBegin;
+
+	PROCEDURE TrEnd (i: INTEGER);
+		VAR nd: Core.Node; k: INTEGER; e: Core.Entry;
+	BEGIN
+		IF trace THEN
+			nd := nodes[i];
+			IF nd = NIL THEN Log.String("TR X")
+			ELSE
+				Log.String("TR A"); Log.Int(nd.term); Log.Int(nd.vote); Log.Int(nd.role); Log.Int(nd.commit);
+				Log.Int(nd.last); Log.Int(nd.snapIndex); TrSet(nd.voters); TrSet(nd.learners);
+				FOR k := nd.snapIndex + 1 TO nd.last DO Core.EntryAt(nd, k, e); TrEntry(e) END
+			END;
+			Log.Ln
+		END
+	END TrEnd;
+
 	(* --- узлы ------------------------------------------------------------ *)
 
 	PROCEDURE Persist (i: INTEGER; IN r: Core.Ready): BOOLEAN;
@@ -209,7 +261,7 @@ MODULE Raft_devSim;
 	BEGIN
 		WHILE m # NIL DO
 			nx := m.next; m.next := NIL;
-			IF np < poolSize THEN pool[np] := m; INC(np) END;
+			IF np < poolSize THEN pool[np] := m; INC(np); IF trace THEN TrMsg("S", m) END END;
 			m := nx
 		END
 	END Post;
@@ -226,6 +278,7 @@ MODULE Raft_devSim;
 		VAR cnt: Counter; db: KvDb.Db; res, t, v, cm, si, st, last: INTEGER; log: Core.Entries; snap: Core.Bytes;
 			voters, learners: SET; hasConf: BOOLEAN;
 	BEGIN
+		TrBegin("restart", i, 0);
 		INC(restarts[i]);
 		IF onKv THEN KvDb.Open(kvs[i], db, res); ASSERT(res = KvDb.ok, 60); disk[i] := RaftKvStorage.New(db) END;
 		disk[i].Load(t, v, cm, si, st, snap, log, last, res, voters, learners, hasConf); ASSERT(res = RaftStorage.ok, 61);
@@ -236,7 +289,8 @@ MODULE Raft_devSim;
 		Core.SetCommit(nodes[i], cm);
 		Core.SetFeatures(nodes[i], preVoteOn, checkQuorumOn);
 		NEW(cnt); sms[i] := RaftSm.New(cnt); sms[i].Restore(snap); sms[i].SetExpiry(sessionExpiry); checked[i] := si;
-		Core.SetBatch(nodes[i], batch)
+		Core.SetBatch(nodes[i], batch);
+		TrEnd(i)
 	END Restart;
 
 	PROCEDURE Process (i: INTEGER);
@@ -287,6 +341,7 @@ MODULE Raft_devSim;
 		IF (nodes[i] # NIL) & (nodes[i].commit > nodes[i].snapIndex) & (nodes[i].commit <= nodes[i].last) THEN
 			old := nodes[i].commit; Core.EntryAt(nodes[i], old, e); had := TRUE
 		END;
+		IF trace THEN TrBegin("recv", i, 0); TrMsg("M", m) END;
 		Core.Step(nodes[i], m);
 		IF had & (nodes[i] # NIL) & (old > nodes[i].snapIndex) THEN
 			IF nodes[i].last < old THEN Violation("усечён зафиксированный хвост", old)
@@ -295,7 +350,7 @@ MODULE Raft_devSim;
 				IF ~Same(e, e2) THEN Violation("зафиксированная запись заменена", old) END
 			END
 		END;
-		Process(i)
+		Process(i); TrEnd(i)
 	END StepAt;
 
 	PROCEDURE CheckLeader (i: INTEGER);
@@ -403,7 +458,9 @@ MODULE Raft_devSim;
 	BEGIN
 		i := Rand(n);
 		IF nodes[i] # NIL THEN
-			FOR k := 1 TO rate[i] DO IF nodes[i] # NIL THEN Core.Tick(nodes[i]); Process(i) END END
+			FOR k := 1 TO rate[i] DO
+				IF nodes[i] # NIL THEN TrBegin("tick", i, 0); Core.Tick(nodes[i]); Process(i); TrEnd(i) END
+			END
 		END
 	END TickOne;
 
@@ -418,12 +475,14 @@ MODULE Raft_devSim;
 		cl[c].node := i; cl[c].deadline := now + 20; cl[c].confirmed := -1;
 		IF nodes[i] # NIL THEN
 			IF cl[c].state = inc THEN
-				body[0] := ORD("i");
+				body[0] := ORD("i"); TrBegin("propose", i, 0);
 				cl[c].index := Core.Propose(nodes[i], RaftSm.Encode(c + 1, cl[c].seq, body, 1));
-				IF cl[c].index > 0 THEN INC(proposals); cl[c].deadline := now + clientTimeout; Process(i) END
+				IF cl[c].index > 0 THEN INC(proposals); cl[c].deadline := now + clientTimeout; Process(i) END;
+				TrEnd(i)
 			ELSE
-				INC(nextCtx); cl[c].ctx := nextCtx;
-				IF Core.ReadIndex(nodes[i], nextCtx) THEN cl[c].deadline := now + clientTimeout; Process(i) END
+				INC(nextCtx); cl[c].ctx := nextCtx; TrBegin("read", i, 0);
+				IF Core.ReadIndex(nodes[i], nextCtx) THEN cl[c].deadline := now + clientTimeout; Process(i) END;
+				TrEnd(i)
 			END
 		END
 	END Submit;
@@ -480,11 +539,15 @@ MODULE Raft_devSim;
 				k := Rand(3); id := Rand(n);
 				IF k = 0 THEN
 					IF (id IN nodes[l].voters) OR (id IN nodes[l].learners) THEN
-						IF Core.RemoveServer(nodes[l], id) > 0 THEN INC(removes); INC(confChanges); Process(l) END
+						TrBegin("rem", l, id);
+						IF Core.RemoveServer(nodes[l], id) > 0 THEN INC(removes); INC(confChanges); Process(l) END;
+						TrEnd(l)
 					END
 				ELSE
 					IF ~(id IN nodes[l].voters) & ~(id IN nodes[l].learners) THEN
-						IF Core.AddServer(nodes[l], id) > 0 THEN INC(confChanges); Process(l) END
+						TrBegin("add", l, id);
+						IF Core.AddServer(nodes[l], id) > 0 THEN INC(confChanges); Process(l) END;
+						TrEnd(l)
 					END
 				END
 			END
@@ -503,7 +566,7 @@ MODULE Raft_devSim;
 			ELSIF lossy OR (Rand(10) = 0) THEN ClientMove
 			END
 		ELSIF ~lossy THEN TickOne
-		ELSIF k < 950 + 5 * harsh THEN i := Rand(n); IF nodes[i] # NIL THEN Crash(i) END
+		ELSIF k < 950 + 5 * harsh THEN i := Rand(n); IF nodes[i] # NIL THEN TrBegin("crash", i, 0); Crash(i); TrEnd(i) END
 		ELSIF k < 985 THEN i := Rand(n); IF nodes[i] = NIL THEN Restart(i) END
 		ELSE Partition
 		END
@@ -1758,6 +1821,26 @@ MODULE Raft_devSim;
 			END
 		END
 	END ReplayM;
+
+	PROCEDURE TraceRun*;
+	(** Прогон с журналом событий для проверки трасс (models/raft в
+		oberon-solver): RAFT_SEED, RAFT_N (всего узлов, 3), RAFT_INIT
+		(начальных избирателей; меньше RAFT_N — со сменой состава),
+		RAFT_STEPS (ходов со сбоями, 300). Журнал — строки «TR» в Log; после
+		ходов со сбоями идёт фаза живости RunCommon (лечение сети). *)
+		VAR s, nn: ARRAY 32 OF CHAR; v, sz, ini, r, st: INTEGER; res: BOOLEAN; msg: ARRAY 256 OF CHAR;
+	BEGIN
+		Dialog.GetPar("RAFT_SEED", s, r); Strings.StringToInt(s, v, r);
+		Dialog.GetPar("RAFT_N", nn, r); Strings.StringToInt(nn, sz, r); IF r # 0 THEN sz := 3 END;
+		Dialog.GetPar("RAFT_INIT", nn, r); Strings.StringToInt(nn, ini, r); IF r # 0 THEN ini := sz END;
+		Dialog.GetPar("RAFT_STEPS", nn, r); Strings.StringToInt(nn, st, r); IF r # 0 THEN st := 300 END;
+		Setup(sz, ini, v, TRUE, TRUE, ini < sz, 0);
+		Log.String("TR H"); Log.Int(sz); Log.Int(batch); Log.Int(v); TrSet(initVoters); Log.Ln;
+		trace := TRUE;
+		RunCommon(st, res, msg);
+		trace := FALSE;
+		Log.String("TR E "); IF res THEN Log.String("ok") ELSE Log.String(msg) END; Log.Ln
+	END TraceRun;
 
 	PROCEDURE Replay*;
 	(** Повтор одного прогона: RAFT_SEED=<зерно>, RAFT_N=<3|5>, RAFT_STEPS=<ходов, 2000>. *)
