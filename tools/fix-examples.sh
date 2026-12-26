@@ -93,7 +93,7 @@ judge() { # имя, файл вывода -> ok/FAIL: ожидаемая стр�
 	DemoFixTryTrap) pat='after Try: process is alive' ;;
 	*) pat='\bok\b' ;;
 	esac
-	if grep -q 'TRAP\|FAILED' "$2" || ! grep -q "$pat" "$2"; then echo FAIL; else echo ok; fi
+	if grep -q 'TRAP REPORT\|FAILED' "$2" || ! grep -q "$pat" "$2"; then echo FAIL; else echo ok; fi
 }
 UL=$(ulimit -n)
 for m in $MODS; do

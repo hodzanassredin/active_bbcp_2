@@ -379,7 +379,8 @@ MODULE LinKernel;
 		| 11: log.String("SIGSEGV ")
 		| 2: log.String("SIGINT ")
 		ELSE IF sig > 0 THEN log.Int(sig) END
-		END
+		END;
+		IF sig > 0 THEN log.Ln END
 	END PrintHeaderInfo;
 	
 	PROCEDURE (VAR p: Platform) GetTrapInfo (VAR opc, osp, ofp: S.ADDRESS; VAR oerr, oval: INTEGER; OUT orecursive: BOOLEAN);
@@ -461,10 +462,10 @@ MODULE LinKernel;
 		ExitGroup
 	END WorkerTrapped;
 
-	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	PROCEDURE [ccall] HandleTrap (signo: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
-		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+		IF ~Kernel.InMainThread() THEN WorkerTrapped(signo, siginfo, context); RETURN END;	(* первым делом: чья нить *)
 		IF isReadableCheck THEN
 			isReadableCheck := FALSE;
 			Libc.siglongjmp(isReadableContext, 1)
@@ -488,7 +489,8 @@ MODULE LinKernel;
 			Libc.exit(2)
 		ELSE
 			
-			SigToErr(pc, sig, siginfo.si_code, err, val);
+			sig := signo;
+			SigToErr(pc, signo, siginfo.si_code, err, val);
 			passing := TRUE;
 			Kernel.HandleTrap
 		END;
