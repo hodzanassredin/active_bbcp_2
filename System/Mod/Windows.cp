@@ -65,7 +65,8 @@ MODULE Windows;
 		StdSequencer = POINTER TO RECORD (Sequencers.Sequencer)
 			home: Window;
 			trapEra: INTEGER;	(* last observed TrapCount value *)
-			modLevel: INTEGER;	(* dirty if modLevel > 0 *)
+			modLevel: INTEGER;	(* dirty if modLevel # 0; < 0 after Undo past the save point *)
+			scriptMod: BOOLEAN;	(* the outermost open script has incremented modLevel *)
 			entryLevel: INTEGER;	(* active = (entryLevel > 0) *)
 			nestLevel: INTEGER;	(* nesting level of BeginScript/Modification *)
 			modStack: ARRAY 64 OF RECORD store: Stores.Store; type: INTEGER END;
@@ -413,6 +414,7 @@ MODULE Windows;
 		s.trapEra := Kernel.trapCount;
 		IF (s.entryLevel # 0) OR (s.nestLevel # 0) THEN
 			s.modLevel := 0;
+			s.scriptMod := FALSE;
 			s.entryLevel := 0;
 			s.nestLevel := 0;
 			s.lastSt := NIL;
@@ -476,6 +478,18 @@ MODULE Windows;
 
 	(* StdSequencer *)
 
+	PROCEDURE ClearRedo (s: StdSequencer);
+	(* the redo stack is dropped: a save point reachable only by Redo (modLevel < 0) is lost for good *)
+		CONST lost = MAX(INTEGER) DIV 2;
+		VAR base: INTEGER;
+	BEGIN
+		s.redo := NIL;
+		base := s.modLevel; IF s.scriptMod THEN DEC(base) END;
+		IF base < 0 THEN
+			s.modLevel := lost; IF s.scriptMod THEN INC(s.modLevel) END
+		END
+	END ClearRedo;
+
 	PROCEDURE (s: StdSequencer) Handle (VAR msg: ANYREC);
 	(* send message to all windows attached to s *)
 		VAR w: Window;
@@ -508,12 +522,15 @@ MODULE Windows;
 
 	PROCEDURE (s: StdSequencer) Dirty (): BOOLEAN;
 	BEGIN
-		RETURN s.modLevel > 0
+		RETURN s.modLevel # 0
 	END Dirty;
 
 	PROCEDURE (s: StdSequencer) SetDirty (dirty: BOOLEAN);
 	BEGIN
-		IF dirty THEN INC(s.modLevel) ELSE s.modLevel := 0 END
+		IF dirty THEN
+			IF s.modLevel >= 0 THEN INC(s.modLevel) END	(* < 0: dirty already *)
+		ELSE s.modLevel := 0
+		END
 	END SetDirty;
 
 	PROCEDURE (s: StdSequencer) LastOp (st: Stores.Store): Stores.Operation;
@@ -528,8 +545,9 @@ MODULE Windows;
 	BEGIN
 		IF s.trapEra # Kernel.trapCount THEN Reset(s) END;
 		INC(s.nestLevel);
+		IF s.nestLevel = 1 THEN s.scriptMod := FALSE END;
 		IF (s.nestLevel = 1) & (s.invisibleLevel = 0) & (s.transparentLevel = 0) & (s.notRecordedLevel = 0) THEN
-			INC(s.modLevel)
+			INC(s.modLevel); s.scriptMod := TRUE
 		END;
 		s.lastSt := NIL; s.lastOp := NIL;
 		NEW(sop);
@@ -550,7 +568,7 @@ MODULE Windows;
 		& AffectsDoc(s, st) THEN	(* don't record when Do affected child window only *)
 			s.lastSt := st; s.lastOp := op;
 			IF s.notRecordedLevel = 0 THEN
-				s.redo := NIL;	(* clear redo stack *)
+				ClearRedo(s);	(* clear redo stack *)
 			END;
 			IF s.script # NIL THEN
 				Prepend(s.script, st, name, op)
@@ -593,7 +611,7 @@ MODULE Windows;
 					IF s.script # NIL THEN
 						Prepend(s.script, NIL, script.name, script)
 					ELSE	(* outermost scripting level *)
-						s.redo := NIL;	(* clear redo stack *)
+						ClearRedo(s);	(* clear redo stack *)
 						IF ~s.noUndo THEN
 							NEW(e); e.st := NIL; e.op := script; e.name := script.name;
 							e.invisible := s.invisibleLevel > 0; e.transparent := s.transparentLevel > 0;
@@ -602,11 +620,12 @@ MODULE Windows;
 						s.lastSt := NIL; s.lastOp := NIL
 					END
 				ELSE
-					IF (s.script = NIL) & (s.modLevel > 0) & (s.invisibleLevel = 0) & (s.transparentLevel = 0) THEN 
+					IF (s.script = NIL) & s.scriptMod THEN
 						DEC(s.modLevel)
 					END
 				END
-			END
+			END;
+			IF s.script = NIL THEN s.scriptMod := FALSE END
 		END;
 		DEC(s.nestLevel);
 		IF s.nestLevel = 0 THEN ASSERT(s.script = NIL, 22); s.noUndo := FALSE END
@@ -625,8 +644,8 @@ MODULE Windows;
 		END;
 		INC(s.nestLevel);
 		IF type = Sequencers.notUndoable THEN
-			INC(s.modLevel);	(* unbalanced! *)
-			s.noUndo := TRUE; s.undo := NIL; s.redo := NIL;
+			ClearRedo(s); INC(s.modLevel);	(* unbalanced! *)
+			s.noUndo := TRUE; s.undo := NIL;
 			s.lastSt := NIL; s.lastOp := NIL;
 			INC(s.entryLevel)	(* virtual entry of modification "operation" *)
 		ELSIF type = Sequencers.invisible THEN
@@ -703,7 +722,7 @@ MODULE Windows;
 				Pop(s.undo, e); Do(s, e.st, e.op); Push(s.redo, e)
 			UNTIL ~e.invisible OR (s.undo = NIL);
 			IF ~e.transparent THEN
-				IF s.modLevel > 0 THEN DEC(s.modLevel) END
+				DEC(s.modLevel)	(* may go below 0: Undo past the save point *)
 			END
 		END
 	END Undo;
