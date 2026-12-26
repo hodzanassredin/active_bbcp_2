@@ -476,7 +476,8 @@ MODULE LinKernel;
 		| 11: log.String("SIGSEGV ")
 		| 2: log.String("SIGINT ")
 		ELSE IF sig > 0 THEN log.Int(sig) END
-		END
+		END;
+		IF sig > 0 THEN log.Ln END
 	END PrintHeaderInfo;
 	
 	PROCEDURE (VAR p: Platform) GetTrapInfo (VAR opc, osp, ofp: S.ADDRESS; VAR oerr, oval: INTEGER; OUT orecursive: BOOLEAN);
@@ -633,11 +634,11 @@ MODULE LinKernel;
 	PROCEDURE [code] ExitTerm
 		0BBH, 8FH, 0, 0, 0, 0B8H, 0FCH, 0, 0, 0, 0CDH, 80H;	(* второй SIGTERM, а флаг не замечен (команда не опрашивает): mov ebx, 143; mov eax, 252 (exit_group); int 80h *)
 
-	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	PROCEDURE [ccall] HandleTrap (signo: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
-		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
-		IF sig = Libc.SIGTERM THEN	(* не трап, ADR 0190: только флаг; второй SIGTERM не раньше 0,5 с — выход сразу *)
+		IF ~Kernel.InMainThread() THEN WorkerTrapped(signo, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+		IF signo = Libc.SIGTERM THEN	(* не трап, ADR 0190: только флаг; второй SIGTERM не раньше 0,5 с — выход сразу *)
 			IF ~Kernel.termSignal THEN termAt := Kernel.Time(); Kernel.termSignal := TRUE	(* clock_gettime — async-signal-safe *)
 			ELSIF Kernel.Time() - termAt >= 500 THEN ExitTerm	(* timeout шлёт TERM дважды подряд: ребёнку и группе *)
 			END;
@@ -666,7 +667,8 @@ MODULE LinKernel;
 			Libc.exit(2)
 		ELSE
 			
-			SigToErr(pc, sig, siginfo.si_code, err, val);
+			sig := signo;
+			SigToErr(pc, signo, siginfo.si_code, err, val);
 			passing := TRUE;
 			Kernel.HandleTrap
 		END;

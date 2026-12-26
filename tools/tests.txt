@@ -239,6 +239,8 @@ Comm_devFixesLin|proc|300|
 System_devTryTrap|proc|180|
 Lin_devTrapChain|proc|300|
 Lin_devForeignNew|proc|300|
+# А23: заголовок отчёта о трапе называет сигнал (SIGSEGV).
+Lin_devTrapSig|proc|300|
 # Web: HPACK (RFC 7541): целые, примеры приложения C (запросы, ответы, Huffman, вытеснение), отказы, кодировщик.
 Web_devHpack||180|WebHpack||active
 # Web: deflate/gzip/zlib (ADR 0128): векторы python zlib и gzip, отказы, круг по уровням и размерам, context takeover, без выделений, порчи.

@@ -373,7 +373,8 @@ MODULE ObsdKernel;
 		| 11: log.String("SIGSEGV ")
 		| 2: log.String("SIGINT ")
 		ELSE IF sig > 0 THEN log.Int(sig) END
-		END
+		END;
+		IF sig > 0 THEN log.Ln END
 	END PrintHeaderInfo;
 	
 	PROCEDURE (VAR p: Platform) GetTrapInfo (VAR opc, osp, ofp: S.ADDRESS; VAR oerr, oval: INTEGER; OUT orecursive: BOOLEAN);
@@ -472,7 +473,7 @@ MODULE ObsdKernel;
 		WriteString("================================"); WriteLn
 	END ShowTrap;
 
-	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	PROCEDURE [ccall] HandleTrap (signo: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
 		IF isReadableCheck THEN
@@ -488,7 +489,7 @@ MODULE ObsdKernel;
 			fp := context.sc_ebp;
 			pc := context.sc_eip;
 			val := siginfo._data._fault._addr;
-			ShowTrap(sig, siginfo, context);	  
+			ShowTrap(signo, siginfo, context);	  
 
 		INC(trap.depth);
 		inSignalStack := ((sigStack = fp) OR Below(sigStack, fp)) & Below(fp, sigStack + sigStackSize);
@@ -499,7 +500,8 @@ MODULE ObsdKernel;
 			Libc.exit(2)
 		ELSE
 			
-			SigToErr(pc, sig, siginfo.si_code, err, val);
+			sig := signo;
+			SigToErr(pc, signo, siginfo.si_code, err, val);
 			passing := TRUE;
 			Kernel.HandleTrap
 		END;

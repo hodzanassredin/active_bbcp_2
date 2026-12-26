@@ -25,6 +25,7 @@
 > | А19 — `SqlDB.LongToString` с `MIN(LONGINT)` | процедура закрытая: `DemoFixSqlLong` ветки `fixes` (копия тела) — старое тело трап 135, новое `ok` |
 > | А21 — `StdSequencer`: Undo за точкой сохранения | `System_devSeqUndo` (`Windows` и `StdWindows`) |
 > | А22 — имя шрифта выше 0FFX при записи | `System_devWideFont` |
+> | А23 — сигнал в заголовке отчёта о трапе | `Lin_devTrapSig` (дочерний процесс: строка `SIGSEGV` и отчёт); правка и в `Lin/ModActive`, `Lin/Mod64Active` |
 > | Б12 — `GenPush`: `REAL` из памяти по `ABS(Size)` | `Dev_devPushReal` |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |
