@@ -46,6 +46,8 @@ System_devUnloadGuard|proc|300|System_devUnloadGuardCode||active
 System_devTomb|proc|300|System_devTombHold System_devTombCode|
 # Выгрузка модуля, поставившего хук, не оставляет висячего хука: CLOSE снял или выгрузка отказана (ADR 0119).
 System_devHooks|proc|300|||
+# А21: StdSequencer — Undo за точкой сохранения оставляет окно грязным, Redo к ней — чистым.
+System_devSeqUndo||120|||
 System_devPins|proc|300|System_devPinHold System_devPinCode System_devPinFree||
 System_devLater|proc|300|System_devLaterHold System_devLaterCode System_devLaterBad||
 # Каналы, выбор и их пропуск: очередь предложений, тайм-аут, отмена, срок.
