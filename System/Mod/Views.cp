@@ -1370,21 +1370,35 @@ MODULE Views;
 		VAR version: INTEGER;
 			fingerprint, size: INTEGER; typeface: Fonts.Typeface; style: SET; weight: INTEGER;
 	BEGIN
-		rd.ReadVersion(0, 0, version);
+		rd.ReadVersion(0, 1, version);
 		rd.ReadInt(fingerprint);
-		rd.ReadXString(typeface); rd.ReadInt(size); rd.ReadSet(style); rd.ReadXInt(weight);
+		IF version = 0 THEN rd.ReadXString(typeface) ELSE rd.ReadString(typeface) END;
+		rd.ReadInt(size); rd.ReadSet(style); rd.ReadXInt(weight);
 		f := Fonts.dir.This(typeface, size, style, weight); ASSERT(f # NIL, 60);
 		IF f.IsAlien() THEN
 			Stores.Report("#System:AlienFont", typeface, "", "")
 		END
 	END ReadFont;
 
+	PROCEDURE HasWideChars (IN s: ARRAY OF CHAR): BOOLEAN;
+		VAR i: INTEGER; ch: CHAR;
+	BEGIN i := 0; ch := s[0];
+		WHILE (ch # 0X) & (ch <= 0FFX) DO INC(i); ch := s[i] END;
+		RETURN ch # 0X
+	END HasWideChars;
+
+	(* version history for fonts:
+		0: typeface stored as Latin-1 (WriteXString)
+		1: like 0 but typeface stored as Unicode; written only when the typeface has characters above 0FFX *)
 	PROCEDURE WriteFont* (VAR wr: Stores.Writer; f: Fonts.Font);
+		VAR version: INTEGER;
 	BEGIN
 		ASSERT(f # NIL, 20);
-		wr.WriteVersion(0);
+		IF HasWideChars(f.typeface) THEN version := 1 ELSE version := 0 END;
+		wr.WriteVersion(version);
 		wr.WriteInt(0);
-		wr.WriteXString(f.typeface); wr.WriteInt(f.size);
+		IF version = 0 THEN wr.WriteXString(f.typeface) ELSE wr.WriteString(f.typeface) END;
+		wr.WriteInt(f.size);
 		wr.WriteSet(f.style); wr.WriteXInt(f.weight)
 	END WriteFont;
 
