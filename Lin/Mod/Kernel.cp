@@ -589,12 +589,21 @@ MODULE LinKernel;
 	
 	PROCEDURE ErrString (IN str: ARRAY OF CHAR);
 		CONST max = 1024;
-		VAR ss: ARRAY max + 2 OF SHORTCHAR; i, j, res_, len: INTEGER;
-	BEGIN
-		len := LEN(str); ss[max + 1] := 0X;
+		VAR ss: ARRAY max + 4 OF SHORTCHAR; i, j, res_, len, val: INTEGER;
+	BEGIN	(* UTF-8, as Utf.StringToUtf8; a character takes up to 3 bytes, j < max before it *)
+		len := LEN(str);
 		i := 0; j := 0;
-		WHILE (i < len) & (str[i] # 0X) DO ss[j] := SHORT(str[i]); INC(i);
-			IF j = max THEN res_ := Libc.printfs("%s", ss); j := 0 ELSE INC(j) END
+		WHILE (i < len) & (str[i] # 0X) DO
+			val := ORD(str[i]); INC(i);
+			IF val < 128 THEN
+				ss[j] := SHORT(CHR(val)); INC(j)
+			ELSIF val < 2048 THEN
+				ss[j] := SHORT(CHR(val DIV 64 + 192)); ss[j + 1] := SHORT(CHR(val MOD 64 + 128)); INC(j, 2)
+			ELSE
+				ss[j] := SHORT(CHR(val DIV 4096 + 224)); ss[j + 1] := SHORT(CHR(val DIV 64 MOD 64 + 128));
+				ss[j + 2] := SHORT(CHR(val MOD 64 + 128)); INC(j, 3)
+			END;
+			IF j >= max THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss); j := 0 END
 		END;
 		IF j > 0 THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss) END
 	END ErrString;
