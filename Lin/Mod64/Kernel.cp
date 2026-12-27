@@ -708,7 +708,7 @@ MODULE LinKernel;
 	*)
 	PROCEDURE ReserveCrossBorder;
 		CONST
-			crossBorder = 80000000H;
+			crossBorder = 80000000L;
 			protection = Libc.PROT_NONE;
 			flags = Libc.MAP_PRIVATE + Libc.MAP_ANON;
 		VAR adr: Libc.PtrVoid;

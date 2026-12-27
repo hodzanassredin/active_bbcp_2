@@ -28,6 +28,7 @@
 > | А23 — сигнал в заголовке отчёта о трапе | `Lin_devTrapSig` (дочерний процесс: строка `SIGSEGV` и отчёт); правка и в `Lin/ModActive`, `Lin/Mod64Active` |
 > | А24 — журнал ошибок ядра Unix (отчёт о трапе) в UTF-8 | `Lin_devErrUtf8` (дочерний процесс: имя `CrashТест` в отчёте байтами UTF-8); правка и в `Lin/ModActive`, `Lin/Mod64Active` |
 > | А25 — `DevCPM.ValidGuid`: скобки и буквы G..Z | `Dev_devGuid` |
+> | А26 — `ReserveCrossBorder` (x86-64): резерв у 80000000H | `Lin_devCrossBorder` (`mprotect` на страницах до и после); правка и в `Lin/Mod64Active` |
 > | Б12 — `GenPush`: `REAL` из памяти по `ABS(Size)` | `Dev_devPushReal` |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |

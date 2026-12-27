@@ -245,6 +245,8 @@ Lin_devForeignNew|proc|300|
 Lin_devTrapSig|proc|300|
 # А24: журнал ошибок ядра (отчёт о трапе) пишет не-ASCII в UTF-8.
 Lin_devErrUtf8|proc|300|
+# А26: ядро x86-64 резервирует страницы у 80000000H.
+Lin_devCrossBorder||180|
 # Web: HPACK (RFC 7541): целые, примеры приложения C (запросы, ответы, Huffman, вытеснение), отказы, кодировщик.
 Web_devHpack||180|WebHpack||active
 # Web: deflate/gzip/zlib (ADR 0128): векторы python zlib и gzip, отказы, круг по уровням и размерам, context takeover, без выделений, порчи.
