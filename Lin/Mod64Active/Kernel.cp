@@ -45,10 +45,11 @@ MODULE LinKernel;
 	TYPE
 		Platform = RECORD (Kernel.Platform) END;
 		(** Обработчик трапа рабочей нити ОС (не главной): sig — сигнал, err — номер трапа
-			как у Kernel.err, pc — адрес трапа, val — адрес обращения. Зовётся в обработчике
+			как у Kernel.err, pc — адрес трапа, val — адрес обращения, sp и fp — указатель стека и базы кадра
+			этой нити в момент трапа (для разбора её стека: на потоке трапа Kernel.pc/fp не её). Зовётся в обработчике
 			сигнала на стеке рабочей нити; кучу не трогает и не возвращается (siglongjmp в точку
 			восстановления нити). Вернулся — краткий отчёт и выход процесса с кодом 3. *)
-		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val: S.ADDRESS);
+		WorkerTrap* = PROCEDURE (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 		TryContext = POINTER TO Libc.sigjmp_buf;
 		PthreadKill = PROCEDURE [ccall] (thread: S.ADDRESS; sig: INTEGER): INTEGER;
 		SchedYield = PROCEDURE [ccall] (): INTEGER;
@@ -77,6 +78,7 @@ MODULE LinKernel;
 		sharedContext: Libc.sigjmp_buf;	(* контекст TryShared: один на процесс, задачи хранят его адрес *)
 		isReadableContext: Libc.sigjmp_buf; (* for IsReadable *)
 		isReadableCheck: BOOLEAN;
+		termAt: LONGINT;	(* Kernel.Time первого SIGTERM (ADR 0190) *)
 		workerTrap: WorkerTrap;	(* трап на рабочей нити ОС; NIL — отчёт и выход *)
 
 		stubPage: S.ADDRESS; stubLeft: INTEGER;	(* dll-трамполины (StubFor), bump-аллокация по 16 байт *)
@@ -116,8 +118,12 @@ MODULE LinKernel;
 		CONST max = 25;
 		VAR b: ARRAY max OF CHAR; i, j: INTEGER; y: LONGINT;
 	BEGIN
-		IF x < 0 THEN x := -x; a[0] := '-'; j := 1 ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		i := 0;
+		IF x < 0 THEN	(* без -x: у MIN(LONGINT) нет положительной пары; младшая цифра — отдельно *)
+			a[0] := '-'; j := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			b[0] := SHORT(CHR(y + ORD('0'))); i := 1; x := -x
+		ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
 		DEC(i); WHILE (i >= 0) & (j < max) DO a[j] := b[i]; INC(j); DEC(i) END;
 		ASSERT(j < max, 20);
@@ -504,7 +510,8 @@ MODULE LinKernel;
 		| 11: log.String("SIGSEGV ")
 		| 2: log.String("SIGINT ")
 		ELSE IF sig > 0 THEN log.Int(sig) END
-		END
+		END;
+		IF sig > 0 THEN log.Ln END
 	END PrintHeaderInfo;
 	
 	PROCEDURE (VAR p: Platform) GetTrapInfo (VAR opc, osp, ofp: S.ADDRESS; VAR oerr: INTEGER; VAR oval: S.ADDRESS; OUT orecursive: BOOLEAN);
@@ -584,16 +591,18 @@ MODULE LinKernel;
 
 	PROCEDURE WorkerTrapped (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 	(* Трап не на главной нити: отчёт ядра (куча, Try главной нити) здесь недопустим. *)
-		VAR wpc, wval: S.ADDRESS; werr: INTEGER; h: WorkerTrap;
+		VAR wpc, wval, wsp, wfp: S.ADDRESS; werr: INTEGER; h: WorkerTrap;
 	BEGIN
 		IF (sig # Libc.SIGILL) & (sig # Libc.SIGFPE) & (sig # Libc.SIGSEGV) & (sig # Libc.SIGBUS) THEN
 			RETURN	(* SIGPIPE, SIGINT, SIGTERM на рабочей нити: пропуск (рабочие нити их блокируют) *)
 		END;
 		wpc := context.uc_mcontext.gregs[Libc.REG_EIP];
+		wsp := context.uc_mcontext.gregs[Libc.REG_ESP];
+		wfp := context.uc_mcontext.gregs[Libc.REG_EBP];
 		wval := siginfo._sifields._sigfault.si_addr;
 		werr := WorkerErr(sig, siginfo.si_code, wpc);
 		h := workerTrap;
-		IF h # NIL THEN h(sig, werr, wpc, wval) END;
+		IF h # NIL THEN h(sig, werr, wpc, wval, wsp, wfp) END;
 		WorkerReport(sig, werr, wpc, wval);
 		ExitGroup
 	END WorkerTrapped;
@@ -656,10 +665,19 @@ MODULE LinKernel;
 	END YieldCpu;
 
 
-	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	PROCEDURE [code] ExitTerm
+		0BFH, 8FH, 0, 0, 0, 0B8H, 0E7H, 0, 0, 0, 0FH, 05H;	(* второй SIGTERM, а флаг не замечен (команда не опрашивает): mov edi, 143; mov eax, 231 (exit_group); syscall *)
+
+	PROCEDURE [ccall] HandleTrap (signo: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
-		IF ~Kernel.InMainThread() THEN WorkerTrapped(sig, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+		IF ~Kernel.InMainThread() THEN WorkerTrapped(signo, siginfo, context); RETURN END;	(* первым делом: чья нить *)
+		IF signo = Libc.SIGTERM THEN	(* не трап, ADR 0190: только флаг; второй SIGTERM не раньше 0,5 с — выход сразу *)
+			IF ~Kernel.termSignal THEN termAt := Kernel.Time(); Kernel.termSignal := TRUE	(* clock_gettime — async-signal-safe *)
+			ELSIF Kernel.Time() - termAt >= 500 THEN ExitTerm	(* timeout шлёт TERM дважды подряд: ребёнку и группе *)
+			END;
+			RETURN
+		END;
 		IF isReadableCheck THEN
 			isReadableCheck := FALSE;	(* probe-read faulted: тихо возвращаем FALSE *)
 			Libc.siglongjmp(isReadableContext, 1)
@@ -683,7 +701,8 @@ MODULE LinKernel;
 			Libc.exit(2)
 		ELSE
 			
-			SigToErr(pc, sig, siginfo.si_code, err, val);
+			sig := signo;
+			SigToErr(pc, signo, siginfo.si_code, err, val);
 			passing := TRUE;
 			Kernel.HandleTrap
 		END;
@@ -785,12 +804,21 @@ MODULE LinKernel;
 
 	PROCEDURE ErrString (IN str: ARRAY OF CHAR);
 		CONST max = 1024;
-		VAR ss: ARRAY max + 2 OF SHORTCHAR; i, j, res_, len: INTEGER;
-	BEGIN
-		len := LEN(str); ss[max + 1] := 0X;
+		VAR ss: ARRAY max + 4 OF SHORTCHAR; i, j, res_, len, val: INTEGER;
+	BEGIN	(* UTF-8, as Utf.StringToUtf8; a character takes up to 3 bytes, j < max before it *)
+		len := LEN(str);
 		i := 0; j := 0;
-		WHILE (i < len) & (str[i] # 0X) DO ss[j] := SHORT(str[i]); INC(i);
-			IF j = max THEN res_ := Libc.printfs("%s", ss); j := 0 ELSE INC(j) END
+		WHILE (i < len) & (str[i] # 0X) DO
+			val := ORD(str[i]); INC(i);
+			IF val < 128 THEN
+				ss[j] := SHORT(CHR(val)); INC(j)
+			ELSIF val < 2048 THEN
+				ss[j] := SHORT(CHR(val DIV 64 + 192)); ss[j + 1] := SHORT(CHR(val MOD 64 + 128)); INC(j, 2)
+			ELSE
+				ss[j] := SHORT(CHR(val DIV 4096 + 224)); ss[j + 1] := SHORT(CHR(val DIV 64 MOD 64 + 128));
+				ss[j + 2] := SHORT(CHR(val MOD 64 + 128)); INC(j, 3)
+			END;
+			IF j >= max THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss); j := 0 END
 		END;
 		IF j > 0 THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss) END
 	END ErrString;
@@ -853,7 +881,7 @@ MODULE LinKernel;
 	*)
 	PROCEDURE ReserveCrossBorder;
 		CONST
-			crossBorder = 80000000H;
+			crossBorder = 80000000L;
 			protection = Libc.PROT_NONE;
 			flags = Libc.MAP_PRIVATE + Libc.MAP_ANON;
 		VAR adr: Libc.PtrVoid;
@@ -908,7 +936,9 @@ MODULE LinKernel;
 		Kernel.SetErr(ErrString, ErrLn);
 	END Init;
 
-BEGIN Init
+BEGIN
+	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
+	Init
 END LinKernel.
 
 Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader

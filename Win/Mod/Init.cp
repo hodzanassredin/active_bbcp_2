@@ -135,6 +135,7 @@ MODULE WinInit;
 	END Init;
 		
 BEGIN 
+	Kernel.PinMod("WinInit", "WinInit: StdWindows.guardedCloseHook, Loop.quantum");
 	Init;
 	Kernel.Quit(0)
 END WinInit.

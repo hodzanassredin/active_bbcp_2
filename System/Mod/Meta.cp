@@ -93,8 +93,8 @@ MODULE Meta;
 		ASSERT(i.ptr # NIL, 20);	(* invalid item *)
 		ASSERT(i.typ >= recTyp, 21);	(* wrong type *)
 		ASSERT(i.obj = varObj, 22);	(* wrong object class *)
-		ASSERT((i.mod = NIL) OR (i.mod.refcnt >= 0), 23);	(* unloaded object module *)
-		ASSERT(i.desc.mod.refcnt >= 0, 24);	(* unloaded type module *)
+		ASSERT((i.mod = NIL) OR Kernel.ModLive(i.mod), 23);	(* unloaded object module *)
+		ASSERT(Kernel.TypeLive(i.desc), 24);	(* unloaded type module *)
 		ASSERT(d.id DIV 16 MOD 16 = 1, 25);	(* value not extended once *)
 		ASSERT(d.fields.num = 1, 26);	(* not a single value field *)
 		ASSERT(i.vis = exported, 27);	(* write protected destination *)
@@ -182,7 +182,7 @@ MODULE Meta;
 	PROCEDURE (IN i: Item) Valid* (): BOOLEAN, NEW;
 	BEGIN
 		IF i.ext # NIL THEN RETURN i.ext.Valid() END;
-		RETURN (i.ptr # NIL) & ((i.mod = NIL) OR (i.mod.refcnt >= 0)) & ((i.typ < recTyp) OR (i.desc.mod.refcnt >= 0))
+		RETURN (i.ptr # NIL) & ((i.mod = NIL) OR Kernel.ModLive(i.mod)) & ((i.typ < recTyp) OR (Kernel.TypeLive(i.desc)))
 	END Valid;
 
 	PROCEDURE (IN i: Item) GetTypeName* (OUT mod, type: Name), NEW;
@@ -191,7 +191,7 @@ MODULE Meta;
 		ASSERT(i.ext = NIL, 31);
 		ASSERT(i.ptr # NIL, 20);
 		ASSERT(i.typ >= recTyp, 21);
-		ASSERT(i.desc.mod.refcnt >= 0, 24);
+		ASSERT(Kernel.TypeLive(i.desc), 24);
 		Kernel.GetModName(i.desc.mod, modName);
 		mod := modName$;
 		Kernel.GetTypeName(i.desc, n);
@@ -307,7 +307,7 @@ MODULE Meta;
 				ELSE SetUndef(i)
 				END	
 			ELSIF in.typ = recTyp THEN
-				ASSERT(in.desc.mod.refcnt >= 0, 24);
+				ASSERT(Kernel.TypeLive(in.desc), 24);
 				lev := in.desc.id DIV 16 MOD 16; j := 0;
 				REPEAT
 					obj := Kernel.ThisField(in.desc.base[j], name); INC(j)
@@ -395,10 +395,9 @@ MODULE Meta;
 	BEGIN
 		ASSERT(proc.ext = NIL, 31);
 		ASSERT(proc.ptr # NIL, 20);
-		IF proc.obj = procObj THEN mod := proc.mod
-		ELSE ASSERT(proc.typ = procTyp, 21); mod := proc.desc.mod
+		IF proc.obj = procObj THEN ASSERT(Kernel.ModLive(proc.mod), 23); mod := proc.mod
+		ELSE ASSERT(proc.typ = procTyp, 21); ASSERT(Kernel.TypeLive(proc.desc), 23); mod := proc.desc.mod
 		END;
-		ASSERT(mod.refcnt >= 0, 23);
 		sig := SignatureOf(proc);
 		IF (sig # NIL) & (n >= 0) & (n < sig.num) THEN
 			Kernel.GetObjName(mod, SYSTEM.VAL(Kernel.Object, SYSTEM.ADR(sig.par[n]) - 8), nm);
@@ -451,7 +450,7 @@ MODULE Meta;
 		ASSERT(ptr.ptr # NIL, 20);
 		ASSERT(ptr.typ IN {sysPtrTyp, anyPtrTyp, ptrTyp}, 21);
 		ASSERT(ptr.obj = varObj, 22);
-		ASSERT((ptr.mod = NIL) OR (ptr.mod.refcnt >= 0), 23);
+		ASSERT((ptr.mod = NIL) OR Kernel.ModLive(ptr.mod), 23);
 		SYSTEM.GET(ptr.adr, ref.adr);
 		IF ref.adr # 0 THEN
 			IF ptr.typ # ptrTyp THEN ref.typ := recTyp
@@ -530,10 +529,10 @@ MODULE Meta;
 		SetUndef(s.this); s.vis := obj.vis;
 		s.this.ptr := obj.ptr; s.mod := obj.mod; s.idx := 0;
 		IF obj.obj = modObj THEN
-			ASSERT(s.mod.refcnt >= 0, 23);
+			ASSERT(Kernel.ModLive(s.mod), 23);
 			s.mode := globScan
 		ELSIF obj.typ = recTyp THEN
-			ASSERT(obj.desc.mod.refcnt >= 0, 24);
+			ASSERT(Kernel.TypeLive(obj.desc), 24);
 			s.desc := obj.desc; s.base := 0;
 			IF obj.obj = varObj THEN s.mode := recVarScan; s.adr := obj.adr
 			ELSE s.mode := recTypeScan
@@ -552,14 +551,14 @@ MODULE Meta;
 			ELSE SetUndef(s.this); s.eos := TRUE
 			END
 		ELSIF s.mode = globScan THEN
-			ASSERT(s.mod.refcnt >= 0, 23);
+			ASSERT(Kernel.ModLive(s.mod), 23);
 			REPEAT
 				IF s.idx >= s.mod.export.num THEN SetUndef(s.this); s.eos := TRUE; RETURN END;
 				s.obj := SYSTEM.VAL(Kernel.Object, SYSTEM.ADR(s.mod.export.obj[s.idx]));
 				SetItem(s.this, s.obj, s.mod); INC(s.idx)
 			UNTIL (s.this.obj IN {procObj, varObj, typObj}) & (s.this.vis # hidden)
 		ELSE
-			ASSERT(s.desc.mod.refcnt >= 0, 24);
+			ASSERT(Kernel.TypeLive(s.desc), 24);
 			desc := s.desc.base[s.base];
 			REPEAT
 				WHILE s.idx >= desc.fields.num DO
@@ -584,9 +583,9 @@ MODULE Meta;
 			Kernel.GetModName(s.this.mod, n); name := n$;	(* mf 24.08.2004 *)
 		ELSE
 			IF s.mode = globScan THEN mod := s.mod
-			ELSE mod := s.desc.base[s.base].mod
+			ELSE ASSERT(Kernel.TypeLive(s.desc), 23); mod := s.desc.base[s.base].mod
 			END;
-			ASSERT(mod.refcnt >= 0, 23);
+			ASSERT(Kernel.ModLive(mod), 23);
 			Kernel.GetObjName(mod, s.obj, n);
 			name := n$;
 		END
@@ -690,7 +689,7 @@ MODULE Meta;
 		ELSE ASSERT((proc.obj = varObj) & (proc.typ = procTyp), 22);
 			SYSTEM.GET(proc.adr, p)
 		END;
-		ASSERT((proc.mod = NIL) OR (proc.mod.refcnt >= 0), 23);
+		ASSERT((proc.mod = NIL) OR Kernel.ModLive(proc.mod), 23);
 		sig := SignatureOf(proc);
 		IF (sig.retStruct = NIL) & (sig.num = 0) & (p # NIL) THEN p(); ok := TRUE
 		ELSE ok := FALSE
@@ -707,7 +706,7 @@ MODULE Meta;
 		ASSERT(par.ext = NIL, 31);
 		ASSERT(par.ptr # NIL, 20);
 		ASSERT(par.obj = varObj, 22);
-		ASSERT((par.mod = NIL) OR (par.mod.refcnt >= 0), 23);
+		ASSERT((par.mod = NIL) OR Kernel.ModLive(par.mod), 23);
 		mode := sig.par[p].id MOD 16;
 		IF mode >= out THEN ASSERT(par.vis = exported, 27) END;
 		fDesc := sig.par[p].struct;
@@ -789,7 +788,7 @@ MODULE Meta;
 		ASSERT(dest.ext = NIL, 31);
 		ASSERT(dest.ptr # NIL, 20);
 		ASSERT(dest.obj = varObj, 22);
-		ASSERT((dest.mod = NIL) OR (dest.mod.refcnt >= 0), 23);
+		ASSERT((dest.mod = NIL) OR Kernel.ModLive(dest.mod), 23);
 		ASSERT(dest.vis = exported, 27);
 		x.desc := sig.retStruct; x.typ := TypOf(x.desc);
 		x.obj := varObj; x.ptr := dummy; x.ext := NIL;
@@ -825,7 +824,7 @@ MODULE Meta;
 			SYSTEM.GET(SYSTEM.VAL(ANYPTR, proc.adr), adr);
 			IF adr = 0 THEN ok := FALSE; RETURN END
 		END;
-		ASSERT((proc.mod = NIL) OR (proc.mod.refcnt >= 0), 23);
+		ASSERT((proc.mod = NIL) OR Kernel.ModLive(proc.mod), 23);
 		sig := SignatureOf(proc);
 		ASSERT((sig # NIL) & (LEN(par) >= sig.num), 32);
 		n := 0; p := 0;
@@ -853,7 +852,7 @@ MODULE Meta;
 			SYSTEM.GET(SYSTEM.VAL(ANYPTR, proc.adr), adr);
 			IF adr = 0 THEN ok := FALSE; RETURN END
 		END;
-		ASSERT((proc.mod = NIL) OR (proc.mod.refcnt >= 0), 23);
+		ASSERT((proc.mod = NIL) OR Kernel.ModLive(proc.mod), 23);
 		sig := SignatureOf(proc);
 		ASSERT((sig # NIL) & (LEN(par) >= sig.num), 32);
 		n := 0; p := 0;
@@ -885,11 +884,11 @@ MODULE Meta;
 		ASSERT(var.ext = NIL, 31);
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj IN {varObj, procObj}, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		WITH x: Item DO
 			ASSERT(x.ptr # NIL, 20);
 			ASSERT(x.obj = varObj, 22);
-			ASSERT((x.mod = NIL) OR (x.mod.refcnt >= 0), 23);
+			ASSERT((x.mod = NIL) OR Kernel.ModLive(x.mod), 23);
 			ASSERT(x.vis = exported, 27);
 			Copy(var, x, ok)
 		ELSE
@@ -903,12 +902,12 @@ MODULE Meta;
 		ASSERT(var.ext = NIL, 31);
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		WITH x: Item DO
 			ASSERT(x.ptr # NIL, 20);
 			ASSERT(x.obj IN {varObj, procObj}, 22);
-			ASSERT((x.mod = NIL) OR (x.mod.refcnt >= 0), 23);
+			ASSERT((x.mod = NIL) OR Kernel.ModLive(x.mod), 23);
 			Copy(x, var, ok)
 		ELSE
 			ValToItem(x, xi); Copy(xi, var, ok)
@@ -922,7 +921,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT((var.typ = arrTyp) & (SYSTEM.VAL(SYSTEM.ADDRESS, var.desc.base[0]) = charTyp), 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		p := SYSTEM.VAL(StringPtr, var.adr); i := 0; n := LenOf(var);
 		WHILE (i < n) & (p[i] # 0X) DO INC(i) END;
 		IF (i < n) & (i < LEN(x)) THEN x := p^$; ok := TRUE
@@ -937,7 +936,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT((var.typ = arrTyp) & (SYSTEM.VAL(SYSTEM.ADDRESS, var.desc.base[0]) = sCharTyp), 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		p := SYSTEM.VAL(SStringPtr, var.adr); i := 0; n := LenOf(var);
 		WHILE (i < n) & (p[i] # 0X) DO INC(i) END;
 		IF (i < n) & (i < LEN(x)) THEN x := p^$; ok := TRUE
@@ -952,7 +951,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT((var.typ = arrTyp) & (SYSTEM.VAL(SYSTEM.ADDRESS, var.desc.base[0]) = charTyp), 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		p := SYSTEM.VAL(StringPtr, var.adr); i := 0;
 		WHILE (i < LEN(x)) & (x[i] # 0X) DO INC(i) END;
@@ -968,7 +967,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT((var.typ = arrTyp) & (SYSTEM.VAL(SYSTEM.ADDRESS, var.desc.base[0]) = sCharTyp), 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		p := SYSTEM.VAL(SStringPtr, var.adr); i := 0;
 		WHILE (i < LEN(x)) & (x[i] # 0X) DO INC(i) END;
@@ -984,7 +983,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ IN {anyPtrTyp, ptrTyp}, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), p);
 		RETURN p
 	END PtrVal;
@@ -996,7 +995,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ IN {anyPtrTyp, ptrTyp}, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		IF (x # NIL) & (var.typ = ptrTyp) THEN
 			vt := var.desc.base[0]; xt := Kernel.TypeOf(x);
@@ -1011,7 +1010,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN RETURN var.ext.IntVal() END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		IF var.typ = sCharTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), sc); x := ORD(sc)
 		ELSIF var.typ = charTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), ch); x := ORD(ch)
 		ELSIF var.typ = byteTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), s); x := s
@@ -1027,7 +1026,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN var.ext.PutIntVal(x); RETURN END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		IF var.typ = sCharTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), SHORT(CHR(x)))
 		ELSIF var.typ = charTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), CHR(x))
@@ -1044,7 +1043,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN RETURN var.ext.RealVal() END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		IF var.typ = sRealTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), r); x := r
 		ELSIF var.typ = realTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), x)
 		ELSE HALT(21)
@@ -1057,7 +1056,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN var.ext.PutRealVal(x); RETURN END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		IF var.typ = sRealTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), SHORT(x))
 		ELSIF var.typ = realTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), x)
@@ -1072,7 +1071,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = longTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), x);
 		RETURN x
 	END LongVal;
@@ -1083,7 +1082,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = longTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), x)
 	END PutLongVal;
@@ -1094,7 +1093,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN RETURN var.ext.CharVal() END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		IF var.typ = sCharTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), s); x := s
 		ELSIF var.typ = charTyp THEN SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), x)
 		ELSE HALT(21)
@@ -1107,7 +1106,7 @@ MODULE Meta;
 		IF var.ext # NIL THEN var.ext.PutCharVal(x); RETURN END;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		IF var.typ = sCharTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), SHORT(x))
 		ELSIF var.typ = charTyp THEN SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), x)
@@ -1122,7 +1121,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = boolTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), x);
 		RETURN x
 	END BoolVal;
@@ -1133,7 +1132,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = boolTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), x)
 	END PutBoolVal;
@@ -1145,7 +1144,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = setTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		SYSTEM.GET(SYSTEM.VAL(ANYPTR, var.adr), x);
 		RETURN x
 	END SetVal;
@@ -1156,7 +1155,7 @@ MODULE Meta;
 		ASSERT(var.ptr # NIL, 20);
 		ASSERT(var.typ = setTyp, 21);
 		ASSERT(var.obj = varObj, 22);
-		ASSERT((var.mod = NIL) OR (var.mod.refcnt >= 0), 23);
+		ASSERT((var.mod = NIL) OR Kernel.ModLive(var.mod), 23);
 		ASSERT(var.vis = exported, 27);
 		SYSTEM.PUT(SYSTEM.VAL(ANYPTR, var.adr), x)
 	END PutSetVal;
@@ -1169,7 +1168,7 @@ MODULE Meta;
 		desc := type.desc;
 		IF type.typ = ptrTyp THEN desc := desc.base[0] END;
 		ASSERT(TypOf(desc) = recTyp, 21);
-		ASSERT(desc.mod.refcnt >= 0, 24);
+		ASSERT(Kernel.TypeLive(desc), 24);
 		i := 0; d := type.desc.mod.export; n := d.num; id := type.desc.id DIV 256;
 		WHILE (i < n) & (d.obj[i].id DIV 256 # id) DO INC(i) END;
 		ASSERT((i < n) & (d.obj[i].id DIV 16 MOD 16 = exported), 29);
@@ -1185,7 +1184,7 @@ MODULE Meta;
 		ASSERT(val.ptr # NIL, 20);
 		ASSERT(val.typ = recTyp, 21);
 		ASSERT(val.obj = varObj, 22);
-		ASSERT(val.desc.mod.refcnt >= 0, 24);
+		ASSERT(Kernel.TypeLive(val.desc), 24);
 		i := 0; d := val.desc.mod.export; n := d.num; id := val.desc.id DIV 256;
 		WHILE (i < n) & (d.obj[i].id DIV 256 # id) DO INC(i) END;
 		ASSERT((i < n) & (d.obj[i].id DIV 16 MOD 16 = exported), 29);
@@ -1201,7 +1200,7 @@ MODULE Meta;
 		ASSERT(rec.ptr # NIL, 20);
 		ASSERT(rec.typ = recTyp, 21);
 		ASSERT(rec.obj = varObj, 22);
-		ASSERT((rec.mod = NIL) OR (rec.mod.refcnt >= 0), 23);
+		ASSERT((rec.mod = NIL) OR Kernel.ModLive(rec.mod), 23);
 		proc(SYSTEM.THISRECORD(rec.adr, SYSTEM.VAL(SYSTEM.ADDRESS, rec.desc)), par)
 	END CallWith;
 

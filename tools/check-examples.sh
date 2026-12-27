@@ -7,12 +7,12 @@
 #
 # Полный пример в документе — блок ``` … ```, который начинается строкой
 # «MODULE Имя;». Такой блок обязан совпадать знак в знак с файлом модуля
-# <Sub>/Mod64/*.cp или <Sub>/Mod/*.cp, в первой строке которого стоит
+# <Sub>/{Mod64Active,ModActive,Mod64,Mod}/*.cp, в первой строке которого стоит
 # тот же «MODULE Имя;». Пример, у которого нет файла, и пример,
 # расходящийся с файлом, — ошибка: текст в документе не компилируется
 # сам по себе, его проверяет только файл.
 #
-# С --run для каждой страницы примера Obx/Docu/*.md и
+# С --run для каждой страницы примера Obx/Docu/*.md, Obx/Docu/ru/*.md и
 # Demo/Docu/*.md,
 # где есть строка «echo 'Модуль.Команда' | tools/run64.sh», команда
 # исполняется (tools/run64.sh), и её вывод сверяется с блоком кода после
@@ -34,14 +34,15 @@ if [ $# -eq 0 ]; then
 	# командой, и в проверку не входят.
 	# Docu/Tasks.md и ru: образцы руководства встроены в текст и файлов
 	# не имеют, поэтому сверять их с */Mod*/*.cp нечем.
-	set -- Unit/Docu/Testing.md Unit/Docu/ru/Testing.md \
-		Obx/Docu/*.md Demo/Docu/*.md
+	set -- \
+		Unit/Docu/Testing.md Unit/Docu/ru/Testing.md \
+		Obx/Docu/*.md Obx/Docu/ru/*.md Demo/Docu/*.md
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Индекс «имя модуля → файл» по первой строке исходников.
-for f in */Mod64/*.cp */Mod/*.cp; do
+for f in */Mod64Active/*.cp */ModActive/*.cp */Mod64/*.cp */Mod/*.cp; do
 	[ -f "$f" ] || continue
 	m=$(sed -n '1s/^MODULE \([A-Za-z0-9_]*\);.*$/\1/p' "$f")
 	[ -n "$m" ] && [ ! -f "$tmp/idx.$m" ] && printf '%s\n' "$f" > "$tmp/idx.$m"
@@ -81,7 +82,7 @@ echo "check-examples: примеров $n, расхождений $bad"
 
 if [ "$run" -eq 1 ]; then
 	r=0
-	for page in Obx/Docu/*.md Demo/Docu/*.md; do
+	for page in Obx/Docu/*.md Obx/Docu/ru/*.md Demo/Docu/*.md; do
 		cmd=$(sed -n "s/^echo '\([A-Za-z0-9_]*\.[A-Za-z0-9_]*\)' | tools\/run64.sh$/\1/p" "$page" | head -1)
 		[ -n "$cmd" ] || continue
 		awk '

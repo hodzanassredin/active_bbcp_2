@@ -2,7 +2,7 @@ MODULE LinDates;
 
 
 	IMPORT 
-		SYSTEM, Utf, Libc := LinLibc, Dates;
+		Kernel, SYSTEM, Utf, Libc := LinLibc, Dates;
 	
 	(* Dates Hook *)
 	
@@ -89,5 +89,6 @@ MODULE LinDates;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinDates", "LinDates: Dates.SetHook");
 	Init
 END LinDates.

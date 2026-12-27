@@ -1933,6 +1933,10 @@ MODULE StdDocuments;
 		Documents.SetDir(Documents.stdDir)
 	END Uninstall;
 
+BEGIN
+CLOSE
+	(* прежний каталог — стандартный Documents.stdDir: Install ставит каталог этого модуля (ADR 0119) *)
+	Uninstall
 END StdDocuments.
 
 

@@ -379,6 +379,7 @@ MODULE WinPrinters;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinPrinters", "WinPrinters: Printers.SetDir");
 	Init
 END WinPrinters.
 

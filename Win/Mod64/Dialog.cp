@@ -1,7 +1,7 @@
 MODULE WinDialog;
 	(* Basic GUI services for the Windows AMD64 profile without OLE object embedding. *)
 
-	IMPORT SYSTEM, Strings, Dialog, Windows, Views, Stores, Files, Fonts, Converters, Printers, Ports, TextModels, TextViews,
+	IMPORT Kernel, SYSTEM, Strings, Dialog, Windows, Views, Stores, Files, Fonts, Converters, Printers, Ports, TextModels, TextViews,
 		StdCmds, StdDialog, StdRegistry, WinRegistry, StdLog, WinPrinters, WinGui, WinEnv, WinFiles, WinDlg, A := WinApi;
 
 	TYPE
@@ -303,5 +303,7 @@ MODULE WinDialog;
 		NEW(language); Dialog.SetLanguageHook(language);
 		Dialog.ResetLanguage
 	END Init;
-BEGIN Init
+BEGIN
+	Kernel.PinMod("WinDialog", "WinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
+	Init
 END WinDialog.

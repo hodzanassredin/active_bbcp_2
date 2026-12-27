@@ -1,6 +1,6 @@
 MODULE WinDates;
 
-	IMPORT SYSTEM, WinApi, Dates, Strings, HostRegistry := WinRegistry;
+	IMPORT Kernel, SYSTEM, WinApi, Dates, Strings, HostRegistry := WinRegistry;
 
 	TYPE
 		DatesHook = POINTER TO RECORD (Dates.Hook) END;
@@ -83,5 +83,6 @@ MODULE WinDates;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinDates", "WinDates: Dates.SetHook");
 	Init
 END WinDates.

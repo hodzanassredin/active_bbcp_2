@@ -2099,5 +2099,6 @@ MODULE WinWindows;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinWindows", "WinWindows: Windows.SetDir, StdDialog.RecalcMainWindow");
 	Init
 END WinWindows.

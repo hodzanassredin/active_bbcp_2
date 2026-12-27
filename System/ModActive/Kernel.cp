@@ -94,7 +94,8 @@ MODULE Kernel;
 		N = 128 DIV 16;	(* free lists *)
 
 		(* kernel flags in module desc *)
-		init = 16; dyn = 17; dll = 24; iptrs = 30; 
+		init = 16; dyn = 17; dll = 24; iptrs = 30; tombRef = 29;	(* tombRef: на описатели надгробия ссылается блок кучи (ADR 0110) *)
+		maxDescs = 1024;	(* блоков описателей модулей в таблице надгробий *) 
 		monoCluster = 25; (* memory model with only one huge heap cluster; used for .exe, not used for .dll *)
 
 		(* meta interface consts *)
@@ -212,6 +213,10 @@ MODULE Kernel;
 		END;
 		Sentry = POINTER TO ARRAY [untagged] OF CHAR;	(* used in implementation of GetRefFrame *)
 	
+		(** Сторож выгрузки (ADR 0110). desc = FALSE: TRUE — объекты типов модуля живы, UnloadMod отказывает;
+			desc = TRUE (модуль выгружен): TRUE — на описатели его типов ещё ссылаются вне кучи, надгробие держится. *)
+		UnloadGuard* = PROCEDURE (mod: Module; desc: BOOLEAN): BOOLEAN;
+
 		LoaderHook* = POINTER TO ABSTRACT RECORD 
 			res*: INTEGER;
 			importing*, imported*, object*: ARRAY 256 OF CHAR
@@ -368,6 +373,7 @@ MODULE Kernel;
 		baseStack: INTEGER;	(* modList, root, and baseStack must be together for remote debugging *)
 		root: Cluster;	(* cluster list *)
 		modList-: Module;	(* root of module list *)
+		pinMod: ARRAY 64 OF Utf8Name; pinWhy: ARRAY 64 OF ARRAY 120 OF CHAR; nPins: INTEGER;	(* модули, которые нельзя выгрузить (ADR 0119) *)
 		trapCount-: INTEGER;
 		(* Главная нить ОС: указатель TCB, снятый SetThreadCheck. Пока threadCheck = FALSE
 		   (Windows, ранний старт), проверка нити выключена. *)
@@ -406,6 +412,10 @@ MODULE Kernel;
 		ttotal: INTEGER;	(* current total size of BlackBox heap *)	(* committed heap size *)
 		(* total is used only in monocluster mode; it stands for the committed heap size; in monocluster mode, all of heap is in root. The committed size of root is root.size. So, total is not needed? *)
 		used: LONGINT;	(* bytes allocated on system heap *)
+		(* Надгробия (ADR 0110): блок описателей (Module + описатели типов) выгруженного модуля держится, пока на его
+		   типы ссылается блок кучи; descs — адрес и размер блока описателей каждого загруженного модуля. *)
+		descs: ARRAY maxDescs OF RECORD adr, size: INTEGER; dead: BOOLEAN END; nDescs, tombs: INTEGER;
+		(* dead: блок освобождён (ReleaseTombs), запись помнит его диапазон для ModLive/TypeLive (ADR 0112). *)
 		(* allocated <= used <= total. used = total when ~gradualCommit *)
 		finalizers: FList;
 		hotFinalizers: FList;
@@ -424,6 +434,7 @@ MODULE Kernel;
 		monoClusterMem: BOOLEAN;	(* mono cluster memory model: only one huge cluster is allocated for heap during kernel initialization; ~monoClusterMem: multiple clusters may be allocated of small size; cluster size in both cases is decided by the platform kernel *)
 
 		loader: LoaderHook;
+		guards: ARRAY 8 OF UnloadGuard; nGuards: INTEGER;	(* сторожа выгрузки (ADR 0110) *)
 		loadres: INTEGER;
 
 		wouldFinalize: BOOLEAN;
@@ -431,6 +442,8 @@ MODULE Kernel;
 		watcher*: PROCEDURE (event: INTEGER);	(* for debugging *)
 		
 		debug*: BOOLEAN;
+		termSignal*: BOOLEAN;	(** просьба ОС завершить процесс (Linux: SIGTERM); ставит обработчик сигнала, замечают главный цикл
+			и консоль (ADR 0190); Quit(0) после неё выходит с кодом 143 **)
 		blockCollect*: BOOLEAN;
 		
 		sentry: Sentry;	(* used in GetRefFrame *)
@@ -718,8 +731,12 @@ MODULE Kernel;
 		CONST max = 25;
 		VAR b: ARRAY max OF CHAR; i, j: INTEGER; y: LONGINT;
 	BEGIN
-		IF x < 0 THEN x := -x; a[0] := '-'; j := 1 ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		i := 0;
+		IF x < 0 THEN	(* без -x: у MIN(LONGINT) нет положительной пары; младшая цифра — отдельно *)
+			a[0] := '-'; j := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			b[0] := SHORT(CHR(y + ORD('0'))); i := 1; x := -x
+		ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
 		DEC(i); WHILE (i >= 0) & (j < max) DO a[j] := b[i]; INC(j); DEC(i) END;
 		ASSERT(j < max, 20);
@@ -941,6 +958,43 @@ MODULE Kernel;
 		RETURN used + size > ms.dwTotalPhys
 	END HeapFull;*)
 
+	PROCEDURE RecordDesc (adr, size: INTEGER);
+	(* Блок описателей нового модуля — в таблицу надгробий; таблица полна — блок не освободится никогда (как раньше). *)
+		VAR i: INTEGER;
+	BEGIN
+		(* Сначала мёртвая запись, чей диапазон пересекает новый блок (старые адреса теперь указывают в новый модуль),
+		   затем пустая, затем любая мёртвая (ADR 0112). *)
+		i := 0; WHILE (i < nDescs) & ~(descs[i].dead & (descs[i].adr < adr + size) & (adr < descs[i].adr + descs[i].size)) DO INC(i) END;
+		IF i = nDescs THEN i := 0; WHILE (i < nDescs) & (descs[i].adr # 0) DO INC(i) END END;
+		IF i = maxDescs THEN i := 0; WHILE (i < nDescs) & ~descs[i].dead DO INC(i) END; IF i = nDescs THEN i := maxDescs END END;
+		IF i < maxDescs THEN
+			descs[i].adr := adr; descs[i].size := size; descs[i].dead := FALSE; IF i = nDescs THEN INC(nDescs) END
+		END
+	END RecordDesc;
+
+	PROCEDURE FindDesc (mod: Module): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nDescs) & ((descs[i].adr # S.VAL(S.ADDRESS, mod)) OR descs[i].dead) DO INC(i) END;
+		IF i = nDescs THEN i := -1 END;
+		RETURN i
+	END FindDesc;
+
+	PROCEDURE ClearTombRefs;
+		VAR m: Module;
+	BEGIN
+		m := modList;
+		WHILE m # NIL DO IF m.refcnt < 0 THEN EXCL(m.opts, tombRef) END; m := m.next END
+	END ClearTombRefs;
+
+	PROCEDURE TombRef (tag: S.ADDRESS);
+	(* Живой блок с тегом tag (без меток): модуль его типа выгружен — надгробие держится. *)
+		VAR t: Type; m: Module;
+	BEGIN
+		t := S.VAL(Type, tag - tag MOD 4); m := t.mod;
+		IF (m # NIL) & (m.refcnt < 0) THEN INCL(m.opts, tombRef) END
+	END TombRef;
+
 	PROCEDURE AllocModMem* (descSize, metaSize, codeSize, varSize: INTEGER;
 			VAR descAdr, metaAdr, codeAdr, varAdr: INTEGER): BOOLEAN;
 		VAR pageSize: INTEGER; res: BOOLEAN;
@@ -974,6 +1028,7 @@ MODULE Kernel;
 			S.PUT(metaAdr, metaSize);
 			INC(metaAdr, SIZE(INTEGER))
 		END;
+		IF res THEN RecordDesc(descAdr, descSize) END;
 		RETURN res
 	END AllocModMem;
 
@@ -1728,6 +1783,35 @@ MODULE Kernel;
 
 	PROCEDURE (h: LoaderHook) ThisMod* (IN name: ARRAY OF CHAR): Module, NEW, ABSTRACT;
 
+	PROCEDURE AddUnloadGuard* (g: UnloadGuard);
+	(** Сторож выгрузки: UnloadMod спрашивает каждого, живы ли объекты типов модуля (ADR 0110). Пред: мест 8 — 20. *)
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nGuards) & (guards[i] # g) DO INC(i) END;
+		IF i = nGuards THEN ASSERT(nGuards < LEN(guards), 20); guards[nGuards] := g; INC(nGuards) END
+	END AddUnloadGuard;
+
+	PROCEDURE RemoveUnloadGuard* (g: UnloadGuard);
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nGuards) & (guards[i] # g) DO INC(i) END;
+		IF i < nGuards THEN DEC(nGuards); guards[i] := guards[nGuards]; guards[nGuards] := NIL END
+	END RemoveUnloadGuard;
+
+	PROCEDURE Guarded (mod: Module): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nGuards) & ~guards[i](mod, FALSE) DO INC(i) END;
+		RETURN i < nGuards
+	END Guarded;
+
+	PROCEDURE DescGuarded (mod: Module): BOOLEAN;
+		VAR i: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nGuards) & ~guards[i](mod, TRUE) DO INC(i) END;
+		RETURN i < nGuards
+	END DescGuarded;
+
 	PROCEDURE SetLoaderHook*(h: LoaderHook);
 	BEGIN
 		loader := h
@@ -1754,6 +1838,41 @@ MODULE Kernel;
 			log.String("Noinit"); log.Ln
 		END
 	END InitModule;
+
+	PROCEDURE ModLive* (m: Module): BOOLEAN;
+	(** m — загруженный модуль (refcnt >= 0). m не разыменуется, пока не найден в modList: блок описателей
+		выгруженного модуля после сборки освобождается (ADR 0110), держатели Module вне кучи спрашивают здесь (ADR 0112). *)
+		VAR p: Module;
+	BEGIN
+		p := modList; WHILE (p # NIL) & (p # m) DO p := p.next END;
+		RETURN (p # NIL) & (p.refcnt >= 0)
+	END ModLive;
+
+	PROCEDURE TypeLive* (t: Type): BOOLEAN;
+	(** Модуль описателя t загружен. t в блоке описателей динамического модуля — по записи блока, без разыменования
+		освобождённого; вне блоков — модуль статический, его описатели не освобождаются (ADR 0112). *)
+		VAR i: INTEGER; a, d: S.ADDRESS; m: Module;
+	BEGIN
+		IF t = NIL THEN RETURN FALSE END;
+		a := S.VAL(S.ADDRESS, t);
+		i := 0; WHILE (i < nDescs) & ~((descs[i].adr # 0) & (descs[i].adr <= a) & (a < descs[i].adr + descs[i].size)) DO INC(i) END;
+		IF i < nDescs THEN
+			IF descs[i].dead THEN RETURN FALSE END;
+			d := descs[i].adr; m := S.VAL(Module, d)	(* adr — INTEGER: расширить до адреса, не переосмыслить *)
+		ELSE m := t.mod
+		END;
+		RETURN (m # NIL) & (m.refcnt >= 0)
+	END TypeLive;
+
+	PROCEDURE DescRange* (m: Module; OUT adr: S.ADDRESS; OUT size: INTEGER);
+	(** Блок описателей (запись Module и описатели типов) загруженного динамического модуля m: адрес и размер; size = 0 —
+		блока нет в таблице (модуль статический или таблица полна). m не разыменуется. Горячая замена ищет по диапазону
+		ссылки на описатели прежнего модуля (ADR 0113). *)
+		VAR i: INTEGER;
+	BEGIN
+		adr := 0; size := 0; i := FindDesc(m);
+		IF i >= 0 THEN adr := descs[i].adr; size := descs[i].size END
+	END DescRange;
 
 	PROCEDURE ThisLoadedMod* (IN name: ARRAY OF CHAR): Module;
 	(** loaded modules only *)
@@ -1932,10 +2051,44 @@ MODULE Kernel;
 	PROCEDURE^ Collect*;
 	PROCEDURE^ StackUsesModule (mod: Module): BOOLEAN;
 
+	PROCEDURE PinMod* (IN name, why: ARRAY OF CHAR);
+	(** Модуль name нельзя выгрузить: он поставил в чужом модуле хук, который без него не работает системе (загрузчик,
+		оболочка хоста, каталоги файлов и шрифтов), и снять хук в CLOSE нельзя. UnloadMod отказывает с сообщением, CLOSE
+		не зовёт. Звать из тела модуля; why — что именно висит. Пред: мест 64 — 21; имя в UTF-8 помещается — 20. ADR 0119. *)
+		VAR i, j, res: INTEGER; n: Utf8Name;
+	BEGIN
+		StringToUtf8(name, n, res); ASSERT(res = 0, 20);
+		i := 0; WHILE (i < nPins) & (pinMod[i] # n) DO INC(i) END;
+		IF i = nPins THEN ASSERT(nPins < LEN(pinMod), 21); pinMod[i] := n; INC(nPins) END;
+		j := 0; WHILE (j < LEN(pinWhy[i]) - 1) & (why[j] # 0X) DO pinWhy[i][j] := why[j]; INC(j) END;
+		pinWhy[i][j] := 0X
+	END PinMod;
+
+	PROCEDURE PinReason* (mod: Module; OUT why: ARRAY OF CHAR): BOOLEAN;
+	(** Модуль закреплён (PinMod): причина. ADR 0119. *)
+		VAR i, j: INTEGER;
+	BEGIN
+		i := 0; WHILE (i < nPins) & (pinMod[i] # mod.name) DO INC(i) END;
+		why := "";
+		IF i < nPins THEN
+			j := 0; WHILE (j < LEN(why) - 1) & (pinWhy[i][j] # 0X) DO why[j] := pinWhy[i][j]; INC(j) END;
+			why[j] := 0X
+		END;
+		RETURN i < nPins
+	END PinReason;
+
 	PROCEDURE UnloadMod* (mod: Module);
-		VAR i: INTEGER; t: Command;
+		VAR why: ARRAY 160 OF CHAR; i: INTEGER; t: Command;
 	BEGIN
 		IF mod.refcnt = 0 THEN
+			(* Закреплённый модуль (PinMod, ADR 0119) не выгружается и CLOSE не зовёт: его хук в чужом модуле нечем снять. *)
+			IF PinReason(mod, why) THEN
+				IF platform # NIL THEN
+					platform.String("Kernel.UnloadMod: module is pinned, not unloaded: "); platform.String(why);
+					platform.Ln
+				END;
+				RETURN
+			END;
 			(* Запрет выгрузки, пока код модуля есть в кадрах любого стека. *)
 			IF StackUsesModule(mod) THEN
 				IF platform # NIL THEN
@@ -1944,8 +2097,25 @@ MODULE Kernel;
 				END;
 				RETURN
 			END;
+			(* Запрет выгрузки, пока живы объекты типов модуля (сторожа, ADR 0110: ячейки акторов вида). *)
+			IF Guarded(mod) THEN
+				IF platform # NIL THEN
+					platform.String("Kernel.UnloadMod: objects of module types are alive, not unloaded");
+					platform.Ln
+				END;
+				RETURN
+			END;
 			t := mod.term; mod.term := NIL;
 			IF t # NIL THEN t() END;	(* terminate module *)
+			(* Повторный опрос сторожей после CLOSE (ADR 0116): регистрация, которую CLOSE не снял (маршрут WebServer
+			   и т. п.), дала бы висячий код. Модуль остаётся загруженным (CLOSE отработал, term = NIL). *)
+			IF (t # NIL) & Guarded(mod) THEN
+				IF platform # NIL THEN
+					platform.String("Kernel.UnloadMod: registrations left after CLOSE, not unloaded");
+					platform.Ln
+				END;
+				RETURN
+			END;
 			i := 0;
 			WHILE i < mod.nofptrs DO	(* release global pointers *)
 				S.PUT(mod.varBase + mod.ptrs[i], 0); INC(i)
@@ -1958,6 +2128,7 @@ MODULE Kernel;
 				INC(i)
 			END;
 			mod.refcnt := -1;
+			IF FindDesc(mod) >= 0 THEN INC(tombs); EXCL(mod.opts, tombRef) END;
 			IF dyn IN mod.opts THEN	(* release memory *)
 				(* var *)
 					IF mod.dsize # 0 THEN InvalModMem(mod.dsize, mod.data) END;
@@ -2411,6 +2582,12 @@ MODULE Kernel;
 		RETURN best
 	END StackOf;
 
+	PROCEDURE StackRegistered* (s: Stack): BOOLEAN;
+	(** Запись s сейчас в реестре стеков: за O(1), без обхода (StackOf — линейный). *)
+	BEGIN
+		RETURN (s # NIL) & ((s.prev # NIL) OR (stacks = s))
+	END StackRegistered;
+
 	PROCEDURE NewStack (lo, hi: S.ADDRESS; signal: BOOLEAN): Stack;
 		VAR s: Stack;
 	BEGIN
@@ -2787,9 +2964,29 @@ MODULE Kernel;
 		blk.next := free[i]; free[i] := blk
 	END Insert;
 
+	PROCEDURE ReleaseTombs;
+	(* После полной сборки: надгробия, на типы которых не ссылается ни один блок кучи, освобождаются и выходят из modList. *)
+		VAR m, prev, next: Module; i: INTEGER;
+	BEGIN
+		prev := NIL; m := modList;
+		WHILE (m # NIL) & (tombs > 0) DO
+			next := m.next;
+			IF (m.refcnt < 0) & ~(tombRef IN m.opts) & ~DescGuarded(m) & (FindDesc(m) >= 0) THEN
+				i := FindDesc(m);
+				IF prev = NIL THEN modList := next ELSE prev.next := next END;
+				DEC(used, descs[i].size); DEC(tombs);
+				platform.DeallocateModMem(descs[i].adr, descs[i].size, TRUE);
+				descs[i].dead := TRUE
+			ELSE prev := m
+			END;
+			m := next
+		END
+	END ReleaseTombs;
+
 	PROCEDURE Sweep (dealloc: BOOLEAN);
 		VAR cluster, last, c: Cluster; blk, next: Block; fblk, b, t: FreeBlock; end, i: INTEGER;
 	BEGIN
+		IF tombs > 0 THEN ClearTombRefs END;
 		cluster := root; last := NIL; allocated := 0;
 		i := N;
 		REPEAT DEC(i); free[i] := sentinel UNTIL i = 0;
@@ -2805,6 +3002,7 @@ MODULE Kernel;
 						fblk := NIL
 					END;
 					DEC(S.VAL(INTEGER, blk.tag));	(* unmark *)
+					IF tombs > 0 THEN TombRef(S.VAL(S.ADDRESS, blk.tag)) END;
 					INC(allocated, S.VAL(INTEGER, next) - S.VAL(INTEGER, blk))
 				ELSIF fblk = NIL THEN
 					fblk := S.VAL(FreeBlock, blk)
@@ -2853,7 +3051,7 @@ MODULE Kernel;
 			IF debug & (watcher # NIL) THEN IF full THEN watcher(1) ELSE watcher(2) END END;
 			IF MarkLocals() THEN	(* незнакомый стек текущей нити или остановленной: сборка отменяется *)
 				MarkGlobals;
-				IF full THEN CheckFinalizers; Sweep(TRUE) ELSE MarkFinObj; Sweep(FALSE) END
+				IF full THEN CheckFinalizers; Sweep(TRUE); ReleaseTombs ELSE MarkFinObj; Sweep(FALSE) END
 			END;
 			StartWorld
 		END;
@@ -2872,7 +3070,7 @@ MODULE Kernel;
 			IF MarkLocals() THEN
 				MarkGlobals;
 				CheckFinalizers;
-				Sweep(TRUE);
+				Sweep(TRUE); ReleaseTombs;
 				CallFinalizers
 			END
 		END
@@ -3138,6 +3336,7 @@ MODULE Kernel;
 	PROCEDURE Quit* (exitCode: INTEGER);
 		VAR m: Module; term: Command; t: BOOLEAN;
 	BEGIN
+		IF termSignal & (exitCode = 0) THEN exitCode := 143 END;	(* 128 + SIGTERM: выход по просьбе ОС *)
 		trapViewer := NIL; trapChecker := NIL;
 		t := terminating; terminating := TRUE; m := modList;
 		WHILE m # NIL DO	(* call terminators *)

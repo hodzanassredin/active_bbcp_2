@@ -35,11 +35,12 @@ fi
 # (например, ^ — ключ точек уступки).
 # Unit_devBadSetup — до Unit_devMain, который его импортирует: на свежей установке
 # без него Unit_devMain не собирался, и первые модули tools/test.sh падали.
-mods="UnitAssert UnitRunner Unit_devProbe Unit_devBadSetup Unit_devMain $DEPS"
+mods="UnitAssert UnitRunner Unit_devProbe Unit_devBadSetup Unit_devMain $(alt_plain $DEPS)"
 pass=0
 while [ $pass -lt 3 ]; do
 	pass=$((pass + 1))
 	if "$BB/tools/go64.sh" $mods >"${TMPDIR:-/tmp}/unit-compile.log" 2>&1 \
+			&& compile_alt DevCompiler64 "$INSTALL" "$MOD64_FILTER" $DEPS >>"${TMPDIR:-/tmp}/unit-compile.log" 2>&1 \
 			&& "$BB/tools/go64.sh" "$MOD$OPTS" >>"${TMPDIR:-/tmp}/unit-compile.log" 2>&1; then
 		break
 	fi
@@ -54,7 +55,7 @@ printf 'UnitRunner.Run %s %s quit\n' "$MOD" "$MARKS" | timeout -k 5 "$TMO" "$BB/
 rc=$?
 
 # Строки отчёта — в stdout пользователя; служебные (TRAP REPORT) не прячем.
-grep -E '^(PASS|FAIL|EMPTY|SKIP|== Unit)' "$out" || true
+grep -E "^(PASS|FAIL|EMPTY|SKIP|BENCH|PHASE|DBG|TIMERS|== Unit)" "$out" || true
 
 if [ $rc -eq 124 ]; then
 	echo "unit: $MOD — таймаут ${TMO}s" >&2

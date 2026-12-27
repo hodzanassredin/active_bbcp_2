@@ -295,6 +295,8 @@ MODULE LinLibc ["libc.so.6"];
 		CLOCK_REALTIME_COARSE* = 5;
 		CLOCK_TAI* = 11;
 		CLOCK_MONOTONIC* = 1;
+		(* ITIMER_PROF: setitimer, процессорное время процесса, сигнал SIGPROF *)
+		ITIMER_PROF* = 2;
 		CLOCK_PROCESS_CPUTIME_ID* = 2;
 
 		RLIMIT_AS* = 9;
@@ -366,6 +368,12 @@ MODULE LinLibc ["libc.so.6"];
 			revents*: SHORTINT
 		END;
 
+
+		(* struct epoll_event: uint32 events; uint64 data — упакована, 12 байт *)
+		epoll_event* = RECORD [untagged]
+			events*: int;
+			data0*, data1*: int
+		END;
 
 		tm* = POINTER TO tmDesc;
 		tmDesc* = RECORD [untagged]
@@ -523,6 +531,15 @@ MODULE LinLibc ["libc.so.6"];
 				tv_nsec*: INTEGER;
 		END;
 
+		(* struct timeval / struct itimerval: setitimer (выборочный профайлер DevProfiler__Lin) *)
+		timeval_t* = RECORD [untagged]
+			tv_sec*: time_t;
+			tv_usec*: long
+		END;
+		itimerval_t* = RECORD [untagged]
+			it_interval*, it_value*: timeval_t
+		END;
+
 		rlimit* = RECORD [untagged]
 			rlim_cur*, rlim_max*: rlim_t
 		END;
@@ -666,6 +683,10 @@ MODULE LinLibc ["libc.so.6"];
 		PROCEDURE [ccall] sendfile* (out_fd: int; in_fd: int; VAR [nil] offset: off_t; count: size_t): ssize_t;
 
 
+	(* POSIX.1: таймер; SIGPROF — по процессорному времени процесса. pthread_self — идентификатор нити *)
+		PROCEDURE [ccall] setitimer* (which: int; VAR [nil] new: itimerval_t; VAR [nil] old: itimerval_t): int;
+		PROCEDURE [ccall] pthread_self* (): PtrVoid;
+
 	(* ANSI C 89 *)
 		PROCEDURE [ccall] clock* (): clock_t;
 
@@ -735,6 +756,11 @@ MODULE LinLibc ["libc.so.6"];
 
 	(* POSIX.1: ждать готовности fd; timeout в мс, -1 — бесконечно *)
 		PROCEDURE [ccall] poll* (fds: POINTER [untagged] TO pollfd; nfds: ulong; timeout: int): int;
+
+	(* Linux: epoll. events — EPOLLIN 1, EPOLLOUT 4, EPOLLERR 8, EPOLLHUP 16, EPOLLONESHOT 40000000H *)
+		PROCEDURE [ccall] epoll_create1* (flags: int): int;
+		PROCEDURE [ccall] epoll_ctl* (epfd, op, fd: int; event: POINTER [untagged] TO epoll_event): int;
+		PROCEDURE [ccall] epoll_wait* (epfd: int; events: POINTER [untagged] TO epoll_event; maxevents, timeout: int): int;
 
 	(* POSIX.1 *)
 		PROCEDURE [ccall] rename* (from, to: PtrSTR): int;

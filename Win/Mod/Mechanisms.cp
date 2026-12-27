@@ -11,7 +11,7 @@ MODULE WinMechanisms;
 
 **)
 
-	IMPORT COM, 
+	IMPORT Kernel, COM, 
 		WinApi, WinOle, OleData, 
 		Services, Ports, Stores, Views, Controllers, Properties, 
 		Dialog, Mechanisms, Containers, Documents, Windows, 
@@ -754,5 +754,6 @@ MODULE WinMechanisms;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinMechanisms", "WinMechanisms: Mechanisms.SetHook");
 	Init
 END WinMechanisms.

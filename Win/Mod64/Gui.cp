@@ -1,5 +1,5 @@
 MODULE WinGui;
-	IMPORT SYSTEM, A := WinApi;
+	IMPORT Kernel, SYSTEM, A := WinApi;
 	VAR interruptEnabled: BOOLEAN; mainWnd*: SYSTEM.ADDRESS; unit*: INTEGER;
 	PROCEDURE MessageBox* (title, msg: ARRAY OF CHAR; buttons: SET): INTEGER;
 	BEGIN RETURN A.MessageBoxW(mainWnd, msg, title, buttons) END MessageBox;
@@ -13,4 +13,6 @@ MODULE WinGui;
 		IF interruptEnabled & (msg.message = A.WM_KEYDOWN) & (msg.wParam = 3)
 			& (A.GetKeyState(A.VK_CONTROL) < 0) THEN Interrupt END
 	END CheckInterrupt;
+BEGIN
+	Kernel.PinMod("WinGui", "WinGui: WinKernel.SetMsgBoxProc");
 END WinGui.

@@ -141,6 +141,16 @@ MODULE LinRastersPng;
 		rd := rdr(LinPorts.Rider);
 		rd.Begin(Ports.black);
 		cr := SYSTEM.VAL(Gdk.t, rd.port.cr);
+		IF rd.port.Scale() > 1 THEN
+			(* HiDPI: the backing surface has more device pixels than BlackBox pixels, so the original
+			   pixbuf is scaled by Cairo straight to the device resolution instead of through a pixbuf
+			   already reduced to BlackBox pixels (that one would be stretched back and blurred) *)
+			Cairo.cairo_translate(rd.port.cr, x, y);
+			Cairo.cairo_scale(rd.port.cr, Ports.inch/r.xppi/rd.Base().unit, Ports.inch/r.yppi/rd.Base().unit);
+			Gdk.gdk_cairo_set_source_pixbuf(cr, r.pixbuf, 0, 0);
+			Cairo.cairo_paint(rd.port.cr); rd.End;
+			RETURN
+		END;
 		p := ThisUnitPixbuf(r, rd.Base().unit);
 		Gdk.gdk_cairo_set_source_pixbuf(cr, p, x, y);
 		Cairo.cairo_paint(rd.port.cr); rd.End

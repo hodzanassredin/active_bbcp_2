@@ -501,7 +501,7 @@ MODULE DevCPLamd64;
 			DevCPE.GenByte(48H); DevCPE.GenByte(50H + src.reg)
 		ELSE
 			ASSERT(src.form >= Int32);
-			IF Size[src.form] >= 8 THEN DevCPE.GenByte(REXW); DevCPE.GenByte(0FFH); GenCExt(30H, src)
+			IF ABS(Size[src.form]) >= 8 THEN DevCPE.GenByte(REXW); DevCPE.GenByte(0FFH); GenCExt(30H, src)
 			ELSIF src.mode = Stk THEN DevCPE.GenByte(0FFH); GenCExt(30H, src)
 			ELSE
 				(* push m64 читает 8 байт: у 4-байтного значения в конце

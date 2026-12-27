@@ -155,5 +155,9 @@ MODULE DevLibrarian;
 		Librarian.SetLib(Librarian.stdLib);
 	END DisableDevLib;
 
+CLOSE
+	(* ADR 0119: библиотекарь своего типа в Librarian.lib после выгрузки указывал бы на описатель выгруженного
+	   модуля; прежний вернуть нечем, по умолчанию — stdLib *)
+	IF Librarian.lib IS DevLibrarian THEN Librarian.SetLib(Librarian.stdLib) END
 END DevLibrarian.
 

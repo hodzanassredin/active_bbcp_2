@@ -3,9 +3,10 @@
 BlackBox Component Builder 2.0 (bbcb2) is a development framework for Component Pascal
 (description in `Docu/CP-Lang.md`). Sources are UTF-8 `.cp` files. This fork adds module `Tasks`:
 cooperative tasks on their own stacks, the monitor object `Tasks.Object`, the pass `Tasks.Ctx`,
-groups and `Spawn`. The tree carries two kernels, `std` (original BlackBox plus the fixes of
-branch `fixes`) and `active` (tasks, OS threads, multithread heap), chosen at build time
-(`docs/adr/0070-two-kernels-one-tree.md`). The language itself is not extended.
+groups and `Spawn`. The repository also contains the `Async` library (channels, selection and
+events, transactions, OS worker threads, computons), `Actor`, the content store `Cas`, the key-value store
+`Kv`, the replicated log `Raft`, the `RobustParallel` facade and the `Demo`/`Obx/Mod64` examples.
+The language itself is not extended.
 
 `OLD/` is an archived checkout. Do not compile sources or run tests from it.
 
@@ -198,8 +199,9 @@ tools/iso.sh tools/build64.sh         # any command with its own /tmp (parallel 
 tools/worktree.sh ../active_bb-x x    # parallel worktree: links, bootstrap, build64
 ```
 
-`tools/build64.sh` compiles `Mod64` when present and writes `Code`/`Sym` to the installation. With `--kernel active` it also compiles the variant directories (`ModActive`, `Mod64Active`: `Tasks`,
-`Taskarch`, `Poller`, `LinThreads`, `LinNative`, `LinPace`). It links
+`tools/build64.sh` compiles `Mod64` when present and writes `Code`/`Sym` to the installation. It
+then compiles `Taskarch`, `Tasks`, `LinThreads`, `LinNative`, the `Async` subsystem, `Robust`,
+`Kv`, `Actor`, `Raft`, the examples in `Obx/Mod64` and the modules of `Demo`. It links
 `blackbox-console` and, unless `--console-only` is given, `blackbox`. When `Obx` is built and
 `--no-help` is not given, it calls `tools/gui-world.sh` to turn `Docu/*.md` and `Mod/*.cp` into
 `.odc` with markup and links, and checks `Sys-Map.odc` through `Views.OldView`.
@@ -223,12 +225,22 @@ whose name contains `_dev`.
 tools/test.sh                 # all modules from tools/tests.txt
 tools/test.sh --list
 tools/test.sh System_devMain  # selected modules
-tools/test32.sh               # i386: Unit, Files, Tasks, CoTests, UnloadGuard, OpenArr, PtrInit
+tools/test32.sh               # i386: Unit, Tasks, Cas, Kv, Crypto, Async, Actor, Raft, Web
+tools/test-crypto-tls.sh --world 32   # TLS on the i386 build (also test-robust)
 tools/test-win64.sh           # Windows x64 under wine
+tools/accept.sh               # full acceptance: both kernels, i386, win64, win32 (each under iso.sh)
 tools/test-gui.sh             # tasks in the window, gtk4-broadwayd
+tools/test-demo-gui.sh        # DemoAnts in the window, gtk4-broadwayd
 tools/check-examples.sh --run # examples in documentation against modules and logs
 tools/check-links.py          # relative links in .md
 tools/check-reject.sh         # negative checks of ordinary language rules on Tasks
+tools/test-mpi.sh             # computon MPI transport, optional
+tools/test-raftv-net.sh       # Raft on ActorV in separate processes: membership and batch-log services, kill -9 of leaders
+tools/test-ants.sh            # ObxAnts on ActorVGrain/ActorVNet: herds move between node processes (Obx_devAnts.Cluster via Os; --million, --mut)
+tools/test-ants-gui.sh        # ObxAntsView window commands on gtk4-broadwayd
+tools/stress-dense.sh         # dense actors (ActorDense, experimental): 1, 10, 100 million (--quick, --ladder)
+tools/test-resolver.sh        # resolver without network, optional
+tools/test-robust.sh          # RobustParallel facade, optional
 tools/gui-world.sh            # .odc texts for Help -> Examples
 tools/unit.sh Check_devMain --marks proc --compile "CheckMath64 CheckRealFormat64 CheckCCallAlias"
 ```
@@ -247,7 +259,8 @@ subsystems: they are not in `CompileSubs`. Tests are built on demand by `tools/u
 - i386 trap: the 32-bit `DevCompiler` evaluates `LONGINT` `*`, `+`, `-`, `DIV`, `MOD` in expressions
   on the FPU; a result outside [-2^63, 2^63) is trap 143, not a wrap as on amd64. Only `INC`/`DEC`
   wrap. Write LCG steps as `x := Int64.Mul(x, a); INC(x, c)` (`Int64`: `System/Mod` for i386,
-  `System/Mod64` for amd64).
+  `System/Mod64` for amd64); `Crypto` wide multiplication goes through `CryptoArch`
+  (`docs/building.md` §6.1).
 - `Tasks.Object` is a monitor object: `Do` passes `Tasks.Ctx` and a `Tasks.Op` request to the
   method `Exclusive-`; `Await`/`AwaitCond` wait for flags or a condition object. A `Tasks.Job`
   supplies the pass and calls `Body-`; a `Tasks.Task` writes its own `Run`. Both can be started
@@ -275,7 +288,8 @@ subsystems: they are not in `CompileSubs`. Tests are built on demand by `tools/u
 `WinKernel` provides `AllocateStackMem` (`VirtualAlloc` + `PAGE_NOACCESS`) and
 `Get/SetTryContext`. `tools/test-win64.sh` builds `@Win`, links the console PE (`WinIntInit`, with
 the subsystem patched to console) and runs `Unit_devMain` 7/7, `System_devWinTasks` 5/5,
-`Dev_devOpenArr` 8/8 and `Dev_devPtrInit` 7/7 under wine.
+`Async_devWinWorkers` 4/4, `Async_devStm` 19/19, `Dev_devOpenArr` 8/8 and `Dev_devPtrInit` 7/7
+under wine.
 
 ### Limitations
 
@@ -298,6 +312,12 @@ code, and the checks to run before a commit.
 | File | Content |
 |---|---|
 | `Docu/ru/Tasks.md`, `Docu/Tasks.md` | `Tasks` module |
+| `Docu/ru/Async.md`, `Docu/Async.md` | channels, selection and events, transactions, workers, computons |
+| `Actor/Docu/ru/Actors.md`, `Actor/Docu/Actors.md` | the ActorV kernel, virtual actors and the network, streams, the debugger, dense actors, journals |
+| `Cas/Docu/ru/Cas.md`, `Cas/Docu/Cas.md` | content-addressed block store |
+| `Kv/Docu/ru/Kv.md`, `Kv/Docu/Kv.md` | key-value store |
+| `Raft/Docu/ru/Raft.md`, `Raft/Docu/Raft.md` | replicated log |
+| `Demo/Docu/Sys-Map.md` | map of the `Demo` examples |
 | `docs/implementation.md` | implementation |
 | `docs/building.md` | build, run, tests, rollback |
 | `docs/measurements.md` | measurements |
@@ -306,6 +326,9 @@ code, and the checks to run before a commit.
 | `docs/stacks-study.md` | task stacks: where time goes, stack depth, switching and CPU counters |
 | `docs/speed-main.md` | task speed in the main branch: stack providers, before/after measurements |
 | `docs/monitor-object.md` | monitor object and pass in `Tasks`: signatures, rules, examples, measurements, divergences |
+| `docs/interfaces.md` | replacing interfaces in CP: procedure registration (`Iface`), visitor, messages, Twin — choice table (Russian) |
+| `docs/gl3d.md` | subsystem `Gl3d`: OpenGL and SDL2 from BlackBox amd64, city demo, 60 fps in the GUI, measurements, licences (Russian) |
+| `docs/traffic.md` | machines as actors on the OSM road graph of Kaluga: IDM, traffic-light actors, trips, A* over travel times, flat and 3D views (Russian) |
 | `docs/adr/README.md` | decision records (Russian only): options considered and why rejected |
 | `Unit/Docu/ru/Testing.md`, `Unit/Docu/Testing.md` | test rules |
 | `Obx/Docu/Sys-Map.md` | Overview by Example |

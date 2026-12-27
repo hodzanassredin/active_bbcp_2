@@ -1,0 +1,54 @@
+From b444f0a445bac4cadbe4a20f025eb21b7b48c6a6 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 7 Dec 2026 11:05:17 +0300
+Subject: [PATCH 15/16] =?UTF-8?q?Demo:=20=D0=BF=D1=80=D0=B8=D0=BC=D0=B5?=
+ =?UTF-8?q?=D1=80=20=D0=BA=20=D0=9111=20=E2=80=94=20=D0=B2=D1=8B=D0=B3?=
+ =?UTF-8?q?=D1=80=D1=83=D0=B7=D0=BA=D0=B0=20=D0=B7=D0=B0=D0=BA=D1=80=D0=B5?=
+ =?UTF-8?q?=D0=BF=D0=BB=D1=91=D0=BD=D0=BD=D0=BE=D0=B3=D0=BE=20StdStdCFrame?=
+ =?UTF-8?q?s=20=D0=BE=D1=82=D0=BA=D0=B0=D0=B7=D1=8B=D0=B2=D0=B0=D0=B5?=
+ =?UTF-8?q?=D1=82=20(=D0=B4=D0=BE=20=D0=BF=D1=80=D0=B0=D0=B2=D0=BA=D0=B8:?=
+ =?UTF-8?q?=20=D0=B4=D0=B2=D0=B5=20=D1=81=D1=81=D1=8B=D0=BB=D0=BA=D0=B8=20?=
+ =?UTF-8?q?=D0=B2=20=D0=BE=D1=81=D0=B2=D0=BE=D0=B1=D0=BE=D0=B6=D0=B4=D1=91?=
+ =?UTF-8?q?=D0=BD=D0=BD=D1=8B=D0=B9=20=D0=BA=D0=BE=D0=B4)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Demo/Mod/FixHooks.cp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/Demo/Mod/FixHooks.cp b/Demo/Mod/FixHooks.cp
+index ab6d11d4..8b7905d2 100644
+--- a/Demo/Mod/FixHooks.cp
++++ b/Demo/Mod/FixHooks.cp
+@@ -1,7 +1,8 @@
+ MODULE DemoFixHooks;
+ (** Проверка: выгрузка модуля Std* не оставляет в чужих модулях ссылки на освобождённый код.
+ 	StdDebug ставит Kernel.InstallTrapViewer, StdFilesBrowser — Dialog.SetStdGetHook;
+-	у них нет CLOSE, и после Kernel.UnloadMod обработчик или объект-хук указывает в выгруженный модуль, а следующий
++	StdStdCFrames — StdCFrames.SetDir и StdCFrames.setFocus, снять их нечем, модуль закреплён Kernel.PinMod;
++	у первых двух нет CLOSE, и после Kernel.UnloadMod обработчик или объект-хук указывает в выгруженный модуль, а следующий
+ 	трап или вызов хука исполняет освобождённую память.
+ 	Проверка: после выгрузки обходятся переменные всех загруженных модулей — слово в диапазоне кода выгруженного
+ 	модуля (процедурные переменные) и глобальный указатель на объект с описателем типа выгруженного модуля
+@@ -63,7 +64,7 @@ BEGIN
+ 	Kernel.UnloadMod(m);
+ 	Kernel.Collect;
+ 	IF Kernel.ThisLoadedMod(name) # NIL THEN
+-		Log.String(name); Log.String(": ok, not unloaded"); Log.Ln
++		Log.String(name); Log.String(": ok, not unloaded (pinned)"); Log.Ln
+ 	ELSE
+ 		left := CountCodeRefs(m, lo, hi) + CountHookObjects(m);
+ 		IF left = 0 THEN Log.String(name); Log.String(": ok, no dangling hook")
+@@ -80,6 +81,7 @@ BEGIN
+ 	bad := FALSE;
+ 	Check("StdDebug", bad);
+ 	Check("StdFilesBrowser", bad);
++	Check("StdStdCFrames", bad);	(* хук нечем снять: модуль закреплён (Kernel.PinMod), выгрузка отказывает *)
+ 	IF ~bad THEN Log.String("all ok"); Log.Ln END
+ END Do;
+ 
+-- 
+2.43.0
+

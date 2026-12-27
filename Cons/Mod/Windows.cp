@@ -2,7 +2,7 @@ MODULE ConsWindows;
 
 	(* for Views *)
 
-	IMPORT Windows, Controllers, Views, Files, Converters, Documents, Ports;
+	IMPORT Kernel, Windows, Controllers, Views, Files, Converters, Documents, Ports;
 
 	TYPE
 		Window = POINTER TO EXTENSIBLE RECORD (Windows.Window)
@@ -138,5 +138,6 @@ MODULE ConsWindows;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("ConsWindows", "ConsWindows: Windows.SetDir");
 	Init
 END ConsWindows.

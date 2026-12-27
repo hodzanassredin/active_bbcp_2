@@ -303,7 +303,7 @@ MODULE CommTCP__Lin;
 
 	PROCEDURE NewListener* (localAdr: ARRAY OF CHAR; OUT l: CommStreams.Listener; OUT res: INTEGER);
 		(* localAdr must contain a port number *)
-		CONST SOMAXCONN = 128;	(* очередь accept: 1000 одновременных соединений *)
+		CONST SOMAXCONN = 65535;	(* очередь accept; ядро режет по net.core.somaxconn *)
 		VAR portnr, namelen, optval: INTEGER; ok: BOOLEAN; tcplistener: Listener;
 			adr: Net.sockaddr_in; sock: Net.SOCKET;
 			peername: ARRAY 64 OF CHAR;
@@ -380,7 +380,7 @@ MODULE CommTCP__Lin;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		long := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
 		written := SHORT(long);
 		IF written = SOCKET_ERROR THEN
@@ -388,8 +388,8 @@ MODULE CommTCP__Lin;
 			IF (res # Libc.EAGAIN) & (res # Libc.ENOTCONN) & (res # Libc.EINTR) THEN
 				(* EPIPE, ECONNRESET и прочие: соединение мертво — закрыть, как
 				   ReadBytes. Иначе IsConnected верит непрочитанным байтам в
-				   приёмном буфере (FIONREAD > 0), и цикл записи у
-				   вызывающего крутится на EPIPE вечно. *)
+				   приёмном буфере (FIONREAD > 0), и цикл записи выше
+				   (CryptoAosCommStreams.Writer.Send) крутится на EPIPE вечно. *)
 				Error("send()", res); s.Close
 			END;
 			written := 0
@@ -401,7 +401,7 @@ MODULE CommTCP__Lin;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		long := Net.recv(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, {});
 		read := SHORT(long);
 		IF read = SOCKET_ERROR THEN

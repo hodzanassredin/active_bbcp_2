@@ -1,0 +1,21 @@
+# Тесты Windows x64 под wine (tools/test-win64.sh).
+# Формат: <модуль>|<marks>|<ожидаемая строка итога>|<доп. модули для компиляции>|<ядро>
+# Колонка «ядро» берётся из tools/tests.txt, если модуль там есть (active — только на active); для модулей,
+# которых там нет (только Windows), используется колонка 5; пусто — std (оба ядра).
+Unit_devMain||passed 7|Unit_devProbe Unit_devBadSetup Unit_devCyr|
+Dev_devOpenArr||passed 8||
+Dev_devPtrInit|proc|passed 7||
+System_devTomb|proc|passed 3|System_devTombHold System_devTombCode|
+System_devHooks|proc|passed 3||
+System_devPins|proc|passed 3|System_devPinHold System_devPinCode System_devPinFree|
+System_devLater|proc|passed 3|System_devLaterHold System_devLaterCode System_devLaterBad|
+Dev_devCFloatWin||passed 5|Dev_devCFloatWinUcrt Dev_devCFloatWinCrt|
+System_devWinTasks|proc|passed 5|Taskarch Tasks|active
+System_devWinThreadHeap|proc|passed 4||active
+System_devOs|proc|passed 12|Os WinOs|active
+# Сброс на диск файла и каталога (CryptoFileSync__Win: FlushFileBuffers, каталог с FILE_FLAG_BACKUP_SEMANTICS).
+# TLS 1.3 (пункт 12 очереди, ADR 0128): ключи RFC 8448, автомат, возобновление и 0-RTT, OCSP, ML-DSA, SLH-DSA, 425 на ранние данные, провод ActorVTls.
+Comm_devFixes|proc|passed 1||
+# QUIC и HTTP/3 (ADR 0176): кадры и пакеты QUIC, ключи RFC 9001, автомат QUIC, H3 и WebTransport поверх него.
+System_devWinPace|proc|passed 6||active
+Obx_devVisitor||passed 4|ObxVisitor|

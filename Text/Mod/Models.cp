@@ -75,7 +75,7 @@ MODULE TextModels;
 		minWidth = 5 * point; maxWidth = MAX(INTEGER) DIV 2;
 		minHeight = 5 * point; maxHeight = 1500 * point;
 
-		minVersion = 0; maxAttrVersion = 0; maxModelVersion = 0;
+		minVersion = 0; maxAttrVersion = 1; maxModelVersion = 0;
 		noLCharStdModelVersion = 0; maxStdModelVersion = 1;
 
 		cacheWidth = 8; cacheLen = 4096; cacheLine = 128;
@@ -341,7 +341,8 @@ MODULE TextModels;
 		IF rd.cancelled THEN RETURN END;
 		rd.ReadInt(a.color);
 		rd.ReadInt(fprint);
-		rd.ReadXString(face); rd.ReadInt(size); rd.ReadSet(style); rd.ReadXInt(weight);
+		IF thisVersion = 0 THEN rd.ReadXString(face) ELSE rd.ReadString(face) END;
+		rd.ReadInt(size); rd.ReadSet(style); rd.ReadXInt(weight);
 		a.font := Fonts.dir.This(face, size, style, weight);
 		IF a.font.IsAlien() THEN Stores.Report("#System:AlienFont", face, "", "")
 (*
@@ -351,20 +352,32 @@ MODULE TextModels;
 		rd.ReadInt(a.offset)
 	END Internalize;
 
+	PROCEDURE HasWideChars (IN s: ARRAY OF CHAR): BOOLEAN;
+		VAR i: INTEGER; ch: CHAR;
+	BEGIN i := 0; ch := s[0];
+		WHILE (ch # 0X) & (ch <= 0FFX) DO INC(i); ch := s[i] END;
+		RETURN ch # 0X
+	END HasWideChars;
+
+	(* version history for Attributes:
+		0: typeface stored as Latin-1 (WriteXString)
+		1: like 0 but typeface stored as Unicode; written only when the typeface has characters above 0FFX *)
 	PROCEDURE (a: Attributes) Externalize- (VAR wr: Stores.Writer), EXTENSIBLE;
 	(** pre: a.init **)
-		VAR f: Fonts.Font;
+		VAR f: Fonts.Font; version: INTEGER;
 	BEGIN
 		ASSERT(a.init, 20);
 		a.Externalize^(wr);
-		wr.WriteVersion(maxAttrVersion);
-		wr.WriteInt(a.color);
 		f := a.font;
+		IF HasWideChars(f.typeface) THEN version := 1 ELSE version := 0 END;
+		wr.WriteVersion(version);
+		wr.WriteInt(a.color);
 (*
 		wr.WriteInt(f.Fingerprint());
 *)
 		wr.WriteInt(0);
-		wr.WriteXString(f.typeface); wr.WriteInt(f.size); wr.WriteSet(f.style); wr.WriteXInt(f.weight);
+		IF version = 0 THEN wr.WriteXString(f.typeface) ELSE wr.WriteString(f.typeface) END;
+		wr.WriteInt(f.size); wr.WriteSet(f.style); wr.WriteXInt(f.weight);
 		wr.WriteInt(a.offset)
 	END Externalize;
 

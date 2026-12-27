@@ -143,5 +143,11 @@ for w in $WORLDS; do
 		fail "порча $w: не удалось подготовить копию"
 	fi
 done
+# Постоянное время X25519: нет ветвлений и таблиц по секрету в FieldElement и ScalarMult (tools/ct-scan.py).
+if python3 "$BB/tools/ct-scan.py" --self >/dev/null && out=$(python3 "$BB/tools/ct-scan.py" 2>&1); then
+	ok "ct-scan: X25519/FieldElement без ветвлений по секрету"
+else
+	fail "ct-scan: ${out:-самопроверка не прошла}"
+fi
 echo "== test-kernel-variants: провалов $bad"
 [ "$bad" -eq 0 ]

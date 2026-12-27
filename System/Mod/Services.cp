@@ -181,6 +181,54 @@ MODULE Services;
 		END
 	END Post;
 
+	PROCEDURE RemovePosted* (w: Work);
+	(** Снять из очереди работ все ещё не исполненные вхождения w. Если их нет, ничего не происходит.
+		Правило (ADR 0167): модуль, поставивший работу Post, снимает её в своём CLOSE, как действие — RemoveAction.
+		Шаг цикла (RunPosted) не меняется. **)
+		VAR i, p: WorkItem;
+	BEGIN
+		IF w # NIL THEN
+			p := NIL; i := workHead;
+			WHILE i # NIL DO
+				IF i.work = w THEN
+					IF p = NIL THEN workHead := i.next ELSE p.next := i.next END;
+					IF workTail = i THEN workTail := p END;
+					i.work := NIL; i := i.next
+				ELSE
+					p := i; i := i.next
+				END
+			END
+		END
+	END RemovePosted;
+
+	PROCEDURE Actions* (mod: Kernel.Module): INTEGER;
+	(** Число действий в очереди, чей тип из модуля mod (годится и для выгруженного: описатели держит надгробие).
+		Только чтение, для тестов правила «поставил — снимает в CLOSE» (ADR 0167); ни ядро, ни Services выгрузку
+		не следят и очереди не чистят. **)
+		VAR p: Action; n: INTEGER;
+	BEGIN
+		n := 0;
+		IF mod # NIL THEN
+			p := actions; WHILE p # NIL DO IF Kernel.TypeOf(p).mod = mod THEN INC(n) END; p := p.next END;
+			p := candidates; WHILE p # NIL DO IF Kernel.TypeOf(p).mod = mod THEN INC(n) END; p := p.next END
+		END;
+		RETURN n
+	END Actions;
+
+	PROCEDURE Posted* (code: SYSTEM.ADDRESS; size: INTEGER): INTEGER;
+	(** Число работ Post в очереди, чья процедура лежит в [code, code + size) — коде модуля (mod.code, mod.csize,
+		запомненных до выгрузки: UnloadMod их обнуляет). Только чтение, для тестов (ADR 0167). **)
+		VAR i: WorkItem; a: SYSTEM.ADDRESS; n: INTEGER;
+	BEGIN
+		n := 0; i := workHead;
+		WHILE i # NIL DO
+			a := SYSTEM.VAL(SYSTEM.ADDRESS, i.work);
+			IF (a >= code) & (a < code + size) THEN INC(n) END;
+			i := i.next
+		END;
+		RETURN n
+	END Posted;
+
 	PROCEDURE RunPosted;
 	(** Исполнить всё, что накопилось в очереди. Вызывается со дна цикла. **)
 		VAR i: WorkItem; w: Work;

@@ -24,6 +24,8 @@ MODULE LinThreads ["libc.so.6"];
 
 	PROCEDURE [ccall] pthread_create* (VAR t: Thread; attr: S.ADDRESS; start: S.ADDRESS; arg: S.ADDRESS): INTEGER;
 	PROCEDURE [ccall] pthread_join* (t: Thread; retval: S.ADDRESS): INTEGER;
+	PROCEDURE [ccall] sched_yield* (): INTEGER;
+	PROCEDURE [ccall] usleep* (us: INTEGER): INTEGER;
 	PROCEDURE [ccall] pthread_mutex_init* (m: S.ADDRESS; attr: S.ADDRESS): INTEGER;
 	PROCEDURE [ccall] pthread_mutex_lock* (m: S.ADDRESS): INTEGER;
 	PROCEDURE [ccall] pthread_mutex_unlock* (m: S.ADDRESS): INTEGER;

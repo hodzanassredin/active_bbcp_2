@@ -100,5 +100,6 @@ MODULE WinGui;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinGui", "WinGui: WinKernel.SetMsgBoxProc");
 	Init
 END WinGui.

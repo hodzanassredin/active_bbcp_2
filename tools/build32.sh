@@ -31,7 +31,7 @@ done
 
 SUBS="Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit"
 # Переносимые модули из Mod64 (см. ниже, фильтр Mod64 при компиляции).
-MOD64_PORTABLE="LinThreads LinNative"
+MOD64_PORTABLE=""
 
 [ -x "$DEV0" ] || { echo "build32: нет $DEV0" >&2; exit 2; }
 clean_host_temp
@@ -67,13 +67,15 @@ echo "build32: компиляция подсистем"
 {
 	echo 'DevCompiler.InitLogMarks'
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD_FILTER')"
+	# LinThreads и LinNative (объявления pthread и POSIX) лежат в Lin/ModActive: обход подсистемы Lin берёт их для
+	# active раньше LinOs (ADR 0093) и ActorV (ADR 0079), порядок задают импорты.
 	echo "DevCompiler.CompileSubs @Lin $SUBS"
 	echo 'DevLibrarian.DisableDevLib'
 	# Переносимые модули, которые лежат в Mod64 вне обхода CompileSubs (так
-	# их держит и build64.sh): объявления pthread и POSIX (LinThreads,
-	# LinNative — размеры через SYSTEM.ADDRESS, записи мьютекса с запасом).
-	# Фильтр 'Mod64' меняет только выбор исходника:
-	# компилятор и установка остаются i386.
+	# их держит и build64.sh): рабочие нити ОС и компутоны (AsyncWork, AsyncWorkLin, AsyncComputon) и
+	# фасад RobustParallel. Фильтр 'Mod64' меняет только выбор исходника:
+	# компилятор и установка остаются i386. AsyncMpi не собирается — ему
+	# нужна C-библиотека MPI (tools/bbmpi.c, tools/test-mpi.sh).
 	echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
 	for m in $MOD64_PORTABLE; do
 		# Для std этих модулей нет (Mod64Active): CompileThis дал бы «sourcefile not found».

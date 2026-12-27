@@ -52,21 +52,29 @@ tools/build64.sh System Lin       # выборочно, поверх готов�
 
 1. Включает `DevLibrarian.EnableDevLib('<INSTALL>', 'Mod64')`: исходник берётся из
    `<Sub>/Mod64`, иначе из `<Sub>/Mod`; `Code` и `Sym` пишутся в установку.
-2. Компилирует подсистемы `Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit`
-   через `DevCompiler64.CompileSubs @Lin`. На ядре active в обход входят и каталоги цепочки
-   (`Mod64Active`, `ModActive`): `Tasks`, `Taskarch`, `Poller`, `LinThreads`, `LinNative`, `LinPace`.
-3. Проверяет журнал на `error:`, `N error(s) detected`, `~TRAP`, `syntax error`, `not found`.
-4. Линкует консоль `Kernel+ LinKernel Files LinFiles StdLoader LinIntInit` и, если не указан
+2. Компилирует подсистемы `Lin System Std Cons Text Fig Form Dev Comm Cas Obx Xhtml Sql Paket Unit`
+   через `DevCompiler64.CompileSubs @Lin`. `Demo` из списка исключена: её модули импортируют
+   `Async` и `Kv`, которые собираются позже.
+3. Отдельно компилирует `Taskarch` и `Tasks`, затем `LinThreads` и `LinNative` — они нужны
+   библиотеке `Async`.
+4. Компилирует `Async` (`CompileSubs`) и модули `AsyncComputon`, `AsyncMpi`, `AsyncWork`,
+   `AsyncWorkLin` из `Async/Mod64`; затем `Robust`, `Kv`, `Actor` и `Raft` в этом порядке.
+5. Компилирует примеры: каждый модуль `Obx/Mod64` и список модулей `Demo/Mod` по одному, потому
+   что они импортируют собранные выше библиотеки.
+6. Проверяет журнал на `error:`, `N error(s) detected`, `~TRAP`, `syntax error`, `not found`.
+7. Линкует консоль `Kernel+ LinKernel Files LinFiles StdLoader LinIntInit` и, если не указан
    `--console-only`, окно `Kernel+ LinKernel Files LinFiles StdLoader LinLoader`.
-5. Копирует `Rsrc` подсистем и каталоги `Docu`, `Obx/Docu`, `Demo/Docu`, `Lin/Docu`, `Unit/Docu`
-   в установку.
-6. Если собран `Obx` и не указан `--no-help`, зовёт `tools/gui-world.sh`: раскладывает
+8. Копирует `Rsrc` подсистем и каталоги `Docu`, `Obx/Docu`, `Demo/Docu`, `Lin/Docu`, `Unit/Docu`,
+   `Cas/Docu`, `Actor/Docu`, `Raft/Docu` в установку.
+9. Если собран `Obx` и не указан `--no-help`, зовёт `tools/gui-world.sh`: раскладывает
    `Docu/*.md` и `Mod/*.cp` в установке как `.odc` с разметкой и ссылками и проверяет
    `Obx/Docu/Sys-Map.odc` через `Views.OldView`. Отдельный запуск — `tools/gui-world.sh`
    после готовой сборки.
 
 Линковка обязана напечатать `ok`. `CompileSubs` разрешает зависимости сам, поэтому первый
-прогон должен быть полным списком, а не одной подсистемой. Ключ с подсистемами сужает список.
+прогон должен быть полным списком, а не одной подсистемой. Ключ с подсистемами сужает только
+основной список: библиотеки `Async`, `Robust`, `Kv`, `Actor`, `Raft` и примеры `Obx/Mod64`,
+`Demo` собираются отдельными вызовами при наличии их каталогов.
 
 ### Два ядра: std и active
 
@@ -80,8 +88,10 @@ tools/build32.sh --kernel active          # build/BB32LIN-active (std — build/
 tools/run64.sh --active [команды.txt]     # консоль active; --gui — окно blackbox
 tools/test.sh --kernel active             # те же тесты на установке active
 tools/test32.sh --kernel active
-tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки)
+tools/check-kernel-superset.sh            # интерфейс active — надмножество std (отпечатки); --world 64|32|win
 tools/test-kernel-variants.sh             # проба механизма и сверка, обе разрядности
+tools/test-win64.sh --kernel active       # Windows x64 под wine, build/BB64WIN-active (std — build/BB64WIN)
+tools/accept.sh                           # приёмка целиком: оба ядра x64/i386, win64 active, win32; журналы .work/logs/accept (ADR 0197)
 ```
 
 ## 4. Запуск
@@ -89,6 +99,7 @@ tools/test-kernel-variants.sh             # проба механизма и с�
 ```sh
 echo 'StdLog.String("hi"); StdLog.Ln' | tools/run64.sh
 echo 'System_devTasksObj.TestMutualExclusion' | tools/run64.sh
+echo 'ObxTasks0.Do' | tools/run64.sh
 printf 'UnitRunner.Run System_devMain proc quit\n' | tools/run64.sh
 tools/run64.sh commands.txt
 ```
@@ -102,6 +113,9 @@ tools/run64.sh commands.txt
 | Переменная | Смысл |
 |---|---|
 | `BB_COMPILE_TIME=ГГГГ-ММ-ДД ЧЧ:ММ:СС` | фиксированная метка времени в `.ocf` |
+| `ROBUST_SIZE=N` | размер мира `RobustParallel` |
+| `ASYNC_TRANSPORT=pipe\|tcp\|mpi` | транспорт компутонов |
+| `ASYNC_TCP=адрес` | адрес TCP-исполнителя компутонов |
 
 Параметры команде читаются из `DevCommanders.par`; пример — `DemoParameters.Do`:
 
@@ -115,11 +129,22 @@ echo 'DemoParameters.Do some parameters' | tools/run64.sh
 cd .work/BB64LIN && LD_LIBRARY_PATH=. ./blackbox
 ```
 
+Примеры на задачах и акторах (город, муравьи, жизнь, кластер) собираются и работают только на ядре active
+(docs/adr/0070-two-kernels-one-tree.md). Окно города на своём экране:
+
+```sh
+tools/build64.sh --kernel active                                  # .work/BB64LIN-active
+tools/run64.sh --gui --active --BB_RUN=ObxCityView.Start          # город; --BB_RUN=ObxCityView.StartMap — карта
+tools/test-city-gui.sh [--map]                                    # то же без экрана (broadway), сам берёт active
+```
+
 Правило заслонения: общее лежит в `<Sub>/Mod`, версия для active — в `<Sub>/ModActive` (`Mod64Active` для amd64) и заслоняет только свой
-модуль; подсистема без `Mod` видна только active. `CompileSubs` обходит `<Sub>/Mod` и каталоги
+модуль; подсистема без `Mod` (`Async`, `Actor`, `Kv`, `Raft`, `Robust`, `Demo`) видна только active. `CompileSubs` обходит `<Sub>/Mod` и каталоги
 цепочки с именем на `Active`. Полная сборка всегда начинает с чистой установки (старые `.ocf` не дают ложного зелёного).
 
-Сценарии на задачах (`System_dev*` с меткой «active» в `tools/tests.txt`) на std не гоняются.
+Сценарии `test-*-gui.sh`, `test-raftv-net.sh`, `stress-*.sh`, `test-ants.sh` и другие на задачах и акторах по умолчанию берут ядро
+active, а с явным `--kernel std` отказывают с подсказкой «--active». `tools/run64.sh --gui` на std, если у команды `--BB_RUN` нет
+кода модуля в установке, отказывает с той же подсказкой.
 
 Тексты для `Help → Examples` готовит `tools/gui-world.sh`: он копирует `Docu` и исходники
 подсистем в установку и кладёт рядом с каждым текстом `.odc` командой `Dev_devOdc.All`.
@@ -165,8 +190,8 @@ tools/unit.sh Check_devMain --marks proc --compile "CheckMath64 CheckRealFormat6
 и после прогона: прирост — провал. Такие файлы создаёт `Files.dir.Temp`, а стирает `Close` или
 финализатор; процесс, который завершается без сборки, оставляет незакрытые навсегда.
 
-В манифест входят тесты ядра и `Tasks` (`System_dev*`, `Unit_devMain`), генератора и компилятора
-(`Dev_dev*`, `Check_devMain`) и `Lin_devFiles`.
+В манифест входят тесты ядра и `Tasks` (`System_dev*`, `Unit_devMain`), библиотеки `Async`,
+хранилищ `Cas` и `Kv`, акторов и Raft (`Actor_dev*`, `Raft_dev*`), примеров (`Demo_devExamples`).
 Модули `*_dev` не входят в поставочную сборку: их собирает `tools/unit.sh` по требованию.
 
 Правила тестов — `Unit/Docu/ru/Testing.md`. Тесты лежат в подсистемах `<Sub>_dev`; поставочная
@@ -195,25 +220,33 @@ tools/test.sh System_devTasksSim
 
 ```sh
 tools/build32.sh              # мир и консоль в build/BB32LIN
-tools/test32.sh               # Unit, ядро, задачи, Dev_dev
+tools/test32.sh               # Unit, задачи, Cas, Kv, Crypto, Async, Actor, Raft, Web
 tools/test32.sh --list
 tools/test32.sh System_devTasks   # только указанные модули (мир не собирается)
+tools/test-crypto-tls.sh --world 32        # TLS против openssl на i386
+tools/test-robust.sh --world 32            # RobustParallel на 1, 4 и 16 процессах
 tools/compile32.sh [--mod64 "A B"] C D     # CompileThis в build/BB32LIN
 ```
 
 `build32.sh` компилирует `Mod`-исходники компилятором `DevCompiler` и линкует ELF32
 `blackbox-console` (`Kernel+ LinKernel Files LinFiles StdLoader LinIntInit`). После общего
-`CompileSubs` идут — с фильтром `Mod64` — переносимые модули, которые и `build64.sh`
-собирает вне обхода `CompileSubs`: `LinThreads`, `LinNative` (на ядре active). Фильтр `Mod64` меняет только выбор исходника; компилятор
+`CompileSubs` (в нём и `Crypto`) идут `Taskarch` и `Tasks`, затем `CompileSubs` для `Async`,
+`Kv`, `Actor` и `Raft`, затем — с фильтром `Mod64` — переносимые модули, которые и `build64.sh`
+собирает вне обхода `CompileSubs`: `LinThreads`, `LinNative`, `AsyncWork`, `AsyncWorkLin`,
+`AsyncComputon`, `RobustParallel`. Фильтр `Mod64` меняет только выбор исходника; компилятор
 и установка остаются i386. `test32.sh` компилирует тестовые модули по требованию (зависимости
 общих с `test.sh` модулей — из `tools/tests.txt`) и запускает каждый отдельным процессом;
-чего на i386 нет и почему — в шапке сценария.
+чего на i386 нет и почему — в шапке сценария. Замеры `Cas_devBench`, `Kv_devBench`,
+`Actor_devBench` и `Async_devBench` идут как тесты (проверяется итог, а не время);
+`Async_devStacks` — отдельный этап: `Depth` и `LoadSmall` обязаны напечатать строки `DEPTH` и
+`BENCH` без трапа.
 
 Главная ловушка i386: компилятор `DevCompiler` считает `LONGINT` в выражениях (`*`, `+`, `-`,
 `DIV`, `MOD`) на FPU, и результат вне [-2^63, 2^63) — трап 143 «undefined real result», а не
 заворот, как на amd64. Заворачиваются только `INC`/`DEC` (целочисленные add/adc). Поэтому
 шаги генераторов псевдослучайных чисел пишутся `x := Int64.Mul(x, a); INC(x, c)` (`Int64`:
-`System/Mod/Int64.cp` для i386, `System/Mod64/Int64.cp` для amd64). Длинное
+`System/Mod/Int64.cp` для i386, `System/Mod64/Int64.cp` для amd64), а широкое умножение
+`Crypto` — через `CryptoArch` (`Crypto/Mod/Arch.cp`, `Crypto/Mod64/Arch.cp`). Длинное
 выражение над `LONGINT` может не поместиться в стек FPU («not enough floating-point
 registers») — его делят на шаги через переменные.
 
@@ -238,14 +271,16 @@ gcc $FLAGS -shared -fPIC -O2 -o build/BB32LIN/libtest32.so tools/test64.c
 
 ```sh
 tools/build64.sh                       # нужен готовый мир x64
-tools/test-win64.sh                    # сборка @Win и прогоны
+tools/test-win64.sh [--kernel active]  # сборка @Win и прогоны
 tools/test-win64.sh --rebuild          # пересобрать каркас @Win
 ```
 
-Сценарий собирает подсистемы `@Win` в `build/BB64WIN`, компилирует `Unit`, `Taskarch`, `Tasks`,
-`WinIntInit`, `WinInit`, `WinKernel` и тесты, линкует консольный PE
-`Kernel+ WinKernel Files WinFiles StdLoader WinIntInit` и переключает подсистему PE с GUI на
-console. Под wine идут `Unit_devMain` (7/7), `System_devWinTasks` (5/5), `Dev_devOpenArr` (8/8) и `Dev_devPtrInit` (7/7). Консоль
+Сценарий собирает подсистемы `@Win` в `build/BB64WIN` (std) или `build/BB64WIN-active` (`--kernel active`; цепочка
+`Mod64Active:ModActive:Mod64`, ADR 0070, раздел «Windows»), компилирует тесты из `tools/tests-win.txt` (колонка «ядро» — из
+`tools/tests.txt`), линкует консольный PE `Kernel+ WinKernel Files WinFiles StdLoader WinIntInit` и переключает подсистему PE с
+GUI на console. std: `Unit_devMain` (7/7), `Dev_devOpenArr` (8/8), `Dev_devPtrInit` (7/7). active — они же и `System_devWinTasks` (5/5),
+`Async_devWinWorkers` (4/4), `Async_devStm` (19/19), `System_devWinThreadHeap` (4/4), `Actor_devV` (28), `VSup` (14), `VGrain` (21), `VPar` (19), `VJournal` (17), `Actor_devVOs` (9), `Actor_devVNetTcp` (2),
+`Crypto_devOsRandom` (4), `Crypto_devPRF` (4) — нити ОС, акторы `ActorV`, журнал и энтропия на Windows (ADR 0085). Консоль
 `WinConsole` пишет и читает UTF-8 (кодовая страница 65001), как консоль Linux; сценарий требует,
 чтобы намеренный провал `Unit_devCyr.TestFailRu` вышел строкой «провал», а не знаками вопроса.
 Нет wine — `SKIP`.
@@ -254,13 +289,14 @@ console. Под wine идут `Unit_devMain` (7/7), `System_devWinTasks` (5/5), 
 
 ```sh
 tools/test-gui.sh          # задачи и монитор-объект в главном цикле окна
+tools/test-demo-gui.sh     # DemoAnts: 1000 задач и таймер в окне
 ```
 
-Сценарий поднимает `gtk4-broadwayd` в своём `XDG_RUNTIME_DIR`, запускают `blackbox` с
+Оба сценария поднимают `gtk4-broadwayd` в своём `XDG_RUNTIME_DIR`, запускают `blackbox` с
 `--BB_RUN=<команда>` и проверяют итоговую строку `ok=1`. `DISPLAY` пользователя не используется,
 мышь не эмулируется. Нет `gtk4-broadwayd` — `SKIP`.
 
-### 6.5. Негативные проверки компилятора
+### 6.4. Негативные проверки компилятора
 
 ```sh
 tools/check-reject.sh
@@ -270,7 +306,7 @@ tools/check-reject.sh
 `DevLibrarian`, компилирует их и ждёт `error:`. Проверяются обычные правила языка на `Tasks.Ctx`:
 переменная `Ctx` вне `Tasks`, копия пропуска и вызов `Exclusive` снаружи.
 
-### 6.8. Замер сборщика
+### 6.5. Замер сборщика
 
 ```sh
 tools/bench-gc.sh System_devGcBench.DoSmall   # 1 и 10 млн
@@ -280,7 +316,35 @@ tools/bench-gc.sh System_devGcBench.Do        # с 50 млн
 Сценарий собирает `libtest64.so` и `System_devGcBench`, запускает команду под `/usr/bin/time -v`
 и печатает строки `BENCH`, RSS и время. Тайм-аут — `BENCH_TIMEOUT`, по умолчанию 1800 с.
 
-### 6.6. Сверка примеров в документации
+### 6.6. Процессы: Raft и муравьи
+
+```sh
+tools/iso.sh tools/test-raftv-net.sh                # Raft на ActorV: служба состава и журнал пачек в процессах
+tools/iso.sh tools/test-raftv-net.sh --batches 20 --keep
+tools/iso.sh tools/test-ants.sh                     # ObxAnts: 100 000 муравьёв в 100 стадах, пять узлов
+tools/iso.sh tools/test-ants.sh --million           # миллион муравьёв; --runs N, --ants N --herds M, --mut
+tools/iso.sh tools/test-ants-gui.sh [муравьёв стад] # команды окна ObxAntsView на gtk4-broadwayd
+tools/iso.sh tools/stress-dense.sh --quick          # плотные акторы ActorDense: 100 тысяч и миллион за секунды
+tools/iso.sh tools/stress-dense.sh                  # 1, 10 и 100 миллионов, три повтора ступени
+```
+
+Нужна собранная установка ядра active: `tools/build64.sh`. Сценарии запускают процессы
+`blackbox-console` в своём сетевом пространстве (`unshare -rn`), поэтому порты не сталкиваются с
+чужими программами.
+
+`test-raftv-net.sh` компилирует `Raft_devVNet` и зависимости и поднимает три узла службы состава
+`RaftVMembers`, три узла службы журнала `RaftVLog`, двух участников и двух клиентов журнала; провод —
+`RaftVNodeTcp`. Службы выбирают лидеров, участники видят друг друга, клиент дописывает `--batches`
+пачек (по умолчанию 10); затем `kill -9` лидеров обеих служб, дописывание продолжается, `kill -9`
+участника — его запись убирает `Purge` живого; новый клиент читает все пачки и сверяет байты.
+`--keep` оставляет каталог прогона.
+
+`test-ants.sh` гоняет `Obx_devAnts.Cluster`: тест сам запускает и гасит процессы узлов `ObxAntsNode`
+через `Os`. Три узла водят стада, вступают ещё два, один убит, один выходит; в конце еда в гнезде
+равна сумме принесённого, а трапов в журналах нет. `--mut adopt|food|nestadds` включает порчу, и
+прогон обязан упасть.
+
+### 6.7. Сверка примеров в документации
 
 ```sh
 tools/check-examples.sh          # тексты примеров против файлов модулей
@@ -290,12 +354,12 @@ tools/check-links.py             # относительные ссылки в .m
 
 Каждый блок, который начинается строкой `MODULE Имя;`, обязан совпадать с файлом
 `<Sub>/Mod64/*.cp` или `<Sub>/Mod/*.cp`. С `--run` сценарий исполняет команду страницы
-`Obx/Docu/*.md` или `Demo/Docu/*.md` и сверяет её вывод с блоком
+`Obx/Docu/*.md`, `Obx/Docu/ru/*.md` или `Demo/Docu/*.md` и сверяет её вывод с блоком
 «В журнале появится:» (`The log shows:`). Нужна сборка `tools/build64.sh`.
 `tools/check-links.py` проверяет относительные ссылки `[текст](путь)` во всех `.md`, кроме
 `OLD/`, и печатает битые пары «файл:строка: путь».
 
-### 6.7. Окно и справка
+### 6.8. Окно и справка
 
 ```sh
 tools/gui-world.sh
@@ -304,6 +368,19 @@ tools/gui-world.sh
 Сценарий копирует `Docu` и исходники подсистем в установку и командой `Dev_devOdc.All` кладёт
 рядом с каждым текстом `.odc`; после него `Help → Examples` открывает карту примеров. Нужны
 собранный мир и GTK4.
+
+### 6.9. Необязательные внешние условия
+
+```sh
+tools/test-mpi.sh         # MPI-транспорт компутонов, нужен MPICH в .work/venv
+tools/test-resolver.sh    # резолвер без сети, нужны unshare, ip, mount
+tools/test-robust.sh      # фасад RobustParallel на 1, 4 и 16 процессах
+tools/bench-go.sh         # ориентир Go для задач и каналов
+```
+
+`tools/test-mpi.sh` и `tools/test-resolver.sh` печатают `SKIP` с причиной, если условия не
+выполнены, и выходят с кодом 0. `tools/test-robust.sh` требует собранного мира и без него
+завершается ошибкой; `tools/bench-go.sh` требует компилятора Go.
 
 ## 7. Самосборка компилятора
 
@@ -388,13 +465,10 @@ tools/iso.sh sh -c "echo 'System_devTasksObj.TestMutualExclusion' | tools/run64.
 
 ## 9. Возврат к ядру без задач
 
-Ядро без задач — `std`, оно собирается по умолчанию (`tools/build64.sh`, `tools/build32.sh`) и равно
-ядру ветки `fixes`: исходный BlackBox с исправлениями, без расширений. Возвращаться не нужно:
-`active` выбирают ключом `--kernel active`. Чтобы получить мир самого снимка `f03eaab7` без
-исправлений, соберите его прямо `dev0Linux` в отдельном дереве:
+Мир без задач получается из снимка `f03eaab7`. Порядок:
 
-1. `git worktree add --detach .work/rollback f03eaab7`.
-2. В каталоге дерева выполните
+1. Создайте отдельное дерево: `git worktree add --detach .work/rollback f03eaab7`.
+2. Соберите снимок прямо `dev0Linux`: в каталоге дерева выполните
 
 ```
 DevCompiler64.InitLogMarks
@@ -404,4 +478,18 @@ DevLibrarian.DisableDevLib
 DevLinker1.LinkElfExe64 '<каталог>/blackbox-console' := Kernel+ LinKernel Files LinFiles StdLoader LinIntInit
 ```
 
-Снимок не содержит `tools/`: сценарии текущей ветки рассчитаны на мир этого дерева.
+Снимок не содержит `tools/`: сценарии текущей ветки рассчитаны на мир с задачами.
+3. Либо в текущем дереве верните файлы снимка: `git checkout f03eaab7 -- Dev/Mod`, `System/Mod64/Kernel.cp`,
+   `System/Mod/Kernel.cp`, `Lin/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp`, `Win/Mod64/Kernel.cp`,
+   `System/Mod/Loop.cp`, `System/Mod/Services.cp`, `System/Mod/Console.cp`, `Lin/Mod/Console.cp`,
+   `Cons/Mod/Interp.cp`. Удалите `System/Mod/Tasks.cp`, `System/Mod/Taskarch.cp`,
+   `System/Mod64/Taskarch.cp`, `System/Mod/Poller.cp`, тестовые подсистемы `*_dev`, `Unit`, а также
+   подсистемы поверх задач: `Async`, `Actor`, `Cas`, `Kv`, `Raft`, `Robust` и `Obx/Mod64`. В
+   `Demo/Mod` верните файлы снимка (`git checkout f03eaab7 -- Demo/Mod`) и удалите добавленные
+   модули примеров.
+4. Соберите мир командами шага 2 без `Unit`.
+
+`Cons/Interp.cp` возвращается к снимку вместе с остальными: он зовёт `Console.WaitInput`, которой
+в исходной консоли нет. Формат `.ocf`/`.osf` при этом не меняется; правки компилятора (слоты
+указателей и длины открытых массивов) можно оставить — они исправляют ошибки генератора, а не
+добавляют язык.

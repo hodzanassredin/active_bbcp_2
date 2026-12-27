@@ -380,7 +380,7 @@ MODULE CommTCP__Fbsd;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		written := Net.send(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, Net.MSG_NOSIGNAL);
 		IF written = SOCKET_ERROR THEN
 			res := Errno();
@@ -399,7 +399,7 @@ MODULE CommTCP__Fbsd;
 	BEGIN
 		ASSERT(beg >= 0, 20);
 		ASSERT(len > 0, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT(len <= LEN(x) - beg, 22);
 		read := Net.recv(s.sock, SYSTEM.VAL(Libc.PtrVoid, SYSTEM.ADR(x) + beg), len, {});
 		IF read = SOCKET_ERROR THEN
 			res := Errno();

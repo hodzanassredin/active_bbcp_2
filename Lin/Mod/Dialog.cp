@@ -1,7 +1,7 @@
 MODULE LinDialog;
 	
 	IMPORT
-		SYSTEM, IO := LinGtk4IO, O := LinGtk2GObject, GU := LinGtk4Util, Fenv := LinFenv, 
+		Kernel, SYSTEM, IO := LinGtk4IO, O := LinGtk2GObject, GU := LinGtk4Util, Fenv := LinFenv, 
 		Dialog, Files, Stores, Views, Ports, Converters, Windows, Fonts, Strings, Utf, Services,
 		StdCmds, StdMenus, 
 		GLib := LinGtk2GLib, Gtk := LinGtk4Gtk,
@@ -574,5 +574,6 @@ MODULE LinDialog;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinDialog", "LinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
 	Init
 END LinDialog.

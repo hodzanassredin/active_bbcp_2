@@ -179,7 +179,7 @@ MODULE CommV24__Nbsd;
 		VAR res: Libc.ssize_t;
 	BEGIN
 		ASSERT(c # NIL, 20); ASSERT(c(Connection).hnd # -1, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT((beg >= 0) & (len <= LEN(x) - beg), 22);
 		ASSERT(len > 0, 23);
 		res := Libc.write(c(Connection).hnd, SYSTEM.ADR(x) + beg, len);
 		CommV24.isLastSendDone := res = len;
@@ -212,7 +212,7 @@ MODULE CommV24__Nbsd;
 		VAR res: Libc.ssize_t;
 	BEGIN
 		ASSERT(c # NIL, 20); ASSERT(c(Connection).hnd # -1, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT((beg >= 0) & (len <= LEN(x) - beg), 22);
 		ASSERT(len > 0, 23);
 		res := Libc.read(c(Connection).hnd, SYSTEM.ADR(x) + beg, len);
 		ASSERT(res = len, 100)

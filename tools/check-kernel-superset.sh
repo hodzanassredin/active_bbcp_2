@@ -2,7 +2,7 @@
 # Сверка интерфейсов ядер: Kernel и LinKernel варианта active — надмножество
 # std с теми же отпечатками (ADR 0070).
 #
-#   tools/check-kernel-superset.sh [--world 64|32] [--root КАТАЛОГ]
+#   tools/check-kernel-superset.sh [--world 64|32|win] [--root КАТАЛОГ]
 #
 # Способ. Компилятор сам сверяет новый символьный файл со старым: отпечаток
 # (fingerprint) каждого экспортируемого объекта хранится в .osf, а при
@@ -10,14 +10,15 @@
 # symbol file» (экспорт пропал), «is redefined» / «is redefined internally»
 # (отпечаток изменился) и «is new in symbol file» (экспорт добавлен). Скрипт
 # копирует установку std во временный каталог, компилирует туда Kernel и
-# LinKernel из вариантов active (цепочка Mod64Active:ModActive:Mod64 для amd64,
+# LinKernel (WinKernel для --world win) из вариантов active (цепочка Mod64Active:ModActive:Mod64 для amd64,
 # ModActive:Mod для i386 — те же фильтры, что у сборки active) и читает журнал:
 # красный, если есть «no longer» или «redefined»; «new» допустимо — это
 # расширение интерфейса. Пока Mod*Active/Kernel.cp нет, цепочка берёт Mod64 или
 # Mod, то есть ядра одинаковы, и сверка зелёная без единой строки замечаний.
 #
-# Нужна установка std: .work/BB64LIN (tools/build64.sh) или build/BB32LIN
-# (tools/build32.sh) для --world 32. Свой каталог установки std — BB64INSTALL /
+# Нужна установка std: .work/BB64LIN (tools/build64.sh), build/BB32LIN
+# (tools/build32.sh) для --world 32 или build/BB64WIN (tools/test-win64.sh) для --world win:
+# там сверяются Kernel и WinKernel (цепочка та же, что у amd64). Свой каталог установки std — BB64INSTALL /
 # BB32INSTALL; ключ --kernel не действует: сверка всегда std против active. --root — корень дерева исходников вместо репозитория (проба
 # с испорченной копией: tools/test-kernel-variants.sh).
 set -eu
@@ -35,11 +36,13 @@ while [ $# -gt 0 ]; do
 	esac
 done
 case "$WORLD" in
-	64) STD="$INSTALL"; FILTER="$ACTIVE_MOD64_FILTER"; COMP=DevCompiler64;;
-	32) STD="${BB32INSTALL:-$BB32DIR}"; FILTER="$ACTIVE_MOD_FILTER"; COMP=DevCompiler;;
-	*) echo "check-kernel-superset: --world 64 или 32" >&2; exit 2;;
+	64) STD="$INSTALL"; FILTER="$ACTIVE_MOD64_FILTER"; COMP=DevCompiler64; PLAT=LinKernel;;
+	32) STD="${BB32INSTALL:-$BB32DIR}"; FILTER="$ACTIVE_MOD_FILTER"; COMP=DevCompiler; PLAT=LinKernel;;
+	win) STD="${BBWININSTALL:-$BB/build/BB64WIN}"; FILTER="$ACTIVE_MOD64_FILTER"; COMP=DevCompiler64; PLAT=WinKernel;;
+	*) echo "check-kernel-superset: --world 64, 32 или win" >&2; exit 2;;
 esac
-[ -x "$STD/blackbox-console" ] || { echo "check-kernel-superset: нет установки std $STD" >&2; exit 2; }
+if [ "$WORLD" = win ]; then have="$STD/System/Code/Kernel.ocf"; else have="$STD/blackbox-console"; fi
+[ -e "$have" ] || { echo "check-kernel-superset: нет установки std $STD" >&2; exit 2; }
 [ -x "$DEV0" ] || { echo "check-kernel-superset: нет $DEV0" >&2; exit 2; }
 clean_host_temp
 # Корень исходников — каталог исполняемого файла, а не текущий: для --root
@@ -54,7 +57,7 @@ cp -a "$STD/." "$S/"
 	echo "$COMP.InitLogMarks"
 	echo "DevLibrarian.EnableDevLib('$S', '$FILTER')"
 	echo "$COMP.CompileThis Kernel"
-	echo "$COMP.CompileThis LinKernel"
+	echo "$COMP.CompileThis $PLAT"
 	echo 'DevLibrarian.DisableDevLib'
 } > "$S/cmd"
 if ! (cd "$ROOT" && "$DEV0" < "$S/cmd" > "$S/log" 2>&1); then

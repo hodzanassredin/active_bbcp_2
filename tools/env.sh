@@ -38,7 +38,7 @@ set_kernel() {
 	INTERP="$INSTALL/blackbox-console"
 	export BB_KERNEL
 }
-# Сценарии на задачах ставят BB_KERNEL_DEFAULT=active до подключения
+# Сценарии на задачах и акторах ставят BB_KERNEL_DEFAULT=active до подключения
 # env.sh и зовут need_active: без явного выбора берут active, а явный
 # `--kernel std` отклоняют с подсказкой.
 set_kernel "${BB_KERNEL:-${BB_KERNEL_DEFAULT:-std}}"
@@ -61,8 +61,9 @@ done
 [ "$_kpend" -eq 0 ] || { echo "$(basename "$0"): --kernel без значения" >&2; exit 2; }
 unset _kn _ka _kpend
 
-# Подсистемы, которые собираются по умолчанию (порядок как у Ивана).
-DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit"
+# Подсистемы, которые собираются по умолчанию (порядок как у Ивана; Cas —
+# до Obx: её импортируют примеры ObxCas).
+DEFAULT_SUBSYSTEMS="Lin System Std Cons Text Fig Form Dev Comm Obx Xhtml Sql Paket Unit Demo"
 
 # Запуск консольного 64-битного BlackBox из каталога установки: StdLoader
 # ищет <Подсистема>/Code рядом с процессом.
@@ -105,10 +106,43 @@ require_chain_librarian() {
 		exit 2
 	fi
 }
-if [ "$BB_KERNEL" = active ]; then require_chain_librarian; fi
+# BB_RUN_ONLY=1 — хост без dev0Linux (macOS, tools/test-win64.sh --run-only): компилятор не нужен.
+if [ "$BB_KERNEL" = active ] && [ -z "${BB_RUN_ONLY:-}" ]; then require_chain_librarian; fi
 need_active() {
 	if [ "$BB_KERNEL" != active ]; then
-		echo "$(basename "$0"): задачи и примеры на них собираются только ядром active — запустите с --active (или --kernel active)" >&2
+		echo "$(basename "$0"): задачи, акторы и примеры на них собираются только ядром active — запустите с --active (или --kernel active)" >&2
 		exit 2
 	fi
+}
+
+# Вторая версия модуля с тем же именем (горячая замена, ADR 0115). Токен B=A в
+# списке модулей для компиляции: исходник B (<Sub>/Mod*/<Rest>.cp по имени B)
+# объявляет MODULE A. Компилятор кладёт код по имени модуля, то есть в файл A;
+# compile_alt переносит его в файл кода B (<install>/<Sub>/Code/<Rest B>.ocf,
+# StdLoader.ThisModAs грузит его оттуда) и компилирует A заново, возвращая
+# файлы кода и символов A. Звать после основной компиляции (импорты B готовы).
+#   alt_plain <модули...>   — список без токенов B=A
+#   compile_alt <DevCompiler|DevCompiler64> <install> <фильтр> <модули...>
+alt_plain() {
+	for _t; do case "$_t" in *=*) ;; *) printf '%s ' "$_t";; esac; done
+}
+ocf_of() { # <install> <модуль> -> путь файла кода
+	printf '%s\n' "$2" | sed -E "s#^([A-Z]*[^A-Z]+)(.*)\$#$1/\\1/Code/\\2.ocf#"
+}
+compile_alt() {
+	_cc="$1"; _ins="$2"; _flt="$3"; shift 3
+	for _t; do
+		case "$_t" in *=*) ;; *) continue;; esac
+		_b="${_t%%=*}"; _a="${_t#*=}"
+		for _m in "$_b" "$_a"; do
+			clean_host_temp
+			_o=$(printf "$_cc.InitLogMarks\nDevLibrarian.EnableDevLib('$_ins', '$_flt')\n$_cc.CompileThis $_m\nDevLibrarian.DisableDevLib\n" \
+				| (cd "$BB" && "$DEV0") 2>&1) || {
+				echo "compile_alt: $_m: dev0Linux завершился с ошибкой" >&2; printf '%s\n' "$_o" | tail -20 >&2; return 1; }
+			if printf '%s\n' "$_o" | grep -qE 'error:|not found|~TRAP|[0-9]+ error[s]? detected|one error'; then
+				echo "compile_alt: ошибка компиляции $_m:" >&2; printf '%s\n' "$_o" | grep -E 'error|not found|TRAP' | head -10 >&2; return 1
+			fi
+			if [ "$_m" = "$_b" ]; then mv -f "$(ocf_of "$_ins" "$_a")" "$(ocf_of "$_ins" "$_b")" || return 1; fi
+		done
+	done
 }

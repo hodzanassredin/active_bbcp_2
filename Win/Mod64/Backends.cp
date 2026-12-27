@@ -1,7 +1,7 @@
 MODULE WinBackends;
 	(* AMD64 GDI window backend with OLE and shell file drops. *)
 	
-	IMPORT SYSTEM, Ports, Views, Services, Controllers, Containers, 
+	IMPORT Kernel, SYSTEM, Ports, Views, Services, Controllers, Containers, 
 		StdWindows, StdMenuTool, StdDialog, WinGui, 
 		Dialog, Windows, WinApi, WinPorts, WinMechanisms, StdLog;
 	
@@ -627,5 +627,6 @@ MODULE WinBackends;
 	END Init;
 	
 BEGIN
+	Kernel.PinMod("WinBackends", "WinBackends: StdWindows.SetBackendDir");
 	Init
 END WinBackends.

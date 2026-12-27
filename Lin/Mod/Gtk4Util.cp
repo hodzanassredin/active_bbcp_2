@@ -60,13 +60,35 @@ MODULE LinGtk4Util;
 		RETURN response.text
 	END ReadClipboardText;
 
+	PROCEDURE SurfaceOrigin (widget, native: Gtk.GtkWidget; OUT x,y: INTEGER): BOOLEAN;
+		(* No global coordinates here (Wayland and the like: a client does not know where its surfaces are).
+		   Positions are kept in one virtual plane: a widget's place inside its toplevel, and every toplevel
+		   in a band of its own, so widgets of one toplevel (the MDI windows of a BlackBox frame) compare as on
+		   a screen and widgets of different toplevels never overlap. *)
+		CONST band = 1000000;
+		VAR list,item: S.ADDRESS; i,n,index: INTEGER; in,out: Gtk.Point;
+	BEGIN
+		x := 0; y := 0; in.x := 0; in.y := 0;
+		IF Gtk.gtk_widget_compute_point(widget,native,in,out) = 0 THEN RETURN FALSE END;
+		list := Gtk.gtk_window_get_toplevels(); n := IO.g_list_model_get_n_items(list); index := 0;
+		FOR i := 0 TO n-1 DO
+			item := IO.g_list_model_get_item(list,i);
+			IF item = S.VAL(S.ADDRESS,native) THEN index := i END;
+			O.g_object_unref(S.VAL(O.GObject,item))
+		END;
+		x := index*band + SHORT(ENTIER(out.x)); y := SHORT(ENTIER(out.y));
+		RETURN TRUE
+	END SurfaceOrigin;
+
 	PROCEDURE GetOrigin* (widget: Gtk.GtkWidget; OUT x,y: INTEGER): BOOLEAN;
 		VAR native: Gtk.GtkWidget; surface: Gdk.GdkWindow; display,window,child: S.ADDRESS; result: INTEGER;
 	BEGIN
 		x := 0; y := 0; native := Gtk.gtk_widget_get_native(widget);
 		IF native = NIL THEN RETURN FALSE END;
 		surface := Gtk.gtk_native_get_surface(native); IF surface = NIL THEN RETURN FALSE END;
-		IF O.g_type_check_instance_is_a(S.VAL(S.ADDRESS,surface),GX.gdk_x11_surface_get_type()) = 0 THEN RETURN FALSE END;
+		IF O.g_type_check_instance_is_a(S.VAL(S.ADDRESS,surface),GX.gdk_x11_surface_get_type()) = 0 THEN
+			RETURN SurfaceOrigin(widget,native,x,y)
+		END;
 		display := GX.gdk_x11_display_get_xdisplay(S.VAL(S.ADDRESS,Gdk.gdk_surface_get_display(surface)));
 		window := GX.gdk_x11_surface_get_xid(S.VAL(S.ADDRESS,surface));
 		result := X.XTranslateCoordinates(display,window,X.XDefaultRootWindow(display),0,0,x,y,child);

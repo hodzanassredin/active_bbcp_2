@@ -81,6 +81,7 @@ MODULE LinNet ["libc.so.6"];
 
 		(* socket protocols *)
 		IPPROTO_IP* = 0;
+		IP_PKTINFO* = 8;	(* уровень IPPROTO_IP: адрес назначения датаграммы (recvmsg), адрес источника (sendmsg) *)
 		IPPROTO_ROUTING* = 43;
 		IPPROTO_SMC* = 256;
 		IPPROTO_L2TP* = 115;
@@ -371,6 +372,29 @@ MODULE LinNet ["libc.so.6"];
 				ai_next*: Ptraddrinfo; (* pointer to next in list *)
 		END;
 
+		(* /usr/include/bits/socket.h: msghdr и iovec; длины size_t — ADDRESS (8 байт на amd64, 4 на i386) *)
+		iovec* = RECORD [untagged]
+				iov_base*: PtrVoid;
+				iov_len*: size_t;
+		END;
+
+		msghdr* = RECORD [untagged]
+				msg_name*: PtrVoid;
+				msg_namelen*: SYSTEM.ADDRESS;	(* socklen_t; на amd64 — с выравниванием до 8, старшая часть 0 *)
+				msg_iov*: PtrVoid;
+				msg_iovlen*: size_t;
+				msg_control*: PtrVoid;
+				msg_controllen*: size_t;
+				msg_flags*: SYSTEM.ADDRESS;	(* int; хвост выравнивания *)
+		END;
+
+		(* /usr/include/netinet/in.h *)
+		in_pktinfo* = RECORD [untagged]
+				ipi_ifindex*: int;
+				ipi_spec_dst*: in_addr_t;
+				ipi_addr*: in_addr_t;
+		END;
+
 		timeval* = RECORD [untagged]
 			(* Linux, FreeBSD, OpenBSD *)
 				tv_sec*: time_t; (* seconds *)
@@ -407,6 +431,8 @@ MODULE LinNet ["libc.so.6"];
 		PROCEDURE [ccall] recvfrom* (s: SOCKET; buf: PtrVoid; len: size_t; flags: intFlags; VAR from: sockaddr; VAR fromlen: socklen_t): ssize_t;
 		PROCEDURE [ccall] send* (s: SOCKET; msg: PtrVoid; len: size_t; flags: intFlags): ssize_t;
 		PROCEDURE [ccall] sendto* (s: SOCKET; msg: PtrVoid; len: size_t; flags: intFlags; VAR to: sockaddr; tolen: socklen_t): ssize_t;
+		PROCEDURE [ccall] recvmsg* (s: SOCKET; VAR msg: msghdr; flags: intFlags): ssize_t;
+		PROCEDURE [ccall] sendmsg* (s: SOCKET; VAR msg: msghdr; flags: intFlags): ssize_t;
 		PROCEDURE [ccall] shutdown* (s: SOCKET; how: int): int;
 		PROCEDURE [ccall] getsockopt* (s: SOCKET; level: int; optname: intFlags; optval: PtrVoid; VAR [nil] optlen: socklen_t): int;
 		PROCEDURE [ccall] setsockopt* (s: SOCKET; level: int; optname: intFlags; optval: PtrVoid; optlen: socklen_t): int;

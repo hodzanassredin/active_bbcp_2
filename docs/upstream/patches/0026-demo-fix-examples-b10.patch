@@ -1,0 +1,140 @@
+From 6916c925d1a6f954d70c33fae00ce85e07c24e84 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Tue, 1 Dec 2026 23:49:30 +0300
+Subject: [PATCH 03/16] =?UTF-8?q?Demo:=20=D0=BF=D1=80=D0=B8=D0=BC=D0=B5?=
+ =?UTF-8?q?=D1=80=20=D0=BA=20=D0=9110=20=E2=80=94=20NEW=20=D0=BD=D0=B0=20p?=
+ =?UTF-8?q?thread-=D0=BD=D0=B8=D1=82=D0=B8=20=D0=B4=D0=B0=D1=91=D1=82=20?=
+ =?UTF-8?q?=D1=82=D1=80=D0=B0=D0=BF=20124=20=D0=B8=20=D0=B2=D1=8B=D1=85?=
+ =?UTF-8?q?=D0=BE=D0=B4=203;=20tools/fix-examples.sh=20=D0=BF=D1=80=D0=BE?=
+ =?UTF-8?q?=D0=B2=D0=B5=D1=80=D1=8F=D0=B5=D1=82=20=D0=BA=D0=BE=D0=B4=20?=
+ =?UTF-8?q?=D0=B2=D1=8B=D1=85=D0=BE=D0=B4=D0=B0=20=D0=B8=20=D1=81=D1=82?=
+ =?UTF-8?q?=D1=80=D0=BE=D0=BA=D1=83?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Demo/Mod/FixForeignNew.cp | 81 +++++++++++++++++++++++++++++++++++++++
+ tools/fix-examples.sh     | 11 +++++-
+ 2 files changed, 91 insertions(+), 1 deletion(-)
+ create mode 100644 Demo/Mod/FixForeignNew.cp
+
+diff --git a/Demo/Mod/FixForeignNew.cp b/Demo/Mod/FixForeignNew.cp
+new file mode 100644
+index 00000000..70f32a23
+--- /dev/null
++++ b/Demo/Mod/FixForeignNew.cp
+@@ -0,0 +1,81 @@
++MODULE DemoFixForeignNew;
++(** Проверка: NEW на чужой нити ОС (pthread; так зовёт обратные вызовы C-библиотека,
++	например Gtk4 со своей нити) не портит кучу молча, а даёт трап 124.
++	Do: NEW на главной нити — строка "main thread NEW: ok"; затем рабочая pthread-нить строит
++	список из NEW, пока главная нить тоже выделяет память. Ожидается: строка в stderr
++	"TRAP in non-main OS thread: sig=4 err=124 (NEW or collection outside the main OS thread) ..."
++	и код выхода процесса 3. На снимке проверки нет: процесс падает или молча идёт дальше
++	с порченой кучей (см. FIXES.md, Б10).
++	Cost: цена горячего NEW на главной нити (лучшая из 5 попыток по 10 млн), пс на NEW. *)
++
++IMPORT S := SYSTEM, Kernel, Log, Dl := LinDl;
++
++CONST n = 1000000;
++
++TYPE
++	Node = POINTER TO RECORD next: Node; v: INTEGER END;
++	Start = PROCEDURE [ccall] (arg: S.ADDRESS): S.ADDRESS;
++	Create = PROCEDURE [ccall] (VAR th: S.ADDRESS; attr: S.ADDRESS; start: Start; arg: S.ADDRESS): INTEGER;
++	Join = PROCEDURE [ccall] (th: S.ADDRESS; ret: S.ADDRESS): INTEGER;
++
++VAR
++	workerList, mainList: Node;
++
++PROCEDURE Build (VAR list: Node);
++	VAR i: INTEGER; p: Node;
++BEGIN
++	list := NIL;
++	FOR i := 1 TO n DO NEW(p); p.v := i; p.next := list; list := p END
++END Build;
++
++PROCEDURE Count (list: Node): INTEGER;
++	VAR k: INTEGER;
++BEGIN
++	k := 0; WHILE list # NIL DO INC(k); list := list.next END;
++	RETURN k
++END Count;
++
++PROCEDURE [ccall] Worker (arg: S.ADDRESS): S.ADDRESS;
++BEGIN
++	Build(workerList);
++	RETURN 0
++END Worker;
++
++PROCEDURE Sym (lib: Dl.HANDLE; IN name: ARRAY OF SHORTCHAR): Dl.HANDLE;
++	VAR s: ARRAY 64 OF SHORTCHAR;
++BEGIN
++	s := name$;
++	RETURN Dl.dlsym(lib, S.VAL(Dl.PtrSTR, S.ADR(s)))
++END Sym;
++
++PROCEDURE Do*;
++	VAR lib: Dl.HANDLE; create: Create; join: Join; th: S.ADDRESS; res: INTEGER;
++		p: Node; name: ARRAY 16 OF SHORTCHAR;
++BEGIN
++	NEW(p); p.v := 7;
++	IF p.v = 7 THEN Log.String("main thread NEW: ok") ELSE Log.String("main thread NEW: FAILED") END; Log.Ln;
++	name := "libc.so.6";
++	lib := Dl.dlopen(S.VAL(Dl.PtrSTR, S.ADR(name)), Dl.RTLD_NOW);
++	create := S.VAL(Create, Sym(lib, "pthread_create"));
++	join := S.VAL(Join, Sym(lib, "pthread_join"));
++	res := create(th, 0, Worker, 0);
++	Build(mainList); Kernel.Collect;
++	res := join(th, 0);
++	Kernel.Collect;
++	Log.String("worker list = "); Log.Int(Count(workerList));
++	Log.String(", main list = "); Log.Int(Count(mainList));
++	Log.String(" (на снимке: проверки нити нет)"); Log.Ln
++END Do;
++
++PROCEDURE Cost*;
++	VAR t, best: LONGINT; i, k: INTEGER; p: Node;
++BEGIN
++	best := MAX(LONGINT);
++	FOR k := 1 TO 5 DO
++		t := Kernel.Time(); FOR i := 1 TO 10000000 DO NEW(p) END; t := Kernel.Time() - t;
++		IF t < best THEN best := t END
++	END;
++	Log.String("hot NEW, ps: "); Log.Int(SHORT(best * 100))	(* мс на 10 млн = best * 10^9 / 10^7 пс на NEW *); Log.Ln
++END Cost;
++
++END DemoFixForeignNew.
+diff --git a/tools/fix-examples.sh b/tools/fix-examples.sh
+index b5705c7a..55267628 100755
+--- a/tools/fix-examples.sh
++++ b/tools/fix-examples.sh
+@@ -10,7 +10,8 @@
+ # Шаги: 1) CompileSubs + LinkElfExe через ./dev0Linux (FIXES.md 2.1, 2.4);
+ # 2) ссылка Demo/Mod на исходники, DevCompiler(64).CompileThis всех Fix*.cp собранной консолью;
+ # 3) каждый DemoFix*.Do отдельным процессом, итог ok/FAIL по строке "ok" в выводе без трапа;
+-# 4) А5 (DemoFixTempFile) — в unshare -rm со своим /tmp (FIXES.md 2.3), счётчик odc?????
++# 4) Б10 (DemoFixForeignNew) — ожидается код выхода 3 и строка трапа 124 в stderr.
++# 5) А5 (DemoFixTempFile) — в unshare -rm со своим /tmp (FIXES.md 2.3), счётчик odc?????
+ #    должен остаться 100000; без unshare — SKIP. А7 (DemoFixTcpManyFds) — нужен ulimit -n >= 1300,
+ #    если поднять нельзя — SKIP.
+ # Код выхода 0 только если все примеры ok (SKIP не считается провалом, но печатается).
+@@ -116,6 +117,14 @@ for m in $MODS; do
+ 		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
+ 		res $m "$(judge $m "$o")" "$(tr '\n' ' ' < "$o" | cut -c1-70)"
+ 		;;
++	DemoFixForeignNew)
++		# Б10: NEW в главной нити — "ok", NEW на pthread-нити — строка трапа 124 в stderr и код выхода 3
++		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 ); rc=$?
++		if [ $rc = 3 ] && grep -q 'main thread NEW: ok' "$o" &&
++			grep -q '^TRAP in non-main OS thread: sig=4 err=124 (NEW or collection outside the main OS thread)' "$o"
++		then st=ok; else st=FAIL; fi
++		res $m $st "код выхода $rc (нужно 3), $(grep -o 'err=[0-9]*' "$o" | head -1)"
++		;;
+ 	*)
+ 		( cd "$OUT" && echo $m.Do | timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
+ 		res $m "$(judge $m "$o")" "$(tr '\n' ' ' < "$o" | cut -c1-70)"
+-- 
+2.43.0
+

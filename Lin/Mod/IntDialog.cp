@@ -1,6 +1,6 @@
 MODULE LinIntDialog;
 
-	IMPORT Dialog, Console, Env := LinEnv, Files, HostFiles := LinFiles;
+	IMPORT Kernel, Dialog, Console, Env := LinEnv, Files, HostFiles := LinFiles;
 
 	TYPE
 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
@@ -76,5 +76,6 @@ MODULE LinIntDialog;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("LinIntDialog", "LinIntDialog: Dialog.SetGetParHook, SetHostLocHook, SetShowHook");
 	Init
 END LinIntDialog.

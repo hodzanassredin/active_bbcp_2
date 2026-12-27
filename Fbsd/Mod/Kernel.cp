@@ -99,8 +99,12 @@ MODULE FbsdKernel;
 		CONST max = 25;
 		VAR b: ARRAY max OF CHAR; i, j: INTEGER; y: LONGINT;
 	BEGIN
-		IF x < 0 THEN x := -x; a[0] := '-'; j := 1 ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		i := 0;
+		IF x < 0 THEN	(* без -x: у MIN(LONGINT) нет положительной пары; младшая цифра — отдельно *)
+			a[0] := '-'; j := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			b[0] := SHORT(CHR(y + ORD('0'))); i := 1; x := -x
+		ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
 		DEC(i); WHILE (i >= 0) & (j < max) DO a[j] := b[i]; INC(j); DEC(i) END;
 		ASSERT(j < max, 20);
@@ -365,7 +369,8 @@ MODULE FbsdKernel;
 		| 11: log.String("SIGSEGV ")
 		| 2: log.String("SIGINT ")
 		ELSE IF sig > 0 THEN log.Int(sig) END
-		END
+		END;
+		IF sig > 0 THEN log.Ln END
 	END PrintHeaderInfo;
 	
 	PROCEDURE (VAR p: Platform) GetTrapInfo (VAR opc, osp, ofp: S.ADDRESS; VAR oerr, oval: INTEGER; OUT orecursive: BOOLEAN);
@@ -376,7 +381,7 @@ MODULE FbsdKernel;
 		passing := FALSE
 	END GetTrapInfo;
 
-	PROCEDURE [ccall] HandleTrap (sig: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
+	PROCEDURE [ccall] HandleTrap (signo: INTEGER; siginfo: Libc.Ptrsiginfo_t; context: Libc.Ptrucontext_t);
 		VAR inSignalStack: BOOLEAN; oldpc, oldfp: S.ADDRESS;
 	BEGIN
 		IF isReadableCheck THEN
@@ -402,7 +407,8 @@ MODULE FbsdKernel;
 			Libc.exit(2)
 		ELSE
 			
-			SigToErr(pc, sig, siginfo.si_code, err, val);
+			sig := signo;
+			SigToErr(pc, signo, siginfo.si_code, err, val);
 			passing := TRUE;
 			Kernel.HandleTrap
 		END;
@@ -499,12 +505,21 @@ MODULE FbsdKernel;
 	
 	PROCEDURE ErrString (IN str: ARRAY OF CHAR);
 		CONST max = 1024;
-		VAR ss: ARRAY max + 2 OF SHORTCHAR; i, j, res_, len: INTEGER;
-	BEGIN
-		len := LEN(str); ss[max + 1] := 0X;
+		VAR ss: ARRAY max + 4 OF SHORTCHAR; i, j, res_, len, val: INTEGER;
+	BEGIN	(* UTF-8, as Utf.StringToUtf8; a character takes up to 3 bytes, j < max before it *)
+		len := LEN(str);
 		i := 0; j := 0;
-		WHILE (i < len) & (str[i] # 0X) DO ss[j] := SHORT(str[i]); INC(i);
-			IF j = max THEN res_ := Libc.printfs("%s", ss); j := 0 ELSE INC(j) END
+		WHILE (i < len) & (str[i] # 0X) DO
+			val := ORD(str[i]); INC(i);
+			IF val < 128 THEN
+				ss[j] := SHORT(CHR(val)); INC(j)
+			ELSIF val < 2048 THEN
+				ss[j] := SHORT(CHR(val DIV 64 + 192)); ss[j + 1] := SHORT(CHR(val MOD 64 + 128)); INC(j, 2)
+			ELSE
+				ss[j] := SHORT(CHR(val DIV 4096 + 224)); ss[j + 1] := SHORT(CHR(val DIV 64 MOD 64 + 128));
+				ss[j + 2] := SHORT(CHR(val MOD 64 + 128)); INC(j, 3)
+			END;
+			IF j >= max THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss); j := 0 END
 		END;
 		IF j > 0 THEN ss[j] := 0X; res_ := Libc.printfs("%s", ss) END
 	END ErrString;

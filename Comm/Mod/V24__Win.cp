@@ -132,7 +132,7 @@ MODULE CommV24__Win;
 	BEGIN
 		ASSERT(hook.IsConnected(c), 21);
 		ASSERT(c # NIL, 20); ASSERT(c(Connection).hnd # -1, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT((beg >= 0) & (len <= LEN(x) - beg), 22);
 		ASSERT(len > 0, 23);
 		res := WinApi.WriteFile(c(Connection).hnd, SYSTEM.ADR(x) + beg, len, written, NIL);
 		CommV24.isLastSendDone := written = len;
@@ -176,7 +176,7 @@ MODULE CommV24__Win;
 		IF len = 0 THEN RETURN END;
 		ASSERT(hook.IsConnected(c), 21);
 		ASSERT(c # NIL, 20); ASSERT(c(Connection).hnd # -1, 21);
-		ASSERT(LEN(x) >= beg + len, 22);
+		ASSERT((beg >= 0) & (len <= LEN(x) - beg), 22);
 		ASSERT(len > 0, 23);
 		read := 0;
 		res := WinApi.ReadFile(c(Connection).hnd, SYSTEM.ADR(x) + beg, len, read, NIL);

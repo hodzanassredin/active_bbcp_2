@@ -1,6 +1,6 @@
 MODULE WinIntDialog;
 
-	IMPORT Dialog, Console, WinApi, Env := WinEnv, Files, HostFiles := WinFiles;
+	IMPORT Kernel, Dialog, Console, WinApi, Env := WinEnv, Files, HostFiles := WinFiles;
 
 	TYPE
 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
@@ -90,5 +90,6 @@ MODULE WinIntDialog;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("WinIntDialog", "WinIntDialog: Dialog.SetGetParHook, SetHostLocHook, SetShowHook");
 	Init
 END WinIntDialog.

@@ -12,7 +12,7 @@ MODULE StdStdCFrames;
 **)
 
 	IMPORT
-		Dialog, Fonts, Ports,  Views,  Strings, Controllers, Controls, Services, Dates, 
+		Kernel, Dialog, Fonts, Ports,  Views,  Strings, Controllers, Controls, Services, Dates, 
 		StdCFrames, StdCmds, TextViews, TextModels, Models, Files, Meta, 
 		StdDocuments, StdRasters;
 
@@ -8217,5 +8217,6 @@ PROCEDURE (c: Group) Restore (l_, t_, r_, b_: INTEGER);
 	END Init;
 
 BEGIN
+	Kernel.PinMod("StdStdCFrames", "StdStdCFrames: StdCFrames.SetDir, StdCFrames.setFocus");
 	Init
 END StdStdCFrames.

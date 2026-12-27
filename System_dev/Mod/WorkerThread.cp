@@ -22,7 +22,7 @@ MODULE System_devWorkerThread;
 		inMain: BOOLEAN;
 		keep: Obj;
 
-	PROCEDURE Handler (sig, err: INTEGER; pc, val: S.ADDRESS);
+	PROCEDURE Handler (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 	BEGIN
 		IF armed THEN
 			IF (lastErr # 0) & (err # lastErr) & (mode # doTrap) THEN INC(errOther) END;

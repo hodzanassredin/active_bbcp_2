@@ -297,7 +297,7 @@ END TestProcTaskStacks;
 
 (* ---------- нить вне реестра, реестр при частом входе и выходе ---------- *)
 
-PROCEDURE Handler (sig, err: INTEGER; pc, val: S.ADDRESS);
+PROCEDURE Handler (sig, err: INTEGER; pc, val, sp, fp: S.ADDRESS);
 BEGIN
 	IF armed THEN
 		IF (lastErr # 0) & (err # lastErr) THEN INC(errOther) END;

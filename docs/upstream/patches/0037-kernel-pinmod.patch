@@ -1,0 +1,1196 @@
+From 58c0473678f670b63f1d1f43e5288f02ff8c4163 Mon Sep 17 00:00:00 2001
+From: Anton Shelin <shelinanton@gmail.com>
+Date: Mon, 7 Dec 2026 11:05:17 +0300
+Subject: [PATCH 14/16] =?UTF-8?q?Kernel.PinMod:=20=D0=BC=D0=BE=D0=B4=D1=83?=
+ =?UTF-8?q?=D0=BB=D1=8C,=20=D0=BF=D0=BE=D1=81=D1=82=D0=B0=D0=B2=D0=B8?=
+ =?UTF-8?q?=D0=B2=D1=88=D0=B8=D0=B9=20=D1=85=D1=83=D0=BA,=20=D0=BA=D0=BE?=
+ =?UTF-8?q?=D1=82=D0=BE=D1=80=D1=8B=D0=B9=20=D0=BD=D0=B5=D0=BB=D1=8C=D0=B7?=
+ =?UTF-8?q?=D1=8F=20=D1=81=D0=BD=D1=8F=D1=82=D1=8C,=20=D0=BD=D0=B5=20?=
+ =?UTF-8?q?=D0=B2=D1=8B=D0=B3=D1=80=D1=83=D0=B6=D0=B0=D0=B5=D1=82=D1=81?=
+ =?UTF-8?q?=D1=8F=20(=D1=83=D0=BB=D1=83=D1=87=D1=88=D0=B5=D0=BD=D0=B8?=
+ =?UTF-8?q?=D0=B5)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Kernel.PinMod(name, why) закрепляет модуль; Kernel.PinReason возвращает причину; UnloadMod закреплённого модуля при
+refcnt = 0 ничего не выгружает, CLOSE не зовёт и пишет в журнал платформы причину. Таблица — 64 места в ядре.
+Без этого выгрузка модуля без CLOSE (Views, StdDialog, StdLoader, StdStdCFrames, StdWindows, Documents, Loop,
+Cons*, Lin*, Win*) оставляет в чужих переменных процедуры и объекты-хуки, указывающие в освобождённый код.
+Закреплены модули, чей хук обязателен для системы и прежнего значения для возврата нет; вызов
+Kernel.PinMod — первая строка тела. Оба ядра (System/Mod, System/Mod64). Win/Mod (i386) не компилировались.
+---
+ Cons/Mod/Fonts.cp       |  3 ++-
+ Cons/Mod/Log.cp         |  3 ++-
+ Cons/Mod/Windows.cp     |  3 ++-
+ Lin/Mod/Dates.cp        |  3 ++-
+ Lin/Mod/Dialog.cp       |  3 ++-
+ Lin/Mod/Files.cp        |  1 +
+ Lin/Mod/Files64.cp      |  1 +
+ Lin/Mod/Fonts.cp        |  1 +
+ Lin/Mod/Gui.cp          |  1 +
+ Lin/Mod/Init.cp         |  1 +
+ Lin/Mod/IntDialog.cp    |  3 ++-
+ Lin/Mod/Kernel.cp       |  4 +++-
+ Lin/Mod/Lang.cp         |  3 ++-
+ Lin/Mod/Mechanisms.cp   |  3 ++-
+ Lin/Mod/Ports.cp        |  3 ++-
+ Lin/Mod/Registry.cp     |  1 +
+ Lin/Mod64/Files.cp      |  1 +
+ Lin/Mod64/Files64.cp    |  1 +
+ Lin/Mod64/Kernel.cp     |  4 +++-
+ Mdi/Mod/ShowHook.cp     |  3 ++-
+ Mdi/Mod64/ShowHook.cp   |  3 ++-
+ Std/Mod/ColorDialog.cp  |  4 +++-
+ Std/Mod/Dialog.cp       |  3 ++-
+ Std/Mod/Interpreter.cp  |  1 +
+ Std/Mod/Loader.cp       |  1 +
+ Std/Mod/StdCFrames.cp   |  3 ++-
+ Std/Mod/Windows.cp      |  2 ++
+ Std/Mod64/Loader.cp     |  1 +
+ System/Mod/Documents.cp |  1 +
+ System/Mod/Kernel.cp    | 37 ++++++++++++++++++++++++++++++++++++-
+ System/Mod/Loop.cp      |  1 +
+ System/Mod/Views.cp     |  1 +
+ System/Mod64/Kernel.cp  | 37 ++++++++++++++++++++++++++++++++++++-
+ Win/Mod/Backends.cp     |  3 ++-
+ Win/Mod/CFrames.cp      |  1 +
+ Win/Mod/Console.cp      |  3 ++-
+ Win/Mod/Dates.cp        |  3 ++-
+ Win/Mod/Dialog.cp       |  3 ++-
+ Win/Mod/Files.cp        |  1 +
+ Win/Mod/Files64.cp      |  1 +
+ Win/Mod/Fonts.cp        |  1 +
+ Win/Mod/Gui.cp          |  1 +
+ Win/Mod/Init.cp         |  1 +
+ Win/Mod/IntDialog.cp    |  3 ++-
+ Win/Mod/Mechanisms.cp   |  3 ++-
+ Win/Mod/Pictures.cp     |  3 ++-
+ Win/Mod/Printers.cp     |  1 +
+ Win/Mod/ShowHook.cp     |  4 +++-
+ Win/Mod/Windows.cp      |  1 +
+ Win/Mod64/Backends.cp   |  3 ++-
+ Win/Mod64/CFrames.cp    |  1 +
+ Win/Mod64/Console.cp    |  3 ++-
+ Win/Mod64/Dates.cp      |  3 ++-
+ Win/Mod64/Dialog.cp     |  6 ++++--
+ Win/Mod64/Files.cp      |  4 +++-
+ Win/Mod64/Files64.cp    |  4 +++-
+ Win/Mod64/Fonts.cp      |  1 +
+ Win/Mod64/Gui.cp        |  4 +++-
+ Win/Mod64/Init.cp       |  1 +
+ Win/Mod64/Mechanisms.cp |  3 ++-
+ Win/Mod64/Pictures.cp   |  4 +++-
+ Win/Mod64/Printers.cp   |  1 +
+ Win/Mod64/ShowHook.cp   |  4 +++-
+ Win/Mod64/Windows.cp    |  1 +
+ 64 files changed, 180 insertions(+), 37 deletions(-)
+
+diff --git a/Cons/Mod/Fonts.cp b/Cons/Mod/Fonts.cp
+index b0bbbbe3..f8753426 100644
+--- a/Cons/Mod/Fonts.cp
++++ b/Cons/Mod/Fonts.cp
+@@ -2,7 +2,7 @@ MODULE ConsFonts;
+ 
+ 	(* for Texts, HostTextConv *)
+ 
+-	IMPORT Fonts;
++	IMPORT Kernel, Fonts;
+ 
+ 	CONST
+ 		defTypeface = "*";
+@@ -71,5 +71,6 @@ MODULE ConsFonts;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("ConsFonts", "ConsFonts: Fonts.SetDir");
+ 	Init
+ END ConsFonts.
+diff --git a/Cons/Mod/Log.cp b/Cons/Mod/Log.cp
+index 5b12102c..871d1034 100644
+--- a/Cons/Mod/Log.cp
++++ b/Cons/Mod/Log.cp
+@@ -1,6 +1,6 @@
+ MODULE ConsLog;
+ 
+-	IMPORT Log, Strings, Dialog, Console;
++	IMPORT Kernel, Log, Strings, Dialog, Console;
+ 
+ 	TYPE
+ 		LogHook = POINTER TO RECORD (Log.Hook) END;
+@@ -136,6 +136,7 @@ MODULE ConsLog;
+ 	END Open;
+ 
+ BEGIN
++	Kernel.PinMod("ConsLog", "ConsLog: Log.SetHook, Dialog.SetShowHook");
+ 	NEW(hook); 
+ 	Open
+ END ConsLog.
+diff --git a/Cons/Mod/Windows.cp b/Cons/Mod/Windows.cp
+index c2a3a762..50c11172 100644
+--- a/Cons/Mod/Windows.cp
++++ b/Cons/Mod/Windows.cp
+@@ -2,7 +2,7 @@ MODULE ConsWindows;
+ 
+ 	(* for Views *)
+ 
+-	IMPORT Windows, Controllers, Views, Files, Converters, Documents, Ports;
++	IMPORT Kernel, Windows, Controllers, Views, Files, Converters, Documents, Ports;
+ 
+ 	TYPE
+ 		Window = POINTER TO EXTENSIBLE RECORD (Windows.Window)
+@@ -138,5 +138,6 @@ MODULE ConsWindows;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("ConsWindows", "ConsWindows: Windows.SetDir");
+ 	Init
+ END ConsWindows.
+diff --git a/Lin/Mod/Dates.cp b/Lin/Mod/Dates.cp
+index 22ff2877..11ba34ab 100644
+--- a/Lin/Mod/Dates.cp
++++ b/Lin/Mod/Dates.cp
+@@ -2,7 +2,7 @@ MODULE LinDates;
+ 
+ 
+ 	IMPORT 
+-		SYSTEM, Utf, Libc := LinLibc, Dates;
++		Kernel, SYSTEM, Utf, Libc := LinLibc, Dates;
+ 	
+ 	(* Dates Hook *)
+ 	
+@@ -89,5 +89,6 @@ MODULE LinDates;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinDates", "LinDates: Dates.SetHook");
+ 	Init
+ END LinDates.
+diff --git a/Lin/Mod/Dialog.cp b/Lin/Mod/Dialog.cp
+index 56307857..b6ac9ea6 100644
+--- a/Lin/Mod/Dialog.cp
++++ b/Lin/Mod/Dialog.cp
+@@ -1,7 +1,7 @@
+ MODULE LinDialog;
+ 	
+ 	IMPORT
+-		SYSTEM, IO := LinGtk4IO, O := LinGtk2GObject, GU := LinGtk4Util, Fenv := LinFenv, 
++		Kernel, SYSTEM, IO := LinGtk4IO, O := LinGtk2GObject, GU := LinGtk4Util, Fenv := LinFenv, 
+ 		Dialog, Files, Stores, Views, Ports, Converters, Windows, Fonts, Strings, Utf, Services,
+ 		StdCmds, StdMenus, 
+ 		GLib := LinGtk2GLib, Gtk := LinGtk4Gtk,
+@@ -574,5 +574,6 @@ MODULE LinDialog;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinDialog", "LinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
+ 	Init
+ END LinDialog.
+diff --git a/Lin/Mod/Files.cp b/Lin/Mod/Files.cp
+index 32a2f2af..78a52f06 100644
+--- a/Lin/Mod/Files.cp
++++ b/Lin/Mod/Files.cp
+@@ -1446,6 +1446,7 @@ MODULE LinFiles;
+ 
+ 
+ BEGIN
++	Kernel.PinMod("LinFiles", "LinFiles: Files.SetDir");
+ 	SetErr(DefErrString, DefErrLn); (* set debug out *)
+ 	Init
+ END LinFiles.
+diff --git a/Lin/Mod/Files64.cp b/Lin/Mod/Files64.cp
+index 5b726b7a..56dc49e3 100644
+--- a/Lin/Mod/Files64.cp
++++ b/Lin/Mod/Files64.cp
+@@ -1328,5 +1328,6 @@ MODULE LinFiles64;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinFiles64", "LinFiles64: Files64.SetDir");
+ 	Init
+ END LinFiles64.
+diff --git a/Lin/Mod/Fonts.cp b/Lin/Mod/Fonts.cp
+index 8ad6f995..736b9b43 100644
+--- a/Lin/Mod/Fonts.cp
++++ b/Lin/Mod/Fonts.cp
+@@ -452,6 +452,7 @@ MODULE LinFonts;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinFonts", "LinFonts: Fonts.SetDir, Dialog.SetFontsHook");
+ 	Init
+ END LinFonts.
+ 
+diff --git a/Lin/Mod/Gui.cp b/Lin/Mod/Gui.cp
+index b3b50b92..b6b25362 100644
+--- a/Lin/Mod/Gui.cp
++++ b/Lin/Mod/Gui.cp
+@@ -155,6 +155,7 @@ MODULE LinGui;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinGui", "LinGui: LinKernel.SetMsgBoxProc");
+ 	SetErr(DefErrString, DefErrLn); (* set debug out *)
+ 	Init
+ END LinGui.
+\ No newline at end of file
+diff --git a/Lin/Mod/Init.cp b/Lin/Mod/Init.cp
+index c0424c1e..fe9ece0e 100644
+--- a/Lin/Mod/Init.cp
++++ b/Lin/Mod/Init.cp
+@@ -113,6 +113,7 @@ MODULE LinInit;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinInit", "LinInit: StdWindows.guardedCloseHook, Loop.quantum");
+ 	Init;
+ 	Kernel.Quit(0)
+ END LinInit.
+diff --git a/Lin/Mod/IntDialog.cp b/Lin/Mod/IntDialog.cp
+index fa6761a6..e1c24c4b 100644
+--- a/Lin/Mod/IntDialog.cp
++++ b/Lin/Mod/IntDialog.cp
+@@ -1,6 +1,6 @@
+ MODULE LinIntDialog;
+ 
+-	IMPORT Dialog, Console, Env := LinEnv, Files, HostFiles := LinFiles;
++	IMPORT Kernel, Dialog, Console, Env := LinEnv, Files, HostFiles := LinFiles;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -76,5 +76,6 @@ MODULE LinIntDialog;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinIntDialog", "LinIntDialog: Dialog.SetGetParHook, SetHostLocHook, SetShowHook");
+ 	Init
+ END LinIntDialog.
+diff --git a/Lin/Mod/Kernel.cp b/Lin/Mod/Kernel.cp
+index 9e6a93a4..2fc15631 100644
+--- a/Lin/Mod/Kernel.cp
++++ b/Lin/Mod/Kernel.cp
+@@ -700,7 +700,9 @@ MODULE LinKernel;
+ 		Kernel.SetThreadCheck(TRUE);	(* нить старта — главная: NEW и сборка только на ней *)
+ 	END Init;
+ 
+-BEGIN Init
++BEGIN
++	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
++	Init
+ END LinKernel.
+ 
+ Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader
+diff --git a/Lin/Mod/Lang.cp b/Lin/Mod/Lang.cp
+index 10f862c5..fdef4629 100644
+--- a/Lin/Mod/Lang.cp
++++ b/Lin/Mod/Lang.cp
+@@ -7,7 +7,7 @@ MODULE LinLang;
+ 		Dialog.LanguageHook implementation
+ 	*)
+ 
+-	IMPORT Dialog, Libc := LinLibc, StdRegistry;
++	IMPORT Kernel, Dialog, Libc := LinLibc, StdRegistry;
+ 
+ 	CONST
+ 		defLang = "";
+@@ -110,5 +110,6 @@ MODULE LinLang;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinLang", "LinLang: Dialog.SetLanguageHook");
+ 	Init
+ END LinLang.
+diff --git a/Lin/Mod/Mechanisms.cp b/Lin/Mod/Mechanisms.cp
+index 00dd36cc..83da6309 100644
+--- a/Lin/Mod/Mechanisms.cp
++++ b/Lin/Mod/Mechanisms.cp
+@@ -14,7 +14,7 @@ MODULE LinMechanisms;
+ **)
+ 
+ 	IMPORT
+-		Services, Ports, Stores, Views, Controllers, Properties, 
++		Kernel, Services, Ports, Stores, Views, Controllers, Properties, 
+ 		(* Dialog, *) Mechanisms, Containers, Documents, 
+ 		LinPorts
+ 		;
+@@ -540,5 +540,6 @@ MODULE LinMechanisms;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinMechanisms", "LinMechanisms: Mechanisms.SetHook");
+ 	Init
+ END LinMechanisms.
+diff --git a/Lin/Mod/Ports.cp b/Lin/Mod/Ports.cp
+index 552093f0..9795962f 100644
+--- a/Lin/Mod/Ports.cp
++++ b/Lin/Mod/Ports.cp
+@@ -11,7 +11,7 @@ MODULE LinPorts;
+ 
+ **)
+ 
+-	IMPORT SYSTEM, IO := LinGtk4IO, GU := LinGtk4Util, GLib := LinGtk2GLib, Math, 
++	IMPORT Kernel, SYSTEM, IO := LinGtk4IO, GU := LinGtk4Util, GLib := LinGtk2GLib, Math, 
+ 		Gdk := LinGtk4Gdk,
+ 		Gtk := LinGtk4Gtk,
+ 		Pango := LinGtk2Pango,
+@@ -567,5 +567,6 @@ MODULE LinPorts;
+ 	END Init;
+ 	
+ BEGIN
++	Kernel.PinMod("LinPorts", "LinPorts: StdWindows.PortOrigin");
+ 	Init
+ END LinPorts.
+\ No newline at end of file
+diff --git a/Lin/Mod/Registry.cp b/Lin/Mod/Registry.cp
+index e5b59283..1bd79b21 100644
+--- a/Lin/Mod/Registry.cp
++++ b/Lin/Mod/Registry.cp
+@@ -245,6 +245,7 @@ MODULE LinRegistry;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinRegistry", "LinRegistry: StdRegistry.SetHook");
+ 	debug := FALSE;
+ 	Init
+ END LinRegistry.
+\ No newline at end of file
+diff --git a/Lin/Mod64/Files.cp b/Lin/Mod64/Files.cp
+index 785a17a5..9262ce3d 100644
+--- a/Lin/Mod64/Files.cp
++++ b/Lin/Mod64/Files.cp
+@@ -1447,6 +1447,7 @@ MODULE LinFiles;
+ 
+ 
+ BEGIN
++	Kernel.PinMod("LinFiles", "LinFiles: Files.SetDir");
+ 	SetErr(DefErrString, DefErrLn); (* set debug out *)
+ 	Init
+ END LinFiles.
+diff --git a/Lin/Mod64/Files64.cp b/Lin/Mod64/Files64.cp
+index 7d8a0c7c..4f77d877 100644
+--- a/Lin/Mod64/Files64.cp
++++ b/Lin/Mod64/Files64.cp
+@@ -1332,5 +1332,6 @@ MODULE LinFiles64;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("LinFiles64", "LinFiles64: Files64.SetDir");
+ 	Init
+ END LinFiles64.
+diff --git a/Lin/Mod64/Kernel.cp b/Lin/Mod64/Kernel.cp
+index 830e1df7..5bdab3a8 100644
+--- a/Lin/Mod64/Kernel.cp
++++ b/Lin/Mod64/Kernel.cp
+@@ -733,7 +733,9 @@ MODULE LinKernel;
+ 		Kernel.SetErr(ErrString, ErrLn);
+ 	END Init;
+ 
+-BEGIN Init
++BEGIN
++	Kernel.PinMod("LinKernel", "LinKernel: Kernel.SetPlatform");
++	Init
+ END LinKernel.
+ 
+ Dev2Linker1.LinkElfExe Linux blackbox := Kernel$+ HostFiles HostGnome StdLoader
+diff --git a/Mdi/Mod/ShowHook.cp b/Mdi/Mod/ShowHook.cp
+index d1aa7cbd..14d69d79 100644
+--- a/Mdi/Mod/ShowHook.cp
++++ b/Mdi/Mod/ShowHook.cp
+@@ -11,7 +11,7 @@ MODULE MdiShowHook;
+ 
+ **)
+ 
+-	IMPORT Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
++	IMPORT Kernel, Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -45,5 +45,6 @@ MODULE MdiShowHook;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("MdiShowHook", "MdiShowHook: Dialog.SetShowHook");
+ 	Init
+ END MdiShowHook.
+\ No newline at end of file
+diff --git a/Mdi/Mod64/ShowHook.cp b/Mdi/Mod64/ShowHook.cp
+index 39f341bd..edd1fdc9 100644
+--- a/Mdi/Mod64/ShowHook.cp
++++ b/Mdi/Mod64/ShowHook.cp
+@@ -11,7 +11,7 @@ MODULE MdiShowHook;
+ 
+ **)
+ 
+-	IMPORT Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
++	IMPORT Kernel, Dialog, Controllers, Windows, WinApi, WinWindows, WinDialog, WinGui;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -40,5 +40,6 @@ MODULE MdiShowHook;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("MdiShowHook", "MdiShowHook: Dialog.SetShowHook");
+ 	Init
+ END MdiShowHook.
+\ No newline at end of file
+diff --git a/Std/Mod/ColorDialog.cp b/Std/Mod/ColorDialog.cp
+index 4179e900..6b1310f1 100644
+--- a/Std/Mod/ColorDialog.cp
++++ b/Std/Mod/ColorDialog.cp
+@@ -11,7 +11,7 @@ MODULE StdColorDialog;
+ **)
+ 
+ 	IMPORT
+-		Views, Dialog, Ports, Math, Controllers, Properties, Fonts,
++		Kernel, Views, Dialog, Ports, Math, Controllers, Properties, Fonts,
+ 		StdDialog, StdCFrames, StdCmds;
+ 
+ 	CONST
+@@ -297,4 +297,6 @@ MODULE StdColorDialog;
+ 		Dialog.SetGetColorHook(dh);
+ 	END Init;
+ 
++BEGIN
++	Kernel.PinMod("StdColorDialog", "StdColorDialog: Dialog.SetGetColorHook");
+ END StdColorDialog.
+diff --git a/Std/Mod/Dialog.cp b/Std/Mod/Dialog.cp
+index 70a51ecc..0c8de17f 100644
+--- a/Std/Mod/Dialog.cp
++++ b/Std/Mod/Dialog.cp
+@@ -12,7 +12,7 @@ MODULE StdDialog;
+ **)
+ 
+ 	IMPORT
+-		Meta, Strings, Files, Stores, Models, Sequencers, Views, 
++		Kernel, Meta, Strings, Files, Stores, Models, Sequencers, Views, 
+ 		Log, Ports, Fonts, Librarian,  StdRegistry, TextModels, TextViews, Controllers, Printers,
+ 		Containers, Dialog, Properties, Documents, Converters, Windows;
+ 
+@@ -757,6 +757,7 @@ MODULE StdDialog;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("StdDialog", "StdDialog: Views.SetViewHook, Dialog and Ports.background variables");
+ 	Init
+ 
+ END StdDialog.
+diff --git a/Std/Mod/Interpreter.cp b/Std/Mod/Interpreter.cp
+index 2cb01432..0446ea32 100644
+--- a/Std/Mod/Interpreter.cp
++++ b/Std/Mod/Interpreter.cp
+@@ -329,5 +329,6 @@ MODULE StdInterpreter;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("StdInterpreter", "StdInterpreter: Dialog.SetCallHook");
+ 	Init
+ END StdInterpreter.
+diff --git a/Std/Mod/Loader.cp b/Std/Mod/Loader.cp
+index 038e1a9c..6ef400fb 100644
+--- a/Std/Mod/Loader.cp
++++ b/Std/Mod/Loader.cp
+@@ -401,6 +401,7 @@ MODULE StdLoader;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("StdLoader", "StdLoader: Kernel.SetLoaderHook");
+ 	Init
+ END StdLoader.
+ 
+diff --git a/Std/Mod/StdCFrames.cp b/Std/Mod/StdCFrames.cp
+index 41dda70c..114295f5 100644
+--- a/Std/Mod/StdCFrames.cp
++++ b/Std/Mod/StdCFrames.cp
+@@ -12,7 +12,7 @@ MODULE StdStdCFrames;
+ **)
+ 
+ 	IMPORT
+-		Dialog, Fonts, Ports,  Views,  Strings, Controllers, Controls, Services, Dates, 
++		Kernel, Dialog, Fonts, Ports,  Views,  Strings, Controllers, Controls, Services, Dates, 
+ 		StdCFrames, StdCmds, TextViews, TextModels, Models, Files, Meta, 
+ 		StdDocuments, StdRasters;
+ 
+@@ -8217,5 +8217,6 @@ PROCEDURE (c: Group) Restore (l_, t_, r_, b_: INTEGER);
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("StdStdCFrames", "StdStdCFrames: StdCFrames.SetDir, StdCFrames.setFocus");
+ 	Init
+ END StdStdCFrames.
+\ No newline at end of file
+diff --git a/Std/Mod/Windows.cp b/Std/Mod/Windows.cp
+index 99b1d0f2..fff13232 100644
+--- a/Std/Mod/Windows.cp
++++ b/Std/Mod/Windows.cp
+@@ -1779,6 +1779,8 @@ MODULE StdWindows;
+ 		NEW(stdExt); ext := stdExt;
+ 	END Init;
+ 
++BEGIN
++	Kernel.PinMod("StdWindows", "StdWindows: Windows.SetDir, Sequencers.SetDir, Views.SetMsgHook, Kernel.InstallReducer");
+ END StdWindows.
+ 
+ 
+diff --git a/Std/Mod64/Loader.cp b/Std/Mod64/Loader.cp
+index 97e54e07..96b347d9 100644
+--- a/Std/Mod64/Loader.cp
++++ b/Std/Mod64/Loader.cp
+@@ -408,6 +408,7 @@ MODULE StdLoader;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("StdLoader", "StdLoader: Kernel.SetLoaderHook");
+ 	Init
+ END StdLoader.
+ 
+diff --git a/System/Mod/Documents.cp b/System/Mod/Documents.cp
+index 7d86173a..d262d178 100644
+--- a/System/Mod/Documents.cp
++++ b/System/Mod/Documents.cp
+@@ -1321,5 +1321,6 @@ MODULE Documents;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("Documents", "Documents: Printing.SetHook");
+ 	Init
+ END Documents.
+diff --git a/System/Mod/Kernel.cp b/System/Mod/Kernel.cp
+index bb9da55d..02004915 100644
+--- a/System/Mod/Kernel.cp
++++ b/System/Mod/Kernel.cp
+@@ -322,6 +322,7 @@ MODULE Kernel;
+ 		baseStack: INTEGER;	(* modList, root, and baseStack must be together for remote debugging *)
+ 		root: Cluster;	(* cluster list *)
+ 		modList-: Module;	(* root of module list *)
++		pinMod: ARRAY 64 OF Utf8Name; pinWhy: ARRAY 64 OF ARRAY 120 OF CHAR; nPins: INTEGER;	(* модули, которые нельзя выгрузить *)
+ 		trapCount-: INTEGER;
+ 		err-, pc-, sp-, fp-, stack-, val-: INTEGER;
+ 
+@@ -1380,10 +1381,44 @@ MODULE Kernel;
+ 
+ 	PROCEDURE^ Collect*;
+ 
++	PROCEDURE PinMod* (IN name, why: ARRAY OF CHAR);
++	(** Модуль name нельзя выгрузить: он поставил в чужом модуле хук, который без него не работает системе (загрузчик,
++		оболочка хоста, каталоги файлов и шрифтов), и снять хук в CLOSE нельзя. UnloadMod отказывает с сообщением, CLOSE
++		не зовёт. Звать из тела модуля; why — что именно висит. Пред: мест 64 — 21; имя в UTF-8 помещается — 20. *)
++		VAR i, j, res: INTEGER; n: Utf8Name;
++	BEGIN
++		StringToUtf8(name, n, res); ASSERT(res = 0, 20);
++		i := 0; WHILE (i < nPins) & (pinMod[i] # n) DO INC(i) END;
++		IF i = nPins THEN ASSERT(nPins < LEN(pinMod), 21); pinMod[i] := n; INC(nPins) END;
++		j := 0; WHILE (j < LEN(pinWhy[i]) - 1) & (why[j] # 0X) DO pinWhy[i][j] := why[j]; INC(j) END;
++		pinWhy[i][j] := 0X
++	END PinMod;
++
++	PROCEDURE PinReason* (mod: Module; OUT why: ARRAY OF CHAR): BOOLEAN;
++	(** Модуль закреплён (PinMod): причина. *)
++		VAR i, j: INTEGER;
++	BEGIN
++		i := 0; WHILE (i < nPins) & (pinMod[i] # mod.name) DO INC(i) END;
++		why := "";
++		IF i < nPins THEN
++			j := 0; WHILE (j < LEN(why) - 1) & (pinWhy[i][j] # 0X) DO why[j] := pinWhy[i][j]; INC(j) END;
++			why[j] := 0X
++		END;
++		RETURN i < nPins
++	END PinReason;
++
+ 	PROCEDURE UnloadMod* (mod: Module);
+-		VAR i: INTEGER; t: Command;
++		VAR why: ARRAY 160 OF CHAR; i: INTEGER; t: Command;
+ 	BEGIN
+ 		IF mod.refcnt = 0 THEN
++			(* Закреплённый модуль (PinMod) не выгружается и CLOSE не зовёт: его хук в чужом модуле нечем снять. *)
++			IF PinReason(mod, why) THEN
++				IF platform # NIL THEN
++					platform.String("Kernel.UnloadMod: module is pinned, not unloaded: "); platform.String(why);
++					platform.Ln
++				END;
++				RETURN
++			END;
+ 			t := mod.term; mod.term := NIL;
+ 			IF t # NIL THEN t() END;	(* terminate module *)
+ 			i := 0;
+diff --git a/System/Mod/Loop.cp b/System/Mod/Loop.cp
+index a7604b7a..ec259532 100644
+--- a/System/Mod/Loop.cp
++++ b/System/Mod/Loop.cp
+@@ -78,6 +78,7 @@ MODULE Loop;
+ 	END Start;
+ 
+ BEGIN
++	Kernel.PinMod("Loop", "Loop: Kernel.InstallCleaner (Start)");
+ 	gc := gcCycle;
+ 	lastAlloc := -1;	(* the first periodic collection is always done *)
+ 	quantum := 10
+diff --git a/System/Mod/Views.cp b/System/Mod/Views.cp
+index d1787bfd..93ff2eab 100644
+--- a/System/Mod/Views.cp
++++ b/System/Mod/Views.cp
+@@ -1566,5 +1566,6 @@ MODULE Views;
+ 	END Init;
+ 	
+ BEGIN
++	Kernel.PinMod("Views", "Views: Dialog.SetNotifyHook, Kernel.InstallTrapChecker");
+ 	Init
+ END Views.
+\ No newline at end of file
+diff --git a/System/Mod64/Kernel.cp b/System/Mod64/Kernel.cp
+index 1c18caa1..3c55cc32 100644
+--- a/System/Mod64/Kernel.cp
++++ b/System/Mod64/Kernel.cp
+@@ -344,6 +344,7 @@ MODULE Kernel;
+ 		baseStack: S.ADDRESS;	(* modList, root, and baseStack must be together for remote debugging *)
+ 		root: Cluster;	(* cluster list *)
+ 		modList-: Module;	(* root of module list *)
++		pinMod: ARRAY 64 OF Utf8Name; pinWhy: ARRAY 64 OF ARRAY 120 OF CHAR; nPins: INTEGER;	(* модули, которые нельзя выгрузить *)
+ 		trapCount-: INTEGER;
+ 		err-: INTEGER;
+ 		pc-, sp-, fp-, val-: S.ADDRESS;	(* 64-бит: адреса ловушки не влезают в INTEGER (стек 0x7FFF...) *)
+@@ -1533,10 +1534,44 @@ MODULE Kernel;
+ 
+ 	PROCEDURE^ Collect*;
+ 
++	PROCEDURE PinMod* (IN name, why: ARRAY OF CHAR);
++	(** Модуль name нельзя выгрузить: он поставил в чужом модуле хук, который без него не работает системе (загрузчик,
++		оболочка хоста, каталоги файлов и шрифтов), и снять хук в CLOSE нельзя. UnloadMod отказывает с сообщением, CLOSE
++		не зовёт. Звать из тела модуля; why — что именно висит. Пред: мест 64 — 21; имя в UTF-8 помещается — 20. *)
++		VAR i, j, res: INTEGER; n: Utf8Name;
++	BEGIN
++		StringToUtf8(name, n, res); ASSERT(res = 0, 20);
++		i := 0; WHILE (i < nPins) & (pinMod[i] # n) DO INC(i) END;
++		IF i = nPins THEN ASSERT(nPins < LEN(pinMod), 21); pinMod[i] := n; INC(nPins) END;
++		j := 0; WHILE (j < LEN(pinWhy[i]) - 1) & (why[j] # 0X) DO pinWhy[i][j] := why[j]; INC(j) END;
++		pinWhy[i][j] := 0X
++	END PinMod;
++
++	PROCEDURE PinReason* (mod: Module; OUT why: ARRAY OF CHAR): BOOLEAN;
++	(** Модуль закреплён (PinMod): причина. *)
++		VAR i, j: INTEGER;
++	BEGIN
++		i := 0; WHILE (i < nPins) & (pinMod[i] # mod.name) DO INC(i) END;
++		why := "";
++		IF i < nPins THEN
++			j := 0; WHILE (j < LEN(why) - 1) & (pinWhy[i][j] # 0X) DO why[j] := pinWhy[i][j]; INC(j) END;
++			why[j] := 0X
++		END;
++		RETURN i < nPins
++	END PinReason;
++
+ 	PROCEDURE UnloadMod* (mod: Module);
+-		VAR i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
++		VAR why: ARRAY 160 OF CHAR; i: INTEGER; t: Command; ap: AnyRef; ir: IntRef;
+ 	BEGIN
+ 		IF mod.refcnt = 0 THEN
++			(* Закреплённый модуль (PinMod) не выгружается и CLOSE не зовёт: его хук в чужом модуле нечем снять. *)
++			IF PinReason(mod, why) THEN
++				IF platform # NIL THEN
++					platform.String("Kernel.UnloadMod: module is pinned, not unloaded: "); platform.String(why);
++					platform.Ln
++				END;
++				RETURN
++			END;
+ 			t := mod.term; mod.term := NIL;
+ 			IF t # NIL THEN t() END;	(* terminate module *)
+ 			i := 0;
+diff --git a/Win/Mod/Backends.cp b/Win/Mod/Backends.cp
+index ff0f456b..d782e17a 100644
+--- a/Win/Mod/Backends.cp
++++ b/Win/Mod/Backends.cp
+@@ -1,6 +1,6 @@
+ MODULE WinBackends;
+ 	
+-	IMPORT SYSTEM, Ports, Views, Services, Controllers, Containers, 
++	IMPORT Kernel, SYSTEM, Ports, Views, Services, Controllers, Containers, 
+ 		StdWindows, StdMenuTool, StdDialog, WinGui, Files, Converters, 
+ 		Dialog, Windows, WinApi, WinPorts, WinMechanisms, WinDialog, StdLog;
+ 	
+@@ -660,5 +660,6 @@ MODULE WinBackends;
+ 	END Init;
+ 	
+ BEGIN
++	Kernel.PinMod("WinBackends", "WinBackends: StdWindows.SetBackendDir");
+ 	Init
+ END WinBackends.
+diff --git a/Win/Mod/CFrames.cp b/Win/Mod/CFrames.cp
+index 673876e6..0af8efc4 100644
+--- a/Win/Mod/CFrames.cp
++++ b/Win/Mod/CFrames.cp
+@@ -3445,5 +3445,6 @@ MODULE WinCFrames;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinCFrames", "WinCFrames: StdCFrames.SetDir, StdCFrames.setFocus");
+ 	Init
+ END WinCFrames.
+diff --git a/Win/Mod/Console.cp b/Win/Mod/Console.cp
+index 88a8c2a3..8eb8aca5 100644
+--- a/Win/Mod/Console.cp
++++ b/Win/Mod/Console.cp
+@@ -8,7 +8,7 @@ MODULE WinConsole;
+ 	
+ **)
+ 
+-	IMPORT SYSTEM, Console, WinApi;
++	IMPORT Kernel, SYSTEM, Console, WinApi;
+ 
+ 	TYPE
+ 		Cons = POINTER TO RECORD (Console.Console) END;
+@@ -122,5 +122,6 @@ MODULE WinConsole;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinConsole", "WinConsole: Console.SetConsole");
+ 	Init
+ END WinConsole.
+diff --git a/Win/Mod/Dates.cp b/Win/Mod/Dates.cp
+index 96b65068..c214e906 100644
+--- a/Win/Mod/Dates.cp
++++ b/Win/Mod/Dates.cp
+@@ -1,6 +1,6 @@
+ MODULE WinDates;
+ 
+-	IMPORT WinApi, Dates, Strings, HostRegistry := WinRegistry;
++	IMPORT Kernel, WinApi, Dates, Strings, HostRegistry := WinRegistry;
+ 
+ 	TYPE
+ 		DatesHook = POINTER TO RECORD (Dates.Hook) END;
+@@ -83,5 +83,6 @@ MODULE WinDates;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinDates", "WinDates: Dates.SetHook");
+ 	Init
+ END WinDates.
+diff --git a/Win/Mod/Dialog.cp b/Win/Mod/Dialog.cp
+index ec283f80..88a64572 100644
+--- a/Win/Mod/Dialog.cp
++++ b/Win/Mod/Dialog.cp
+@@ -12,7 +12,7 @@ MODULE WinDialog;
+ **)
+ 
+ 	IMPORT
+-		SYSTEM, WinApi, WinDlg,
++		Kernel, SYSTEM, WinApi, WinDlg,
+ 		Strings, Fonts, Ports, Files, Stores, Views, Controllers,
+ 		Printers, Dialog, Windows, Converters, Services, Librarian, 
+ 		HostFiles := WinFiles,
+@@ -846,6 +846,7 @@ MODULE WinDialog;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinDialog", "WinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
+ 	Init;
+ 	InitDialogs
+ END WinDialog.
+diff --git a/Win/Mod/Files.cp b/Win/Mod/Files.cp
+index d14c2097..2bf8bf19 100644
+--- a/Win/Mod/Files.cp
++++ b/Win/Mod/Files.cp
+@@ -1378,6 +1378,7 @@ MODULE WinFiles;
+ 
+ 	
+ BEGIN
++	Kernel.PinMod("WinFiles", "WinFiles: Files.SetDir");
+ 	(* set debug out *)
+ 	stderr := WinApi.GetStdHandle(WinApi.STD_ERROR_HANDLE);
+ 	SetErr(DefErrString, DefErrLn);
+diff --git a/Win/Mod/Files64.cp b/Win/Mod/Files64.cp
+index 2c6fb116..7402650c 100644
+--- a/Win/Mod/Files64.cp
++++ b/Win/Mod/Files64.cp
+@@ -1231,5 +1231,6 @@ MODULE WinFiles64;
+ 	END Init;
+ 	
+ BEGIN
++	Kernel.PinMod("WinFiles64", "WinFiles64: Files64.SetDir");
+ 	Init
+ END WinFiles64.
+diff --git a/Win/Mod/Fonts.cp b/Win/Mod/Fonts.cp
+index e52c2fe3..82f70140 100644
+--- a/Win/Mod/Fonts.cp
++++ b/Win/Mod/Fonts.cp
+@@ -575,5 +575,6 @@ MODULE WinFonts;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinFonts", "WinFonts: Fonts.SetDir, Dialog.SetFontsHook");
+ 	Init
+ END WinFonts.
+diff --git a/Win/Mod/Gui.cp b/Win/Mod/Gui.cp
+index e3fb9b47..f93c27db 100644
+--- a/Win/Mod/Gui.cp
++++ b/Win/Mod/Gui.cp
+@@ -100,5 +100,6 @@ MODULE WinGui;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinGui", "WinGui: WinKernel.SetMsgBoxProc");
+ 	Init
+ END WinGui.
+\ No newline at end of file
+diff --git a/Win/Mod/Init.cp b/Win/Mod/Init.cp
+index 04444455..4982242e 100644
+--- a/Win/Mod/Init.cp
++++ b/Win/Mod/Init.cp
+@@ -135,6 +135,7 @@ MODULE WinInit;
+ 	END Init;
+ 		
+ BEGIN 
++	Kernel.PinMod("WinInit", "WinInit: StdWindows.guardedCloseHook, Loop.quantum");
+ 	Init;
+ 	Kernel.Quit(0)
+ END WinInit.
+\ No newline at end of file
+diff --git a/Win/Mod/IntDialog.cp b/Win/Mod/IntDialog.cp
+index 18777ba9..ce0dd283 100644
+--- a/Win/Mod/IntDialog.cp
++++ b/Win/Mod/IntDialog.cp
+@@ -1,6 +1,6 @@
+ MODULE WinIntDialog;
+ 
+-	IMPORT Dialog, Console, WinApi, Env := WinEnv, Files, HostFiles := WinFiles;
++	IMPORT Kernel, Dialog, Console, WinApi, Env := WinEnv, Files, HostFiles := WinFiles;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -90,5 +90,6 @@ MODULE WinIntDialog;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinIntDialog", "WinIntDialog: Dialog.SetGetParHook, SetHostLocHook, SetShowHook");
+ 	Init
+ END WinIntDialog.
+diff --git a/Win/Mod/Mechanisms.cp b/Win/Mod/Mechanisms.cp
+index d810d91b..1a6ecee0 100644
+--- a/Win/Mod/Mechanisms.cp
++++ b/Win/Mod/Mechanisms.cp
+@@ -11,7 +11,7 @@ MODULE WinMechanisms;
+ 
+ **)
+ 
+-	IMPORT COM, 
++	IMPORT Kernel, COM, 
+ 		WinApi, WinOle, OleData, 
+ 		Services, Ports, Stores, Views, Controllers, Properties, 
+ 		Dialog, Mechanisms, Containers, Documents, Windows, 
+@@ -754,5 +754,6 @@ MODULE WinMechanisms;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinMechanisms", "WinMechanisms: Mechanisms.SetHook");
+ 	Init
+ END WinMechanisms.
+diff --git a/Win/Mod/Pictures.cp b/Win/Mod/Pictures.cp
+index 75c31dde..d98fe2f9 100644
+--- a/Win/Mod/Pictures.cp
++++ b/Win/Mod/Pictures.cp
+@@ -12,7 +12,7 @@ MODULE WinPictures;
+ **)
+ 
+ 	IMPORT
+-		SYSTEM, COM, WinApi, WinOle, WinGui, 
++		Kernel, SYSTEM, COM, WinApi, WinOle, WinGui, 
+ 		Files, Fonts, Ports, Stores, Models, Views, Controllers,
+ 		Properties, Dialog, Converters, StdPictures,
+ 		HostPorts := WinPorts, HostClipboard := WinClipboard;
+@@ -957,6 +957,7 @@ MODULE WinPictures;
+ 	END PictType;
+ 	
+ BEGIN
++	Kernel.PinMod("WinPictures", "WinPictures: StdPictures.SetExternalDrawer");
+ 	NEW(emfDrawer);
+ 	StdPictures.SetExternalDrawer(emfDrawer);
+ END WinPictures.
+diff --git a/Win/Mod/Printers.cp b/Win/Mod/Printers.cp
+index 3be05536..8f532535 100644
+--- a/Win/Mod/Printers.cp
++++ b/Win/Mod/Printers.cp
+@@ -370,6 +370,7 @@ MODULE WinPrinters;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinPrinters", "WinPrinters: Printers.SetDir");
+ 	Init
+ END WinPrinters.
+ 
+diff --git a/Win/Mod/ShowHook.cp b/Win/Mod/ShowHook.cp
+index cf254ae5..fce61ec0 100644
+--- a/Win/Mod/ShowHook.cp
++++ b/Win/Mod/ShowHook.cp
+@@ -11,7 +11,7 @@ MODULE WinShowHook;
+ 
+ **)
+ 
+-	IMPORT Dialog, StdMenus, WinApi, WinFiles, WinGui;
++	IMPORT Kernel, Dialog, StdMenus, WinApi, WinFiles, WinGui;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -37,4 +37,6 @@ MODULE WinShowHook;
+ 		NEW(showHook); Dialog.SetShowHook(showHook);
+ 	END SetShowHook;
+ 
++BEGIN
++	Kernel.PinMod("WinShowHook", "WinShowHook: Dialog.SetShowHook");
+ END WinShowHook.
+\ No newline at end of file
+diff --git a/Win/Mod/Windows.cp b/Win/Mod/Windows.cp
+index 5dc90d93..0ae95890 100644
+--- a/Win/Mod/Windows.cp
++++ b/Win/Mod/Windows.cp
+@@ -2098,5 +2098,6 @@ MODULE WinWindows;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinWindows", "WinWindows: Windows.SetDir, StdDialog.RecalcMainWindow");
+ 	Init
+ END WinWindows.
+diff --git a/Win/Mod64/Backends.cp b/Win/Mod64/Backends.cp
+index 512647a7..934fe0c4 100644
+--- a/Win/Mod64/Backends.cp
++++ b/Win/Mod64/Backends.cp
+@@ -1,7 +1,7 @@
+ MODULE WinBackends;
+ 	(* AMD64 GDI window backend with OLE and shell file drops. *)
+ 	
+-	IMPORT SYSTEM, Ports, Views, Services, Controllers, Containers, 
++	IMPORT Kernel, SYSTEM, Ports, Views, Services, Controllers, Containers, 
+ 		StdWindows, StdMenuTool, StdDialog, WinGui, 
+ 		Dialog, Windows, WinApi, WinPorts, WinMechanisms, StdLog;
+ 	
+@@ -627,5 +627,6 @@ MODULE WinBackends;
+ 	END Init;
+ 	
+ BEGIN
++	Kernel.PinMod("WinBackends", "WinBackends: StdWindows.SetBackendDir");
+ 	Init
+ END WinBackends.
+diff --git a/Win/Mod64/CFrames.cp b/Win/Mod64/CFrames.cp
+index fef47a18..c4f39f4b 100644
+--- a/Win/Mod64/CFrames.cp
++++ b/Win/Mod64/CFrames.cp
+@@ -3450,5 +3450,6 @@ MODULE WinCFrames;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinCFrames", "WinCFrames: StdCFrames.SetDir, StdCFrames.setFocus");
+ 	Init
+ END WinCFrames.
+diff --git a/Win/Mod64/Console.cp b/Win/Mod64/Console.cp
+index 9ad69876..804add28 100644
+--- a/Win/Mod64/Console.cp
++++ b/Win/Mod64/Console.cp
+@@ -1,5 +1,5 @@
+ MODULE WinConsole;
+-	IMPORT S := SYSTEM, Console, A := WinApi;
++	IMPORT Kernel, S := SYSTEM, Console, A := WinApi;
+ 	TYPE Cons = POINTER TO RECORD (Console.Console) END;
+ 	CONST utf8 = 65001;	(* CP_UTF8: тот же вид вывода, что у консоли Linux *)
+ 	VAR cons: Cons; input, output: S.ADDRESS;
+@@ -37,6 +37,7 @@ MODULE WinConsole;
+ 		IF result < 0 THEN result := 0 END; text[result] := 0X
+ 	END ReadLn;
+ BEGIN
++	Kernel.PinMod("WinConsole", "WinConsole: Console.SetConsole");
+ 	input := A.GetStdHandle(-10); output := A.GetStdHandle(-11);
+ 	(* Окно консоли показывает байты в своей кодовой странице; для канала и файла
+ 	   вызов ничего не меняет. Прежняя страница OEM теряла кириллицу. *)
+diff --git a/Win/Mod64/Dates.cp b/Win/Mod64/Dates.cp
+index fa5f4a04..fff00f8f 100644
+--- a/Win/Mod64/Dates.cp
++++ b/Win/Mod64/Dates.cp
+@@ -1,6 +1,6 @@
+ MODULE WinDates;
+ 
+-	IMPORT SYSTEM, WinApi, Dates, Strings, HostRegistry := WinRegistry;
++	IMPORT Kernel, SYSTEM, WinApi, Dates, Strings, HostRegistry := WinRegistry;
+ 
+ 	TYPE
+ 		DatesHook = POINTER TO RECORD (Dates.Hook) END;
+@@ -83,5 +83,6 @@ MODULE WinDates;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinDates", "WinDates: Dates.SetHook");
+ 	Init
+ END WinDates.
+diff --git a/Win/Mod64/Dialog.cp b/Win/Mod64/Dialog.cp
+index 09680ea3..140112e6 100644
+--- a/Win/Mod64/Dialog.cp
++++ b/Win/Mod64/Dialog.cp
+@@ -1,7 +1,7 @@
+ MODULE WinDialog;
+ 	(* Basic GUI services for the Windows AMD64 profile without OLE object embedding. *)
+ 
+-	IMPORT SYSTEM, Strings, Dialog, Windows, Views, Stores, Files, Fonts, Converters, Printers, Ports, TextModels, TextViews,
++	IMPORT Kernel, SYSTEM, Strings, Dialog, Windows, Views, Stores, Files, Fonts, Converters, Printers, Ports, TextModels, TextViews,
+ 		StdCmds, StdDialog, StdRegistry, WinRegistry, StdLog, WinPrinters, WinGui, WinEnv, WinFiles, WinDlg, A := WinApi;
+ 
+ 	TYPE
+@@ -303,5 +303,7 @@ MODULE WinDialog;
+ 		NEW(language); Dialog.SetLanguageHook(language);
+ 		Dialog.ResetLanguage
+ 	END Init;
+-BEGIN Init
++BEGIN
++	Kernel.PinMod("WinDialog", "WinDialog: Dialog hooks, Views.SetGetSpecHook, StdCmds.SetGetSpecHook");
++	Init
+ END WinDialog.
+diff --git a/Win/Mod64/Files.cp b/Win/Mod64/Files.cp
+index 6b4c9046..c6a6bc4d 100644
+--- a/Win/Mod64/Files.cp
++++ b/Win/Mod64/Files.cp
+@@ -641,5 +641,7 @@ MODULE WinFiles;
+ 		END;
+ 		Files.SetDir(directory); Trace.Write("WinFiles.Init complete")
+ 	END Init;
+-BEGIN Init
++BEGIN
++	Kernel.PinMod("WinFiles", "WinFiles: Files.SetDir");
++	Init
+ END WinFiles.
+diff --git a/Win/Mod64/Files64.cp b/Win/Mod64/Files64.cp
+index 723c3f7d..325d60f2 100644
+--- a/Win/Mod64/Files64.cp
++++ b/Win/Mod64/Files64.cp
+@@ -649,5 +649,7 @@ MODULE WinFiles64;
+ 		IF directory = NIL THEN Kernel.FatalError(1, "WinFiles64: cannot allocate directory object"); RETURN END;
+ 		Files.SetDir(directory)
+ 	END Init;
+-BEGIN Init
++BEGIN
++	Kernel.PinMod("WinFiles64", "WinFiles64: Files64.SetDir");
++	Init
+ END WinFiles64.
+diff --git a/Win/Mod64/Fonts.cp b/Win/Mod64/Fonts.cp
+index 5a462ca7..a5533331 100644
+--- a/Win/Mod64/Fonts.cp
++++ b/Win/Mod64/Fonts.cp
+@@ -576,5 +576,6 @@ MODULE WinFonts;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinFonts", "WinFonts: Fonts.SetDir, Dialog.SetFontsHook");
+ 	Init
+ END WinFonts.
+diff --git a/Win/Mod64/Gui.cp b/Win/Mod64/Gui.cp
+index 8a899dc5..c561362a 100644
+--- a/Win/Mod64/Gui.cp
++++ b/Win/Mod64/Gui.cp
+@@ -1,5 +1,5 @@
+ MODULE WinGui;
+-	IMPORT SYSTEM, A := WinApi;
++	IMPORT Kernel, SYSTEM, A := WinApi;
+ 	VAR interruptEnabled: BOOLEAN; mainWnd*: SYSTEM.ADDRESS; unit*: INTEGER;
+ 	PROCEDURE MessageBox* (title, msg: ARRAY OF CHAR; buttons: SET): INTEGER;
+ 	BEGIN RETURN A.MessageBoxW(mainWnd, msg, title, buttons) END MessageBox;
+@@ -13,4 +13,6 @@ MODULE WinGui;
+ 		IF interruptEnabled & (msg.message = A.WM_KEYDOWN) & (msg.wParam = 3)
+ 			& (A.GetKeyState(A.VK_CONTROL) < 0) THEN Interrupt END
+ 	END CheckInterrupt;
++BEGIN
++	Kernel.PinMod("WinGui", "WinGui: WinKernel.SetMsgBoxProc");
+ END WinGui.
+diff --git a/Win/Mod64/Init.cp b/Win/Mod64/Init.cp
+index d99e3146..9dd37d42 100644
+--- a/Win/Mod64/Init.cp
++++ b/Win/Mod64/Init.cp
+@@ -138,6 +138,7 @@ MODULE WinInit;
+ 	END Init;
+ 		
+ BEGIN 
++	Kernel.PinMod("WinInit", "WinInit: StdWindows.guardedCloseHook, Loop.quantum");
+ 	Init;
+ 	Kernel.Quit(0)
+ END WinInit.
+\ No newline at end of file
+diff --git a/Win/Mod64/Mechanisms.cp b/Win/Mod64/Mechanisms.cp
+index d15673fb..45980d3f 100644
+--- a/Win/Mod64/Mechanisms.cp
++++ b/Win/Mod64/Mechanisms.cp
+@@ -12,7 +12,7 @@ MODULE WinMechanisms;
+ 
+ **)
+ 
+-	IMPORT S := SYSTEM, WinApi, O := WinOle, WinClipboard, StdCmds, 
++	IMPORT Kernel, S := SYSTEM, WinApi, O := WinOle, WinClipboard, StdCmds, 
+ 		Services, Ports, Stores, Views, Controllers, Properties, 
+ 		Dialog, Mechanisms, Containers, Documents, Windows, 
+ 		HostPorts := WinPorts;
+@@ -918,5 +918,6 @@ MODULE WinMechanisms;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinMechanisms", "WinMechanisms: Mechanisms.SetHook");
+ 	Init
+ END WinMechanisms.
+diff --git a/Win/Mod64/Pictures.cp b/Win/Mod64/Pictures.cp
+index dc62532d..5981bb07 100644
+--- a/Win/Mod64/Pictures.cp
++++ b/Win/Mod64/Pictures.cp
+@@ -12,7 +12,7 @@ MODULE WinPictures;
+ **)
+ 
+ 	IMPORT
+-		SYSTEM, WinApi, WinOle, WinGui, 
++		Kernel, SYSTEM, WinApi, WinOle, WinGui, 
+ 		Files, Fonts, Ports, Stores, Models, Views, Controllers,
+ 		Properties, Dialog, Converters,
+ 		HostPorts := WinPorts, HostClipboard := WinClipboard;
+@@ -938,4 +938,6 @@ MODULE WinPictures;
+ 		END
+ 	END PictType;
+ 	
++BEGIN
++	Kernel.PinMod("WinPictures", "WinPictures: StdPictures.SetExternalDrawer");
+ END WinPictures.
+diff --git a/Win/Mod64/Printers.cp b/Win/Mod64/Printers.cp
+index 6c03de57..dedb6304 100644
+--- a/Win/Mod64/Printers.cp
++++ b/Win/Mod64/Printers.cp
+@@ -379,6 +379,7 @@ MODULE WinPrinters;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinPrinters", "WinPrinters: Printers.SetDir");
+ 	Init
+ END WinPrinters.
+ 
+diff --git a/Win/Mod64/ShowHook.cp b/Win/Mod64/ShowHook.cp
+index f630f0a1..b7f6636f 100644
+--- a/Win/Mod64/ShowHook.cp
++++ b/Win/Mod64/ShowHook.cp
+@@ -11,7 +11,7 @@ MODULE WinShowHook;
+ 
+ **)
+ 
+-	IMPORT Dialog, StdMenus, WinGui;
++	IMPORT Kernel, Dialog, StdMenus, WinGui;
+ 
+ 	TYPE
+ 		ShowHook = POINTER TO RECORD (Dialog.ShowHook) END;
+@@ -37,4 +37,6 @@ MODULE WinShowHook;
+ 		NEW(showHook); Dialog.SetShowHook(showHook);
+ 	END SetShowHook;
+ 
++BEGIN
++	Kernel.PinMod("WinShowHook", "WinShowHook: Dialog.SetShowHook");
+ END WinShowHook.
+\ No newline at end of file
+diff --git a/Win/Mod64/Windows.cp b/Win/Mod64/Windows.cp
+index 8a857d57..71c05b73 100644
+--- a/Win/Mod64/Windows.cp
++++ b/Win/Mod64/Windows.cp
+@@ -2099,5 +2099,6 @@ MODULE WinWindows;
+ 	END Init;
+ 
+ BEGIN
++	Kernel.PinMod("WinWindows", "WinWindows: Windows.SetDir, StdDialog.RecalcMainWindow");
+ 	Init
+ END WinWindows.
+-- 
+2.43.0
+

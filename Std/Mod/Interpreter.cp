@@ -329,5 +329,6 @@ MODULE StdInterpreter;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("StdInterpreter", "StdInterpreter: Dialog.SetCallHook");
 	Init
 END StdInterpreter.

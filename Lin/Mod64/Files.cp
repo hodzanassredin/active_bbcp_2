@@ -179,8 +179,12 @@ MODULE LinFiles;
 		CONST max = 25;
 		VAR b: ARRAY max OF CHAR; i, j: INTEGER; y: LONGINT;
 	BEGIN
-		IF x < 0 THEN x := -x; a[0] := '-'; j := 1 ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		i := 0;
+		IF x < 0 THEN	(* без -x: у MIN(LONGINT) нет положительной пары; младшая цифра — отдельно *)
+			a[0] := '-'; j := 1; y := x MOD 10; x := x DIV 10;
+			IF y # 0 THEN y := 10 - y; INC(x) END;
+			b[0] := SHORT(CHR(y + ORD('0'))); i := 1; x := -x
+		ELSIF x > 0 THEN j := 0 ELSE j := 1; a[0] := '0' END;
 		WHILE x # 0 DO y := x MOD 10; b[i] := SHORT(CHR(y + ORD('0'))); x := x DIV 10; INC(i) END;
 		DEC(i); WHILE (i >= 0) & (j < max) DO a[j] := b[i]; INC(j); DEC(i) END;
 		ASSERT(j < max, 20);
@@ -848,7 +852,7 @@ MODULE LinFiles;
 	BEGIN	(* portable *)
 		ASSERT(beg >= 0, 21);
 		IF len > 0 THEN
-			ASSERT(beg + len <= LEN(x), 23);
+			ASSERT(len <= LEN(x) - beg, 23);
 			WHILE len # 0 DO
 				IF (r.org # r.buf.org) OR (r.offset >= bufsize) THEN r.SetPos(r.org + r.offset) END;
 				restInBuf := r.buf.len - r.offset; 
@@ -935,7 +939,7 @@ MODULE LinFiles;
 	BEGIN	(* portable *)
 		ASSERT(beg >= 0, 21); ASSERT(w.base.state # closed, 25);
 		IF len > 0 THEN
-			ASSERT(beg + len <= LEN(x), 23);
+			ASSERT(len <= LEN(x) - beg, 23);
 			WHILE len # 0 DO
 				IF (w.org # w.buf.org) OR (w.offset >= bufsize) THEN w.SetPos(w.org + w.offset) END;
 				restInBuf := bufsize - w.offset;
@@ -1447,6 +1451,7 @@ MODULE LinFiles;
 
 
 BEGIN
+	Kernel.PinMod("LinFiles", "LinFiles: Files.SetDir");
 	SetErr(DefErrString, DefErrLn); (* set debug out *)
 	Init
 END LinFiles.

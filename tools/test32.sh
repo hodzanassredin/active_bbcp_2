@@ -1,11 +1,23 @@
 #!/bin/sh
 # Прогон i386-мира: Unit, ядро и задачи (System_devMain, TasksObj, TasksSim,
-# StackDirs, SchedTrap), Dev_dev-проверки генератора на 32-битной цели.
+# StackDirs, SchedTrap), транзакции и хранилища Cas и Kv, Crypto, Async
+# (каналы, события, ввод-вывод, рабочие нити, компутоны), Actor, Raft, Web
+# (HTTP, WebSocket, WebChain/WebReply, WebElm, WebForm; только ядро active) и примеры
+# ObxEvent/ObxWebApp/ObxWebElm/ObxWebForm/ObxWebMulti на 32-битной цели.
 #
 # Не гоняются на i386 (причина):
 #   Check_devMain — проверки самого amd64 (ELF64, PE64, CheckMath64, формат
-#     REAL x64).
-# Нужен libtest32.so (c_minflt) только для System_devCoTests.
+#     REAL x64);
+#   AsyncMpi — нужна C-библиотека MPI (libmpi и mpirun; 32-битной сборки
+#     библиотеки на стенде нет, tools/test-mpi.sh — только amd64).
+# Замеры Cas_devBench, Kv_devBench, Async_devBench идут как
+# тесты (проверяется итог, не время); Spawn на i386 — 10 тыс. задач, а не
+# 100 тыс.: 100 тыс. стеков по 64 КБ не помещаются в адресное пространство.
+# Async_devStacks — не тест Unit, а замер: этап «stacks» гоняет
+# Async_devStacks.Depth и LoadSmall и ждёт строк DEPTH и BENCH без трапа
+# (нужен libtest32.so: c_minflt).
+# RobustParallel — tools/test-robust.sh --world 32; TLS с openssl —
+# tools/test-crypto-tls.sh --world 32.
 #
 #   tools/test32.sh              # build32.sh, затем все модули
 #   tools/test32.sh System_devTasks  # только указанные модули (мир не собирается)
@@ -36,12 +48,16 @@ Dev_devPushInt||180
 Dev_devCCallVar||180
 Dev_devCFloat||180
 System_devCoTests|proc|300
-System_devUnloadGuard|proc|300'
+System_devUnloadGuard|proc|300
+System_devTomb|proc|300
+System_devHooks|proc|300
+System_devPins|proc|300
+System_devLater|proc|300'
 
 # Модули, общие с tools/test.sh: пометки, таймаут и зависимости для
 # компиляции берутся из tools/tests.txt (столбцы 2–4), чтобы списки двух
 # миров не расходились. Порядок — как здесь.
-SHARED='System_devInt64 System_devMain System_devGcMany System_devWorkerThread System_devThreadHeap System_devTryTrap Comm_devFixes Lin_devForeignNew'
+SHARED='System_devInt64 System_devMain System_devOs System_devGcMany System_devWorkerThread System_devThreadHeap System_devTryTrap Comm_devFixes Comm_devFixesLin Lin_devForeignNew Obx_devSun Obx_devVisitor Dev_devProfLin'
 
 # Строка tools/tests.txt для модуля: <модуль>|<marks>|<таймаут>|<зависимости>.
 tests_line() {
@@ -53,6 +69,7 @@ std_ok() {
 	[ "$BB_KERNEL" = active ] && return 0
 	case "$1" in
 		System_devTasks|System_devCoTests|System_devUnloadGuard*|System_devUnloadCode|System_devClock|System_devSupport|System_devCRaw|System_devCo|System_devBasic|System_devGcStack|System_devTrapStack) return 1;;
+		Async*|Kv_*|Actor*|Raft*|Demo*|ObxEvent*|ObxLife|ObxFile|ObxCity|ObxCityMap|ObxTraffic|ObxTrafficMap|ObxTrafficBld|ObxTrafficDem|ObxTrafficLc|ObxTrafficBus|ObxTrafficPed|ObxTrafficCity|ObxWebApp|ObxWebElm|ObxWebForm|ObxWebMulti) return 1;;
 	esac
 	case "$(tests_line "$1")" in *"|active") return 1;; esac
 	return 0
@@ -65,7 +82,7 @@ for m in $SHARED; do
 $(printf '%s\n' "$l" | cut -d'|' -f1-3)"
 done
 # Тестовые модули общих тестов и их зависимости по tools/tests.txt (без
-# повторов). Модули мира build32.sh уже собрал;
+# повторов). Модули мира (Crypto*, Actor*, ...) build32.sh уже собрал;
 # повторная компиляция того же источника безвредна.
 SHARED_DEV=""
 for m in $SHARED; do
@@ -75,10 +92,12 @@ for m in $SHARED; do
 	done
 done
 
-# Переносимые модули из Mod64 — тесты задач (компилируются с фильтром
-# Mod64, см. compile_dev32); строки манифеста — из tools/tests.txt.
-DEV_MOD64="System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap"
-for m in $DEV_MOD64; do
+# Переносимые модули из Mod64 — примеры Obx и тесты рабочих нитей и
+# компутонов (компилируются с фильтром Mod64, см. compile_dev32); строки
+# манифеста — из tools/tests.txt.
+OBXFILE=""; [ "$BB_KERNEL" = active ] && OBXFILE=ObxFile
+DEV_MOD64="$OBXFILE ObxCityMap ObxTrafficMap ObxTrafficBld ObxTrafficDem ObxTrafficLc ObxTrafficBus System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap"
+for m in System_devTasksObj System_devTasksSim System_devStackDirs System_devSchedTrap; do
 	std_ok "$m" || continue
 	MANIFEST="$MANIFEST
 $(tests_line "$m" | cut -d'|' -f1-3)"
@@ -115,12 +134,18 @@ compile_dev32() {
 			System_devCoTests System_devTasks \
 			Lin_devFiles Dev_devOpenArr Dev_devPtrInit Dev_devPushInt Dev_devCCallVar Dev_devCFloat \
 			System_devUnloadGuardCode System_devUnloadGuard \
-			$SHARED_DEV; do
+			System_devTombHold System_devTombCode System_devTomb \
+			System_devHooks System_devPinHold System_devPinCode System_devPinFree System_devPins \
+			System_devLaterHold System_devLaterCode System_devLaterBad System_devLater \
+			$(alt_plain $SHARED_DEV); do
 			std_ok "$m" || continue
 			echo "DevCompiler.CompileThis $m"
 		done
 		echo 'DevLibrarian.DisableDevLib'
-		# Переносимые модули из Mod64: тесты задач. Фильтр 'Mod64' меняет только выбор исходника, компилятор
+		# Переносимые модули из Mod64: примеры Obx (build64.sh собирает их
+		# отдельным циклом после Actor/Async; в Obx/Mod они сломали бы
+		# CompileSubs Obx, который идёт раньше Actor) и тесты рабочих нитей и
+		# компутонов. Фильтр 'Mod64' меняет только выбор исходника, компилятор
 		# и установка остаются i386, поэтому здесь — только явно перечисленные
 		# модули без машинных частей.
 		echo "DevLibrarian.EnableDevLib('$INSTALL', '$MOD64P_FILTER')"
@@ -140,6 +165,9 @@ compile_dev32() {
 		rm -f "$log" "$log.cmd"; return 1
 	fi
 	rm -f "$log" "$log.cmd"
+	# Вторые версии модулей (токены B=A, ADR 0115) — после основной компиляции.
+	_alt=""; for m in $SHARED_DEV; do case "$m" in *=*) std_ok "$m" && _alt="$_alt $m";; esac; done
+	compile_alt DevCompiler "$INSTALL" "$MOD_FILTER" $_alt
 }
 compile_dev32 || exit 1
 
@@ -179,7 +207,7 @@ run_one() {
 }
 
 # В /tmp могут жить временные файлы других процессов стенда (например,
-# давних исполнителей). Проверяем только прирост.
+# давних исполнителей RobustParallel). Проверяем только прирост.
 tmp_count() {
 	find /tmp -maxdepth 1 -type f -name 'odc[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' 2>/dev/null | wc -l
 }

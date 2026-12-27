@@ -112,6 +112,7 @@ MODULE LinGtk4Gtk ["libgtk-4.so.1"];
 		GtkSignalFunc* = SYSTEM.ADDRESS;
 		GtkAllocation* = RECORD [untagged] x*, y*, width*, height*: INTEGER END;
 		RGBA* = RECORD [untagged] red*, green*, blue*, alpha*: SHORTREAL END;
+		Point* = RECORD [untagged] x*, y*: SHORTREAL END;	(* graphene_point_t *)
 
 	PROCEDURE [ccall16] gtk_drawing_area_new* (): GtkDrawingArea;
 
@@ -203,6 +204,10 @@ PROCEDURE [ccall16] gtk_widget_get_style_context* (widget: GtkWidget): SYSTEM.AD
 	PROCEDURE [ccall16] gtk_widget_set_focusable* (widget: GtkWidget; focusable: INTEGER);
 
 	PROCEDURE [ccall16] gtk_widget_queue_draw* (widget: GtkWidget);
+
+	PROCEDURE [ccall16] gtk_widget_get_scale_factor* (widget: GtkWidget): INTEGER;
+
+	PROCEDURE [ccall16] gtk_widget_compute_point* (widget, target: GtkWidget; IN point: Point; OUT out: Point): INTEGER;
 
 	PROCEDURE [ccall16] gtk_widget_get_native* (widget: GtkWidget): GtkWidget;
 

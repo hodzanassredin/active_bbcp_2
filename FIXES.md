@@ -16,14 +16,23 @@
 > | А4 — цепочка кадров в отчёте о трапе | `Lin_devTrapChain` (дочерний процесс, разбор вывода) |
 > | А5 — временные файлы `/tmp/odcNNNNN` | `Lin_devFiles` |
 > | А6 — запись в закрытое соединение | `Comm_devFixes.TestProcWriteToClosedPeer` |
-> | А7 — сокет с номером от 1024 | `Comm_devFixes.TestProcSocketAbove1023` (нужен `ulimit -n` больше 1200) |
+> | А7 — сокет с номером от 1024 | `Comm_devFixesLin.TestProcSocketAbove1023` (нужен `ulimit -n` больше 1200) |
 > | А8 — кириллица в консоли Windows | `Unit_devCyr` под wine (`tools/test-win64.sh`) |
 > | А9 — 4-байтный параметр из памяти | `Dev_devPushInt` |
 > | А10 — `[ccall]`-переменная из массива | `Dev_devCCallVar` |
 > | А11 — `SHORTREAL` и вещественные аргументы `[ccall]` | `Dev_devCFloat` |
 > | А12 — вещественные аргументы `[ms64]` | `Dev_devCFloatWin` под wine (`tools/test-win64.sh`) |
+> | А19 — `SqlDB.LongToString` с `MIN(LONGINT)` | процедура закрытая: `DemoFixSqlLong` ветки `fixes` (копия тела) — старое тело трап 135, новое `ok` |
+> | А21 — `StdSequencer`: Undo за точкой сохранения | `System_devSeqUndo` (`Windows` и `StdWindows`) |
+> | А22 — имя шрифта выше 0FFX при записи | `System_devWideFont` |
+> | А23 — сигнал в заголовке отчёта о трапе | `Lin_devTrapSig` (дочерний процесс: строка `SIGSEGV` и отчёт); правка и в `Lin/ModActive`, `Lin/Mod64Active` |
+> | А24 — журнал ошибок ядра Unix (отчёт о трапе) в UTF-8 | `Lin_devErrUtf8` (дочерний процесс: имя `CrashТест` в отчёте байтами UTF-8); правка и в `Lin/ModActive`, `Lin/Mod64Active` |
+> | А25 — `DevCPM.ValidGuid`: скобки и буквы G..Z | `Dev_devGuid` |
+> | А26 — `ReserveCrossBorder` (x86-64): резерв у 80000000H | `Lin_devCrossBorder` (`mprotect` на страницах до и после); правка и в `Lin/Mod64Active` |
+> | Б12 — `GenPush`: `REAL` из памяти по `ABS(Size)` | `Dev_devPushReal` |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |
+> | Б11 — SIGTERM: штатный выход | `tools/test-sigterm.sh` (amd64; i386 — вручную, ADR 0190) |
 > | Б1–Б6, Б8, Б9 — быстродействие, привязки | замеры и сборка; тестов Unit нет |
 
 Каждая правка — отдельный коммит; в сообщении коммита записаны дефект, его проявление и суть
@@ -61,6 +70,7 @@
 | Б7 | `6f5622b0` | `Dev/Mod/CPE.cp`, `Dev/Mod/CPM.cp` | `--BB_COMPILE_TIME=...` — побайтно воспроизводимые `.ocf` | самосборка: 604 файла и `blackbox-console` двух стадий совпали побайтно |
 | Б8 | `43eba5a8` | `Lin/Mod64/Libc.cp`, `Lin/Mod/Libc.cp` | привязки `fsync` и `fdatasync` | компиляция |
 | Б9 | `05c0256d` | `Comm/Mod/TCP__Lin.cp` | очередь `listen` 128 вместо 5 | компиляция |
+| Б11 | ADR 0190 | `Lin/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp`, `System/Mod64/Kernel.cp`, `System/Mod/Kernel.cp` (и ядра active), `System/Mod/Loop.cp`, `Cons/Mod/Interp.cp` | Linux: SIGTERM — флаг `Kernel.termSignal` (обработчик ничего больше не делает), консольный и главный цикл выходят, `Kernel.Quit` исполняет CLOSE модулей, код 143; второй SIGTERM — выход сразу. Раньше — отчёт трапа с номером 0 там, где застал нить, и процесс жил дальше | `tools/test-sigterm.sh --kernel std`: на базе — отчёт трапа и выход 1, после — CLOSE и 143; порча `ConsInterp.mutNoTermFlag` ловится |
 | Б10 | `06a11352` | `System/Mod64/Kernel.cp`, `System/Mod/Kernel.cp`, `Lin/Mod64/Kernel.cp`, `Lin/Mod/Kernel.cp` | Linux: `NEW` и сборка мусора на чужой нити ОС (pthread, обратный вызов C-библиотеки) — трап 124 до того, как куча тронута, а не порча; трап чужой нити — одна строка в stderr и выход с кодом 3 вместо отчёта главной нити | `DemoFixForeignNew.Do`: прогоном, amd64 и i386: до правки процесс гибнет по-разному (повторный трап, трап 137 или 22 в `NewBlock`, выход 1 или 2), после — строка `err=124` и код 3; цена — в пределах шума (2.5) |
 
 Примеры — коммиты `8c5660e7`, `764d6779` (А9, А10), `6916c925` (Б10) `f656eab6` (А11) и `62801ac4` (А12), модули `Demo/Mod/Fix*.cp`.

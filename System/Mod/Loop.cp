@@ -42,13 +42,13 @@ MODULE Loop;
 			after the current command, but no sooner than quantum milliseconds
 			after a previous actions invocation; quantum is checked against the time since the previous
 			invocation each time round (not fixed when that invocation ran), so lowering Loop.quantum
-			takes effect at once: an executor that lowers it for its own work relies on it
+			takes effect at once: the ActorV executor relies on it (ADR 0069)
 		*)
 		stepped := FALSE; lastStep := 0;
 		REPEAT
 			Services.actionHook.Loop; (* immediates *)
 			IF Validate # NIL THEN Validate END;
-			exit := Guard();
+			exit := Guard() OR Kernel.termSignal;	(* SIGTERM (ADR 0190): выход из цикла, Quit — CLOSE модулей и код 143 *)
 			IF (gc <= 0) OR Kernel.WouldFinalize() & ~exit THEN
 				(* Периодическая сборка имеет смысл только если с прошлой
 				   сборки были выделения: иначе собирать нечего, а полный
@@ -90,6 +90,7 @@ MODULE Loop;
 	END Start;
 
 BEGIN
+	Kernel.PinMod("Loop", "Loop: Kernel.InstallCleaner (Start)");
 	gc := gcCycle;
 	lastAlloc := -1;	(* первая периодическая сборка — всегда *)
 	quantum := 10

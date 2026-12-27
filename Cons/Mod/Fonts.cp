@@ -2,7 +2,7 @@ MODULE ConsFonts;
 
 	(* for Texts, HostTextConv *)
 
-	IMPORT Fonts;
+	IMPORT Kernel, Fonts;
 
 	CONST
 		defTypeface = "*";
@@ -71,5 +71,6 @@ MODULE ConsFonts;
 	END Init;
 
 BEGIN
+	Kernel.PinMod("ConsFonts", "ConsFonts: Fonts.SetDir");
 	Init
 END ConsFonts.
