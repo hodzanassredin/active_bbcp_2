@@ -230,14 +230,14 @@ MODULE DevCPM;
 	PROCEDURE ValidGuid* (IN str: ARRAY OF SHORTCHAR): BOOLEAN;
 		VAR i: INTEGER; ch: SHORTCHAR;
 	BEGIN
-		IF (LEN(str$) # 38) OR (str[0] # "{") & (str[37] # "}") THEN RETURN FALSE END;
+		IF (LEN(str$) # 38) OR (str[0] # "{") OR (str[37] # "}") THEN RETURN FALSE END;
 		i := 1;
 		WHILE i < 37 DO
 			ch := str[i];
 			IF (i = 9) OR (i = 14) OR (i = 19) OR (i = 24) THEN
 				IF ch # "-" THEN RETURN FALSE END
 			ELSE
-				IF (ch < "0") OR (ch > "9") & (CAP(ch) < "A") OR (CAP(ch) > "Z") THEN
+				IF (ch < "0") OR (ch > "9") & (CAP(ch) < "A") OR (CAP(ch) > "F") THEN
 					RETURN FALSE
 				END
 			END;
