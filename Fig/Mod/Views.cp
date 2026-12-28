@@ -159,8 +159,7 @@ MODULE FigViews;
 			l := x - pntSize; r := x + pntSize;
 			t :=y - pntSize; b := y + pntSize
 		ELSE
-			obj.this(FigModels.Figure).GetBoundingBox(fl, ft, fr, fb);
-			l := MIN(l, fl); r := MAX(r, fr); t := MIN(t, ft); b := MAX(b, fb)
+			obj.this(FigModels.Figure).GetBoundingBox(l, t, r, b)
 		END;
 		obj := obj.next;
 		WHILE obj # NIL DO
