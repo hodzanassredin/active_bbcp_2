@@ -24,6 +24,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$MOD" ] || { echo "unit: укажите модуль тестов" >&2; exit 2; }
 [ -x "$INTERP" ] || { echo "unit: нет $INTERP — соберите tools/build64.sh" >&2; exit 2; }
+ensure_dev_compiler
 
 # libtest64.so нужен System_devCo (GcStack/TrapStack) и замеру.
 if command -v cc >/dev/null 2>&1; then

@@ -28,6 +28,7 @@ if [ "$LIST" -eq 1 ]; then
 	grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$'; exit 0
 fi
 [ -x "$INTERP" ] || { echo "test: нет $INTERP — соберите tools/build64.sh" >&2; exit 2; }
+ensure_dev_compiler
 
 # Уборка: прогон не должен добавить в /tmp временных файлов BlackBox
 # (odc + 9 цифр). Считается только прирост: файлы других процессов стенда
