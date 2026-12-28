@@ -26,7 +26,14 @@ MODULE ObsdConsole;
 	BEGIN
 		ss[LEN(ss)-1] := 0X;
 		str := Libc.fgets(ss, LEN(ss), input);
-		IF (str # NIL) & (ss[LEN(ss)-1] = 0X) THEN
+		IF (str # NIL) & (LEN(ss$) = maxLineLen) & (ss[maxLineLen-1] # 0AX) THEN
+			(* line too long: skip the rest of it and report, the caller gets an empty line *)
+			REPEAT str := Libc.fgets(ss, LEN(ss), input)
+			UNTIL (str = NIL) OR (ss[LEN(ss$)-1] = 0AX);
+			res := Libc.printfs("%s", "input line longer than 2047 bytes skipped" + 0AX);
+			res := Libc.fflush(Libc.NULL);
+			s[0] := 0AX; s[1] := 0X
+		ELSIF (str # NIL) & (ss[LEN(ss)-1] = 0X) THEN
 			ASSERT(LEN(ss$) < LEN(s), 20);
 			Utf.Utf8ToString(ss, s, res);
 			ASSERT(res = 0, 60)

@@ -60,6 +60,12 @@ MODULE WinConsole;
 			INC(count);
 			IF (bytes[count-1] = 0AX) OR (count = LEN(bytes)) THEN EXIT END
 		END;
+		IF (count = LEN(bytes)) & (bytes[count-1] # 0AX) THEN
+			(* line too long: skip the rest of it, the caller gets an empty line *)
+			REPEAT result := A.ReadFile(input, S.ADR(bytes[0]), 1, read, NIL)
+			UNTIL (result = 0) OR (read = 0) OR (bytes[0] = 0AX);
+			bytes[0] := 0AX; count := 1
+		END;
 		result := A.MultiByteToWideChar(utf8, 0, S.ADR(bytes), count, S.ADR(text), LEN(text)-1);
 		IF result < 0 THEN result := 0 END; text[result] := 0X
 	END ReadLn;

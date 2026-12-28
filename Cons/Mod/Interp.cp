@@ -102,7 +102,8 @@ MODULE ConsInterp;
 		WHILE (i < LEN(s)) & (s[i] # 0AX) & (s[i] # 0DX) & (s[i] # 0X) DO
 			INC(i)
 		END;
-		IF (i < LEN(s)) & (s[i] # 0X) THEN
+		IF (i < LEN(s)) & ((s[i] # 0X) OR (i > 0)) THEN
+			(* the last line of the input may have no line terminator *)
 			IF (i > 0) & (s[0] # '#') THEN
 				s[i] := 0X;
 				res := Call0(s)
