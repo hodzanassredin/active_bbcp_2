@@ -31,6 +31,8 @@ Dev_devSelect||180|DevCompiler64
 Dev_devGuid||180|
 # А27: DevCPS.Number — десятичный REAL-литерал округляется к ближайшему (точная арифметика).
 Dev_devRealLit||180|
+# А28: CheckCharts.Logos — метка Controls.Prop из 64 и более символов без трапа 136.
+Check_devCharts||120|CheckCharts|
 # Генератор amd64: 4-байтный параметр из памяти в конце страницы (А9), [ccall]-переменная из массива (А10),
 # вещественные аргументы [ccall] — SHORTREAL, девятый и далее, вариадические (А11); REAL из памяти по ABS(Size) (Б12).
 Dev_devPushInt||180|
