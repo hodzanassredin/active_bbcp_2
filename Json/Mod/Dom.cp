@@ -196,6 +196,7 @@ END ParseString;
 
 PROCEDURE ParseNumber(base: SYSTEM.ADDRESS; VAR pos, len: INTEGER): Node;
 VAR n: Node; start, slen, i, res: INTEGER; ch: SHORTCHAR; isInt: BOOLEAN; neg: BOOLEAN; s2: ARRAY 64 OF CHAR;
+    v: LONGINT;
 BEGIN
     n := NewNode(); n.typ := num;
     start := pos; isInt := TRUE;
@@ -212,20 +213,26 @@ BEGIN
     END;
     slen := pos - start;
     CopyString(base, start, slen, n.sval, n.svalLen);
-    n.isInt := isInt;
     IF isInt THEN
-        i := start; n.ival := 0; neg := FALSE;
+        (* an integer literal outside INTEGER range is kept as a REAL (isInt = FALSE) instead of wrapping *)
+        i := start; v := 0; neg := FALSE;
         IF (i < len) & (Peek(base, i, len) = '-') THEN neg := TRUE; INC(i) END;
-        WHILE i < start + slen DO
+        WHILE isInt & (i < start + slen) DO
             SYSTEM.GET(base + i, ch);
-            n.ival := 10 * n.ival + ORD(ch) - ORD('0');
+            v := 10 * v + ORD(ch) - ORD('0');
+            IF v > LONG(MAX(INTEGER)) + 1 THEN isInt := FALSE END;
             INC(i)
         END;
-        IF neg THEN n.ival := -n.ival END
-    ELSE
+        IF neg THEN v := -v END;
+        IF isInt & (v > MAX(INTEGER)) THEN isInt := FALSE END;
+        IF isInt THEN n.ival := SHORT(v) END
+    END;
+    n.isInt := isInt;
+    IF ~isInt THEN
         i := 0;
         WHILE (i < slen) & (i < LEN(s2) - 1) DO
             SYSTEM.GET(base + start + i, ch);
+            IF ch = 'e' THEN ch := 'E' END;	(* Strings.StringToReal accepts only upper-case E *)
             s2[i] := LONG(ch);
             INC(i)
         END;
@@ -420,9 +427,15 @@ BEGIN
 END GetString;
 
 PROCEDURE GetInt*(n: Node; OUT v: INTEGER): BOOLEAN;
+(* Number value as INTEGER. A non-integer value is rounded down (ENTIER). Returns FALSE and v = 0 when n is
+   not a number or its value does not fit into INTEGER (e.g. 1E20); use GetReal for such values. *)
 BEGIN
+    v := 0;
     IF (n = NIL) OR (n.typ # num) THEN RETURN FALSE END;
-    IF n.isInt THEN v := n.ival ELSE v := SHORT(ENTIER(n.rval)) END;
+    IF n.isInt THEN v := n.ival
+    ELSIF (n.rval >= MIN(INTEGER)) & (n.rval < MAX(INTEGER) + 1.0) THEN v := SHORT(ENTIER(n.rval))
+    ELSE RETURN FALSE
+    END;
     RETURN TRUE
 END GetInt;
 
