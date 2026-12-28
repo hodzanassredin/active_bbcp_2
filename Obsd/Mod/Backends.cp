@@ -446,11 +446,7 @@ MODULE ObsdBackends;
 		| Gdk.GDK_SCROLL_DOWN: op := Controllers.incLine
 		| Gdk.GDK_SCROLL_LEFT: op := WL
 		| Gdk.GDK_SCROLL_RIGHT: op := WR
-		ELSE
-			(* debug
-			Con.String("HostWindows.ScrollHandler.Do: unexpected value of h.direction " +
-			"(from GdkEventScroll)"); Con.Int(h.direction); Con.Ln
-			*)
+		ELSE h.res := 0; RETURN (* unknown direction, e.g. GDK_SCROLL_SMOOTH: ignore *)
 		END;
 		mod := {}; ToModifiers(h.state, mod);
 		StdWindows.Wheel(h.wb.win, op, h.x, h.y, mod)
