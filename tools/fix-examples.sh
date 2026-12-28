@@ -132,6 +132,18 @@ for m in $MODS; do
 		;;
 	esac
 done
+# А29: ConsInterp читает stdin до конца — последняя строка без перевода строки выполняется,
+# строка длиннее буфера ReadLn пропускается с сообщением, а не обрывает разбор остального ввода
+o="$TMP/ConsInterp.out"
+( cd "$OUT" && printf 'StdLog.String("A1"); StdLog.Ln\nStdLog.String("A2"); StdLog.Ln' |
+	timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
+if tr -d '\n' < "$o" | grep -q 'A1 *A2'; then st=ok; else st=FAIL; fi
+res ConsInterpLastLine $st "$(tr '\n' ' ' < "$o" | cut -c1-70)"
+( cd "$OUT" && { printf 'StdLog.String("%03000d")\n' 0; printf 'StdLog.String("AFTER"); StdLog.Ln\n'; } |
+	timeout -k 10 $T ./blackbox-console > "$o" 2>&1 )
+if grep -q 'longer than 2047 bytes skipped' "$o" && grep -q 'AFTER' "$o" && ! grep -q TRAP "$o"
+then st=ok; else st=FAIL; fi
+res ConsInterpLongLine $st "$(tr '\n' ' ' < "$o" | cut -c1-70)"
 echo "== итого ($TAG): ok=$OKN FAIL=$FAILN SKIP=$SKIPN"
 if [ $FAILN = 0 ]; then echo "ВСЁ ok"; exit 0; fi
 echo "ЕСТЬ FAIL (--keep сохранит вывод в $TMP)"; exit 1
