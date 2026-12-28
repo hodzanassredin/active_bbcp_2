@@ -486,7 +486,7 @@ disable intelligent delete/cut/move for now
 		words := FALSE;
 		rd := CachedReader(c); ReadLeft(rd, beg, ch0); rd.ReadChar(ch);
 		IF ((ch0 <= " ") OR LeftTerminator(ch0)) & (ch # " ") THEN	(* range covers beg of word *)
-			we := beg; be := beg;
+			we := beg; be := beg; ch1 := 0X;
 			WHILE (ch # 0X) & (be <= end) DO
 				ch1 := ch; rd.ReadChar(ch); INC(be);
 				IF (ch1 # " ") & ((be <= end) OR ~RightTerminator(ch1, ch)) THEN
