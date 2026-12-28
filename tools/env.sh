@@ -106,6 +106,28 @@ require_chain_librarian() {
 		exit 2
 	fi
 }
+# Компилятор i386 для tools/go64.sh, unit.sh, test.sh — dev0Linux, а файл на
+# диске Dev/Code/*.ocf заслоняет упакованный в нём. После правки Dev/Mod/*.cp
+# (например DevCPS, А27) старый Dev/Code молча компилирует тесты прежним
+# алгоритмом: Dev_devRealLit.TestLongDigits падал так на main. Упакованный
+# dev0Linux тоже может быть старше исходников, поэтому нет Dev/Code — тоже
+# пересборка. ensure_dev_compiler пересобирает Dev/Code (tools/bootstrap.sh),
+# если его нет или какой-то Dev/Mod/X.cp новее Dev/Code/X.ocf.
+dev_compiler_stale() {
+	[ -d "$BB/Dev/Code" ] || return 0
+	for _s in "$BB"/Dev/Mod/*.cp; do
+		_o="$BB/Dev/Code/$(basename "$_s" .cp).ocf"
+		[ -f "$_o" ] || continue
+		[ "$_s" -nt "$_o" ] && return 0
+	done
+	return 1
+}
+ensure_dev_compiler() {
+	[ -z "${BB_RUN_ONLY:-}" ] || return 0
+	dev_compiler_stale || return 0
+	echo "$(basename "$0"): Dev/Code старше Dev/Mod — пересборка компилятора (tools/bootstrap.sh)" >&2
+	"$BB/tools/bootstrap.sh" >&2 || { echo "$(basename "$0"): tools/bootstrap.sh не удался" >&2; exit 2; }
+}
 # BB_RUN_ONLY=1 — хост без dev0Linux (macOS, tools/test-win64.sh --run-only): компилятор не нужен.
 if [ "$BB_KERNEL" = active ] && [ -z "${BB_RUN_ONLY:-}" ]; then require_chain_librarian; fi
 need_active() {
