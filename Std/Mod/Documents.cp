@@ -425,6 +425,7 @@ MODULE StdDocuments;
 	BEGIN
 		WITH f: Views.RootFrame DO flags := f.flags ELSE flags := {} END;
 		showV := ~(Windows.noVScroll IN flags); showH := ~(Windows.noHScroll IN flags);
+		updV := FALSE; updH := FALSE;
 		IF showV THEN
 			UpdateScrollbar(f, m, StdScrollbars.vertical, FALSE, showV, updV)
 		END;
