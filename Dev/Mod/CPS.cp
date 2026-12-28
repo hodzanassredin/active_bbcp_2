@@ -12,7 +12,7 @@ MODULE DevCPS;
 
 **)
 
-	IMPORT SYSTEM, Math, Strings, Utf, DevCPM, DevCPT;
+	IMPORT SYSTEM, Strings, Utf, DevCPM, DevCPT;
 	
 	CONST
 		MaxIdLen = LEN(DevCPT.Name);
@@ -48,6 +48,15 @@ MODULE DevCPS;
 		record* = 65; pointer* = 66; begin* = 67; const* = 68; type* = 69;
 		var* = 70; out* = 71; procedure* = 72; close* = 73; import* = 74;
 		module* = 75; eof* = 76;
+
+		MaxDig = 800;	(* significant digits of a decimal real kept exactly; a tie needs up to 767 *)
+		BigLen = 300;	(* limbs of Big, base 10000H *)
+
+	TYPE
+		Big = RECORD	(* natural number, little endian limbs 0..0FFFFH, len = 0 for zero *)
+			len: INTEGER;
+			d: ARRAY BigLen OF INTEGER
+		END;
 
 
 	VAR
@@ -177,9 +186,107 @@ MODULE DevCPS;
 		END
 	END Identifier;
 
+	PROCEDURE BigMulAdd (VAR x: Big; m, a: INTEGER);	(* x := x * m + a, 0 <= m, a <= 10000H *)
+		VAR i, t: INTEGER;
+	BEGIN
+		i := 0;
+		WHILE i < x.len DO t := x.d[i] * m + a; x.d[i] := t MOD 10000H; a := t DIV 10000H; INC(i) END;
+		WHILE a # 0 DO x.d[x.len] := a MOD 10000H; a := a DIV 10000H; INC(x.len) END
+	END BigMulAdd;
+
+	PROCEDURE BigShl (VAR x: Big; s: INTEGER);	(* x := x * 2^s, s >= 0 *)
+		VAR i, w, b, c, t: INTEGER;
+	BEGIN
+		IF x.len > 0 THEN
+			w := s DIV 16; b := s MOD 16;
+			IF w > 0 THEN
+				i := x.len - 1; WHILE i >= 0 DO x.d[i + w] := x.d[i]; DEC(i) END;
+				i := 0; WHILE i < w DO x.d[i] := 0; INC(i) END;
+				INC(x.len, w)
+			END;
+			IF b > 0 THEN
+				c := 0; i := 0;
+				WHILE i < x.len DO t := ASH(x.d[i], b) + c; x.d[i] := t MOD 10000H; c := t DIV 10000H; INC(i) END;
+				IF c # 0 THEN x.d[x.len] := c; INC(x.len) END
+			END
+		END
+	END BigShl;
+
+	PROCEDURE BigBits (VAR x: Big): INTEGER;	(* number of significant bits *)
+		VAR n, t: INTEGER;
+	BEGIN
+		IF x.len = 0 THEN RETURN 0 END;
+		n := (x.len - 1) * 16; t := x.d[x.len - 1];
+		WHILE t # 0 DO INC(n); t := t DIV 2 END;
+		RETURN n
+	END BigBits;
+
+	PROCEDURE BigCmp (VAR x, y: Big): INTEGER;
+		VAR i: INTEGER;
+	BEGIN
+		IF x.len # y.len THEN RETURN x.len - y.len END;
+		i := x.len - 1;
+		WHILE (i >= 0) & (x.d[i] = y.d[i]) DO DEC(i) END;
+		IF i < 0 THEN RETURN 0 ELSE RETURN x.d[i] - y.d[i] END
+	END BigCmp;
+
+	PROCEDURE BigSub (VAR x, y: Big);	(* x := x - y, x >= y *)
+		VAR i, t, c: INTEGER;
+	BEGIN
+		c := 0; i := 0;
+		WHILE i < x.len DO
+			t := x.d[i] - c; IF i < y.len THEN t := t - y.d[i] END;
+			IF t < 0 THEN INC(t, 10000H); c := 1 ELSE c := 0 END;
+			x.d[i] := t; INC(i)
+		END;
+		WHILE (x.len > 0) & (x.d[x.len - 1] = 0) DO DEC(x.len) END
+	END BigSub;
+
+	PROCEDURE Decimal (IN dig: ARRAY OF CHAR; n, e: INTEGER; VAR x: REAL; VAR ok: BOOLEAN);
+	(* x := nearest binary64 to dig[0..n-1] * 10^e (round half to even), dig[0] # "0" if n > 0;
+		ok = FALSE if x overflows *)
+		VAR num, den: Big; i, sh, bl, lsb, drop: INTEGER; q, mant, half, r, bits: LONGINT; sticky: BOOLEAN;
+	BEGIN
+		x := 0; ok := TRUE;
+		IF n = 0 THEN RETURN END;
+		IF e + n - 1 > 308 THEN ok := FALSE; RETURN END;	(* x >= 10^309 *)
+		IF e + n < -330 THEN RETURN END;	(* x < 10^-330, below half the least subnormal *)
+		num.len := 0; i := 0;
+		WHILE i < n DO BigMulAdd(num, 10, ORD(dig[i]) - ORD("0")); INC(i) END;
+		den.len := 0; BigMulAdd(den, 1, 1);
+		WHILE e > 0 DO BigMulAdd(num, 10, 0); DEC(e) END;
+		WHILE e < 0 DO BigMulAdd(den, 10, 0); INC(e) END;
+		(* q := num * 2^sh DIV den in [2^54, 2^56) *)
+		sh := 55 - (BigBits(num) - BigBits(den));
+		IF sh > 0 THEN BigShl(num, sh) ELSE BigShl(den, -sh) END;
+		BigShl(den, 56); q := 0; i := 0;
+		WHILE i <= 56 DO
+			q := q * 2;
+			IF BigCmp(num, den) >= 0 THEN BigSub(num, den); INC(q) END;
+			BigShl(num, 1); INC(i)
+		END;
+		sticky := num.len # 0;
+		bl := 0; r := q; WHILE r # 0 DO INC(bl); r := r DIV 2 END;
+		lsb := bl - 1 - sh - 52; IF lsb < -1074 THEN lsb := -1074 END;	(* exponent of the last mantissa bit *)
+		drop := lsb + sh;	(* low bits of q to drop, >= 2 *)
+		IF drop > 58 THEN mant := 0
+		ELSE
+			half := 1; i := 1; WHILE i < drop DO half := half * 2; INC(i) END;
+			mant := q DIV (2 * half); r := q MOD (2 * half);
+			IF (r > half) OR (r = half) & (sticky OR ODD(mant)) THEN INC(mant) END
+		END;
+		IF mant = 20000000000000L THEN mant := 10000000000000L; INC(lsb) END;	(* 2^53 -> 2^52 *)
+		IF mant >= 10000000000000L THEN	(* normal *)
+			IF lsb + 1075 >= 2047 THEN ok := FALSE; RETURN END;
+			bits := (lsb + 1075) * 10000000000000L + (mant - 10000000000000L)
+		ELSE bits := mant	(* subnormal, lsb = -1074 *)
+		END;
+		x := SYSTEM.VAL(REAL, bits)
+	END Decimal;
+
 	PROCEDURE Number;
-		VAR i, j, m, n, d, e, a: INTEGER; f, g: REAL; tch: CHAR; neg: BOOLEAN; r: SHORTREAL;
-			dig: ARRAY 30 OF CHAR; arr: ARRAY 2 OF INTEGER;
+		VAR i, j, m, n, d, e, a: INTEGER; tch: CHAR; neg, ok, more: BOOLEAN; r: SHORTREAL;
+			dig: ARRAY MaxDig + 1 OF CHAR; arr: ARRAY 2 OF INTEGER;
 
 		PROCEDURE Ord(ch: CHAR; hex: BOOLEAN): INTEGER;
 		BEGIN (* ("0" <= ch) & (ch <= "9") OR ("A" <= ch) & (ch <= "F") *)
@@ -190,11 +297,11 @@ MODULE DevCPS;
 		END Ord;
 		
 	BEGIN (* ("0" <= ch) & (ch <= "9") *)
-		i := 0; m := 0; n := 0; d := 0;
+		i := 0; m := 0; n := 0; d := 0; more := FALSE;
 		LOOP (* read mantissa *)
 			IF ("0" <= ch) & (ch <= "9") OR (d = 0) & ("A" <= ch) & (ch <= "F") THEN
 				IF (m > 0) OR (ch # "0") THEN (* ignore leading zeros *)
-					IF n < LEN(dig) THEN dig[n] := ch; INC(n) END;
+					IF n < MaxDig THEN dig[n] := ch; INC(n) ELSIF ch # "0" THEN more := TRUE END;
 					INC(m)
 				END;
 				DevCPM.Get(ch); INC(i)
@@ -272,17 +379,16 @@ MODULE DevCPS;
 			ELSE err(203)
 			END
 		ELSE (* fraction *)
-			f := 0; g := 0; e := 0; j := 0;
-			WHILE (j < 15) & (j < n) DO g := g * 10 + Ord(dig[j], FALSE); INC(j) END;	(* !!! *)
-			WHILE n > j DO (* 0 <= f < 1 *) DEC(n); f := (Ord(dig[n], FALSE) + f)/10 END;
+			e := 0; j := 0;
+			WHILE j < n DO a := Ord(dig[j], FALSE); INC(j) END;
 			IF (ch = "E") OR (ch = "D") & (DevCPM.oberon IN DevCPM.options) THEN
 				DevCPM.searchpos := DevCPM.curpos - 1; DevCPM.Get(ch); neg := FALSE;
 				IF ch = "-" THEN neg := TRUE; DevCPM.Get(ch)
 				ELSIF ch = "+" THEN DevCPM.Get(ch)
 				END;
 				IF ("0" <= ch) & (ch <= "9") THEN
-					REPEAT n := Ord(ch, FALSE); DevCPM.Get(ch);
-						IF e <= (MAX(SHORTINT) - n) DIV 10 THEN e := SHORT(e*10 + n)
+					REPEAT a := Ord(ch, FALSE); DevCPM.Get(ch);
+						IF e <= (MAX(SHORTINT) - a) DIV 10 THEN e := SHORT(e*10 + a)
 						ELSE err(203)
 						END
 					UNTIL (ch < "0") OR ("9" < ch);
@@ -290,22 +396,10 @@ MODULE DevCPS;
 				ELSE err(2)
 				END
 			END;
-			DEC(e, i-d-m); (* decimal point shift *)
-			IF e < -308 - 16 THEN
-				realval := 0.0
-			ELSIF e < -308 + 14 THEN
-				realval := (f + g) / Math.IntPower(10, j-e-30) / 1.0E15 / 1.0E15
-			ELSIF e < j THEN
-				realval := (f + g) / Math.IntPower(10, j-e)	(* Ten(j-e) *)
-			ELSIF e <= 308 THEN
-				realval := (f + g) * Math.IntPower(10, e-j)	(* Ten(e-j) *)
-			ELSIF e = 308 + 1 THEN
-				realval := (f + g) * (Math.IntPower(10, e-j) / 16);
-				IF realval <= DevCPM.MaxReal64 / 16 THEN realval := realval * 16
-				ELSE err(203)
-				END
-			ELSE err(203)
-			END;
+			DEC(e, i-d-m+n); (* value = dig[0..n-1] * 10^e, digits beyond n dropped *)
+			IF more THEN dig[n] := "1"; INC(n); DEC(e) END;	(* nonzero dropped digits: a final 1 keeps the rounding *)
+			Decimal(dig, n, e, realval, ok);
+			IF ~ok THEN realval := 0; err(203) END;
 			numtyp := real
 		END
 	END Number;
