@@ -30,6 +30,7 @@
 > | А25 — `DevCPM.ValidGuid`: скобки и буквы G..Z | `Dev_devGuid` |
 > | А26 — `ReserveCrossBorder` (x86-64): резерв у 80000000H | `Lin_devCrossBorder` (`mprotect` на страницах до и после); правка и в `Lin/Mod64Active` |
 > | А27 — `DevCPS.Number`: десятичный `REAL`-литерал округляется к ближайшему | `Dev_devRealLit` |
+> | А28 — `CheckCharts.Logos`: метка из 64 символов, трап 136 | `Check_devCharts` |
 > | Б12 — `GenPush`: `REAL` из памяти по `ABS(Size)` | `Dev_devPushReal` |
 > | Б7 — воспроизводимые `.ocf` | самосборка `tools/bootstrap.sh` (проходы B и C побайтно) |
 > | Б10 — `NEW` на чужой нити | `Lin_devForeignNew` (дочерний процесс: код выхода 3 и строка `err=124`) |

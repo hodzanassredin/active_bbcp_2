@@ -174,7 +174,7 @@ MODULE CheckCharts;
 	END Restore;
 	
 	PROCEDURE (v: Logos) HandlePropMsg (VAR msg: Properties.Message);
-		CONST term = LEN(LogosStr);
+		CONST term = LEN(LogosStr) - 1;	(* last index of v.str: room for 0X *)
 		VAR upd: BOOLEAN; dsc, size, weight: INTEGER; style: SET; (*prop: LogosProp; *)
 			ctrlProp: Controls.Prop;
 			p: Properties.Property; ch: CHAR; std: Properties.StdProp;
