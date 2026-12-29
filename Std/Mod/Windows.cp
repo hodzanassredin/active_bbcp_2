@@ -658,10 +658,19 @@ MODULE StdWindows;
 	END IsTool;
 	
 	PROCEDURE Reset (s: StdSequencer);
+	(* panic reset after a trap inside a script or an operation: the undo/redo stacks are dropped, but unsaved
+		changes must not be lost - the document stays dirty if it was dirty before the script, the trapped script
+		recorded an operation or BeginModification, or the trap hit inside op.Do (partial change) *)
+		CONST lost = MAX(INTEGER) DIV 2;	(* as in ClearRedo: no Undo/Redo can return it to 0 *)
+		VAR base: INTEGER; modified: BOOLEAN; sop: Script;
 	BEGIN
 		s.trapEra := Kernel.trapCount;
 		IF (s.entryLevel # 0) OR (s.nestLevel # 0) THEN
-			s.modLevel := 0;
+			base := s.modLevel; IF s.scriptMod THEN DEC(base) END;
+			modified := (base # 0) OR (s.entryLevel # 0);
+			sop := s.script;
+			WHILE ~modified & (sop # NIL) DO modified := sop.list # NIL; sop := sop.up END;
+			IF modified THEN s.modLevel := lost ELSE s.modLevel := 0 END;
 			s.scriptMod := FALSE;
 			s.entryLevel := 0;
 			s.nestLevel := 0;
