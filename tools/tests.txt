@@ -192,6 +192,7 @@ Demo_devExamples|proc|900|DemoSupport DemoAnts DemoBarber DemoBoring DemoBuffer 
 # Криптография Crypto: хеши, HMAC, шифры, GCM, большие числа, DH, RSA, X25519.
 # Машинная часть: широкое умножение (amd64 и i386 — свои Arch.cp).
 Crypto_devArch||180|CryptoMontAsm CryptoArch
+Crypto_devDates||180|CryptoMontAsm CryptoArch CryptoAosCompat CryptoAosRealConversions CryptoAosStrings CryptoAosClock CryptoAosDates
 Crypto_devHashes||180|CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoMD5 CryptoSHA1 CryptoSHA256 CryptoSha512Sse CryptoSHA512 CryptoSHA384 CryptoKeccakF1600 CryptoKeccakSponge CryptoSHA3
 Crypto_devSHA512||180|CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRandom CryptoAosRealConversions CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoAosBIT CryptoUtils CryptoSha512Sse CryptoSHA512 CryptoSHA384
 Crypto_devHMAC||180|CryptoMontAsm CryptoArch CryptoAosCompat CryptoCnsa CryptoHashes CryptoAosRealConversions CryptoAosStrings CryptoAosBIT CryptoHMAC CryptoAosRandom CryptoAosStreams CryptoOsRandom CryptoAosBigNumbers CryptoUtils CryptoMD5 CryptoSHA1 CryptoSHA256 CryptoSha512Sse CryptoSHA512 CryptoSHA384

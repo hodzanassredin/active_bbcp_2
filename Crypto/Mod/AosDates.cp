@@ -248,10 +248,24 @@ MODULE CryptoAosDates;
 		seconds := second
 	END TimeDifference;
 
+	(* AddYears/AddMonths clamp the day to the last day of the target month
+		(29 Feb + 1 year = 28 Feb, 31 Jan + 1 month = 28/29 Feb), as Java
+		java.time, .NET DateTime.AddYears/AddMonths and Python dateutil do.
+		Upstream A2 Dates.Mod only moved year/month and then failed the
+		final ASSERT(ValidDateTime(dt)) on such dates. *)
+	PROCEDURE ClampDay (VAR dt : DateTime);
+		VAR n: AO.SIGNED32;
+	BEGIN
+		n := NofDays(dt.year, dt.month);
+		IF dt.day > n THEN dt.day := n END
+	END ClampDay;
+
 	PROCEDURE AddYears* (VAR dt : DateTime; years : AO.SIGNED32);
 	BEGIN
 		ASSERT(ValidDateTime(dt));
 		dt.year := dt.year + years;
+		ASSERT(dt.year > 0);
+		ClampDay(dt);
 		ASSERT(ValidDateTime(dt))
 	END AddYears;
 
@@ -268,9 +282,9 @@ MODULE CryptoAosDates;
 			dt.month := dt.month + 12;
 			DEC(years)
 		END;
-		IF years # 0 THEN
-			AddYears(dt, years)
-		END;
+		dt.year := dt.year + years;
+		ASSERT(dt.year > 0);
+		ClampDay(dt);
 		ASSERT(ValidDateTime(dt))
 	END AddMonths;
 

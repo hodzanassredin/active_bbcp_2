@@ -8,6 +8,7 @@ StdLog, IP := CryptoAosIP, TCP:= CryptoAosTCP, TLS:= CryptoTLS, Strings := Crypt
 
 	CONST
 		Ok* = TCP.Ok;
+		NotConfigured* = -1;	(* TLSService.Start: no certificate/key configuration *)
 		Trace = TRUE;
 
 	TYPE
@@ -95,46 +96,17 @@ StdLog, IP := CryptoAosIP, TCP:= CryptoAosTCP, TLS:= CryptoTLS, Strings := Crypt
 		END
 	END Stop;
 
+	(* The A2 original read the server certificate and RSA key (TLS.Certificate,
+		TLS.pHex/qHex/eHex, TLS.pLen/qLen/eLen) from AosConfiguration. There is no
+		such configuration here, and the earlier port passed the uninitialised
+		buffers and lengths to TLS.GetServerConnection. Start now refuses:
+		res = NotConfigured, no service is opened. *)
 	PROCEDURE (SELF: TLSService) Start* (localAdr: ARRAY OF CHAR;  new : NewAgent; VAR res : INTEGER);
-		VAR
-			certificate: ARRAY 500 OF SHORTCHAR;
-			pHex, qHex, eHex: ARRAY 1000 OF SHORTCHAR;
-			intstring: ARRAY 20 OF SHORTCHAR;
-			pLen, qLen, eLen: AO.SIGNED32;
-
-
 	BEGIN
-		(*
-		Configuration.Get("TLS.Certificate", certificate, res);
-		Configuration.Get("TLS.pHex", pHex, res);
-		Configuration.Get("TLS.qHex", qHex, res);
-		Configuration.Get("TLS.eHex", eHex, res);
-		Configuration.Get("TLS.pLen", intstring, res);
-		Strings.StrToInt32(intstring, pLen);
-		Configuration.Get("TLS.qLen", intstring, res);
-		Strings.StrToInt32(intstring, qLen);
-		Configuration.Get("TLS.eLen", intstring, res);
-		Strings.StrToInt32(intstring, eLen);
-		*)
-
-		SELF.service := TLS.GetServerConnection(certificate, pHex, qHex, eHex, pLen, qLen, eLen);
-
-		SELF.service.Open(localAdr, "", res);
-		IF res = Ok THEN
-			NEW(SELF.root); SELF.root.Start(NIL, NIL);
-			SELF.root.next := NIL;
-			SELF.new := new
-		ELSE
-			SELF.service := NIL
-		END;
-		IF Trace THEN
-
-			KernelLog.String("Service ");
-			KernelLog.String(localAdr);
-			KernelLog.String(" open ");
-			KernelLog.Int(res);
-
-		END
+		SELF.service := NIL;
+		res := NotConfigured;
+		KernelLog.String("CryptoTCPServices.TLSService.Start: no TLS key configuration, service ");
+		KernelLog.String(localAdr); KernelLog.String(" not started"); KernelLog.Ln
 	END Start;
 
 	PROCEDURE (SELF: Agent) Terminate* , NEW;
