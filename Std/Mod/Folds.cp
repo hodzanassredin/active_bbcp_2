@@ -247,7 +247,7 @@ MODULE StdFolds;
 	BEGIN
 		ASSERT(fold # NIL, 20);
 		GetPair(fold, l, r);
-		IF (l # NIL) & (l.context # NIL) & (l.context IS TextModels.Context) THEN
+		IF (l # NIL) & (r # NIL) & (l.context # NIL) & (l.context IS TextModels.Context) THEN
 			text := l.context(TextModels.Context).ThisModel();
 			Models.BeginModification(Models.clean, text);
 			rd := text.NewReader(NIL);
@@ -258,13 +258,17 @@ MODULE StdFolds;
 				WHILE (fold # NIL) & (level > 0) DO
 					IF fold.leftSide & fold.collapsed THEN fold.Flip END;
 					ReadNext(rd, fold);
-					IF fold.leftSide THEN INC(level) ELSE DEC(level) END
+					IF fold # NIL THEN
+						IF fold.leftSide THEN INC(level) ELSE DEC(level) END
+					END
 				END
 			ELSE (* l.state = expanded *)
 				Models.BeginScript(text, collapseFoldsKey, op);
 				level := 0;
 				REPEAT ReadNext(rd, fold);
-					IF fold.leftSide THEN INC(level) ELSE DEC(level) END;
+					IF fold # NIL THEN
+						IF fold.leftSide THEN INC(level) ELSE DEC(level) END
+					END;
 					IF (fold # NIL) & ~fold.leftSide & ~fold.collapsed THEN
 						fold.Flip;
 						rd.SetPos(fold.context(TextModels.Context).Pos()+1)
@@ -510,7 +514,7 @@ MODULE StdFolds;
 					fold.Flip;
 					IF ~nested THEN 
 						GetPair(fold, l, r);
-						rd.SetPos(r.context(TextModels.Context).Pos())
+						IF r # NIL THEN rd.SetPos(r.context(TextModels.Context).Pos()) END
 					END
 				END
 			END;
@@ -533,7 +537,7 @@ MODULE StdFolds;
 		WHILE ~rd.eot DO
 			IF ~fold.leftSide & ~fold.collapsed THEN
 				GetPair(fold, l, r);
-				IF (label = "") OR (label = l.label) THEN
+				IF (l # NIL) & ((label = "") OR (label = l.label)) THEN
 					fold.Flip;
 					GetPair(l, l, r);
 					rd.SetPos(r.context(TextModels.Context).Pos()+1);
