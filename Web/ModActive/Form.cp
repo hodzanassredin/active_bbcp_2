@@ -433,8 +433,8 @@ MODULE WebForm;
 	END MaxLen;
 
 	PROCEDURE (VAR f: Form) Range* (i, lo, hi: INTEGER), NEW;
-		(** Целое поля — в lo .. hi. *)
-	BEGIN f.Rule(i, rRange, lo, hi, -1)
+		(** Целое поля — в lo .. hi. Пред: lo <= hi — 25. *)
+	BEGIN ASSERT(lo <= hi, 25); f.Rule(i, rRange, lo, hi, -1)
 	END Range;
 
 	PROCEDURE (VAR f: Form) Email* (i: INTEGER), NEW;
@@ -524,9 +524,11 @@ MODULE WebForm;
 	END OrWhen;
 
 	PROCEDURE (VAR f: Form) Group* (from, to, ref, op, val: INTEGER), NEW;
-		(** Условная группа: поля from .. to видны при условии ShowWhen(…, ref, op, val). *)
+		(** Условная группа: поля from .. to видны при условии ShowWhen(…, ref, op, val). Пред (и у AndGroup,
+			OrGroup): 0 <= from <= to < n — 20; 0 <= ref < from — 21. *)
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((from >= 0) & (from <= to) & (to < f.n), 20); ASSERT((ref >= 0) & (ref < from), 21);
 		FOR i := from TO to DO f.ShowWhen(i, ref, op, val) END
 	END Group;
 
@@ -535,12 +537,14 @@ MODULE WebForm;
 			группа получает условие внешней). *)
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((from >= 0) & (from <= to) & (to < f.n), 20); ASSERT((ref >= 0) & (ref < from), 21);
 		FOR i := from TO to DO f.AndWhen(i, ref, op, val) END
 	END AndGroup;
 
 	PROCEDURE (VAR f: Form) OrGroup* (from, to, ref, op, val: INTEGER), NEW;
 		VAR i: INTEGER;
 	BEGIN
+		ASSERT((from >= 0) & (from <= to) & (to < f.n), 20); ASSERT((ref >= 0) & (ref < from), 21);
 		FOR i := from TO to DO f.OrWhen(i, ref, op, val) END
 	END OrGroup;
 
@@ -654,6 +658,7 @@ MODULE WebForm;
 	PROCEDURE IntToText (v: INTEGER; OUT s: ARRAY OF SHORTCHAR);
 		VAR t: ARRAY 12 OF SHORTCHAR; n, k: INTEGER; neg: BOOLEAN;
 	BEGIN
+		IF v = MIN(INTEGER) THEN s := "-2147483648"; RETURN END;	(* -v переполнилось бы *)
 		neg := v < 0; n := 0;
 		IF neg THEN v := -v END;
 		REPEAT t[n] := SHORT(CHR(48 + v MOD 10)); INC(n); v := v DIV 10 UNTIL v = 0;

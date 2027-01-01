@@ -12,6 +12,7 @@ MODULE Web_devElm;
 		crlf = 0DX + 0AX;
 		(* коды событий модели *)
 		cInc = 1; cText = 2; cDebounce = 3; cThrottle = 4; cBig = 5; cNoop = 6;
+		maxBig = 16384;	(* предел строк большого вида (64 знака строка — 1 МиБ); e5 с большим числом урезается *)
 
 	TYPE
 		Counter = RECORD (WebElm.Model)
@@ -55,7 +56,7 @@ MODULE Web_devElm;
 			| cText: m.Str(c.text)
 			| cDebounce: c.Debounce(self, 0, 200); RETURN FALSE
 			| cThrottle: IF c.Throttle(self, 1, 150) THEN INC(c.now) ELSE RETURN FALSE END
-			| cBig: IF m.Int(v) THEN c.big := v END; INC(c.n)
+			| cBig: IF m.Int(v) THEN c.big := MAX(0, MIN(v, maxBig)) END; INC(c.n)	(* число от клиента: не больше maxBig строк *)
 			ELSE RETURN FALSE
 			END
 		| m: WebElm.Due DO

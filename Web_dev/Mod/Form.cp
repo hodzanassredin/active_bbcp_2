@@ -451,7 +451,10 @@ MODULE Web_devForm;
 		UnitAssert.True(q.member, "член записан"); UnitAssert.EqualStr("about me", q.about$, "о себе записано (после текста — ровно 0X)");
 		s.Set(pform, 1, "31");
 		q.age := 99;
-		UnitAssert.True(~s.Store(pform, q) & (q.age = 99), "после правки форма снова не принята")
+		UnitAssert.True(~s.Store(pform, q) & (q.age = 99), "после правки форма снова не принята");
+		(* MIN(INTEGER) в записи: Load не падает на -v *)
+		p.age := MIN(INTEGER); s.Init(pform); s.Load(pform, p);
+		s.Str(1, v); UnitAssert.True(v = "-2147483648", "MIN(INTEGER) прочитан текстом")
 	END MetaRoundScenario;
 
 	PROCEDURE WrongTypeBody;
